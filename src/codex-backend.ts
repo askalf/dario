@@ -247,6 +247,11 @@ export function peekCodexModelSlugs(alias: string): readonly string[] | null {
   return hit ? hit.slugs : null;
 }
 
+export function peekFreshCodexModelSlugs(alias: string): readonly string[] | null {
+  const hit = modelCache.get(alias);
+  return hit && Date.now() - hit.fetchedAt < hit.ttlMs ? hit.slugs : null;
+}
+
 export async function getCodexModelSlugs(
   creds: CodexAccountCredentials,
   fetchImpl: typeof fetch = fetch,
@@ -397,6 +402,10 @@ export function extractChatGPTAccountId(idToken: string | undefined): string | n
   } catch {
     return null;
   }
+}
+
+export function codexLoginOf(creds: CodexAccountCredentials): string {
+  return `${creds.grantedAt ?? '-'}:${extractChatGPTAccountId(creds.idToken) ?? '-'}`;
 }
 
 type ChatMessage = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string };
@@ -1303,7 +1312,9 @@ async function forwardResponsesToCodexUntracked(
           if (!line) continue;
           let ev: { type?: string; response?: { id?: unknown; usage?: unknown } };
           try { ev = JSON.parse(line.slice(5)) as typeof ev; } catch { continue; }
-          if (typeof ev.response?.id === 'string') noteCodexResponseOwner(ev.response.id, creds.alias);
+          if (typeof ev.response?.id === 'string') {
+            noteCodexResponseOwner(ev.response.id, { alias: creds.alias, login: codexLoginOf(creds) });
+          }
           if (!isTerminalResponsesEvent(ev.type ?? '')) continue;
           terminal = true;
           usage = splitResponsesUsage(ev.response?.usage) ?? usage;

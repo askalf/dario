@@ -35,7 +35,7 @@ import { loadAllAccounts, loadAccount, saveAccount, refreshAccountToken, adoptSh
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
-import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
+import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel, codexLoginOf, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import { formatCacheTraceLine } from './cache-trace.js';
 import { effortForCodex, requestNamesEffort, withResponsesEffort } from './effort.js';
 import { thinkingToReasoningEffort, type AnthropicThinkingConfig } from './anthropic-responses-translate.js';
@@ -56,7 +56,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat, codexResponseOwner, loadCodexAccount, codexCooldownRemainingMs, askableCodexAliases, codexStickyAliasFor, type CodexModelFit, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat, codexResponseOwner, loadCodexAccount, codexCooldownRemainingMs, askableCodexAliases, codexStickyAliasFor, type CodexModelFit, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, bindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   setCodexRouting,
 } from './codex-accounts.js';
@@ -265,11 +265,13 @@ async function resolveUnpinnedCodexSeat(
   const tried = new Set<string>();
   let best: (LoadedCodexSeat & { rank: number }) | null = null;
   let firstFailure: CodexSeatLoad | null = null;
-  let candidate = await claimCodexAccount(undefined, pick);
+  let bindsSticky = false;
+  let candidate = await claimCodexAccount(undefined, { ...pick, deferBind: true });
   if (!candidate) return null;
   try {
     while (candidate && !tried.has(candidate.account.alias)) {
       tried.add(candidate.account.alias);
+      bindsSticky ||= candidate.bindsSticky === true;
       const load = await loadCodexSeatOnce(candidate.account);
       const rank = codexFitRank(codexModelFit(requestedModel, load.models));
       if (load.creds && (!best || rank > best.rank)) {
@@ -289,7 +291,7 @@ async function resolveUnpinnedCodexSeat(
       };
       if (best && !askable.some((a) => (known(a) ?? -1) > floor)) break;
       const notBetter = askable.filter((a) => { const rank = known(a); return rank !== null && rank <= floor; });
-      candidate = await claimCodexAccount(undefined, { ...pick, exclude: new Set([...tried, ...notBetter]) });
+      candidate = await claimCodexAccount(undefined, { ...pick, deferBind: true, exclude: new Set([...tried, ...notBetter]) });
     }
     candidate?.release();
   } catch (err) {
@@ -298,11 +300,42 @@ async function resolveUnpinnedCodexSeat(
     throw err;
   }
   if (best) {
-    const boundNow = codexStickyAliasFor(pick.stickyKey);
-    if (boundNow && boundNow !== boundBefore) rebindCodexSticky(pick.stickyKey, boundNow, best.claim.account.alias);
+    if (bindsSticky) bindCodexStickyIfUnchanged(pick.stickyKey, boundBefore, best.claim.account.alias);
     return { loaded: { claim: best.claim, creds: best.creds, models: best.models }, unavailable: null };
   }
   return { loaded: null, unavailable: firstFailure };
+}
+
+type CodexFollowUpDestination =
+  | { seat: CodexAccountCredentials; miss: null; models: readonly string[] }
+  | { seat: null; miss: string; models: readonly string[] };
+
+async function resolveCodexFollowUp(
+  previousResponseId: string,
+  model: string | null | undefined,
+): Promise<CodexFollowUpDestination | null> {
+  const owner = codexResponseOwner(previousResponseId);
+  if (owner) {
+    const seat = await loadCodexAccount(owner.alias);
+    if (seat && codexLoginOf(seat) === owner.login) return { seat, miss: null, models: [] };
+    const why = seat ? 'now holds a different ChatGPT login' : 'is no longer configured';
+    return { seat: null, miss: `previous_response_id ${previousResponseId} was issued by ChatGPT account "${owner.alias}", which ${why}; no other account can look it up. Send the full input instead.`, models: [] };
+  }
+  if (!(await hasAnyCodexAccount())) return null;
+  const aliases = await listCodexAccountAliases().catch(() => [] as string[]);
+  let models: readonly string[] = [...new Set(aliases.flatMap((a) => peekCodexModelSlugs(a) ?? []))];
+  if (models.length === 0) {
+    const anySeat = await selectCodexAccount(undefined, { byLoad: false });
+    if (anySeat) models = (await loadCodexSeatOnce(anySeat)).models;
+  }
+  if (codexFitRank(codexModelFit(model, models)) === 0) return null;
+  const pinned = process.env.DARIO_CODEX_ACCOUNT || (aliases.length === 1 ? aliases[0] : null);
+  if (!pinned) {
+    return { seat: null, miss: `dario does not know which ChatGPT account issued previous_response_id ${previousResponseId} (it was served before a restart, or is older than the last 2000 responses), and no other account can look it up. Send the full input instead, or set DARIO_CODEX_ACCOUNT to the issuing account.`, models };
+  }
+  const seat = await loadCodexAccount(pinned);
+  if (seat) return { seat, miss: null, models };
+  return { seat: null, miss: `dario does not know which ChatGPT account issued previous_response_id ${previousResponseId}, and DARIO_CODEX_ACCOUNT names "${pinned}", which is not configured. Send the full input instead, or set DARIO_CODEX_ACCOUNT to the issuing account.`, models };
 }
 
 function codexStickyKeyForBody(body: Buffer): string | null {
@@ -5225,34 +5258,26 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           let codexStatefulMiss: string | null = null;
           let codexClaim: CodexSeatClaim | null = null;
           const releaseHeldCodexSeat = (): void => codexClaim?.release();
-          const codexResponseIssuer = previousResponseId ? codexResponseOwner(previousResponseId) : null;
           const requestedModel = rawModel;
           const codexPick = {
             stickyKey: codexStickyKey,
             modelFit: (alias: string) => codexModelFit(requestedModel, peekCodexModelSlugs(alias)),
           };
           let codexSeatToLoad: CodexAccountCredentials | null = null;
-          if (codexResponseIssuer) {
+          const codexFollowUp = previousResponseId ? await resolveCodexFollowUp(previousResponseId, requestedModel) : null;
+          if (codexFollowUp) {
             forcedProvider = 'codex';
-            const issuerSeat = await loadCodexAccount(codexResponseIssuer);
-            if (issuerSeat) {
-              codexClaim = claimCodexSeat(issuerSeat);
-              codexSeatToLoad = issuerSeat;
+            if (codexFollowUp.seat) {
+              codexClaim = claimCodexSeat(codexFollowUp.seat);
+              codexSeatToLoad = codexFollowUp.seat;
             } else {
-              codexStatefulMiss = `previous_response_id ${previousResponseId} was issued by ChatGPT account "${codexResponseIssuer}", which is no longer configured; no other account can look it up. Send the full input instead.`;
+              codexStatefulMiss = codexFollowUp.miss;
+              codexModels = codexFollowUp.models;
             }
           } else if (await hasAnyCodexAccount()) {
-            const aliases = previousResponseId ? await listCodexAccountAliases().catch(() => [] as string[]) : [];
-            const pinnedAlias = process.env.DARIO_CODEX_ACCOUNT
-              || (previousResponseId && aliases.length === 1 ? aliases[0] : null);
-            if (pinnedAlias) {
-              codexClaim = await claimCodexAccount(pinnedAlias);
+            if (process.env.DARIO_CODEX_ACCOUNT) {
+              codexClaim = await claimCodexAccount(process.env.DARIO_CODEX_ACCOUNT);
               codexSeatToLoad = codexClaim?.account ?? null;
-            } else if (previousResponseId) {
-              codexStatefulMiss = `dario does not know which ChatGPT account issued previous_response_id ${previousResponseId} (it was served before a restart, or is older than the last 2000 responses), and no other account can look it up. Send the full input instead, or set DARIO_CODEX_ACCOUNT to the issuing account.`;
-              codexModels = [...new Set(aliases.flatMap((a) => peekCodexModelSlugs(a) ?? []))];
-              const anySeat = codexModels.length === 0 ? await selectCodexAccount(undefined, { byLoad: false }) : null;
-              if (anySeat) codexModels = (await loadCodexSeatOnce(anySeat)).models;
             } else {
               const resolved = await resolveUnpinnedCodexSeat(codexPick, requestedModel);
               if (resolved?.loaded) {

@@ -32,7 +32,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerResponse } from 'node:http';
 
-import { forwardToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel } from './codex-backend.js';
+import { forwardToCodex, getCodexModelSlugs, peekFreshCodexModelSlugs, isCodexModel } from './codex-backend.js';
 import { hasAnyCodexAccount, claimCodexAccount, askableCodexAliases, getFreshCodexAccount, type CodexAccountCredentials, type CodexModelFit } from './codex-accounts.js';
 
 /** Request header that arms a comparison: `x-dario-compare: <model>`. */
@@ -216,7 +216,7 @@ export async function runCompare(opts: {
   try {
     if (!(await hasAnyCodexAccount())) return { side: null, skipped: 'no Codex account configured' };
     const targetFit = (alias: string): CodexModelFit | undefined => {
-      const listed = peekCodexModelSlugs(alias);
+      const listed = peekFreshCodexModelSlugs(alias);
       if (!listed) return undefined;
       return isCodexModel(opts.targetModel, listed) ? 'exact' : 'none';
     };

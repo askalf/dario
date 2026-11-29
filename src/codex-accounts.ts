@@ -631,6 +631,7 @@ function liveCodexHoldCount(alias: string, now: number = Date.now()): number {
 
 export interface CodexSeatClaim {
   readonly account: CodexAccountCredentials;
+  readonly bindsSticky?: boolean;
   release(): void;
 }
 
@@ -675,6 +676,7 @@ export interface CodexPickOptions {
   modelFit?: (alias: string) => CodexModelFit | undefined;
   byLoad?: boolean;
   exclude?: ReadonlySet<string>;
+  deferBind?: boolean;
 }
 
 function credentialsKnownUnavailable(seat: CodexAccountCredentials): boolean {
@@ -724,18 +726,23 @@ function leastBusyCodexSeat<T extends { alias: string }>(seats: readonly T[]): T
   return best;
 }
 
-const codexResponseOwners = new Map<string, string>();
+export interface CodexResponseOwner {
+  alias: string;
+  login: string;
+}
+
+const codexResponseOwners = new Map<string, CodexResponseOwner>();
 const CODEX_RESPONSE_OWNERS_MAX = 2_000;
 
-export function noteCodexResponseOwner(responseId: string, alias: string): void {
+export function noteCodexResponseOwner(responseId: string, owner: CodexResponseOwner): void {
   if (codexResponseOwners.size >= CODEX_RESPONSE_OWNERS_MAX && !codexResponseOwners.has(responseId)) {
     const oldest = codexResponseOwners.keys().next().value;
     if (oldest !== undefined) codexResponseOwners.delete(oldest);
   }
-  codexResponseOwners.set(responseId, alias);
+  codexResponseOwners.set(responseId, owner);
 }
 
-export function codexResponseOwner(responseId: string): string | null {
+export function codexResponseOwner(responseId: string): CodexResponseOwner | null {
   return codexResponseOwners.get(responseId) ?? null;
 }
 
@@ -799,6 +806,11 @@ function bindCodexSticky(key: string, alias: string): void {
  */
 export function rebindCodexSticky(key: string | null | undefined, from: string, to: string): void {
   if (!key || codexSticky.get(key) !== from) return;
+  bindCodexSticky(key, to);
+}
+
+export function bindCodexStickyIfUnchanged(key: string | null | undefined, expected: string | null, to: string): void {
+  if (!key || (codexSticky.get(key) ?? null) !== expected) return;
   bindCodexSticky(key, to);
 }
 
@@ -876,7 +888,9 @@ async function pickCodexAccount(
   const roomy = roomiestCodexSeats(eligible);
   const free = byLoad ? leastBusyCodexSeat(roomy) : roomy[0] ?? null;
   if (!free) return null;
-  if (key && !boundSeatAtCap) bindCodexSticky(key, free.alias);
+  if (!key || boundSeatAtCap) return claim(free);
+  if (opts?.deferBind) return { ...claim(free), bindsSticky: true };
+  bindCodexSticky(key, free.alias);
   return claim(free);
 }
 

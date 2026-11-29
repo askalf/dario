@@ -20,14 +20,15 @@ const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
 const EVERY_SEAT = 'gpt-target';
 const BRAVO_AND_CHARLIE = 'gpt-bc';
+const ALPHA_ONLY = 'gpt-alpha-only';
 const SEAT_ALIASES = ['alpha', 'bravo', 'charlie'];
 const CATALOGS = {
-  alpha: [EVERY_SEAT],
+  alpha: [EVERY_SEAT, ALPHA_ONLY],
   bravo: [EVERY_SEAT, BRAVO_AND_CHARLIE],
   charlie: [EVERY_SEAT, BRAVO_AND_CHARLIE],
 };
 
-const state = { rateLimit: new Set(), seen: [], catalogReads: [], responses: 0, delayMs: {} };
+const state = { rateLimit: new Set(), seen: [], catalogReads: [], responses: 0, delayMs: {}, catalogDown: new Set() };
 const bearerAlias = (req) => {
   const m = /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '');
   return m ? m[1] : null;
@@ -37,6 +38,11 @@ const codexStub = createServer((req, res) => {
   const alias = bearerAlias(req);
   if (req.url.startsWith('/models')) {
     state.catalogReads.push(alias);
+    if (state.catalogDown.has(alias)) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'catalog unavailable' } }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ models: (CATALOGS[alias] ?? []).map((slug) => ({ slug, visibility: 'list' })) }));
     return;
@@ -165,7 +171,7 @@ header('an unprobed seat that turns out not to list the model gives way before r
 
 header('the one seat that lists the model serves it from below the floor');
 {
-  accounts._resetCodexPoolForTest();
+  await settledThenReset();
   await backend.getCodexModelSlugs(seat('charlie'));
   headroom('bravo', 100);
   accounts.noteCodexDecline('charlie', 60_000);
@@ -243,7 +249,7 @@ header('/v1/models lists the same seat\'s catalog however busy it is');
 
 header('a seat whose refreshed catalog drops the model gives way to one that lists it');
 {
-  accounts._resetCodexPoolForTest();
+  await settledThenReset();
   backend.clearCodexModelCache();
   const realNow = Date.now;
   Date.now = () => realNow() - 11 * 60_000;
@@ -260,7 +266,7 @@ header('a seat whose refreshed catalog drops the model gives way to one that lis
   check('by a seat that still lists the model', ['bravo', 'charlie'].includes(servedBy()), servedBy());
   idle('bravo', 1);
   idle('charlie', 1);
-  CATALOGS.alpha = [EVERY_SEAT];
+  CATALOGS.alpha = [EVERY_SEAT, ALPHA_ONLY];
   backend.clearCodexModelCache();
   await settledThenReset();
 }
@@ -306,6 +312,29 @@ header('a shadow comparison picks a seat that lists its model');
   check('on a seat that lists the model', ['bravo', 'charlie'].includes(servedBy()), servedBy());
   idle('bravo', 2);
   idle('charlie', 2);
+  await settledThenReset();
+}
+
+header('a comparison reaches a seat again once its failed catalog read has expired');
+{
+  backend.clearCodexModelCache();
+  await backend.getCodexModelSlugs(seat('bravo'));
+  await backend.getCodexModelSlugs(seat('charlie'));
+  state.catalogDown.add('alpha');
+  const realNow = Date.now;
+  Date.now = () => realNow() - 2 * 60_000;
+  await backend.getCodexModelSlugs(seat('alpha'));
+  Date.now = realNow;
+  state.catalogDown.delete('alpha');
+  check('the failed read left an empty catalog behind', backend.peekCodexModelSlugs('alpha')?.length === 0);
+  state.seen.length = 0;
+  const result = await compare.runCompare({
+    body: Buffer.from(JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'compare after recovery' }] })),
+    shape: 'anthropic', targetModel: ALPHA_ONLY, corsOrigin: '*', timeoutMs: 5000, verbose: false,
+  });
+  check('the comparison ran', result.side !== null && !result.skipped, result.skipped);
+  check('on alpha, the one seat that lists the model', servedBy() === 'alpha', servedBy());
+  backend.clearCodexModelCache();
   await settledThenReset();
 }
 

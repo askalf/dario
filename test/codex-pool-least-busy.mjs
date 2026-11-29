@@ -23,7 +23,7 @@ const backend = await import('../dist/codex-backend.js');
 const {
   selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat,
   codexInFlightStart, codexInFlightEnd, codexInFlightFor, rebindCodexSticky,
-  codexStickyAliasFor, noteCodexDecline, noteCodexResponseOwner, codexResponseOwner, _resetCodexPoolForTest,
+  codexStickyAliasFor, noteCodexDecline, noteCodexResponseOwner, codexResponseOwner, bindCodexStickyIfUnchanged, _resetCodexPoolForTest,
 } = accounts;
 
 let pass = 0, fail = 0;
@@ -223,11 +223,17 @@ header('the account that issued a response is remembered');
 // ----------------------------------------------------------------------
 {
   _resetCodexPoolForTest();
-  noteCodexResponseOwner('resp_1', 'bravo');
-  check('owner found', codexResponseOwner('resp_1') === 'bravo');
+  noteCodexResponseOwner('resp_1', { alias: 'bravo', login: 'granted-1:acct-1' });
+  check('owner found with its login', codexResponseOwner('resp_1')?.alias === 'bravo' && codexResponseOwner('resp_1')?.login === 'granted-1:acct-1');
   check('unknown id', codexResponseOwner('resp_2') === null);
-  for (let i = 0; i < 2_000; i++) noteCodexResponseOwner(`resp_fill_${i}`, 'alpha');
+  for (let i = 0; i < 2_000; i++) noteCodexResponseOwner(`resp_fill_${i}`, { alias: 'alpha', login: '-:-' });
   check('the oldest entry goes first once the map is full', codexResponseOwner('resp_1') === null);
+  bindCodexStickyIfUnchanged('conv-cas', null, 'alpha');
+  check('an unbound conversation is bound', codexStickyAliasFor('conv-cas') === 'alpha');
+  bindCodexStickyIfUnchanged('conv-cas', null, 'bravo');
+  check('a binding another request wrote meanwhile is kept', codexStickyAliasFor('conv-cas') === 'alpha');
+  bindCodexStickyIfUnchanged('conv-cas', 'alpha', 'bravo');
+  check('a binding still as read is moved', codexStickyAliasFor('conv-cas') === 'bravo');
 }
 
 // ----------------------------------------------------------------------

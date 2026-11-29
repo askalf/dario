@@ -191,6 +191,63 @@ header('a follow-up naming a response this proxy does not know is refused');
   check('no account and no Claude was asked', state.seen.length === 0 && claude.messages === before);
 }
 
+header('a follow-up whose issuer alias now holds a different login is refused');
+{
+  const fakeIdToken = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+  const replacements = [
+    ['a new login on this instance', { grantedAt: Date.now() }],
+    ['a login synced from another instance', { idToken: fakeIdToken('acct-elsewhere'), grantedAt: Date.now() - 1_000 }],
+  ];
+  for (const [label, login] of replacements) {
+    state.seen.length = 0;
+    const opened = await ask({ text: `a thread before ${label}` });
+    const issuer = servedBy();
+    await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({ ...seat(issuer), ...login }));
+    state.seen.length = 0;
+    const claudeBefore = claude.messages;
+    const followUp = await ask({ text: 'same alias, same account?', previous: opened.id });
+    check(`${label}: refused with previous_response_not_found`, followUp.status === 400 && followUp.body.includes('different ChatGPT login'),
+      `${followUp.status} ${followUp.body.slice(0, 160)}`);
+    check(`${label}: nothing upstream was asked`, state.seen.length === 0 && claude.messages === claudeBefore);
+    await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify(seat(issuer)));
+  }
+  state.seen.length = 0;
+  const opened = await ask({ text: 'a thread across a token refresh' });
+  const issuer = servedBy();
+  await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({ ...seat(issuer), refreshToken: 'codex-rt-rotated' }));
+  state.seen.length = 0;
+  const followUp = await ask({ text: 'after the refresh', previous: opened.id });
+  check('a refreshed token on the same login still reaches the issuer', followUp.status === 200 && servedBy() === issuer, `${followUp.status} ${servedBy()}`);
+  await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify(seat(issuer)));
+  accounts._resetCodexPoolForTest();
+}
+
+header('an unknown follow-up goes to the exact pinned seat or is refused');
+{
+  process.env.DARIO_CODEX_ACCOUNT = 'ghost';
+  state.seen.length = 0;
+  const claudeBefore = claude.messages;
+  const removedPin = await ask({ text: 'pinned to a removed seat', previous: 'resp_unknown_2' });
+  check('a pin naming a removed seat is refused', removedPin.status === 400 && removedPin.body.includes('previous_response_not_found') && removedPin.body.includes('ghost'),
+    `${removedPin.status} ${removedPin.body.slice(0, 200)}`);
+  check('no other seat, Claude or API-key backend was asked',
+    state.seen.length === 0 && claude.messages === claudeBefore && state.apiKeyBackendHits === 0,
+    `${state.seen.map((s) => s.alias).join(',')} ${claude.messages - claudeBefore} ${state.apiKeyBackendHits}`);
+
+  await writeFile(join(codexDir, 'delta.json'), JSON.stringify(seat('delta')));
+  accounts.resetCodexPresenceCache();
+  process.env.DARIO_CODEX_ACCOUNT = 'delta';
+  state.seen.length = 0;
+  const presentPin = await ask({ text: 'pinned to a seat whose catalog omits the model', previous: 'resp_unknown_3' });
+  check('a present pin gets the follow-up although its catalog omits the model', presentPin.status === 200 && servedBy() === 'delta',
+    `${presentPin.status} ${servedBy()}`);
+  check('only the pinned seat was asked', state.seen.every((s) => s.alias === 'delta'), state.seen.map((s) => s.alias).join(','));
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  await unlink(join(codexDir, 'delta.json'));
+  accounts.resetCodexPresenceCache();
+  accounts._resetCodexPoolForTest();
+}
+
 header('the issuer is read off a stream whose events end in CRLF split across chunks');
 {
   state.crlf = true;
