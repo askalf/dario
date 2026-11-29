@@ -25,7 +25,7 @@ on:
   workflow_run:
     workflows: ['Fleet status self-test', 'Fleet review relay', CI, CodeQL, actionlint, 'Live test (self-hosted)', 'Compat test (self-hosted)',
                 'Wire drift (self-hosted)', 'Overhead bench', 'Label PRs', 'Triage issues and PRs',
-                'Bot PR version gate', 'Version bump advice', 'Spam removal', 'truecopy gate', Redline, Fuzz, 'Public text']
+                'Bot PR version gate', 'Version bump advice', 'Spam removal', 'truecopy gate', Redline, 'Redline post', Fuzz, 'Public text']
     types: [completed]
 
 permissions: {}
@@ -40,10 +40,17 @@ jobs:
     # PR head code. The one step is a pinned askalf/ci action that checks out
     # nothing and only calls the REST API.
     # A fork PR runs only on events that run the default branch's workflow with a write token:
-    # issue_comment, and workflow_run after a fork run of a listed workflow (its CI, or
-    # 'Fleet review relay' for a review). A fork's pull_request and pull_request_review events run
-    # the PR merge ref's workflow with a read-only token, so they never run this job.
-    # A fork's workflow_run lists no pull requests; the script finds them by head repo and branch.
+    # issue_comment, and workflow_run after a listed workflow finishes: the fork's CI, 'Fleet review
+    # relay' for a review, or 'Redline post', which posts the verdict. A fork's pull_request and
+    # pull_request_review events run the PR merge ref's workflow with a read-only token, so they
+    # never run this job.
+    # A fork's CI run names the fork as its head repository and lists no pull requests; the script
+    # finds them by head repo and branch. A fork PR's review run does not: GitHub files it under
+    # this repository and lists no pull request on it (a same-repo PR's is listed, and its own
+    # review event already ran the job). 'Redline post' runs on workflow_run, on the default branch,
+    # and lists none either. For both the script computes every open fork PR. The relay's run can
+    # wait for someone to approve an outside contributor's workflows; 'Redline post' waits for
+    # nobody, so a fork PR's review lane moves when the verdict is posted.
     # issue_comment fires for issues too; only PR comments matter. The script re-checks it.
     # And only a verification comment changes a status, so no other comment starts a run; an edit
     # away from one, or its deletion, still does.
@@ -55,10 +62,10 @@ jobs:
         startsWith(github.event.changes.body.from, '## Verification at'))) ||
       (github.event_name == 'workflow_run' &&
        ((contains(fromJSON('["pull_request","pull_request_target"]'), github.event.workflow_run.event) &&
-         github.event.workflow_run.head_repository.full_name == github.repository &&
-         github.event.workflow_run.pull_requests[0] != null) ||
-        (contains(fromJSON('["pull_request","pull_request_target","pull_request_review"]'), github.event.workflow_run.event) &&
-         github.event.workflow_run.head_repository.full_name != github.repository))) ||
+         (github.event.workflow_run.head_repository.full_name != github.repository ||
+          github.event.workflow_run.pull_requests[0] != null)) ||
+        (contains(fromJSON('["pull_request_review","workflow_run"]'), github.event.workflow_run.event) &&
+         github.event.workflow_run.pull_requests[0] == null))) ||
       (github.event_name != 'issue_comment' && github.event_name != 'workflow_run' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
