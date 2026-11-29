@@ -17,9 +17,9 @@ name: Fleet status
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review, labeled, unlabeled]
+    types: [ready_for_review, labeled, unlabeled]
   pull_request_target:
-    types: [closed, synchronize]
+    types: [opened, reopened, closed, synchronize]
   pull_request_review:
     types: [submitted, edited, dismissed]
   issue_comment:
@@ -53,9 +53,11 @@ jobs:
     # and lists none either. For both the script computes every open fork PR. The relay's run can
     # wait for someone to approve an outside contributor's workflows; 'Redline post' waits for
     # nobody, so a fork PR's review lane moves when the verdict is posted.
-    # A push and a close are heard on pull_request_target, which runs the default branch's workflow
-    # with a write token for every PR, a fork's included: a status sits on the commit, so a PR that
-    # leaves a head changes what the PRs still at it show. The push gives the head it moved from.
+    # A PR opening, reopening, being pushed to and closing are heard on pull_request_target, which
+    # runs the default branch's workflow with a write token for every PR, a fork's included. A
+    # status sits on the commit, so a PR that arrives at a head or leaves one changes what the PRs
+    # there show; with every such event heard, the action computes the lanes per commit. The push
+    # gives the head it moved from.
     # issue_comment fires for issues too; only PR comments matter. The script re-checks it.
     # And only a verification comment changes a status, so no other comment starts a run; an edit
     # away from one, or its deletion, still does.
@@ -95,4 +97,5 @@ jobs:
           pr: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
           head-repo: ${{ github.event.workflow_run.head_repository.full_name }}
           head-branch: ${{ github.event.workflow_run.head_branch }}
+          per-commit: 'true'
           former-head: ${{ github.event.before }}
