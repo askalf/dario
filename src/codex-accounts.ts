@@ -674,6 +674,19 @@ export interface CodexPickOptions {
   stickyKey?: string | null;
   modelFit?: (alias: string) => CodexModelFit | undefined;
   byLoad?: boolean;
+  exclude?: ReadonlySet<string>;
+}
+
+function credentialsKnownUnavailable(seat: CodexAccountCredentials): boolean {
+  return codexAccountNeedsRefresh(seat) && getCodexRefreshFailure(seat.alias) !== null;
+}
+
+function askableCodexSeats(
+  all: readonly CodexAccountCredentials[],
+  exclude?: ReadonlySet<string>,
+): CodexAccountCredentials[] {
+  return orderCodexSeats(all).filter((c) =>
+    !exclude?.has(c.alias) && !codexCooldowns.isCooled(c.alias) && !credentialsKnownUnavailable(c));
 }
 
 function seatsThatFitModel<T extends { alias: string }>(
@@ -807,6 +820,9 @@ export function rebindCodexSticky(key: string | null | undefined, from: string, 
  *   4. null when every seat is cooling. The caller answers from that rather
  *      than spending a request that can only 429 again.
  *
+ * Below the pin, seats in `exclude` and seats whose credential refresh just
+ * failed and would fail again are never picked.
+ *
  * claimCodexAccount returns the same pick, already counted as busy for this
  * request until it calls release, right before forwarding or when it decides
  * not to forward.
@@ -839,10 +855,7 @@ async function pickCodexAccount(
   const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
   const byLoad = opts?.byLoad ?? true;
-  const eligible = seatsThatFitModel(
-    orderCodexSeats(all).filter((c) => !codexCooldowns.isCooled(c.alias)),
-    opts?.modelFit,
-  );
+  const eligible = seatsThatFitModel(askableCodexSeats(all, opts?.exclude), opts?.modelFit);
 
   const key = opts?.stickyKey ?? null;
   let boundSeatAtCap = false;
@@ -922,9 +935,7 @@ async function pickCodexAccountExcluding(
   const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
   const accepts = opts?.accepts ?? (() => true);
-  const free = leastBusyCodexSeat(roomiestCodexSeats(
-    orderCodexSeats(all).filter((c) => !tried.has(c.alias) && !codexCooldowns.isCooled(c.alias) && accepts(c.alias)),
-  ));
+  const free = leastBusyCodexSeat(roomiestCodexSeats(askableCodexSeats(all, tried).filter((c) => accepts(c.alias))));
   if (!free) return null;
   return hold ? claimCodexSeat(free) : unheldCodexSeat(free);
 }

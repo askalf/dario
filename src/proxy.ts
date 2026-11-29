@@ -56,7 +56,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat, codexResponseOwner, type CodexModelFit, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat, codexResponseOwner, loadCodexAccount, codexCooldownRemainingMs, type CodexModelFit, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   setCodexRouting,
 } from './codex-accounts.js';
@@ -3345,8 +3345,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         timing,
       );
       if (served || !standbyPeer) break;
-      claim = (await claimCodexAccountExcluding(tried, { accepts: listsAFallbackModel }).catch(() => null))
-        ?? claimCodexSeat(standbyPeer);
+      claim = await claimCodexAccountExcluding(tried, { accepts: listsAFallbackModel }).catch(() => null);
+      if (!claim) break;
       const peer = claim.account;
       console.log(`[dario] codex seat ${seat.alias} declined — retrying this fallback on ${peer.alias}`);
       rebindCodexSticky(stickyKey, seat.alias, peer.alias);
@@ -5152,7 +5152,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const previousResponseId = isResponses && typeof responsesBodyRaw?.['previous_response_id'] === 'string'
             ? responsesBodyRaw['previous_response_id'] as string
             : null;
-          const codexResponseIssuer = previousResponseId ? codexResponseOwner(previousResponseId) : null;
+          let codexStatefulMiss: string | null = null;
           let codexClaim: CodexSeatClaim | null = null;
           const releaseHeldCodexSeat = (): void => codexClaim?.release();
           if (await hasAnyCodexAccount()) {
@@ -5164,11 +5164,36 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               stickyKey: codexStickyKey,
               modelFit: (alias: string) => codexModelFit(requestedModel, peekCodexModelSlugs(alias)),
             };
-            codexClaim = await claimCodexAccount(codexResponseIssuer ?? undefined, codexPick);
-            let stored = codexClaim?.account ?? await soonestCodexSeat();
+            let stored: CodexAccountCredentials | null = null;
+            if (previousResponseId) {
+              const aliases = await listCodexAccountAliases().catch(() => [] as string[]);
+              const issuer = codexResponseOwner(previousResponseId)
+                ?? process.env.DARIO_CODEX_ACCOUNT
+                ?? (aliases.length === 1 ? aliases[0] : null);
+              const issuerSeat = issuer ? await loadCodexAccount(issuer) : null;
+              if (issuerSeat) {
+                codexClaim = claimCodexSeat(issuerSeat);
+                stored = issuerSeat;
+              } else {
+                codexStatefulMiss = issuer
+                  ? `previous_response_id ${previousResponseId} was issued by ChatGPT account "${issuer}", which is no longer configured; no other account can look it up. Send the full input instead.`
+                  : `dario does not know which ChatGPT account issued previous_response_id ${previousResponseId} (it was served before a restart, or is older than the last 2000 responses), and no other account can look it up. Send the full input instead, or set DARIO_CODEX_ACCOUNT to the issuing account.`;
+                codexModels = [...new Set(aliases.flatMap((a) => peekCodexModelSlugs(a) ?? []))];
+                const anySeat = codexModels.length === 0 ? await selectCodexAccount(undefined, { byLoad: false }) : null;
+                if (anySeat) {
+                  codexModels = await getFreshCodexAccount(anySeat)
+                    .then((fresh) => getCodexModelSlugs(fresh))
+                    .catch(() => [] as readonly string[]);
+                }
+              }
+            } else {
+              codexClaim = await claimCodexAccount(undefined, codexPick);
+              stored = codexClaim?.account ?? await soonestCodexSeat();
+            }
+            const codexSeatsTried = new Set<string>();
             let loadedSeat: { claim: CodexSeatClaim; creds: CodexAccountCredentials; models: readonly string[] } | null = null;
             while (stored) {
-              const catalogWasUnread = peekCodexModelSlugs(stored.alias) === null;
+              codexSeatsTried.add(stored.alias);
               try {
                 codexCreds = await getFreshCodexAccount(stored);
                 codexModels = await getCodexModelSlugs(codexCreds);
@@ -5186,6 +5211,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   codexModels = loadedSeat.models;
                   break;
                 }
+                const replacement = codexClaim && !previousResponseId
+                  ? await claimCodexAccount(undefined, { ...codexPick, exclude: codexSeatsTried })
+                  : null;
+                if (replacement) {
+                  releaseHeldCodexSeat();
+                  codexClaim = replacement;
+                  stored = replacement.account;
+                  codexCreds = null;
+                  continue;
+                }
                 codexUnavailable = err;
                 // Cached slugs only — never an upstream call with a credential
                 // already known to be bad. Enough to answer the routing
@@ -5193,16 +5228,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 codexModels = peekCodexModelSlugs(stored.alias) ?? [];
                 break;
               }
-              if (!codexClaim || codexResponseIssuer || !requestedModel || !catalogWasUnread) break;
+              if (!codexClaim || previousResponseId || !requestedModel) break;
               const fitHere = codexFitRank(codexPick.modelFit(stored.alias));
-              const storedAlias = stored.alias;
+              if (fitHere === codexFitRank('exact')) break;
               const aliases = await listCodexAccountAliases().catch(() => [] as string[]);
-              if (!aliases.some((a) => a !== storedAlias && codexFitRank(codexPick.modelFit(a)) > fitHere)) break;
-              const repick = await claimCodexAccount(undefined, codexPick);
-              if (!repick || repick.account.alias === stored.alias) {
-                repick?.release();
-                break;
-              }
+              if (!aliases.some((a) => !codexSeatsTried.has(a) && codexFitRank(codexPick.modelFit(a)) > fitHere)) break;
+              const repick = await claimCodexAccount(undefined, { ...codexPick, exclude: codexSeatsTried });
+              if (!repick) break;
               loadedSeat?.claim.release();
               loadedSeat = { claim: codexClaim, creds: codexCreds, models: codexModels };
               codexClaim = repick;
@@ -5252,7 +5284,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             model: rawModel,
             forcedProvider,
             hasOpenAIBackend: openaiBackend !== null,
-            hasCodexAccount: codexCreds !== null || codexUnavailable !== null,
+            hasCodexAccount: codexCreds !== null || codexUnavailable !== null || codexStatefulMiss !== null,
             codexModels,
             poolFallbackModel: requestPoolFallbackModel,
             poolSize: pool.size,
@@ -5269,6 +5301,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             requestCount++;
             res.writeHead(409, JSON_HEADERS);
             res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `${SEAT_PIN_HEADER} names a Claude pool seat, but this request routes to ${decision.provider}; drop the header or ask for a Claude model` } }));
+            return;
+          }
+          if (rawModel && codexStatefulMiss && decision.provider === 'codex') {
+            requestCount++;
+            console.log(`[dario] #${requestCount} codex follow-up has no issuing account: 400`);
+            res.writeHead(400, JSON_HEADERS);
+            res.end(JSON.stringify({ error: { message: codexStatefulMiss, type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' } }));
             return;
           }
           if (rawModel && codexUnavailable && decision.provider === 'codex') {
@@ -5298,7 +5337,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m),
             );
             const claudeTargetModel = claudeTarget?.model ?? null;
-            const canDefer = claudeTarget !== null && pool.size > 0 && !upstreamApiKey;
+            const canDefer = claudeTarget !== null && pool.size > 0 && !upstreamApiKey && !previousResponseId;
             // DEV-f66b131c: an account still inside its 429 cool-down is not
             // asked again. Skipping straight to the Claude half of the chain is
             // the whole saving — the doomed attempt was spending quota on BOTH
@@ -5372,6 +5411,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // Terminates by construction: every pass adds a seat to `codexTried`, and
             // the peer pickers never return a seat already in it.
             let served = false;
+            let codexSeatLeftDeclined: string | null = null;
             if (codexAvailable) {
               const codexTried = new Set<string>();
               let codexSeat: CodexAccountCredentials | null = codexCreds;
@@ -5384,7 +5424,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               };
               while (codexSeat) {
                 codexTried.add(codexSeat.alias);
-                const standbyPeer = codexResponseIssuer
+                const standbyPeer = previousResponseId
                   ? null
                   : await selectCodexAccountExcluding(codexTried, { accepts: peerListsModel }).catch(() => null);
                 releaseHeldCodexSeat();
@@ -5428,9 +5468,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   );
                 }
                 if (served || !standbyPeer) break;
-                codexClaim = (await claimCodexAccountExcluding(codexTried, { accepts: peerListsModel }).catch(() => null))
-                  ?? claimCodexSeat(standbyPeer);
-                const codexPeer = codexClaim.account;
+                const peerClaim = await claimCodexAccountExcluding(codexTried, { accepts: peerListsModel }).catch(() => null);
+                if (!peerClaim) {
+                  codexSeatLeftDeclined = codexSeat.alias;
+                  break;
+                }
+                codexClaim = peerClaim;
+                const codexPeer = peerClaim.account;
                 console.log(`[dario] codex seat ${codexSeat.alias} declined — retrying this request on ${codexPeer.alias}`);
                 // The conversation follows the request when it was bound to the
                 // seat that declined. A turn that overflowed onto that seat
@@ -5440,6 +5484,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               }
             }
             releaseHeldCodexSeat();
+            if (!served && codexSeatLeftDeclined && !canDefer) {
+              const coolingMs = codexCooldownRemainingMs(codexSeatLeftDeclined);
+              const status = coolingMs > 0 ? 429 : 503;
+              const retryAfterSec = Math.max(1, Math.ceil(coolingMs / 1000));
+              console.log(`[dario] #${codexReq} every codex seat that could take the retry is gone: ${status}`);
+              res.writeHead(status, { ...JSON_HEADERS, 'retry-after': String(retryAfterSec) });
+              res.end(JSON.stringify({ error: { type: status === 429 ? 'rate_limit_error' : 'upstream_unavailable', message: `ChatGPT account ${codexSeatLeftDeclined} declined this request and no other account can take it now; retry in ${retryAfterSec}s.` } }));
+              return;
+            }
             if (served) {
               // A provider that just served is not rate-limited.
               providerCooldowns.clear('codex');

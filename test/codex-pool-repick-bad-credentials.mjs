@@ -4,6 +4,9 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
+import { isolateProxyEnv, refuseOutboundFetch } from './helpers/offline-proxy.mjs';
+
+isolateProxyEnv();
 
 let pass = 0, fail = 0;
 const check = (name, cond, detail) => {
@@ -57,8 +60,6 @@ process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
 process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${CODEX_PORT}/oauth/token`;
-delete process.env.DARIO_CODEX_ACCOUNT;
-delete process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT;
 
 const SIX_HOURS = Date.now() + 6 * 3_600_000;
 await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
@@ -71,6 +72,7 @@ const seat = (alias, expiresAt) => ({ alias, accessToken: `codex-at-${alias}`, r
 await writeFile(join(tmpHome, '.dario', 'codex-accounts', 'alpha.json'), JSON.stringify(seat('alpha', SIX_HOURS)));
 await writeFile(join(tmpHome, '.dario', 'codex-accounts', 'bravo.json'), JSON.stringify(seat('bravo', Date.now() - 60_000)));
 
+const outbound = refuseOutboundFetch();
 const { startProxy } = await import('../dist/proxy.js');
 const accounts = await import('../dist/codex-accounts.js');
 const backend = await import('../dist/codex-backend.js');
@@ -97,23 +99,26 @@ for (let i = 0; i < 50; i++) {
 header('a better-fitting seat whose credentials cannot load gives the request back to the seat that loaded');
 {
   await backend.getCodexModelSlugs(seat('bravo', SIX_HOURS));
-  const text = 'a conversation that starts on alpha';
-  const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
+  const ask = () => fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       model: SUFFIXED, stream: true,
-      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'a conversation that starts on alpha' }] }],
     }),
   });
-  await r.text().catch(() => '');
+  for (const turn of ['first', 'same request again']) {
+    const r = await ask();
+    await r.text().catch(() => '');
+    check(`${turn}: served`, r.status === 200, r.status);
+    check(`${turn}: by alpha, whose credentials load`, state.seen.at(-1)?.alias === 'alpha', state.seen.at(-1)?.alias);
+    check(`${turn}: with the effort suffix read off for alpha`, state.seen.at(-1)?.model === BASE, state.seen.at(-1)?.model);
+  }
   check('bravo was tried and its refresh failed', state.refreshes >= 1, state.refreshes);
-  check('the request is served', r.status === 200, r.status);
-  check('by alpha, whose credentials loaded', state.seen.at(-1)?.alias === 'alpha', state.seen.at(-1)?.alias);
-  check('with the effort suffix read off for alpha', state.seen.at(-1)?.model === BASE, state.seen.at(-1)?.model);
   check('no seat is left held or in flight',
     ['alpha', 'bravo'].every((a) => accounts.codexInFlightFor(a) === 0),
     ['alpha', 'bravo'].map((a) => `${a}=${accounts.codexInFlightFor(a)}`).join(' '));
+  check('nothing left the machine', outbound.length === 0, outbound.join(', '));
 }
 
 codexStub.close();

@@ -1295,7 +1295,7 @@ async function forwardResponsesToCodexUntracked(
         // its side the moment it has `response.completed`, and waiting for the
         // backend's EOF instead turned every finished turn into a "client
         // disconnected" abort in the log.
-        tail += decoder.decode(value, { stream: true });
+        tail = (tail + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
         const frames = tail.split('\n\n');
         tail = frames.pop() ?? '';
         for (const f of frames) {

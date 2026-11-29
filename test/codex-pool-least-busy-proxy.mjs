@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
+import { isolateProxyEnv, refuseOutboundFetch } from './helpers/offline-proxy.mjs';
+
+isolateProxyEnv();
 
 let pass = 0, fail = 0;
 const check = (name, cond, detail) => {
@@ -23,7 +26,7 @@ const CATALOGS = {
   charlie: [EVERY_SEAT, BRAVO_AND_CHARLIE],
 };
 
-const state = { rateLimit: new Set(), seen: [], catalogReads: [], responses: 0 };
+const state = { rateLimit: new Set(), seen: [], catalogReads: [], responses: 0, delayMs: {} };
 const bearerAlias = (req) => {
   const m = /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '');
   return m ? m[1] : null;
@@ -40,9 +43,10 @@ const codexStub = createServer((req, res) => {
   if (req.url.startsWith('/responses')) {
     let raw = '';
     req.on('data', (c) => { raw += c; });
-    req.on('end', () => {
+    req.on('end', async () => {
       const body = JSON.parse(raw || '{}');
       state.seen.push({ alias, previous: body.previous_response_id ?? null });
+      if (state.delayMs[alias]) await sleep(state.delayMs[alias]);
       if (state.rateLimit.has(alias)) {
         res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '120' });
         res.end(JSON.stringify({ error: { message: 'rate limited', type: 'rate_limit_error' } }));
@@ -65,8 +69,6 @@ const tmpHome = await mkdtemp(join(tmpdir(), 'dario-least-busy-proxy-'));
 process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
-delete process.env.DARIO_CODEX_ACCOUNT;
-delete process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT;
 
 const SIX_HOURS = Date.now() + 6 * 3_600_000;
 await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
@@ -80,10 +82,12 @@ for (const alias of Object.keys(CATALOGS)) {
   await writeFile(join(tmpHome, '.dario', 'codex-accounts', `${alias}.json`), JSON.stringify(seat(alias)));
 }
 
+const outbound = refuseOutboundFetch();
 const { startProxy } = await import('../dist/proxy.js');
 const accounts = await import('../dist/codex-accounts.js');
 const backend = await import('../dist/codex-backend.js');
 const usage = await import('../dist/codex-usage.js');
+const compare = await import('../dist/compare.js');
 
 const anthropicFetch = async (url) => {
   if (String(url).includes('/v1/models')) {
@@ -230,12 +234,80 @@ header('/v1/models lists the same seat\'s catalog however busy it is');
     `${quiet.filter((m) => m.startsWith('gpt'))} vs ${loaded.filter((m) => m.startsWith('gpt'))}`);
 }
 
+header('a seat whose refreshed catalog drops the model gives way to one that lists it');
+{
+  accounts._resetCodexPoolForTest();
+  backend.clearCodexModelCache();
+  const realNow = Date.now;
+  Date.now = () => realNow() - 11 * 60_000;
+  await backend.getCodexModelSlugs(seat('alpha'));
+  Date.now = realNow;
+  await backend.getCodexModelSlugs(seat('bravo'));
+  await backend.getCodexModelSlugs(seat('charlie'));
+  CATALOGS.alpha = [];
+  busy('bravo', 1);
+  busy('charlie', 1);
+  state.seen.length = 0;
+  const { status } = await askResponses(EVERY_SEAT);
+  check('the request is served', status === 200, status);
+  check('by a seat that still lists the model', ['bravo', 'charlie'].includes(servedBy()), servedBy());
+  idle('bravo', 1);
+  idle('charlie', 1);
+  CATALOGS.alpha = [EVERY_SEAT];
+  backend.clearCodexModelCache();
+  accounts._resetCodexPoolForTest();
+}
+
+header('a retry never goes to a peer that was removed while the first seat answered');
+{
+  const dir = join(tmpHome, '.dario', 'codex-accounts');
+  busy('bravo', 1);
+  busy('charlie', 1);
+  state.rateLimit.add('alpha');
+  state.delayMs.alpha = 300;
+  state.seen.length = 0;
+  const pending = askResponses(EVERY_SEAT);
+  await sleep(100);
+  await unlink(join(dir, 'bravo.json'));
+  await unlink(join(dir, 'charlie.json'));
+  accounts.resetCodexPresenceCache();
+  const { status } = await pending;
+  check('the decline reaches the client', status === 429, status);
+  check('no removed seat was asked', state.seen.every((s) => s.alias === 'alpha'), state.seen.map((s) => s.alias).join(','));
+  for (const alias of ['bravo', 'charlie']) await writeFile(join(dir, `${alias}.json`), JSON.stringify(seat(alias)));
+  accounts.resetCodexPresenceCache();
+  idle('bravo', 1);
+  idle('charlie', 1);
+  state.rateLimit.clear();
+  delete state.delayMs.alpha;
+  accounts._resetCodexPoolForTest();
+}
+
+header('a shadow comparison picks a seat that lists its model');
+{
+  await backend.getCodexModelSlugs(seat('alpha'));
+  await backend.getCodexModelSlugs(seat('bravo'));
+  busy('bravo', 2);
+  busy('charlie', 2);
+  state.seen.length = 0;
+  const result = await compare.runCompare({
+    body: Buffer.from(JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'compare me' }] })),
+    shape: 'anthropic', targetModel: BRAVO_AND_CHARLIE, corsOrigin: '*', timeoutMs: 5000, verbose: false,
+  });
+  check('the comparison ran', result.side !== null && !result.skipped, result.skipped);
+  check('on a seat that lists the model', ['bravo', 'charlie'].includes(servedBy()), servedBy());
+  idle('bravo', 2);
+  idle('charlie', 2);
+  accounts._resetCodexPoolForTest();
+}
+
 header('no seat is left held or in flight once the requests are done');
 {
   await sleep(50);
   check('every pick was released or forwarded',
     ['alpha', 'bravo', 'charlie'].every((a) => accounts.codexInFlightFor(a) === 0),
     ['alpha', 'bravo', 'charlie'].map((a) => `${a}=${accounts.codexInFlightFor(a)}`).join(' '));
+  check('nothing left the machine', outbound.length === 0, outbound.join(', '));
 }
 
 codexStub.close();

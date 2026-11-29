@@ -32,8 +32,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerResponse } from 'node:http';
 
-import { forwardToCodex, getCodexModelSlugs, isCodexModel } from './codex-backend.js';
-import { hasAnyCodexAccount, claimCodexAccount, getFreshCodexAccount } from './codex-accounts.js';
+import { forwardToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel } from './codex-backend.js';
+import { hasAnyCodexAccount, claimCodexAccount, getFreshCodexAccount, type CodexAccountCredentials, type CodexModelFit } from './codex-accounts.js';
 
 /** Request header that arms a comparison: `x-dario-compare: <model>`. */
 export const COMPARE_HEADER = 'x-dario-compare';
@@ -215,19 +215,32 @@ export async function runCompare(opts: {
 }): Promise<{ side: CompareSide | null; skipped?: string }> {
   try {
     if (!(await hasAnyCodexAccount())) return { side: null, skipped: 'no Codex account configured' };
-    const claim = await claimCodexAccount();
-    if (!claim) return { side: null, skipped: 'no Codex account configured' };
-
-    let creds: Awaited<ReturnType<typeof getFreshCodexAccount>>;
-    let slugs: readonly string[];
-    try {
-      creds = await getFreshCodexAccount(claim.account);
-      slugs = await getCodexModelSlugs(creds).catch(() => [] as string[]);
-    } finally {
-      claim.release();
+    const targetFit = (alias: string): CodexModelFit | undefined => {
+      const listed = peekCodexModelSlugs(alias);
+      if (!listed) return undefined;
+      return isCodexModel(opts.targetModel, listed) ? 'exact' : 'none';
+    };
+    const tried = new Set<string>();
+    let creds: CodexAccountCredentials | null = null;
+    while (!creds) {
+      const claim = await claimCodexAccount(undefined, { modelFit: targetFit, exclude: tried });
+      if (!claim) break;
+      if (tried.size > 0 && targetFit(claim.account.alias) === 'none') {
+        claim.release();
+        break;
+      }
+      tried.add(claim.account.alias);
+      try {
+        const fresh = await getFreshCodexAccount(claim.account);
+        const slugs = await getCodexModelSlugs(fresh).catch(() => [] as string[]);
+        if (isCodexModel(opts.targetModel, slugs)) creds = fresh;
+      } finally {
+        claim.release();
+      }
     }
-    if (!isCodexModel(opts.targetModel, slugs)) {
-      return { side: null, skipped: `${opts.targetModel} is not served by Codex account ${creds.alias}` };
+    if (tried.size === 0) return { side: null, skipped: 'no Codex account configured' };
+    if (!creds) {
+      return { side: null, skipped: `${opts.targetModel} is not served by Codex account ${[...tried].join(', ')}` };
     }
 
     const body = withModel(opts.body, opts.targetModel);
