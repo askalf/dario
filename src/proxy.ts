@@ -56,7 +56,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat, codexResponseOwner, loadCodexAccount, codexCooldownRemainingMs, type CodexModelFit, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat, codexResponseOwner, loadCodexAccount, codexCooldownRemainingMs, askableCodexAliases, codexStickyAliasFor, type CodexModelFit, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   setCodexRouting,
 } from './codex-accounts.js';
@@ -233,6 +233,76 @@ function codexModelFit(model: string | null | undefined, slugs: readonly string[
 
 function codexFitRank(fit: CodexModelFit | undefined): number {
   return fit === 'exact' ? 2 : fit === 'base' ? 1 : 0;
+}
+
+interface LoadedCodexSeat {
+  claim: CodexSeatClaim;
+  creds: CodexAccountCredentials;
+  models: readonly string[];
+}
+
+interface CodexSeatLoad {
+  creds: CodexAccountCredentials | null;
+  models: readonly string[];
+  unavailable: CodexCredentialsUnavailableError | null;
+}
+
+async function loadCodexSeatOnce(seat: CodexAccountCredentials): Promise<CodexSeatLoad> {
+  try {
+    const creds = await getFreshCodexAccount(seat);
+    return { creds, models: await getCodexModelSlugs(creds), unavailable: null };
+  } catch (err) {
+    if (!(err instanceof CodexCredentialsUnavailableError)) throw err;
+    return { creds: null, models: peekCodexModelSlugs(seat.alias) ?? [], unavailable: err };
+  }
+}
+
+async function resolveUnpinnedCodexSeat(
+  pick: { stickyKey: string | null; modelFit: (alias: string) => CodexModelFit | undefined },
+  requestedModel: string | null | undefined,
+): Promise<{ loaded: LoadedCodexSeat | null; unavailable: CodexSeatLoad | null } | null> {
+  const boundBefore = codexStickyAliasFor(pick.stickyKey);
+  const tried = new Set<string>();
+  let best: (LoadedCodexSeat & { rank: number }) | null = null;
+  let firstFailure: CodexSeatLoad | null = null;
+  let candidate = await claimCodexAccount(undefined, pick);
+  if (!candidate) return null;
+  try {
+    while (candidate && !tried.has(candidate.account.alias)) {
+      tried.add(candidate.account.alias);
+      const load = await loadCodexSeatOnce(candidate.account);
+      const rank = codexFitRank(codexModelFit(requestedModel, load.models));
+      if (load.creds && (!best || rank > best.rank)) {
+        best?.claim.release();
+        best = { claim: candidate, creds: load.creds, models: load.models, rank };
+      } else {
+        candidate.release();
+        if (!load.creds) firstFailure ??= load;
+      }
+      candidate = null;
+      if (best && (!requestedModel || best.rank === codexFitRank('exact'))) break;
+      const floor = best ? best.rank : -1;
+      const askable = await askableCodexAliases(tried);
+      const known = (alias: string): number | null => {
+        const fit = pick.modelFit(alias);
+        return fit === undefined ? null : codexFitRank(fit);
+      };
+      if (best && !askable.some((a) => (known(a) ?? -1) > floor)) break;
+      const notBetter = askable.filter((a) => { const rank = known(a); return rank !== null && rank <= floor; });
+      candidate = await claimCodexAccount(undefined, { ...pick, exclude: new Set([...tried, ...notBetter]) });
+    }
+    candidate?.release();
+  } catch (err) {
+    candidate?.release();
+    best?.claim.release();
+    throw err;
+  }
+  if (best) {
+    const boundNow = codexStickyAliasFor(pick.stickyKey);
+    if (boundNow && boundNow !== boundBefore) rebindCodexSticky(pick.stickyKey, boundNow, best.claim.account.alias);
+    return { loaded: { claim: best.claim, creds: best.creds, models: best.models }, unavailable: null };
+  }
+  return { loaded: null, unavailable: firstFailure };
 }
 
 function codexStickyKeyForBody(body: Buffer): string | null {
@@ -5155,93 +5225,59 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           let codexStatefulMiss: string | null = null;
           let codexClaim: CodexSeatClaim | null = null;
           const releaseHeldCodexSeat = (): void => codexClaim?.release();
-          if (await hasAnyCodexAccount()) {
-            // With every seat cooling there is no free seat, but the request is
-            // still the subscription's: routed on the seat that recovers first,
-            // the codex branch below defers it or answers 429 with a retry-after.
-            const requestedModel = rawModel;
-            const codexPick = {
-              stickyKey: codexStickyKey,
-              modelFit: (alias: string) => codexModelFit(requestedModel, peekCodexModelSlugs(alias)),
-            };
-            let stored: CodexAccountCredentials | null = null;
-            if (previousResponseId) {
-              const aliases = await listCodexAccountAliases().catch(() => [] as string[]);
-              const issuer = codexResponseOwner(previousResponseId)
-                ?? process.env.DARIO_CODEX_ACCOUNT
-                ?? (aliases.length === 1 ? aliases[0] : null);
-              const issuerSeat = issuer ? await loadCodexAccount(issuer) : null;
-              if (issuerSeat) {
-                codexClaim = claimCodexSeat(issuerSeat);
-                stored = issuerSeat;
-              } else {
-                codexStatefulMiss = issuer
-                  ? `previous_response_id ${previousResponseId} was issued by ChatGPT account "${issuer}", which is no longer configured; no other account can look it up. Send the full input instead.`
-                  : `dario does not know which ChatGPT account issued previous_response_id ${previousResponseId} (it was served before a restart, or is older than the last 2000 responses), and no other account can look it up. Send the full input instead, or set DARIO_CODEX_ACCOUNT to the issuing account.`;
-                codexModels = [...new Set(aliases.flatMap((a) => peekCodexModelSlugs(a) ?? []))];
-                const anySeat = codexModels.length === 0 ? await selectCodexAccount(undefined, { byLoad: false }) : null;
-                if (anySeat) {
-                  codexModels = await getFreshCodexAccount(anySeat)
-                    .then((fresh) => getCodexModelSlugs(fresh))
-                    .catch(() => [] as readonly string[]);
-                }
-              }
+          const codexResponseIssuer = previousResponseId ? codexResponseOwner(previousResponseId) : null;
+          const requestedModel = rawModel;
+          const codexPick = {
+            stickyKey: codexStickyKey,
+            modelFit: (alias: string) => codexModelFit(requestedModel, peekCodexModelSlugs(alias)),
+          };
+          let codexSeatToLoad: CodexAccountCredentials | null = null;
+          if (codexResponseIssuer) {
+            forcedProvider = 'codex';
+            const issuerSeat = await loadCodexAccount(codexResponseIssuer);
+            if (issuerSeat) {
+              codexClaim = claimCodexSeat(issuerSeat);
+              codexSeatToLoad = issuerSeat;
             } else {
-              codexClaim = await claimCodexAccount(undefined, codexPick);
-              stored = codexClaim?.account ?? await soonestCodexSeat();
+              codexStatefulMiss = `previous_response_id ${previousResponseId} was issued by ChatGPT account "${codexResponseIssuer}", which is no longer configured; no other account can look it up. Send the full input instead.`;
             }
-            const codexSeatsTried = new Set<string>();
-            let loadedSeat: { claim: CodexSeatClaim; creds: CodexAccountCredentials; models: readonly string[] } | null = null;
-            while (stored) {
-              codexSeatsTried.add(stored.alias);
-              try {
-                codexCreds = await getFreshCodexAccount(stored);
-                codexModels = await getCodexModelSlugs(codexCreds);
-              } catch (err) {
-                if (!(err instanceof CodexCredentialsUnavailableError)) {
-                  releaseHeldCodexSeat();
-                  loadedSeat?.claim.release();
-                  throw err;
-                }
-                if (loadedSeat) {
-                  releaseHeldCodexSeat();
-                  rebindCodexSticky(codexStickyKey, stored.alias, loadedSeat.claim.account.alias);
-                  codexClaim = loadedSeat.claim;
-                  codexCreds = loadedSeat.creds;
-                  codexModels = loadedSeat.models;
-                  break;
-                }
-                const replacement = codexClaim && !previousResponseId
-                  ? await claimCodexAccount(undefined, { ...codexPick, exclude: codexSeatsTried })
-                  : null;
-                if (replacement) {
-                  releaseHeldCodexSeat();
-                  codexClaim = replacement;
-                  stored = replacement.account;
-                  codexCreds = null;
-                  continue;
-                }
-                codexUnavailable = err;
-                // Cached slugs only — never an upstream call with a credential
-                // already known to be bad. Enough to answer the routing
-                // question "was this request the subscription's to serve".
-                codexModels = peekCodexModelSlugs(stored.alias) ?? [];
-                break;
+          } else if (await hasAnyCodexAccount()) {
+            const aliases = previousResponseId ? await listCodexAccountAliases().catch(() => [] as string[]) : [];
+            const pinnedAlias = process.env.DARIO_CODEX_ACCOUNT
+              || (previousResponseId && aliases.length === 1 ? aliases[0] : null);
+            if (pinnedAlias) {
+              codexClaim = await claimCodexAccount(pinnedAlias);
+              codexSeatToLoad = codexClaim?.account ?? null;
+            } else if (previousResponseId) {
+              codexStatefulMiss = `dario does not know which ChatGPT account issued previous_response_id ${previousResponseId} (it was served before a restart, or is older than the last 2000 responses), and no other account can look it up. Send the full input instead, or set DARIO_CODEX_ACCOUNT to the issuing account.`;
+              codexModels = [...new Set(aliases.flatMap((a) => peekCodexModelSlugs(a) ?? []))];
+              const anySeat = codexModels.length === 0 ? await selectCodexAccount(undefined, { byLoad: false }) : null;
+              if (anySeat) codexModels = (await loadCodexSeatOnce(anySeat)).models;
+            } else {
+              const resolved = await resolveUnpinnedCodexSeat(codexPick, requestedModel);
+              if (resolved?.loaded) {
+                codexClaim = resolved.loaded.claim;
+                codexCreds = resolved.loaded.creds;
+                codexModels = resolved.loaded.models;
+              } else if (resolved?.unavailable) {
+                codexUnavailable = resolved.unavailable.unavailable;
+                codexModels = resolved.unavailable.models;
+              } else {
+                // With every seat cooling there is no free seat, but the request is
+                // still the subscription's: routed on the seat that recovers first,
+                // the codex branch below defers it or answers 429 with a retry-after.
+                codexSeatToLoad = await soonestCodexSeat();
               }
-              if (!codexClaim || previousResponseId || !requestedModel) break;
-              const fitHere = codexFitRank(codexPick.modelFit(stored.alias));
-              if (fitHere === codexFitRank('exact')) break;
-              const aliases = await listCodexAccountAliases().catch(() => [] as string[]);
-              if (!aliases.some((a) => !codexSeatsTried.has(a) && codexFitRank(codexPick.modelFit(a)) > fitHere)) break;
-              const repick = await claimCodexAccount(undefined, { ...codexPick, exclude: codexSeatsTried });
-              if (!repick) break;
-              loadedSeat?.claim.release();
-              loadedSeat = { claim: codexClaim, creds: codexCreds, models: codexModels };
-              codexClaim = repick;
-              stored = repick.account;
-              codexCreds = null;
             }
-            if (loadedSeat && loadedSeat.claim !== codexClaim) loadedSeat.claim.release();
+          }
+          if (codexSeatToLoad) {
+            const load = await loadCodexSeatOnce(codexSeatToLoad).catch((err: unknown) => {
+              releaseHeldCodexSeat();
+              throw err;
+            });
+            codexCreds = load.creds;
+            codexModels = load.models;
+            codexUnavailable = load.unavailable;
           }
           // dario#1260 — an effort suffix on a CODEX model (`gpt-5.6-terra:high`).
           // The two strip sites further up deliberately leave OpenAI-shaped names

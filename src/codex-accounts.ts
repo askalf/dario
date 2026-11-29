@@ -689,6 +689,10 @@ function askableCodexSeats(
     !exclude?.has(c.alias) && !codexCooldowns.isCooled(c.alias) && !credentialsKnownUnavailable(c));
 }
 
+export async function askableCodexAliases(exclude?: ReadonlySet<string>): Promise<string[]> {
+  return askableCodexSeats(await loadAllCodexAccounts(), exclude).map((c) => c.alias);
+}
+
 function seatsThatFitModel<T extends { alias: string }>(
   ordered: readonly T[],
   modelFit?: (alias: string) => CodexModelFit | undefined,

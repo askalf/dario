@@ -33,7 +33,7 @@ import { join } from 'node:path';
 import type { ServerResponse } from 'node:http';
 
 import { forwardToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel } from './codex-backend.js';
-import { hasAnyCodexAccount, claimCodexAccount, getFreshCodexAccount, type CodexAccountCredentials, type CodexModelFit } from './codex-accounts.js';
+import { hasAnyCodexAccount, claimCodexAccount, askableCodexAliases, getFreshCodexAccount, type CodexAccountCredentials, type CodexModelFit } from './codex-accounts.js';
 
 /** Request header that arms a comparison: `x-dario-compare: <model>`. */
 export const COMPARE_HEADER = 'x-dario-compare';
@@ -223,10 +223,10 @@ export async function runCompare(opts: {
     const tried = new Set<string>();
     let creds: CodexAccountCredentials | null = null;
     while (!creds) {
-      const claim = await claimCodexAccount(undefined, { modelFit: targetFit, exclude: tried });
-      if (!claim) break;
-      if (tried.size > 0 && targetFit(claim.account.alias) === 'none') {
-        claim.release();
+      const knownNotListing = (await askableCodexAliases(tried)).filter((alias) => targetFit(alias) === 'none');
+      const claim = await claimCodexAccount(undefined, { modelFit: targetFit, exclude: new Set([...tried, ...knownNotListing]) });
+      if (!claim || tried.has(claim.account.alias)) {
+        claim?.release();
         break;
       }
       tried.add(claim.account.alias);

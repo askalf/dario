@@ -20,15 +20,22 @@ const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
 const SLUG = 'gpt-target';
 const SEATS = ['alpha', 'bravo', 'charlie'];
+const DELTA_ONLY = 'gpt-delta-only';
 
-const state = { rateLimit: new Set(), seen: [], responses: 0, crlf: false };
+const state = { rateLimit: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0 };
 const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
 
 const codexStub = createServer((req, res) => {
   const alias = bearerAlias(req);
+  if (req.url.startsWith('/api-key-backend')) {
+    state.apiKeyBackendHits++;
+    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'api-key backend reached' } }));
+    return;
+  }
   if (req.url.startsWith('/models')) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ models: [{ slug: SLUG, visibility: 'list' }] }));
+    res.end(JSON.stringify({ models: [{ slug: alias === 'delta' ? DELTA_ONLY : SLUG, visibility: 'list' }] }));
     return;
   }
   if (req.url.startsWith('/responses')) {
@@ -82,6 +89,10 @@ const codexDir = join(tmpHome, '.dario', 'codex-accounts');
 await mkdir(codexDir, { recursive: true });
 const seat = (alias) => ({ alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: SIX_HOURS });
 for (const alias of SEATS) await writeFile(join(codexDir, `${alias}.json`), JSON.stringify(seat(alias)));
+await mkdir(join(tmpHome, '.dario', 'backends'), { recursive: true });
+await writeFile(join(tmpHome, '.dario', 'backends', 'openai.json'), JSON.stringify({
+  provider: 'openai', name: 'openai', apiKey: 'sk-test', baseUrl: `http://127.0.0.1:${CODEX_PORT}/api-key-backend`,
+}));
 
 const outbound = refuseOutboundFetch({ claudeModels: ['claude-sonnet-5'] });
 const { startProxy } = await import('../dist/proxy.js');
@@ -112,12 +123,12 @@ for (let i = 0; i < 50; i++) {
 const busy = (alias, n) => { for (let i = 0; i < n; i++) accounts.codexInFlightStart(alias); };
 const idle = (alias, n) => { for (let i = 0; i < n; i++) accounts.codexInFlightEnd(alias); };
 const servedBy = () => state.seen.at(-1)?.alias ?? null;
-const ask = async ({ text = `probe ${Math.random()}`, previous } = {}) => {
+const ask = async ({ text = `probe ${Math.random()}`, previous, model = SLUG } = {}) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      model: SLUG, stream: true,
+      model, stream: true,
       ...(previous ? { previous_response_id: previous } : {}),
       input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
     }),
@@ -193,6 +204,42 @@ header('the issuer is read off a stream whose events end in CRLF split across ch
   const followUp = await ask({ text: 'next', previous: opened.id });
   check('the follow-up reaches the issuer', followUp.status === 200 && servedBy() === issuer, `${followUp.status} ${servedBy()} vs ${issuer}`);
   idle(issuer, 3);
+}
+
+header('a follow-up keeps its issuer when no surviving catalog lists its model');
+{
+  await writeFile(join(codexDir, 'delta.json'), JSON.stringify(seat('delta')));
+  accounts.resetCodexPresenceCache();
+  process.env.DARIO_CODEX_ACCOUNT = 'delta';
+  state.seen.length = 0;
+  const opened = await ask({ text: 'a thread on the one seat with this model', model: DELTA_ONLY });
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  check('the opening turn is served by delta', opened.status === 200 && servedBy() === 'delta', `${opened.status} ${servedBy()}`);
+  await unlink(join(codexDir, 'delta.json'));
+  accounts.resetCodexPresenceCache();
+  const claudeBefore = claude.messages;
+  state.seen.length = 0;
+  const followUp = await ask({ text: 'and then?', previous: opened.id, model: DELTA_ONLY });
+  check('refused with previous_response_not_found', followUp.status === 400 && followUp.body.includes('previous_response_not_found'),
+    `${followUp.status} ${followUp.body.slice(0, 160)}`);
+  check('no account, no Claude and no API-key backend was asked',
+    state.seen.length === 0 && claude.messages === claudeBefore && state.apiKeyBackendHits === 0,
+    `${state.seen.length} ${claude.messages - claudeBefore} ${state.apiKeyBackendHits}`);
+}
+
+header('a follow-up whose issuer was the last seat is still refused locally');
+{
+  state.seen.length = 0;
+  const opened = await ask({ text: 'a thread before every seat goes' });
+  check('the opening turn is served', opened.status === 200 && opened.id !== null, `${opened.status} ${opened.id}`);
+  for (const alias of SEATS) await unlink(join(codexDir, `${alias}.json`));
+  accounts.resetCodexPresenceCache();
+  const claudeBefore = claude.messages;
+  state.seen.length = 0;
+  const followUp = await ask({ text: 'anyone there?', previous: opened.id });
+  check('refused with previous_response_not_found', followUp.status === 400 && followUp.body.includes('previous_response_not_found'),
+    `${followUp.status} ${followUp.body.slice(0, 160)}`);
+  check('nothing upstream was asked', state.seen.length === 0 && claude.messages === claudeBefore && state.apiKeyBackendHits === 0);
 }
 
 header('no seat is left held or in flight, and nothing left the machine');

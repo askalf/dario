@@ -20,6 +20,7 @@ const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
 const EVERY_SEAT = 'gpt-target';
 const BRAVO_AND_CHARLIE = 'gpt-bc';
+const SEAT_ALIASES = ['alpha', 'bravo', 'charlie'];
 const CATALOGS = {
   alpha: [EVERY_SEAT],
   bravo: [EVERY_SEAT, BRAVO_AND_CHARLIE],
@@ -115,6 +116,12 @@ const headroom = (alias, usedPercent) => usage.recordCodexUsage(alias, {
   secondary: null, limitReached: null, observedAt: Date.now(), source: 'headers',
 });
 const servedBy = () => state.seen.at(-1)?.alias ?? null;
+const settledThenReset = async () => {
+  for (let i = 0; i < 40 && !SEAT_ALIASES.every((a) => accounts.codexInFlightFor(a) === 0); i++) await sleep(25);
+  check('the scenario left no seat held or in flight', SEAT_ALIASES.every((a) => accounts.codexInFlightFor(a) === 0),
+    SEAT_ALIASES.map((a) => `${a}=${accounts.codexInFlightFor(a)}`).join(' '));
+  accounts._resetCodexPoolForTest();
+};
 
 const askResponses = async (model, { text = `probe ${Math.random()}`, previous } = {}) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
@@ -167,7 +174,7 @@ header('the one seat that lists the model serves it from below the floor');
   check('the request is served', status === 200, status);
   check('by bravo, under the floor, not alpha above it', servedBy() === 'bravo', servedBy());
   headroom('bravo', 0);
-  accounts._resetCodexPoolForTest();
+  await settledThenReset();
 }
 
 header('a decline on the overflow seat does not move the conversation');
@@ -193,7 +200,7 @@ header('a decline on the overflow seat does not move the conversation');
   state.seen.length = 0;
   await askMessages(EVERY_SEAT, [first, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'turn two' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'turn three' }]);
   check('turn three is back on the seat it was bound to', servedBy() === home, `${servedBy()} vs ${home}`);
-  accounts._resetCodexPoolForTest();
+  await settledThenReset();
 }
 
 header('a Responses follow-up goes to the account that issued the response it names');
@@ -215,7 +222,7 @@ header('a Responses follow-up goes to the account that issued the response it na
     state.seen.map((s) => s.alias).join(','));
   idle(issuer, 3);
   state.rateLimit.clear();
-  accounts._resetCodexPoolForTest();
+  await settledThenReset();
 }
 
 header('/v1/models lists the same seat\'s catalog however busy it is');
@@ -255,7 +262,7 @@ header('a seat whose refreshed catalog drops the model gives way to one that lis
   idle('charlie', 1);
   CATALOGS.alpha = [EVERY_SEAT];
   backend.clearCodexModelCache();
-  accounts._resetCodexPoolForTest();
+  await settledThenReset();
 }
 
 header('a retry never goes to a peer that was removed while the first seat answered');
@@ -267,7 +274,8 @@ header('a retry never goes to a peer that was removed while the first seat answe
   state.delayMs.alpha = 300;
   state.seen.length = 0;
   const pending = askResponses(EVERY_SEAT);
-  await sleep(100);
+  for (let i = 0; i < 200 && !state.seen.some((s) => s.alias === 'alpha'); i++) await sleep(5);
+  check('alpha has the request before the peers go', state.seen.some((s) => s.alias === 'alpha'));
   await unlink(join(dir, 'bravo.json'));
   await unlink(join(dir, 'charlie.json'));
   accounts.resetCodexPresenceCache();
@@ -280,7 +288,7 @@ header('a retry never goes to a peer that was removed while the first seat answe
   idle('charlie', 1);
   state.rateLimit.clear();
   delete state.delayMs.alpha;
-  accounts._resetCodexPoolForTest();
+  await settledThenReset();
 }
 
 header('a shadow comparison picks a seat that lists its model');
@@ -298,7 +306,7 @@ header('a shadow comparison picks a seat that lists its model');
   check('on a seat that lists the model', ['bravo', 'charlie'].includes(servedBy()), servedBy());
   idle('bravo', 2);
   idle('charlie', 2);
-  accounts._resetCodexPoolForTest();
+  await settledThenReset();
 }
 
 header('no seat is left held or in flight once the requests are done');
