@@ -18,9 +18,9 @@ permissions:
 
 jobs:
   post:
-    uses: askalf/ci/.github/workflows/redline-post-verdict.yml@f2a385e3dd4e0a2162d40ad6e55b4c0a2209bbfd # main 2026-11-29, askalf/ci#263
+    uses: askalf/ci/.github/workflows/redline-post-verdict.yml@b6f81fa7972aa202c31fb0447da3d87a936bb056 # main 2026-11-30, askalf/ci#265
     with:
-      redline-ref: f2a385e3dd4e0a2162d40ad6e55b4c0a2209bbfd
+      redline-ref: b6f81fa7972aa202c31fb0447da3d87a936bb056
       second-reviewer-login: sprayberry-secondread
     secrets:
       reviewer-token: ${{ secrets.REDLINE_REVIEWER_TOKEN }}
