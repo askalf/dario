@@ -13,6 +13,11 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.25.1] - 2026-11-30
+
+- **Claude Code 2.1.333 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.332.
+- **The bundled template is labelled Claude Code 2.1.333.** It was labelled 2.1.332. Its `user-agent` value is `claude-cli/2.1.333 (external, sdk-cli)`.
+
 ## [6.25.0] - 2026-11-26
 
 - **The credits rung no longer forwards the Claude Code beta, so a funded key serves a Claude Code request.** The rung sends a plain API request and already dropped `oauth-2025-04-20` from the client's `anthropic-beta` list, but it kept `claude-code-20250219`, which Claude Code always sends. With that beta Anthropic answers a funded Console key `400 billing_required`; without it the request is served. The rung now drops both and forwards every other beta. A list that held only those two sends no `anthropic-beta` header, and a retry after a long-context rejection on the key sends none either. dario#1927.
