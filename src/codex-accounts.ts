@@ -632,6 +632,7 @@ function liveCodexHoldCount(alias: string, now: number = Date.now()): number {
 export interface CodexSeatClaim {
   readonly account: CodexAccountCredentials;
   readonly bindsSticky?: boolean;
+  readonly stickyBefore?: string | null;
   release(): void;
 }
 
@@ -889,7 +890,7 @@ async function pickCodexAccount(
   const free = byLoad ? leastBusyCodexSeat(roomy) : roomy[0] ?? null;
   if (!free) return null;
   if (!key || boundSeatAtCap) return claim(free);
-  if (opts?.deferBind) return { ...claim(free), bindsSticky: true };
+  if (opts?.deferBind) return { ...claim(free), bindsSticky: true, stickyBefore: codexSticky.get(key) ?? null };
   bindCodexSticky(key, free.alias);
   return claim(free);
 }

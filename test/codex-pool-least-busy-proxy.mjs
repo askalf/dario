@@ -28,16 +28,17 @@ const CATALOGS = {
   charlie: [EVERY_SEAT, BRAVO_AND_CHARLIE],
 };
 
-const state = { rateLimit: new Set(), seen: [], catalogReads: [], responses: 0, delayMs: {}, catalogDown: new Set() };
+const state = { rateLimit: new Set(), seen: [], catalogReads: [], responses: 0, delayMs: {}, catalogDelayMs: {}, catalogDown: new Set() };
 const bearerAlias = (req) => {
   const m = /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '');
   return m ? m[1] : null;
 };
 
-const codexStub = createServer((req, res) => {
+const codexStub = createServer(async (req, res) => {
   const alias = bearerAlias(req);
   if (req.url.startsWith('/models')) {
     state.catalogReads.push(alias);
+    if (state.catalogDelayMs[alias]) await sleep(state.catalogDelayMs[alias]);
     if (state.catalogDown.has(alias)) {
       res.writeHead(503, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: { message: 'catalog unavailable' } }));
@@ -271,6 +272,68 @@ header('a seat whose refreshed catalog drops the model gives way to one that lis
   await settledThenReset();
 }
 
+header('a conversation whose seat was removed binds to the seat that replaced it');
+{
+  const dir = join(tmpHome, '.dario', 'codex-accounts');
+  const turns = (first, n) => {
+    const messages = [first];
+    for (let i = 2; i <= n; i++) messages.push({ role: 'assistant', content: 'ok' }, { role: 'user', content: `turn ${i}` });
+    return messages;
+  };
+  const first = { role: 'user', content: `conversation ${Math.random()}` };
+  state.seen.length = 0;
+  await askMessages(EVERY_SEAT, turns(first, 1));
+  const home = servedBy();
+  const [near, far] = SEAT_ALIASES.filter((a) => a !== home);
+  await unlink(join(dir, `${home}.json`));
+  accounts.resetCodexPresenceCache();
+  busy(far, 1);
+  state.seen.length = 0;
+  await askMessages(EVERY_SEAT, turns(first, 2));
+  check('turn two goes to the least busy seat left', servedBy() === near, `${servedBy()} vs ${near}`);
+  idle(far, 1);
+  busy(near, 1);
+  state.seen.length = 0;
+  await askMessages(EVERY_SEAT, turns(first, 3));
+  check('turn three stays on the seat turn two was bound to', servedBy() === near, `${servedBy()} vs ${near}`);
+  idle(near, 1);
+  await writeFile(join(dir, `${home}.json`), JSON.stringify(seat(home)));
+  accounts.resetCodexPresenceCache();
+  await settledThenReset();
+
+  const other = { role: 'user', content: `conversation ${Math.random()}` };
+  state.seen.length = 0;
+  await askMessages(EVERY_SEAT, turns(other, 1));
+  const otherHome = servedBy();
+  const [slow, fast] = SEAT_ALIASES.filter((a) => a !== otherHome);
+  await unlink(join(dir, `${otherHome}.json`));
+  accounts.resetCodexPresenceCache();
+  backend.clearCodexModelCache();
+  busy(fast, 1);
+  state.catalogDelayMs[slow] = 300;
+  state.catalogReads.length = 0;
+  state.seen.length = 0;
+  const slowTurn = askMessages(EVERY_SEAT, turns(other, 2));
+  for (let i = 0; i < 200 && !state.catalogReads.includes(slow); i++) await sleep(5);
+  check('the slow turn is reading its seat\'s catalog', state.catalogReads.includes(slow), state.catalogReads.join(','));
+  idle(fast, 1);
+  busy(slow, 2);
+  await askMessages(EVERY_SEAT, [...turns(other, 2), { role: 'assistant', content: 'ok' }, { role: 'user', content: 'meanwhile' }]);
+  check('a concurrent turn binds the other seat', servedBy() === fast, servedBy());
+  await slowTurn;
+  idle(slow, 2);
+  delete state.catalogDelayMs[slow];
+  busy(fast, 1);
+  state.seen.length = 0;
+  await askMessages(EVERY_SEAT, turns(other, 3));
+  check('the slow turn did not take the binding back', servedBy() === fast, `${servedBy()} vs ${fast}`);
+  idle(fast, 1);
+  await writeFile(join(dir, `${otherHome}.json`), JSON.stringify(seat(otherHome)));
+  accounts.resetCodexPresenceCache();
+  backend.clearCodexModelCache();
+  await settledThenReset();
+}
+
 header('a retry never goes to a peer that was removed while the first seat answered');
 {
   const dir = join(tmpHome, '.dario', 'codex-accounts');
@@ -334,6 +397,20 @@ header('a comparison reaches a seat again once its failed catalog read has expir
   });
   check('the comparison ran', result.side !== null && !result.skipped, result.skipped);
   check('on alpha, the one seat that lists the model', servedBy() === 'alpha', servedBy());
+  backend.clearCodexModelCache();
+  await settledThenReset();
+}
+
+header('a comparison no seat can serve says the model is not listed');
+{
+  for (const alias of SEAT_ALIASES) await backend.getCodexModelSlugs(seat(alias));
+  state.seen.length = 0;
+  const result = await compare.runCompare({
+    body: Buffer.from(JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'compare nobody' }] })),
+    shape: 'anthropic', targetModel: 'gpt-nobody-lists', corsOrigin: '*', timeoutMs: 5000, verbose: false,
+  });
+  check('skipped as a model no account serves', (result.skipped ?? '').includes('gpt-nobody-lists is not served by Codex account'), result.skipped);
+  check('no seat was asked', state.seen.length === 0, state.seen.map((s) => s.alias).join(','));
   backend.clearCodexModelCache();
   await settledThenReset();
 }

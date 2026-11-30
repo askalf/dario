@@ -1172,6 +1172,7 @@ async function forwardResponsesToCodexUntracked(
   deferOnUnavailable = false,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  requiredLogin?: string,
 ): Promise<boolean> {
   const startedAt = Date.now();
   // Timing split (src/timing.ts): the first outbound fetch and the headers of
@@ -1248,11 +1249,22 @@ async function forwardResponsesToCodexUntracked(
     // pass through dario, so its cache affinity is rebuilt here from the key
     // it sends in the body.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
+    const refuseOtherLogin = (candidate: CodexAccountCredentials): boolean => {
+      if (requiredLogin === undefined || codexLoginOf(candidate) === requiredLogin) return false;
+      if (!clientGone) {
+        res.writeHead(400, { 'Content-Type': 'application/json', ...securityHeaders });
+        res.end(JSON.stringify({ error: { message: `previous_response_id ${String(body.previous_response_id)} was issued by ChatGPT account "${candidate.alias}", which now holds a different ChatGPT login; no other account can look it up. Send the full input instead.`, type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' } }));
+      }
+      report(clientGone ? 499 : 400, null);
+      return true;
+    };
+    if (refuseOtherLogin(activeCreds)) return true;
     let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal });
     if (isCodexAuthFailure(upstream.status)) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
+        if (refuseOtherLogin(fresh)) return true;
         activeCreds = fresh;
         upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal });
       }
@@ -1313,7 +1325,7 @@ async function forwardResponsesToCodexUntracked(
           let ev: { type?: string; response?: { id?: unknown; usage?: unknown } };
           try { ev = JSON.parse(line.slice(5)) as typeof ev; } catch { continue; }
           if (typeof ev.response?.id === 'string') {
-            noteCodexResponseOwner(ev.response.id, { alias: creds.alias, login: codexLoginOf(creds) });
+            noteCodexResponseOwner(ev.response.id, { alias: activeCreds.alias, login: codexLoginOf(activeCreds) });
           }
           if (!isTerminalResponsesEvent(ev.type ?? '')) continue;
           terminal = true;

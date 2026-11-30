@@ -221,9 +221,11 @@ export async function runCompare(opts: {
       return isCodexModel(opts.targetModel, listed) ? 'exact' : 'none';
     };
     const tried = new Set<string>();
+    const ruledOut = new Set<string>();
     let creds: CodexAccountCredentials | null = null;
     while (!creds) {
       const knownNotListing = (await askableCodexAliases(tried)).filter((alias) => targetFit(alias) === 'none');
+      for (const alias of knownNotListing) ruledOut.add(alias);
       const claim = await claimCodexAccount(undefined, { modelFit: targetFit, exclude: new Set([...tried, ...knownNotListing]) });
       if (!claim || tried.has(claim.account.alias)) {
         claim?.release();
@@ -238,9 +240,10 @@ export async function runCompare(opts: {
         claim.release();
       }
     }
-    if (tried.size === 0) return { side: null, skipped: 'no Codex account configured' };
     if (!creds) {
-      return { side: null, skipped: `${opts.targetModel} is not served by Codex account ${[...tried].join(', ')}` };
+      const checked = [...new Set([...tried, ...ruledOut])];
+      if (checked.length === 0) return { side: null, skipped: 'no Codex account can be asked right now' };
+      return { side: null, skipped: `${opts.targetModel} is not served by Codex account ${checked.join(', ')}` };
     }
 
     const body = withModel(opts.body, opts.targetModel);

@@ -22,7 +22,7 @@ const SLUG = 'gpt-target';
 const SEATS = ['alpha', 'bravo', 'charlie'];
 const DELTA_ONLY = 'gpt-delta-only';
 
-const state = { rateLimit: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0 };
+const state = { rateLimit: new Set(), unauthorized: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0, duringRefresh: null };
 const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
 
 const codexStub = createServer((req, res) => {
@@ -31,6 +31,17 @@ const codexStub = createServer((req, res) => {
     state.apiKeyBackendHits++;
     res.writeHead(500, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'api-key backend reached' } }));
+    return;
+  }
+  if (req.url.startsWith('/token')) {
+    req.resume();
+    req.on('end', async () => {
+      const during = state.duringRefresh;
+      state.duringRefresh = null;
+      if (during) await during();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'codex-at-refreshed', refresh_token: 'codex-rt-refreshed', expires_in: 3600 }));
+    });
     return;
   }
   if (req.url.startsWith('/models')) {
@@ -44,6 +55,11 @@ const codexStub = createServer((req, res) => {
     req.on('end', async () => {
       const body = JSON.parse(raw || '{}');
       state.seen.push({ alias, previous: body.previous_response_id ?? null });
+      if (state.unauthorized.has(alias)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'token rejected' } }));
+        return;
+      }
       if (state.rateLimit.has(alias)) {
         res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '120' });
         res.end(JSON.stringify({ error: { message: 'rate limited', type: 'rate_limit_error' } }));
@@ -78,6 +94,7 @@ const tmpHome = await mkdtemp(join(tmpdir(), 'dario-stateful-follow-up-'));
 process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
+process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${CODEX_PORT}/token`;
 
 const SIX_HOURS = Date.now() + 6 * 3_600_000;
 await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
@@ -245,6 +262,71 @@ header('an unknown follow-up goes to the exact pinned seat or is refused');
   delete process.env.DARIO_CODEX_ACCOUNT;
   await unlink(join(codexDir, 'delta.json'));
   accounts.resetCodexPresenceCache();
+  accounts._resetCodexPoolForTest();
+}
+
+header('an unknown follow-up follows the provider the request names');
+{
+  state.seen.length = 0;
+  const claudeBefore = claude.messages;
+  const codexNamed = await ask({ text: 'codex prefix, unlisted slug', previous: 'resp_unknown_4', model: 'codex:gpt-unlisted' });
+  check('a codex: prefix with no exact destination is refused', codexNamed.status === 400 && codexNamed.body.includes('previous_response_not_found'),
+    `${codexNamed.status} ${codexNamed.body.slice(0, 200)}`);
+  check('no seat received it', state.seen.length === 0, state.seen.map((s) => s.alias).join(','));
+  const openaiNamed = await ask({ text: 'openai prefix, slug a seat lists', previous: 'resp_unknown_5', model: `openai:${SLUG}` });
+  check('an openai: prefix is answered on the OpenAI route, not as a Codex follow-up',
+    !openaiNamed.body.includes('previous_response_not_found') && openaiNamed.body.includes('openai backend'),
+    `${openaiNamed.status} ${openaiNamed.body.slice(0, 200)}`);
+  check('and no ChatGPT seat or Claude was asked', state.seen.length === 0 && claude.messages === claudeBefore,
+    `${state.seen.map((s) => s.alias).join(',')} ${claude.messages - claudeBefore}`);
+  accounts._resetCodexPoolForTest();
+}
+
+header('a login replaced while the issuer refreshes never receives the follow-up');
+{
+  const replacement = (alias) => ({ alias, accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped', expiresAt: SIX_HOURS, grantedAt: Date.now() });
+  const cases = [
+    ['a refresh before dispatch', (issuer) => writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({ ...seat(issuer), expiresAt: Date.now() + 60_000 }))],
+    ['a refresh after the backend rejects the token', async (issuer) => { state.unauthorized.add(issuer); }],
+  ];
+  for (const [label, arm] of cases) {
+    state.seen.length = 0;
+    const opened = await ask({ text: `a thread before ${label}` });
+    const issuer = servedBy();
+    check(`${label}: the opening turn is served`, opened.status === 200 && opened.id !== null, `${opened.status} ${opened.id}`);
+    await arm(issuer);
+    state.duringRefresh = () => writeFile(join(codexDir, `${issuer}.json`), JSON.stringify(replacement(issuer)));
+    state.seen.length = 0;
+    const claudeBefore = claude.messages;
+    const followUp = await ask({ text: 'still the same account?', previous: opened.id });
+    check(`${label}: refused with previous_response_not_found`, followUp.status === 400 && followUp.body.includes('different ChatGPT login'),
+      `${followUp.status} ${followUp.body.slice(0, 200)}`);
+    check(`${label}: the replacement login was never asked`, !state.seen.some((s) => s.alias === 'swapped') && claude.messages === claudeBefore,
+      state.seen.map((s) => s.alias).join(','));
+    state.unauthorized.clear();
+    state.duringRefresh = null;
+    await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify(seat(issuer)));
+    accounts._resetCodexPoolForTest();
+  }
+}
+
+header('a response served after a refresh changed the login is owned by the login that served it');
+{
+  process.env.DARIO_CODEX_ACCOUNT = 'bravo';
+  state.unauthorized.add('bravo');
+  state.duringRefresh = () => writeFile(join(codexDir, 'bravo.json'), JSON.stringify({
+    alias: 'bravo', accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped', expiresAt: SIX_HOURS, grantedAt: Date.now(),
+  }));
+  state.seen.length = 0;
+  const opened = await ask({ text: 'a thread whose token is rejected' });
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  state.unauthorized.clear();
+  check('the opening turn is served by the replacement login', opened.status === 200 && servedBy() === 'swapped', `${opened.status} ${servedBy()}`);
+  state.seen.length = 0;
+  const followUp = await ask({ text: 'and then?', previous: opened.id });
+  check('the follow-up reaches the login that issued the response', followUp.status === 200 && servedBy() === 'swapped',
+    `${followUp.status} ${servedBy()} ${followUp.body.slice(0, 160)}`);
+  await writeFile(join(codexDir, 'bravo.json'), JSON.stringify(seat('bravo')));
   accounts._resetCodexPoolForTest();
 }
 
