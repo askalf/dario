@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@b6f81fa7972aa202c31fb0447da3d87a936bb056 # main 2026-11-30, askalf/ci#265
+      - uses: askalf/ci/actions/checkout-with-retry@3226af3697f536e0654d838f7f7879c44716bce1 # main 2026-11-30, askalf/ci#269
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: javascript-typescript
