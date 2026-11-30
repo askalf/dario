@@ -19,7 +19,7 @@
 
 <p>In plain words: dario is a proxy you run on your own machine that answers your coding tools' API requests with the plans you already pay for. Each Claude or ChatGPT plan account it holds is a <em>seat</em>.</p>
 
-<sub><code>npm i -g @askalf/dario</code> or <code>brew install askalf/tap/dario</code> · <strong>0</strong> runtime deps · <a href="https://www.npmjs.com/package/@askalf/dario">SLSA-attested</a> every release · nothing phones home · ~46k lines of TypeScript across 92 files · independent, unofficial, third-party (<a href="DISCLAIMER.md">DISCLAIMER.md</a>)</sub>
+<sub><code>npm i -g @askalf/dario</code> or <code>brew install askalf/tap/dario</code> · <strong>0</strong> runtime deps · <a href="https://www.npmjs.com/package/@askalf/dario">SLSA-attested</a> every release · nothing phones home · ~48k lines of TypeScript across 96 files · independent, unofficial, third-party (<a href="DISCLAIMER.md">DISCLAIMER.md</a>)</sub>
 
 <sub><a href="#start-in-60-seconds">Start</a> · <a href="#why-people-pick-it">Why dario</a> · <a href="#what-it-does-with-a-request">Routing</a> · <a href="#will-my-account-get-suspended">Risk</a> · <a href="#reference">Reference</a> · <a href="#trust--transparency">Trust</a> · <a href="docs/returning.md">Coming back after a while?</a></sub>
 
@@ -60,7 +60,7 @@ Add your ChatGPT plan as a second seat with `dario add altman`.
 > - It uses the Claude login already on this machine: Claude Code's own store (`~/.claude/.credentials.json`, or the macOS keychain) or the one `dario login` saves under `~/.dario/`. It refreshes that token when it expires. If this proxy serves only your ChatGPT plan or an API key, start it with `--no-claude-auth` so it never touches a Claude token that Claude Code here also uses.
 > - It sends each Claude request in the shape Claude Code sends, which is what keeps it billing to your plan. `--strict-tls` and `--stealth` go further and match Claude Code's TLS handshake and request timing.
 > - It talks only to the backends you set up, and reports nothing anywhere. Claude and ChatGPT traffic goes over HTTPS; a backend you add with `dario backend add` uses whatever its base URL says, so an `http://` URL there is sent unencrypted, key included.
-> - Whether this use fits each plan's terms is for you and the provider to decide: [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms), and the terms of your ChatGPT plan. The longer answer: [Will my account get suspended?](docs/account-risk.md)
+> - Whether this use fits each plan's terms is for you and the provider to decide: [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms), and the terms of your ChatGPT or Grok plan. The longer answer: [Will my account get suspended?](docs/account-risk.md)
 
 **Works with:** Claude Code, Cursor, Aider, Cline, Roo Code, Kilo Code, Continue.dev, Zed, OpenHands, OpenClaw, Hermes, Codex CLI, the [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk), the Anthropic and OpenAI SDKs, curl, your own scripts. **[Per-tool setup →](docs/tools.md)**
 
@@ -114,6 +114,7 @@ dario runs entirely on your machine, authenticates as you with your own Claude l
 - **[Per-tool setup](docs/tools.md)**: Codex CLI, Claude Code, Cursor, Cline / Roo / Kilo, Aider, Continue, Zed, OpenHands, OpenClaw, the SDKs, curl, Docker
 - **[Routing and the model lineup](docs/routing.md)**
 - **[Two plans](docs/two-plans.md)**: your ChatGPT plan on both endpoints, failover between subscriptions, shadow compare
+- **[Your Grok plan](docs/grok.md)**: a Grok subscription on every endpoint (experimental), and what is known about which plans xAI admits
 - **[Seats, keys and analytics](docs/pool-keys-and-analytics.md)**: the pool, named keys and budgets, the TUI, the ledger, `/metrics`
 - **[How dario tracks Claude Code](docs/tracking-claude-code.md)**: the watchers, their live status, and what they caught
 - **[Guardrails](docs/guardrails.md)**: the overage guard and the billing split
@@ -127,7 +128,7 @@ dario runs entirely on your machine, authenticates as you with your own Claude l
 
 | Signal | Status |
 |---|---|
-| Source | **~46k** lines of TypeScript across **92** files. One credential path since v5: the pool. |
+| Source | **~48k** lines of TypeScript across **96** files. One credential path since v5: the pool. |
 | Dependencies | **0 runtime.** Verify: `npm ls --production` |
 | Provenance | Every release [SLSA-attested](https://www.npmjs.com/package/@askalf/dario) via GitHub Actions + Sigstore, published with OIDC trusted publishing: no long-lived npm token exists to leak |
 | Scanning | [CodeQL](https://github.com/askalf/dario/actions/workflows/codeql.yml) on every push to master, every PR and weekly · [ClusterFuzzLite](./.github/workflows/cflite.yml) fuzzes the SSE translator, the rejection parsers and the cch stamper weekly · the [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/askalf/dario) badge above and the [Best Practices](https://www.bestpractices.dev/projects/13638) entry are live |

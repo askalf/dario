@@ -186,6 +186,7 @@ export function billingBucketFromClaim(claim: string | null | undefined): Billin
     case 'five_hour_overage_included':
     case 'seven_day_overage_included':
     case 'chatgpt_subscription':
+    case 'grok_subscription':
       return 'subscription';
     case 'five_hour_fallback':
     case 'seven_day_fallback':
@@ -221,10 +222,17 @@ export const SUBSCRIPTION_CLAIMS: ReadonlySet<string> = new Set([
   // so it must be recognised here, or the overage guard reads it as
   // pay-as-you-go and halts the proxy after the first GPT request.
   'chatgpt_subscription',
+  // The Grok engine: a request served from an xAI subscription sign-in
+  // (dario#1959). Stamped by the proxy for the same reason, and subscription
+  // billing for the same reason.
+  'grok_subscription',
 ]);
 
 /** The claim the proxy stamps on codex-engine requests (see above). */
 export const CODEX_CLAIM = 'chatgpt_subscription';
+
+/** The claim the proxy stamps on Grok-engine requests (see above). */
+export const GROK_CLAIM = 'grok_subscription';
 
 /**
  * The claim the proxy stamps on a request the credits rung served

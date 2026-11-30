@@ -54,6 +54,24 @@ export function effortForCodex(effort: EffortValue | undefined):
 }
 
 /**
+ * dario's effort tiers onto the levels xAI's Grok models take (dario#1959).
+ * xAI documents `low`, `medium` and `high` on grok-4.5 and later, with
+ * `xhigh` added on grok-4.6 and 4.7, and no `max`. So `max` and `ultracode`,
+ * the asks for the most effort there is, become `xhigh`; a model without it
+ * answers 400 naming the level, which is the honest outcome for a level that
+ * model does not have. `client` forces nothing, as on the Codex route.
+ */
+export function effortForGrok(effort: EffortValue | undefined):
+  'low' | 'medium' | 'high' | 'xhigh' | undefined {
+  switch (effort) {
+    case 'low': case 'medium': case 'high': case 'xhigh': return effort;
+    case 'max': case 'ultracode': return 'xhigh';
+    case 'client': case undefined: return undefined;
+    default: return undefined;
+  }
+}
+
+/**
  * Did the request name an effort of its own? Three places a client can say it:
  * `output_config.effort` (Messages shape), `reasoning_effort` (chat completions),
  * `reasoning.effort` (Responses). A named key's default effort fills in only when

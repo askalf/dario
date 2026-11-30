@@ -14,6 +14,10 @@ The most common question about dario, and it deserves a straight answer: **I can
 
 **On policy risk specifically:** Anthropic's position on third-party clients has moved before and can move again. dario is built to surface that fast rather than paper over it; see [the billing split](guardrails.md#the-billing-split-a-contingency-dario-is-built-for) for the contingency already in place and the daily canary watching for it.
 
+## Your ChatGPT and Grok plans
+
+The same holds for the other two plans dario can serve: whether a ChatGPT or Grok plan may be used through dario is OpenAI's or xAI's call. For Grok, what xAI has said and what users of other tools have run into is on [Your Grok plan](grok.md#which-plans-work).
+
 ## Claude Desktop's third-party inference mode
 
 Claude Desktop has a third-party inference mode (Developer → Configure Third-Party Inference → Gateway) that sends Messages API requests to a base URL with a static key. It is built for API keys and gateways, not for subscriptions.

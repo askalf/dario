@@ -646,12 +646,16 @@ export function isFailedResponse(resp: unknown): boolean {
   return r.status === 'failed' || (r.error !== null && r.error !== undefined);
 }
 
-/** The upstream message on a failed Responses payload, for the error body. */
-export function failedResponseMessage(resp: unknown): string {
+/**
+ * The upstream message on a failed Responses payload, for the error body.
+ * `backend` names the upstream in the fallback text, for a failure that
+ * carried neither a message nor a code; the Grok engine shares this.
+ */
+export function failedResponseMessage(resp: unknown, backend = 'the Codex backend'): string {
   const e = (resp as { error?: { message?: unknown; code?: unknown } } | null)?.error;
   const msg = e && typeof e.message === 'string' ? e.message : '';
   const code = e && typeof e.code === 'string' ? e.code : '';
-  return msg || code || 'the Codex backend ended the response as failed';
+  return msg || code || `${backend} ended the response as failed`;
 }
 
 /** The upstream error code on a failed Responses payload, or null when absent. */
@@ -804,8 +808,11 @@ export function codexPromptCacheKey(
  * One translator per request — never module-global — for the same reason
  * createOpenAIStreamTranslator is per-call (#642-audit: interleaved streams
  * corrupting shared tool-call indices).
+ *
+ * `backend` names the upstream in a failure that carried no message of its
+ * own; the Grok engine (grok-backend.ts) uses this translator too.
  */
-export function createResponsesTranslator(model: string) {
+export function createResponsesTranslator(model: string, backend = 'the Codex backend') {
   const created = Math.floor(Date.now() / 1000);
   let id = 'chatcmpl-dario';
   let text = '';
@@ -940,7 +947,7 @@ export function createResponsesTranslator(model: string) {
           return opened(
             `data: ${JSON.stringify({
               error: {
-                message: failedResponseMessage(e.response),
+                message: failedResponseMessage(e.response, backend),
                 type: 'server_error',
                 code: failedResponseCode(e.response),
               },

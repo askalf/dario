@@ -62,6 +62,10 @@ import { removeAccountEverywhere, type SharedRemovalResult } from './account-syn
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
 import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
 import { describeCodexWindow, type CodexUsageView } from './codex-usage.js';
+import { requestGrokDeviceCode, waitForGrokDeviceToken, GrokOAuthError } from './grok-oauth.js';
+import { loadGrokAccount, saveGrokSignIn, removeGrokAccount, getFreshGrokAccount, grokRefreshFailure, GrokCredentialsUnavailableError, type GrokAccount } from './grok-account.js';
+import { fetchGrokModels, describeGrokRejection, GrokHttpError } from './grok-backend.js';
+import { openBrowser } from './open-browser.js';
 import { listBackends, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
@@ -2193,6 +2197,13 @@ export const FULL_HELP = `
     dario add altman [NAME]  Attach a ChatGPT subscription — the same thing
                              as 'dario codex add', named by whose plan it is.
                              'dario add amodei' attaches a Claude account.
+    dario grok login         Sign in with a Grok subscription (xAI device
+                             flow; one per install). 'dario add grok' is the
+                             same. Served on every endpoint, by model name
+                             or a grok: prefix.
+    dario grok               Show the Grok sign-in.
+    dario grok models        Ask xAI which models the sign-in may use.
+    dario grok logout        Forget the Grok sign-in.
     dario backend list       List configured OpenAI-compat backends
     dario backend add NAME --key=sk-... [--base-url=...]
                              Add an OpenAI-compat backend (OpenAI, OpenRouter, Groq, etc.)
@@ -3342,6 +3353,132 @@ function pkgVersion(): string {
 }
 
 /**
+ * `dario grok`: the Grok subscription sign-in (dario#1959). One per install;
+ * see grok-account.ts for why it is not a pool.
+ *
+ *   dario grok           whether a sign-in is stored and what the proxy knows of it
+ *   dario grok login     sign in with xAI's device flow (replaces an earlier sign-in)
+ *   dario grok models    ask xAI which models the sign-in may use
+ *   dario grok logout    forget the sign-in
+ */
+async function grok() {
+  const sub = args[1] ?? 'status';
+
+  if (sub === 'status') {
+    const account = await loadGrokAccount();
+    console.log('');
+    console.log('  dario: Grok sign-in');
+    console.log('  ────────────────────');
+    console.log('');
+    if (!account) {
+      console.log('  Not signed in.');
+      console.log('    dario grok login');
+      console.log('');
+      return;
+    }
+    const msLeft = account.expiresAt - Date.now();
+    console.log(`  Signed in ${new Date(account.grantedAt).toISOString().slice(0, 10)}.`);
+    console.log(`  Access token ${msLeft > 0 ? `expires in ${Math.floor(msLeft / 60_000)}m` : 'expired'}; dario refreshes it on the next request.`);
+    const remembered = grokRefreshFailure(account);
+    if (remembered) console.log(`  Last refresh failed (${remembered.code ?? (remembered.status || 'no response')}): ${remembered.message}`);
+    console.log('');
+    console.log('  `dario grok models` asks xAI which models this sign-in may use.');
+    console.log('');
+    return;
+  }
+
+  if (sub === 'login') {
+    console.log('');
+    console.log('  Sign in with the xAI account that holds your Grok subscription.');
+    console.log('  xAI decides which plans may be used outside its own apps; dario');
+    console.log('  signs in through xAI\'s own device flow and names itself as dario.');
+    console.log('  docs/grok.md has what is known about which plans work.');
+    console.log('');
+    let code;
+    try {
+      code = await requestGrokDeviceCode();
+    } catch (err) {
+      console.error(`[dario] ${(err as Error).message}`);
+      process.exit(1);
+    }
+    const url = code.verificationUriComplete ?? code.verificationUri;
+    console.log(`  Open:  ${url}`);
+    console.log(`  Code:  ${code.userCode}`);
+    console.log('');
+    if (!detectHeadlessEnvironment()) {
+      try { openBrowser(url); } catch { /* the URL is printed above */ }
+    }
+    console.log(`  Waiting for approval (the code is good for ${Math.max(1, Math.round((code.expiresAt - Date.now()) / 60_000))} minutes)...`);
+    let account: GrokAccount;
+    try {
+      account = await saveGrokSignIn(await waitForGrokDeviceToken(code));
+    } catch (err) {
+      const e = err as Error;
+      if (e instanceof GrokOAuthError && e.code === 'access_denied') console.error('[dario] The sign-in was declined in the browser.');
+      else if (e instanceof GrokOAuthError && e.code === 'expired_token') console.error('[dario] The code expired before it was approved. Run `dario grok login` again.');
+      else console.error(`[dario] Grok sign-in failed: ${e.message}`);
+      process.exit(1);
+    }
+    console.log('');
+    console.log('  Signed in. A proxy that is already running picks it up within ~30s.');
+    await printGrokModels(account);
+    return;
+  }
+
+  if (sub === 'models') {
+    const stored = await loadGrokAccount();
+    if (!stored) {
+      console.error('[dario] Not signed in to Grok. Run `dario grok login`.');
+      process.exit(1);
+    }
+    let account: GrokAccount;
+    try {
+      account = await getFreshGrokAccount(stored);
+    } catch (err) {
+      console.error(`[dario] ${err instanceof GrokCredentialsUnavailableError ? err.message : (err as Error).message}`);
+      process.exit(1);
+    }
+    if (!(await printGrokModels(account))) process.exit(1);
+    return;
+  }
+
+  if (sub === 'logout' || sub === 'remove' || sub === 'rm') {
+    if (await removeGrokAccount()) console.log('[dario] Grok sign-in removed.');
+    else console.log('[dario] No Grok sign-in was stored.');
+    return;
+  }
+
+  console.error(`[dario] Unknown grok subcommand: ${sub}`);
+  console.error('Usage: dario grok [status|login|models|logout]');
+  process.exit(1);
+}
+
+/**
+ * Print what xAI lists for the sign-in. The list is the routing set, and a
+ * refusal here usually means the plan is not entitled, which is worth hearing
+ * at sign-in rather than on the first request. False when xAI refused.
+ */
+async function printGrokModels(account: GrokAccount): Promise<boolean> {
+  try {
+    const models = await fetchGrokModels(account);
+    console.log('');
+    console.log(models.length > 0
+      ? `  xAI lists ${models.length} model${models.length === 1 ? '' : 's'} for this sign-in: ${models.join(', ')}`
+      : '  xAI lists no models for this sign-in.');
+    console.log('  Ask for one by name, or with a grok: prefix (grok:<model>).');
+    console.log('');
+    return true;
+  } catch (err) {
+    console.log('');
+    console.log(err instanceof GrokHttpError
+      ? `  ${describeGrokRejection(err.status, err.detail).message}`
+      : `  Could not list models: ${(err as Error).message}`);
+    console.log('');
+    return false;
+  }
+}
+
+/**
  * `dario add <who> [NAME]` — one verb for "give dario another subscription to
  * draw on", added in v6.0.0.
  *
@@ -3364,6 +3501,7 @@ async function add() {
   const who = (args[1] ?? '').toLowerCase();
   const CODEX = new Set(['altman', 'chatgpt', 'openai', 'codex', 'gpt']);
   const CLAUDE = new Set(['amodei', 'claude', 'anthropic']);
+  const GROK = new Set(['musk', 'grok', 'xai']);
 
   if (CODEX.has(who)) {
     // Reshape argv into the `codex add [NAME]` form and reuse that one path.
@@ -3381,14 +3519,26 @@ async function add() {
     }
     return login();
   }
+  if (GROK.has(who)) {
+    if (args[2]) {
+      console.error('');
+      console.error('  dario keeps one Grok sign-in, so it takes no name.');
+      console.error(`  Run \`dario add ${who}\` to sign in, or to replace the one stored.`);
+      console.error('');
+      process.exit(1);
+    }
+    args[1] = 'login';
+    return grok();
+  }
 
   console.error('');
   console.error(who ? `  Unknown provider: ${who}` : '  Usage: dario add <provider> [NAME]');
   console.error('');
   console.error('    dario add altman [NAME]   a ChatGPT subscription (Codex backend)');
   console.error('    dario add amodei          a Claude subscription (adds a pool seat)');
+  console.error('    dario add grok            a Grok subscription (one per install)');
   console.error('');
-  console.error('  Aliases: altman = chatgpt/openai/codex/gpt, amodei = claude/anthropic.');
+  console.error('  Aliases: altman = chatgpt/openai/codex/gpt, amodei = claude/anthropic, grok = musk/xai.');
   console.error('');
   process.exit(1);
 }
@@ -3429,6 +3579,7 @@ const commands: Record<string, () => Promise<void>> = {
   keys,
   add,
   codex,
+  grok,
   backend,
   shim,
   subagent,

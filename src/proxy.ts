@@ -22,7 +22,7 @@ import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
 import { AccountSync, DEFAULT_ACCOUNT_SYNC_INTERVAL_MS } from './account-sync.js';
 import { CODEX_REGISTRY } from './codex-account-sync.js';
-import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokensFailClosed, formatUsageLogLine, SUBSCRIPTION_CLAIMS, consumerFromHeader, consumerFromBody, CONSUMER_HEADER, thinkingTokensFromUsage, type RequestRecord, type RequestContinuation, CODEX_CLAIM, CREDITS_CLAIM } from './analytics.js';
+import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokensFailClosed, formatUsageLogLine, SUBSCRIPTION_CLAIMS, consumerFromHeader, consumerFromBody, CONSUMER_HEADER, thinkingTokensFromUsage, type RequestRecord, type RequestContinuation, CODEX_CLAIM, GROK_CLAIM, CREDITS_CLAIM } from './analytics.js';
 import { Ledger, resolveLedgerPath, ledgerDisabledByEnv } from './ledger.js';
 import { renderPrometheus } from './metrics.js';
 import { renderSpendDonuts, renderAnalyticsView, analyticsUiPage } from './donuts.js';
@@ -37,7 +37,9 @@ import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
 import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import { formatCacheTraceLine } from './cache-trace.js';
-import { effortForCodex, requestNamesEffort, withResponsesEffort } from './effort.js';
+import { effortForCodex, effortForGrok, requestNamesEffort, withResponsesEffort } from './effort.js';
+import { hasGrokAccount, loadGrokAccount, getFreshGrokAccount, GrokCredentialsUnavailableError, GROK_ACCOUNT_LABEL, type GrokAccount } from './grok-account.js';
+import { forwardToGrok, forwardResponsesToGrok, getGrokModelSlugs, peekGrokModelSlugs, isGrokModel, GROK_API_BASE_URL, type GrokForwardOutcome } from './grok-backend.js';
 import { thinkingToReasoningEffort, type AnthropicThinkingConfig } from './anthropic-responses-translate.js';
 import { MidstreamGuard, guardFor, loopbackBaseFor, chaosCutFetch, chaosCutState, CONTINUATION_HEADER, CONTINUATION_OF_HEADER, MAX_CONTINUATION_DEPTH, continuationDepth, continuationOfRequest, type ContinuationTarget } from './midstream.js';
 
@@ -411,7 +413,7 @@ export function budgetModelsFor(
     modelAliases?: Record<string, string>;
     modelOverride: string | null;
     fastModelOverride: string | null;
-    cliProviderOverride: 'openai' | 'claude' | 'codex' | null;
+    cliProviderOverride: 'openai' | 'claude' | 'codex' | 'grok' | null;
     cliModelRaw: string | null | undefined;
     isOpenAI: boolean;
     compatBackend?: CompatBackendKind;
@@ -422,7 +424,7 @@ export function budgetModelsFor(
   const prefix = parseProviderPrefix(aliased);
   if (prefix) {
     out.add(prefix.provider === 'claude' ? resolveClaudeAlias(parseEffortSuffix(prefix.model).model) : prefix.model);
-  } else if (ctx.cliProviderOverride === 'openai' && ctx.cliModelRaw) {
+  } else if ((ctx.cliProviderOverride === 'openai' || ctx.cliProviderOverride === 'grok') && ctx.cliModelRaw) {
     out.add(ctx.cliModelRaw);
   } else {
     const bare = isOpenAIModel(aliased) ? aliased : parseEffortSuffix(aliased).model;
@@ -439,7 +441,7 @@ export function budgetModelsFor(
 // parsed, so ollama-style `llama3:8b` (without a recognized prefix)
 // passes through untouched and reaches the configured openai-compat
 // backend as-is.
-const PROVIDER_PREFIXES: Record<string, 'openai' | 'claude' | 'codex'> = {
+const PROVIDER_PREFIXES: Record<string, 'openai' | 'claude' | 'codex' | 'grok'> = {
   openai: 'openai',
   openrouter: 'openai',
   groq: 'openai',
@@ -448,6 +450,8 @@ const PROVIDER_PREFIXES: Record<string, 'openai' | 'claude' | 'codex'> = {
   local: 'openai',
   codex: 'codex',
   chatgpt: 'codex',
+  grok: 'grok',
+  xai: 'grok',
   claude: 'claude',
   anthropic: 'claude',
 };
@@ -490,7 +494,7 @@ export function miniMaxShorthand(model: string, backend: CompatBackendKind): str
   return model;
 }
 
-export function parseProviderPrefix(model: string): { provider: 'openai' | 'claude' | 'codex'; model: string } | null {
+export function parseProviderPrefix(model: string): { provider: 'openai' | 'claude' | 'codex' | 'grok'; model: string } | null {
   const idx = model.indexOf(':');
   if (idx <= 0) return null;
   const prefix = model.slice(0, idx).toLowerCase();
@@ -1133,7 +1137,9 @@ export const OPENAI_MODELS_LIST = buildOpenAIModelsList(withLongContextVariants(
  * Whether dario must have a Claude login to start. False (an empty pool is
  * expected, not a fatal "run dario login") for the modes that serve requests
  * without the Claude OAuth pool: admin-bootstrap, upstream-api-key,
- * --no-claude-auth, and a stored Codex/ChatGPT-subscription account.
+ * --no-claude-auth, and a stored subscription of another vendor: a
+ * Codex/ChatGPT account, or a Grok sign-in (dario#1959), passed as
+ * `hasOtherSubscription`.
  *
  * The codex case (dario#1137) is the one a user hits without asking for it: a
  * ChatGPT-only user has stored an account and has real capacity to serve
@@ -1146,9 +1152,9 @@ export function requiresClaudeLogin(
   adminEnabled: boolean,
   hasUpstreamApiKey: boolean,
   noClaudeAuth: boolean,
-  hasCodexAccount = false,
+  hasOtherSubscription = false,
 ): boolean {
-  return poolSize === 0 && !adminEnabled && !hasUpstreamApiKey && !noClaudeAuth && !hasCodexAccount;
+  return poolSize === 0 && !adminEnabled && !hasUpstreamApiKey && !noClaudeAuth && !hasOtherSubscription;
 }
 
 interface ProxyOptions {
@@ -2068,6 +2074,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     : null;
   if (codexAccountSync) await codexAccountSync.syncOnce();
   const startupCodexAliases = await listCodexAccountAliases();
+  const startupGrok = await hasGrokAccount();
+  if (startupGrok) console.log(`  Grok sign-in: stored → ${GROK_API_BASE_URL}`);
   if (startupCodexAliases.length > 0) {
     console.log(`  Codex accounts: ${startupCodexAliases.join(', ')} → ${CODEX_BACKEND_BASE_URL}`);
   }
@@ -2496,14 +2504,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   //     account is added over the admin API;
   //   - upstream-api-key mode: OAuth + pool are bypassed, requests carry
   //     x-api-key, so an empty pool is expected;
-  //   - a stored Codex/ChatGPT-subscription account (dario#1137): that user
-  //     never had a Claude login and doesn't need one to be served.
+  //   - a stored Codex/ChatGPT-subscription account (dario#1137), or a Grok
+  //     sign-in (dario#1959): that user never had a Claude login and doesn't
+  //     need one to be served.
   // Otherwise an empty pool means the login back-fill found no credentials —
   // the user hasn't logged in. Preserve the single-account self-heal there: a
   // dead-but-refreshable token (a container restarted right after a normal
   // expiry, gap #1) is refreshed, then back-filled so the recovered login
   // becomes the pool-of-one it should be — rather than crash-looping on exit(1).
-  if (requiresClaudeLogin(pool.size, adminEnabled, !!upstreamApiKey, opts.noClaudeAuth ?? false, startupCodexAliases.length > 0)) {
+  if (requiresClaudeLogin(pool.size, adminEnabled, !!upstreamApiKey, opts.noClaudeAuth ?? false, startupCodexAliases.length > 0 || startupGrok)) {
     const single = await resolveSingleAccountStartupStatus();
     if (!single.authenticated) {
       console.error('[dario] Not authenticated. Run `dario login` first.');
@@ -2569,7 +2578,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // bare names like `opus` resolve via MODEL_ALIASES.
   const modelPrefix = opts.model ? parseProviderPrefix(miniMaxShorthand(opts.model, compatBackendKind(openaiBackend))) : null;
   const cliModelRaw = modelPrefix ? modelPrefix.model : opts.model;
-  const cliProviderOverride: 'openai' | 'claude' | 'codex' | null = modelPrefix ? modelPrefix.provider : null;
+  const cliProviderOverride: 'openai' | 'claude' | 'codex' | 'grok' | null = modelPrefix ? modelPrefix.provider : null;
   const modelOverride = cliModelRaw ? resolveClaudeAlias(cliModelRaw) : null;
   // --fast-model: the model that Haiku-tier (Claude Code sub-agent) requests
   // route to instead of the forced `--model`, so sub-agents stay cheap. Parsed
@@ -3190,6 +3199,42 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       cacheReadTokens: o.cacheReadTokens, cacheCreateTokens: o.cacheCreateTokens,
     }, ctx.consumer));
     if (cacheTraceLines && o.cache) console.log(formatCacheTraceLine(ctx.codexReq, o.cache.key, o.cache, o, o.alias));
+  };
+
+  /**
+   * The /analytics row and request-log line of one Grok request (dario#1959).
+   * The Codex engine's row, under the Grok claim and the single account's
+   * name, so /analytics and the ledger count what the xAI plan absorbed.
+   */
+  const reportGrokOutcome = (o: GrokForwardOutcome, ctx: {
+    consumer: string | undefined; reqNo: number; method: string; urlPath: string;
+    model: string; isOpenAI: boolean; queueMs: number; arrivedAt: number;
+    continuationLeg: { continuation_depth: number; continuation_of?: number } | Record<string, never>;
+  }): void => {
+    analytics.record({
+      timestamp: Date.now(),
+      consumer: ctx.consumer,
+      account: GROK_ACCOUNT_LABEL,
+      model: o.model || ctx.model || 'grok',
+      inputTokens: o.inputTokens, outputTokens: o.outputTokens,
+      cacheReadTokens: o.cacheReadTokens, cacheCreateTokens: o.cacheCreateTokens,
+      thinkingTokens: o.reasoningTokens,
+      claim: GROK_CLAIM, util5h: 0, util7d: 0, overageUtil: 0,
+      latencyMs: o.latencyMs, status: o.status, isStream: o.stream, isOpenAI: ctx.isOpenAI,
+      timing: { queueMs: ctx.queueMs, pacingMs: 0, upstreamTtfbMs: o.upstreamTtfbMs, upstreamMs: o.upstreamMs, totalMs: Math.max(0, Date.now() - ctx.arrivedAt) },
+    });
+    writeLogLine(logFileStream, {
+      ts: new Date().toISOString(), req: ctx.reqNo,
+      method: ctx.method, path: ctx.urlPath, model: o.model || ctx.model || undefined,
+      status: o.status, latency_ms: o.latencyMs, in_tokens: o.inputTokens, out_tokens: o.outputTokens,
+      cache_read: o.cacheReadTokens, cache_create: o.cacheCreateTokens,
+      claim: GROK_CLAIM, bucket: 'subscription', account: GROK_ACCOUNT_LABEL, consumer: ctx.consumer, stream: o.stream,
+      ...ctx.continuationLeg,
+    });
+    if (verbose) console.log(formatUsageLogLine(ctx.reqNo, {
+      inputTokens: o.inputTokens, outputTokens: o.outputTokens,
+      cacheReadTokens: o.cacheReadTokens, cacheCreateTokens: o.cacheCreateTokens,
+    }, ctx.consumer));
   };
 
   /**
@@ -4122,11 +4167,24 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             .filter((s) => !advertised.includes(s) && !aliasNames.includes(s));
         }
       }
+      // The models xAI lists for the Grok sign-in (dario#1959), on the same
+      // terms: cached, never throws, and a sign-in that cannot refresh offers
+      // only what was last listed.
+      let grokNames: string[] = [];
+      if (await hasGrokAccount()) {
+        const stored = await loadGrokAccount();
+        if (stored) {
+          const fresh = await getFreshGrokAccount(stored).catch(() => null);
+          const listed = fresh ? await getGrokModelSlugs(fresh) : peekGrokModelSlugs() ?? [];
+          grokNames = listed.filter((s) => !advertised.includes(s) && !aliasNames.includes(s) && !codexNames.includes(s));
+        }
+      }
       // Codex slugs are served by the ChatGPT subscription, not Anthropic, so
-      // they advertise `owned_by: "openai"` (dario#1137).
+      // they advertise `owned_by: "openai"` (dario#1137); Grok's say "xai".
       const codexOwners = Object.fromEntries(codexNames.map((s) => [s, 'openai']));
+      const grokOwners = Object.fromEntries(grokNames.map((s) => [s, 'xai']));
       const minimaxOwners = Object.fromEntries(minimaxNames.map((s) => [s, 'minimax']));
-      const body = JSON.stringify(buildOpenAIModelsList(advertised.concat(aliasNames, codexNames), { ...codexOwners, ...minimaxOwners }));
+      const body = JSON.stringify(buildOpenAIModelsList(advertised.concat(aliasNames, codexNames, grokNames), { ...codexOwners, ...grokOwners, ...minimaxOwners }));
       res.writeHead(200, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
       res.end(body);
       return;
@@ -4925,7 +4983,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // dario#190 where users have to use a colon-prefix to dodge Cursor's
       // built-in `claude-*` name collision (Cursor reroutes any name it
       // recognizes through its own Anthropic gateway, bypassing localhost).
-      let forcedProvider: 'openai' | 'claude' | 'codex' | null = cliProviderOverride;
+      let forcedProvider: 'openai' | 'claude' | 'codex' | 'grok' | null = cliProviderOverride;
       let requestEffort: EffortValue | undefined; // dario#419 — per-request effort parsed from a model-name suffix (model:high / model-high)
       // `parsedBody` was parsed by the invalid-body guard above and is shared
       // with the template-build block further down so the same bytes are not
@@ -4969,9 +5027,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               const effNote = requestEffort ? ` (effort: ${requestEffort})` : '';
               console.log(`[dario] provider prefix: ${rawModel} → ${prefix.provider} backend with model ${resolvedModel}${aliasNote}${effNote}`);
             }
-          } else if (cliProviderOverride === 'openai' && cliModelRaw) {
-            // --model=openai:<name> forces the openai backend and replaces
-            // the model name server-wide. Body gets rewritten so the openai
+          } else if ((cliProviderOverride === 'openai' || cliProviderOverride === 'grok') && cliModelRaw) {
+            // --model=openai:<name> (or grok:<name>) forces that backend and
+            // replaces the model name server-wide. Body gets rewritten so the
             // route below sees the CLI-chosen model.
             parsed.model = cliModelRaw;
             body = Buffer.from(JSON.stringify(parsed));
@@ -5148,6 +5206,39 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               }
             }
           }
+          // The Grok sign-in (dario#1959), resolved the same way and for the
+          // same reason: what it may serve is what xAI lists for it. A refresh
+          // that cannot happen is kept, not thrown, so a request bound for
+          // Grok is answered about Grok and every other request is untouched.
+          let grokAccount: GrokAccount | null = null;
+          let grokUnavailable: GrokCredentialsUnavailableError | null = null;
+          let grokModels: readonly string[] = [];
+          if (await hasGrokAccount()) {
+            const stored = await loadGrokAccount();
+            if (stored) {
+              try {
+                grokAccount = await getFreshGrokAccount(stored);
+                grokModels = await getGrokModelSlugs(grokAccount);
+              } catch (err) {
+                if (!(err instanceof GrokCredentialsUnavailableError)) throw err;
+                grokUnavailable = err;
+                grokModels = peekGrokModelSlugs() ?? [];
+              }
+            }
+          }
+          // An effort suffix on a Grok model (`grok-4.7:high`), stripped on the
+          // rule the codex block below uses: only when the name as written is
+          // not listed and the stripped name is.
+          if (rawModel && grokModels.length > 0 && !isGrokModel(rawModel, grokModels)) {
+            const eff = parseEffortSuffix(rawModel);
+            if (eff.effort && isGrokModel(eff.model, grokModels)) {
+              if (verbose) console.log(`[dario] effort suffix: ${rawModel} → model ${eff.model} (grok, effort: ${eff.effort})`);
+              requestEffort = eff.effort;
+              rawModel = eff.model;
+              peek.model = eff.model;
+              body = Buffer.from(JSON.stringify(parsedBody));
+            }
+          }
           // dario#1260 — an effort suffix on a CODEX model (`gpt-5.6-terra:high`).
           // The two strip sites further up deliberately leave OpenAI-shaped names
           // alone: an openai-compat backend may serve a model whose real id ends
@@ -5191,6 +5282,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             hasOpenAIBackend: openaiBackend !== null,
             hasCodexAccount: codexCreds !== null || codexUnavailable !== null,
             codexModels,
+            hasGrokAccount: grokAccount !== null || grokUnavailable !== null,
+            grokModels,
             poolFallbackModel: requestPoolFallbackModel,
             poolSize: pool.size,
           });
@@ -5416,6 +5509,55 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.setHeader('x-dario-pool-fallback', claudeTargetModel!);
             // fall through to Claude's turn below
           }
+          // A `grok:`/`xai:` prefix with no Grok sign-in stored. The request
+          // named its provider, so it is answered about that provider rather
+          // than forwarded to one it did not ask for.
+          if (rawModel && forcedProvider === 'grok' && decision.provider !== 'grok') {
+            requestCount++;
+            const message = 'this request names Grok (grok:/xai: prefix) but no Grok sign-in is stored; run `dario grok login`';
+            res.writeHead(400, { ...JSON_HEADERS, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+            res.end(JSON.stringify(isOpenAI
+              ? { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }
+              : { type: 'error', error: { type: 'invalid_request_error', message } }));
+            return;
+          }
+          if (rawModel && grokUnavailable && decision.provider === 'grok') {
+            requestCount++;
+            const message = `${grokUnavailable.message}. This is the Grok sign-in, not the Claude one.`;
+            console.log(`[dario] #${requestCount} grok sign-in unavailable, 503`);
+            res.writeHead(503, { ...JSON_HEADERS, 'x-dario-upstream-rejection': 'credential_rejected' });
+            // On /v1/responses `res` translates an Anthropic-shape body into
+            // the client's, so only the chat shape writes its own here.
+            res.end(JSON.stringify(isOpenAI
+              ? { error: { message, type: 'authentication_error', param: null, code: 'grok_sign_in_unavailable' } }
+              : { type: 'error', error: { type: 'authentication_error', message } }));
+            return;
+          }
+          if (rawModel && grokAccount && decision.provider === 'grok') {
+            if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → grok`);
+            requestCount++;
+            const grokReq = requestCount;
+            // No failover from Grok in either direction yet: one account, and
+            // its refusals are answered as what they are (grok-backend.ts).
+            const grokOpts = {
+              corsOrigin, securityHeaders: SECURITY_HEADERS, upstreamTimeoutMs, verbose,
+              timing: { queueMs, arrivedAt },
+              onDone: (o: GrokForwardOutcome): void => reportGrokOutcome(o, {
+                consumer, reqNo: grokReq, method: req.method ?? '', urlPath, model: rawModel,
+                isOpenAI, queueMs, arrivedAt, continuationLeg,
+              }),
+            };
+            if (isResponses && responsesBodyRaw) {
+              // As written, with the suffix's effort or the key's default when
+              // the client named none: the Codex passthrough's rule.
+              await forwardResponsesToGrok(rawRes, { ...responsesBodyRaw, model: rawModel }, grokAccount,
+                { ...grokOpts, effort: effortForGrok(requestEffort ?? keyDefaultEffort) });
+            } else {
+              await forwardToGrok(res, body, grokAccount, isOpenAI ? 'openai' : 'anthropic',
+                { ...grokOpts, effort: effortForGrok(requestEffort ?? codexKeyEffort) });
+            }
+            return;
+          }
           if (rawModel && openaiBackend && decision.provider === 'openai') {
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → openai backend`);
@@ -5453,6 +5595,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               codexCreds || codexUnavailable
                 ? `codex account ${(codexCreds ?? codexUnavailable)!.alias} (${codexModels.length} listed slug${codexModels.length === 1 ? '' : 's'} as Codex CLI ${CODEX_CLIENT_VERSION})`
                 : 'no codex account',
+              grokAccount || grokUnavailable ? `grok sign-in (${grokModels.length} listed model${grokModels.length === 1 ? '' : 's'})` : 'no grok sign-in',
               openaiBackend ? `openai backend ${openaiBackend.name}${isOpenAI ? '' : ' (OpenAI path only)'}` : 'no openai backend',
               `claude catalog (${getCachedBases().length} bases)`,
             ].join(', ');

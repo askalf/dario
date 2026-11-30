@@ -1447,6 +1447,23 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
     checks.push({ status: 'warn', label: 'Backends', detail: `check failed: ${(err as Error).message}` });
   }
 
+  // ---- Grok sign-in (dario#1959): stored or not, and what the clock says of
+  // its token. Read from disk only; whether xAI admits the plan is a request,
+  // which `dario grok models` makes on purpose and doctor does not.
+  try {
+    const { loadGrokAccount } = await import('./grok-account.js');
+    const grok = await loadGrokAccount();
+    if (!grok) {
+      checks.push({ status: 'info', label: 'Grok', detail: 'not signed in (`dario grok login` adds a Grok plan)' });
+    } else {
+      const left = grok.expiresAt - Date.now();
+      const token = left > 0 ? `access token expires in ${Math.floor(left / 60_000)}m` : 'access token expired; the next request refreshes it';
+      checks.push({ status: 'ok', label: 'Grok', detail: `signed in, ${token}. \`dario grok models\` asks xAI which models the plan may use` });
+    }
+  } catch (err) {
+    checks.push({ status: 'warn', label: 'Grok', detail: `check failed: ${(err as Error).message}` });
+  }
+
   // ---- Failover readiness (v6.0.0) — see failoverReadiness() for the why.
   try {
     const { loadConfig } = await import('./config-file.js');
