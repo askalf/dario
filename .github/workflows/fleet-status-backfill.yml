@@ -1,8 +1,16 @@
-# Manual: posts the fleet review-lane statuses on every open same-repo PR. Run it right after
-# the fleet/* contexts become required checks, so PRs opened before that report.
+# Posts the fleet review-lane statuses on the head of every open PR, a fork's included, per commit.
+# On its schedule it is the reconciliation: fleet-status.yml hears a PR arrive at a head and leave
+# one, but GitHub can hold or never deliver an event, and until something computes that head again
+# the PRs there show a status that is no longer theirs. The schedule asks for an attempt twice an
+# hour; a head is put right when a run reaches it, reads it and posts, and GitHub can start a
+# scheduled run late or not at all. The run keeps to the hour's request allowance and leaves the
+# rest of it to the status jobs that answer events. By hand, run it right after the fleet/*
+# contexts become required checks, so PRs opened before that report.
 name: Fleet status backfill
 
 on:
+  schedule:
+    - cron: '23,53 * * * *'
   workflow_dispatch:
 
 permissions: {}
