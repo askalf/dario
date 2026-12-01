@@ -282,6 +282,25 @@ header('an unknown follow-up follows the provider the request names');
   accounts._resetCodexPoolForTest();
 }
 
+header('a known follow-up that names another provider goes to that provider');
+{
+  state.seen.length = 0;
+  const opened = await ask({ text: 'a thread that later names another provider' });
+  const issuer = servedBy();
+  check('the opening turn is served', opened.status === 200 && opened.id !== null, `${opened.status} ${opened.id}`);
+  state.seen.length = 0;
+  const claudeNamed = await ask({ text: 'now on Claude', previous: opened.id, model: 'claude:claude-sonnet-5' });
+  check('a claude: prefix is answered on the Claude route', claudeNamed.body.includes('Claude pool') && !claudeNamed.body.includes('was issued by'),
+    `${claudeNamed.status} ${claudeNamed.body.slice(0, 200)}`);
+  const openaiNamed = await ask({ text: 'now on the API key', previous: opened.id, model: `openai:${SLUG}` });
+  check('an openai: prefix is answered on the OpenAI route', openaiNamed.body.includes('openai backend') && !openaiNamed.body.includes('was issued by'),
+    `${openaiNamed.status} ${openaiNamed.body.slice(0, 200)}`);
+  check('no ChatGPT seat was asked', state.seen.length === 0, state.seen.map((s) => s.alias).join(','));
+  const codexNamed = await ask({ text: 'back on codex', previous: opened.id, model: `codex:${SLUG}` });
+  check('a codex: prefix still goes to the issuer', codexNamed.status === 200 && servedBy() === issuer, `${codexNamed.status} ${servedBy()} ${issuer}`);
+  accounts._resetCodexPoolForTest();
+}
+
 header('a login replaced while the issuer refreshes never receives the follow-up');
 {
   const replacement = (alias) => ({ alias, accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped', expiresAt: SIX_HOURS, grantedAt: Date.now() });

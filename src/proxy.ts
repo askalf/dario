@@ -5254,8 +5254,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           };
           let codexSeatToLoad: CodexAccountCredentials | null = null;
           let codexFollowUpCatalog: readonly string[] | null = null;
-          const codexIssuer = previousResponseId ? codexResponseOwner(previousResponseId) : null;
-          if (codexIssuer && previousResponseId) {
+          const codexFollowUpId = forcedProvider === null || forcedProvider === 'codex' ? previousResponseId : null;
+          const codexIssuer = codexFollowUpId ? codexResponseOwner(codexFollowUpId) : null;
+          if (codexIssuer && codexFollowUpId) {
             forcedProvider = 'codex';
             const issuerSeat = await loadCodexAccount(codexIssuer.alias);
             if (issuerSeat && codexLoginOf(issuerSeat) === codexIssuer.login) {
@@ -5265,8 +5266,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               const why = issuerSeat ? 'now holds a different ChatGPT login' : 'is no longer configured';
               codexStatefulMiss = `previous_response_id ${previousResponseId} was issued by ChatGPT account "${codexIssuer.alias}", which ${why}; no other account can look it up. Send the full input instead.`;
             }
-          } else if (previousResponseId && await hasAnyCodexAccount()) {
-            const unowned = await resolveUnownedCodexFollowUp(previousResponseId);
+          } else if (codexFollowUpId && await hasAnyCodexAccount()) {
+            const unowned = await resolveUnownedCodexFollowUp(codexFollowUpId);
             codexFollowUpCatalog = unowned.catalog;
             codexModels = unowned.catalog;
             if (unowned.seat) {
