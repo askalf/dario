@@ -93,7 +93,9 @@ import {
   codexAccountNeedsRefresh,
   codexSeatStatus,
   parseCodexManualPaste,
+  clearCodexDecline,
 } from './codex-accounts.js';
+import { consumeCodexResetCredit } from './codex-backend.js';
 import type { CodexSeatState } from './codex-accounts.js';
 import { codexUsageView, type CodexUsageView } from './codex-usage.js';
 import { parseManualPaste } from './oauth.js';
@@ -214,7 +216,7 @@ export interface AdminCodexAccountRecord extends CodexSeatState {
 }
 
 export interface AdminAuditEvent {
-  action: 'login_start' | 'login_complete' | 'account_remove' | 'auth_reject' | 'rate_limited'
+  action: 'login_start' | 'login_complete' | 'account_remove' | 'reset_credit_consume' | 'auth_reject' | 'rate_limited'
     | 'key_create' | 'key_revoke' | 'key_rotate' | 'key_budget' | 'key_effort';
   /** Which engine's credentials the event touched; absent means Claude, the only engine before codex joined (dario#1009). */
   engine?: 'codex';
@@ -295,6 +297,7 @@ const PENDING_TTL_MS = 10 * 60_000;
 const MAX_PENDING = 64; // backstop against unbounded growth (distinct aliases)
 const ACCOUNTS_PREFIX = '/admin/accounts/';
 const CODEX_ACCOUNTS_PREFIX = '/admin/codex/accounts/';
+const RESET_CREDIT_SUFFIX = '/reset-credit';
 const KEYS_PREFIX = '/admin/keys/';
 /**
  * `consecutiveAuthFailures` floor for `/admin/login/start-needed` to treat an
@@ -695,8 +698,11 @@ export async function handleAdminRequest(
   const remote = req.socket?.remoteAddress;
   const isAccountDelete =
     method === 'DELETE' && urlPath.startsWith(ACCOUNTS_PREFIX) && urlPath.length > ACCOUNTS_PREFIX.length;
+  const isCodexResetCredit =
+    urlPath.startsWith(CODEX_ACCOUNTS_PREFIX) && urlPath.endsWith(RESET_CREDIT_SUFFIX)
+    && urlPath.length > CODEX_ACCOUNTS_PREFIX.length + RESET_CREDIT_SUFFIX.length;
   const isCodexAccountDelete =
-    method === 'DELETE' && urlPath.startsWith(CODEX_ACCOUNTS_PREFIX) && urlPath.length > CODEX_ACCOUNTS_PREFIX.length;
+    !isCodexResetCredit && method === 'DELETE' && urlPath.startsWith(CODEX_ACCOUNTS_PREFIX) && urlPath.length > CODEX_ACCOUNTS_PREFIX.length;
   // Named keys (dario#1318): `/admin/keys`, `/admin/keys/<name>`,
   // `/admin/keys/<name>/rotate`. The name is validated after auth so a
   // malformed one is a 400 to a caller who holds the token, not a route miss.
@@ -720,6 +726,7 @@ export async function handleAdminRequest(
     urlPath === '/admin/codex/login/complete' ||
     urlPath === '/admin/codex/accounts' ||
     isCodexAccountDelete ||
+    isCodexResetCredit ||
     isAccountDelete ||
     isKeyRotate ||
     isKeyBudget ||
@@ -752,7 +759,7 @@ export async function handleAdminRequest(
   // blanket pre-parse token here would let a single HTTP request move N
   // accounts' credentials for the price of one throttle token.
   const isMutation = urlPath === '/admin/login/start' || isAccountDelete
-    || urlPath === '/admin/codex/login/start' || isCodexAccountDelete
+    || urlPath === '/admin/codex/login/start' || isCodexAccountDelete || (isCodexResetCredit && method === 'POST')
     || (urlPath === '/admin/keys' && method === 'POST') || isKeyRotate || isKeyBudget || isKeyEffortRoute || isKeyRevoke;
   if (isMutation) {
     const wait = deps.rateLimit?.('mutation') ?? 0;
@@ -831,6 +838,24 @@ export async function handleAdminRequest(
       if (method !== 'GET') { send(res, 405, { error: 'Method not allowed (use GET)' }); return true; }
       const accounts = await listCodexAccountRecords();
       send(res, 200, { accounts, count: accounts.length });
+      return true;
+    }
+    if (isCodexResetCredit) {
+      if (method !== 'POST') { send(res, 405, { error: 'Method not allowed (use POST)' }); return true; }
+      let alias: string;
+      try { alias = decodeURIComponent(urlPath.slice(CODEX_ACCOUNTS_PREFIX.length, -RESET_CREDIT_SUFFIX.length)); }
+      catch { send(res, 400, { error: 'malformed alias' }); return true; }
+      const account = (await loadAllCodexAccounts()).find((a) => a.alias === alias);
+      if (!account) { send(res, 404, { error: `no codex account "${alias}"` }); return true; }
+      if (codexAccountNeedsRefresh(account)) {
+        send(res, 409, { error: 'the seat\'s token needs a refresh first; try again once dario has refreshed it' });
+        return true;
+      }
+      const outcome = await consumeCodexResetCredit(account);
+      if (outcome.ok) clearCodexDecline(alias);
+      const status = outcome.ok ? 200 : outcome.status;
+      deps.audit?.({ action: 'reset_credit_consume', ok: outcome.ok, status, alias, remote, engine: 'codex', detail: outcome.creditId });
+      send(res, status, { alias, ...outcome, usage: codexUsageView(alias) });
       return true;
     }
     // DELETE /admin/codex/accounts/<alias>
