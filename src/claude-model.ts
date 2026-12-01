@@ -47,6 +47,13 @@ const CLAUDE_PREFIXES = new Set(['claude', 'anthropic']);
 export type ModelResolver = (model: string) => string;
 
 /**
+ * Whether a model may be served for this request: a named key's allowlist (keys.ts keyAllowsModel),
+ * asked of the model a fallback would serve. The fallback pickers pass over an entry it refuses as
+ * they pass over one no account can serve. Absent = every model may be served.
+ */
+export type ModelAllows = (model: string) => boolean;
+
+/**
  * What the pool would serve a chain entry as: the canonical id, plus the effort
  * the entry ASKED FOR when it carried a suffix (`claude:opus:high`). Both
  * halves travel together because the caller needs both — the id goes into the

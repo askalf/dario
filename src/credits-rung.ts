@@ -33,7 +33,7 @@
  * chain's own left-to-right order decides.
  */
 
-import { resolveClaudeTarget, type ClaudeTarget, type ModelResolver } from './claude-model.js';
+import { resolveClaudeTarget, type ClaudeTarget, type ModelResolver, type ModelAllows } from './claude-model.js';
 
 export const CREDITS_PREFIX = 'credits:';
 
@@ -107,12 +107,13 @@ export function pickCreditsTarget(
   chain: readonly string[],
   bases?: readonly string[],
   resolve?: ModelResolver,
+  allows?: ModelAllows,
 ): ClaudeTarget | null {
   for (const entry of chain) {
     const model = creditsEntryModel(entry);
     if (!model) continue;
     const target = resolveClaudeTarget(model, bases, resolve);
-    if (target) return target;
+    if (target && (!allows || allows(target.model))) return target;
   }
   return null;
 }
