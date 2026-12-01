@@ -53,7 +53,7 @@ jobs:
     runs-on: [self-hosted, dario-build]
     timeout-minutes: 5
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@b6f81fa7972aa202c31fb0447da3d87a936bb056 # main 2026-11-30, askalf/ci#265
+      - uses: askalf/ci/actions/checkout-with-retry@a5b2a0c1789fac329f9dd16e1cb81e89e9ba50cb # main 2026-12-01, askalf/ci#278
 
       - name: Compare deployed version against the latest release
         id: check
@@ -157,7 +157,7 @@ jobs:
       # read alerts nothing and closes nothing.
       - name: Report
         if: steps.check.outputs.alert == '1' || steps.check.outputs.alert == '0'
-        uses: askalf/ci/actions/drift-report@b6f81fa7972aa202c31fb0447da3d87a936bb056 # main 2026-11-30, askalf/ci#265
+        uses: askalf/ci/actions/drift-report@a5b2a0c1789fac329f9dd16e1cb81e89e9ba50cb # main 2026-12-01, askalf/ci#278
         with:
           label: dario-deploy-stuck
           label-color: D93F0B

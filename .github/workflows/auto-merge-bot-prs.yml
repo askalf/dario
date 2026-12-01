@@ -90,7 +90,7 @@ jobs:
       # would be the classic fork-PR RCE. Sparse: the one script is the whole
       # need.
       - name: Fetch the version-gate script
-        uses: askalf/ci/actions/checkout-with-retry@b6f81fa7972aa202c31fb0447da3d87a936bb056 # main 2026-11-30, askalf/ci#265
+        uses: askalf/ci/actions/checkout-with-retry@a5b2a0c1789fac329f9dd16e1cb81e89e9ba50cb # main 2026-12-01, askalf/ci#278
         with:
           sparse-checkout: scripts/version-advances.sh
           sparse-checkout-cone-mode: false
