@@ -5528,6 +5528,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     effortForCodex(requestEffort ?? codexKeyEffort),
                     codexGuard,
                     { queueMs, arrivedAt },
+                    codexIssuer?.login,
                   );
                 }
                 if (served || !standbyPeer) break;

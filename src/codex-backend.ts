@@ -1418,6 +1418,8 @@ async function forwardToCodexUntracked(
   midstream?: MidstreamGuard | null,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  /** Same guard as forwardResponsesToCodexUntracked. No previous_response_id reaches this path today (only /v1/responses carries one), but a stateful turn sent here must still go only to the login that issued it, so both forwarders refuse a swapped login the same way. */
+  requiredLogin?: string,
 ): Promise<boolean> {
   void req;
   const isAnthropic = shape === 'anthropic';
@@ -1552,6 +1554,16 @@ async function forwardToCodexUntracked(
     // The key the body goes out with, derived or the client's own, is the
     // session the backend routes the conversation by.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: String(scrubbed.prompt_cache_key ?? ''), model: String(scrubbed.model ?? model) };
+    const refuseOtherLogin = (candidate: CodexAccountCredentials): boolean => {
+      if (requiredLogin === undefined || codexLoginOf(candidate) === requiredLogin) return false;
+      if (!clientGone) {
+        res.writeHead(400, { 'Content-Type': 'application/json', ...securityHeaders });
+        res.end(errBody(`ChatGPT account "${candidate.alias}" now holds a different ChatGPT login than the one this request must reach; no other account can serve it.`));
+      }
+      report(clientGone ? 499 : 400, null, clientWantsStream, model);
+      return true;
+    };
+    if (refuseOtherLogin(activeCreds)) return true;
     let upstream = await timedFetch(target, {
       method: 'POST',
       headers: buildCodexHeaders(activeCreds, requestHeaders),
@@ -1564,6 +1576,7 @@ async function forwardToCodexUntracked(
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
+        if (refuseOtherLogin(fresh)) return true;
         activeCreds = fresh;
         upstream = await timedFetch(target, {
           method: 'POST',

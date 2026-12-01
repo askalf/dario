@@ -60,7 +60,7 @@ const tokenServer = createServer((req, res) => {
 await new Promise((r) => tokenServer.listen(0, '127.0.0.1', r));
 process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${tokenServer.address().port}/token`;
 
-const { forwardToCodex, forwardResponsesToCodex, isCodexAuthFailure } = await import('../dist/codex-backend.js');
+const { forwardToCodex, forwardResponsesToCodex, isCodexAuthFailure, codexLoginOf } = await import('../dist/codex-backend.js');
 const { saveCodexAccount } = await import('../dist/codex-accounts.js');
 
 function fakeRes() {
@@ -76,6 +76,7 @@ function fakeRes() {
 }
 
 const BODY = Buffer.from(JSON.stringify({ model: 'gpt-5.6-sol', messages: [{ role: 'user', content: 'hi' }] }));
+const idTokenFor = (accountId) => `h.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.s`;
 const creds = (alias, over = {}) => ({
   alias,
   accessToken: 'tok-old',
@@ -295,6 +296,46 @@ header('/v1/responses: 429 does not trigger a refresh');
     upstreamRespSeq([429], seen), undefined, (d) => declines.push(d), false);
   check('no refresh on a rate limit', tokenCalls === 0 && seen.length === 1, `tokens=${tokenCalls} calls=${seen.length}`);
   check('declined with 429 and relayed', declines[0]?.status === 429 && res.statusCode === 429, String(res.statusCode));
+}
+
+header('translated path: a seat holding a different login is refused before any request');
+{
+  tokenCalls = 0;
+  const seen = [];
+  const res = fakeRes();
+  const stored = await seat('seat-l1', { idToken: idTokenFor('acct-now'), grantedAt: 1 });
+  const required = codexLoginOf({ ...stored, idToken: idTokenFor('acct-before') });
+  const served = await forwardToCodex({}, res, BODY, stored, '*', {}, 5000, false, 'anthropic',
+    upstreamSeq([200], seen), true, undefined, () => {}, undefined, undefined, undefined, required);
+  check('the upstream was never asked', seen.length === 0, `calls=${seen.length}`);
+  check('answered 400 naming the login change', served === true && res.statusCode === 400 && res.body.includes('different ChatGPT login'), `${res.statusCode} ${res.body}`);
+}
+
+header('translated path: a login replaced during the forced refresh never receives the request');
+{
+  tokenCalls = 0;
+  mint = () => ({ access_token: 'tok-swapped', refresh_token: 'ref-swapped', expires_in: 3600, id_token: idTokenFor('acct-other') });
+  const seen = [];
+  const declines = [];
+  const res = fakeRes();
+  const stored = await seat('seat-l2', { idToken: idTokenFor('acct-mine'), grantedAt: 1 });
+  const served = await forwardToCodex({}, res, BODY, stored, '*', {}, 5000, false, 'anthropic',
+    upstreamSeq([401, 200], seen), true, undefined, (d) => declines.push(d), undefined, undefined, undefined, codexLoginOf(stored));
+  check('one refresh, no retry with the replacement token', tokenCalls === 1 && seen.length === 1 && !seen.includes('Bearer tok-swapped'), `tokens=${tokenCalls} calls=${JSON.stringify(seen)}`);
+  check('answered 400 without failover', served === true && res.statusCode === 400 && res.body.includes('different ChatGPT login') && declines.length === 0, `${res.statusCode} ${JSON.stringify(declines)}`);
+}
+
+header('translated path: a refresh on the same login still retries');
+{
+  tokenCalls = 0;
+  mint = () => ({ access_token: 'tok-same-login', refresh_token: 'ref-same', expires_in: 3600, id_token: idTokenFor('acct-mine') });
+  const seen = [];
+  const res = fakeRes();
+  const stored = await seat('seat-l3', { idToken: idTokenFor('acct-mine'), grantedAt: 1 });
+  await forwardToCodex({}, res, BODY, stored, '*', {}, 5000, false, 'anthropic',
+    upstreamSeq([401, 200], seen), false, undefined, () => {}, undefined, undefined, undefined, codexLoginOf(stored));
+  check('the retry carried the refreshed token', seen.length === 2 && seen[1] === 'Bearer tok-same-login', JSON.stringify(seen));
+  check('not refused', res.statusCode !== 400, String(res.statusCode));
 }
 
 tokenServer.close();
