@@ -13,6 +13,11 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.25.2] - 2026-12-01
+
+- **Claude Code 2.1.334 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.333.
+- **The bundled template is labelled Claude Code 2.1.334.** It was labelled 2.1.333. Its `user-agent` value is `claude-cli/2.1.334 (external, sdk-cli)`.
+
 - **ChatGPT seats report OpenAI's one-time rate-limit resets, and the admin API can use one.** `/backend-api/wham/usage` carries `rate_limit_reset_credits`: how many resets the account holds (`available_count`) and `applicable_available_count`. dario read that endpoint and dropped the field. It now keeps both counts and returns them as `usage.resetCredits` on `GET /admin/codex/accounts`. An answer's headers never carry them, so a seat that is serving is also read from `/wham/usage` once its counts are older than `DARIO_CODEX_USAGE_POLL_MS` (30 min); that read spends no model call and never uses a reset. `POST /admin/codex/accounts/<alias>/reset-credit` uses one: it re-reads `/wham/usage` and answers `409` unless the seat is at its limit (a window at 100%, or `limit_reached`), lists the seat's resets, consumes the first available one with a fresh `redeem_request_id`, clears the seat's cooldown and returns the credit id with the seat's new usage. A seat with no available reset, or whose token needs a refresh first, is `409`. A refusal from ChatGPT is `502` with its answer; a consume call that fails in transit is `502` with `outcome unknown` and the `redeem_request_id`, since the reset may have been spent, so read the account before calling again. The gate is the seat's usage, not `applicable_available_count`: a seat at 100% weekly with `limit_reached` false reports 0 there, and its reset still redeems and rolls the week back. dario never uses a reset on its own. Each use is audited as `reset_credit_consume`.
 
 ## [6.25.1] - 2026-11-30

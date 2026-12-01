@@ -1496,7 +1496,7 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
  */
 export const SUPPORTED_CC_RANGE = {
   min: '1.0.0',
-  maxTested: '2.1.333',
+  maxTested: '2.1.334',
 } as const;
 
 /**
