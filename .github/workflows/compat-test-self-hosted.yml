@@ -90,7 +90,7 @@ jobs:
       # calls and drops the sleep to ~10s.
       DARIO_COMPAT_PACE_MS: '1000'
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@a3aaf763db897071c925127a3f19ffc1b2f56019 # main 2026-12-01, askalf/ci#266
+      - uses: askalf/ci/actions/checkout-with-retry@930d26c0df96699097c5b8fd18f9e67a46c07bff # main 2026-12-01, askalf/ci#273
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -415,7 +415,7 @@ jobs:
       # under that title, closed by title on a clean run.
       - name: Report
         if: ${{ !cancelled() }}
-        uses: askalf/ci/actions/drift-report@a3aaf763db897071c925127a3f19ffc1b2f56019 # main 2026-12-01, askalf/ci#266
+        uses: askalf/ci/actions/drift-report@930d26c0df96699097c5b8fd18f9e67a46c07bff # main 2026-12-01, askalf/ci#273
         with:
           label: compatibility
           label-color: 0075ca
