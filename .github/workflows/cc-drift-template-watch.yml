@@ -90,7 +90,7 @@ jobs:
     runs-on: [self-hosted, dario-build]
     timeout-minutes: 15
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@bcdc436b1fc721120edfa62c8df24aca7c465206 # main 2026-11-29, askalf/ci#258
+      - uses: askalf/ci/actions/checkout-with-retry@31f76084ca4c93e68ddf69ae1c0e1bb839cf8dd2 # main 2026-12-01, askalf/ci#275
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
