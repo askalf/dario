@@ -627,6 +627,31 @@ header('bakeReleaseCheck and replayLabelRefusal: the bake decisions');
   try { escapedMove = bumpTemplateLabels(escaped, '2.1.335'); } catch { escapedMove = null; }
   check('an escaped slash in the header: moved', escaped.includes('claude-cli\\/') && JSON.parse(escapedMove?.text ?? '{}').header_values?.['user-agent'] === 'claude-cli/2.1.335 (x)');
 
+  // The raw literal keeps its own spelling around the token: escaped slashes
+  // in the prefix and the suffix survive, and the raw output is the raw input
+  // with only the three version strings changed.
+  const rawIn = withAgent('2.1.334', 'claude-cli/2.1.334 (sdk/cli)').replace('"claude-cli/2.1.334 (sdk/cli)"', '"claude-cli\\/2.1.334 (sdk\\/cli)"');
+  let rawMove = null;
+  try { rawMove = bumpTemplateLabels(rawIn, '2.1.335'); } catch { rawMove = null; }
+  check('escapes around the token are kept byte for byte',
+    rawMove?.text === rawIn.replace('"_version": "2.1.334"', '"_version": "2.1.335"').replace('"_supportedMaxTested": "2.1.334"', '"_supportedMaxTested": "2.1.335"').replace('claude-cli\\/2.1.334 (sdk\\/cli)', 'claude-cli\\/2.1.335 (sdk\\/cli)')
+    && JSON.parse(rawMove.text).header_values['user-agent'] === 'claude-cli/2.1.335 (sdk/cli)');
+  // A token spelled with an escape of its own is refused, never rewritten.
+  const escapedToken = withAgent('2.1.334', 'claude-cli/2.1.334').replace('"claude-cli/2.1.334"', '"claude-cli/\\u0032.1.334"');
+  let escapedTokenMoved = true;
+  try { bumpTemplateLabels(escapedToken, '2.1.335'); } catch { escapedTokenMoved = false; }
+  check('a token spelled with an escape: refused', JSON.parse(escapedToken).header_values['user-agent'] === 'claude-cli/2.1.334' && escapedTokenMoved === false);
+
+  // Only an absent user-agent is skipped: one present but not a string is
+  // refused by the bake and by the writer.
+  check('a present non-string user-agent: not baked', typeof replayLabelRefusal({ header: '2.1.334', userAgent: ['unexpected'], prevLabel: '2.1.333', allowOlder: false }) === 'string'
+    && typeof replayLabelRefusal({ header: '2.1.334', userAgent: null, prevLabel: '2.1.333', allowOlder: false }) === 'string');
+  let nonStringMoved = true;
+  try {
+    bumpTemplateLabels(JSON.stringify({ _version: '2.1.334', _supportedMaxTested: '2.1.334', _capturedVersion: '2.1.334', header_values: { 'user-agent': ['unexpected'] } }, null, 2) + '\n', '2.1.335');
+  } catch { nonStringMoved = false; }
+  check('a present non-string user-agent: not moved', nonStringMoved === false);
+
   // A CRLF checkout: the header is still found by its path, only its token
   // moves, and the suffix, the schema property and every line ending survive.
   const crlf = withSchema.replace('"claude-cli/2.1.334"\n  }', '"claude-cli/2.1.334 (external, sdk-cli)"\n  }').replace(/\n/g, '\r\n');

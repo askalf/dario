@@ -792,8 +792,10 @@ jobs:
             echo ""
             echo "- \`_version\` and \`_supportedMaxTested\` -> \`$target\`"
             # A bundle with no user-agent value has none to move (bumpTemplateLabels).
-            # Read the commit made above: the working tree is clean by now.
-            if git show --format= HEAD -- src/cc-template-data.json | grep -q '^+ *"user-agent"'; then
+            # Read the commit made above: the working tree is clean by now. grep
+            # reads the whole diff (no -q), so under pipefail git never dies on
+            # SIGPIPE after an early match.
+            if git show --format= HEAD -- src/cc-template-data.json | grep '^+ *"user-agent"' >/dev/null; then
               echo "- the \`claude-cli/<version>\` token in the \`user-agent\` header -> \`$target\`"
             fi
             echo ""

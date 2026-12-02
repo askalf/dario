@@ -197,7 +197,12 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   // One replay label: the user-agent token must name the release `_version`
   // does (the bake's replayLabelRefusal holds the same rule), so the forward
   // check on `_version` below is a forward check on the user-agent too.
+  // Only an absent user-agent is skipped; one that is present but not a
+  // string (an array, null) is a malformed bundle and refused.
   const agent = parsed.header_values?.['user-agent'];
+  if (agent !== undefined && typeof agent !== 'string') {
+    throw new Error(`the user-agent value is not a string (${JSON.stringify(agent)}), so the replay label cannot move`);
+  }
   if (typeof agent === 'string') {
     const token = replayToken(agent);
     if (compareRelease(token, current) !== 0) {
@@ -228,8 +233,11 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   // found by its path, `header_values` at the top level (two-space indent, as
   // the bake writes it) then `user-agent` inside it, never by searching the
   // file for the same text (a tool schema can hold an equal property), and it
-  // must decode to the value judged. Only that one line changes. A bundle
-  // with no user-agent value (the bake allows one) has none to move.
+  // must decode to the value judged. Inside its JSON literal only the token's
+  // bytes are swapped: the literal's own spelling before and after it (an
+  // escaped `\/`, any escape in the suffix) is kept as written. A token
+  // spelled with escapes of its own is refused rather than rewritten. A
+  // bundle with no user-agent value (the bake allows one) has none to move.
   let agentAfter = null;
   if (typeof agent === 'string') {
     const token = replayToken(agent);
@@ -239,8 +247,12 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
     if (!line || JSON.parse(line[2]) !== agent) {
       throw new Error('label field not found (template shape drifted?): user-agent');
     }
-    const at = block.index + block[0].indexOf(block[1]) + line.index + line[1].length;
-    text = `${text.slice(0, at)}${JSON.stringify(agentAfter)}${text.slice(at + line[2].length)}`;
+    const lead = /^"claude-cli(?:\/|\\\/)/.exec(line[2]);
+    if (!lead || !line[2].startsWith(token, lead[0].length)) {
+      throw new Error('the user-agent token is spelled with escapes in the template, so it is not moved');
+    }
+    const tokenAt = block.index + block[0].indexOf(block[1]) + line.index + line[1].length + lead[0].length;
+    text = `${text.slice(0, tokenAt)}${target}${text.slice(tokenAt + token.length)}`;
   }
   return { text, before: current, after: target, captured, agent: agentAfter };
 }

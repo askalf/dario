@@ -1,7 +1,9 @@
 // cc-drift-template-watch.yml builds its label-sync PR body after committing
 // the label move, so its user-agent bullet must read the commit, not the (by
-// then clean) working tree. This runs the workflow's own condition against a
-// real commit of a normal and of a headerless label move.
+// then clean) working tree. This runs the workflow's own condition, under the
+// workflow's pipefail, against real commits of a normal and of a headerless
+// label move, each bundle followed by a context line large enough that a
+// reader stopping at the first match would make git die on SIGPIPE.
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,12 +18,19 @@ function check(name, cond, detail) {
 }
 
 const yml = readFileSync(new URL('../.github/workflows/cc-drift-template-watch.yml', import.meta.url), 'utf8');
-const cond = /^\s*if (git show --format= HEAD -- src\/cc-template-data\.json \| grep -q '[^']+'); then\s*$/m.exec(yml)?.[1];
-check('the workflow reads the user-agent move from the committed label change', typeof cond === 'string');
+const cond = /^\s*if (git show --format= HEAD -- src\/cc-template-data\.json \| grep '[^']+' >\/dev\/null); then\s*$/m.exec(yml)?.[1];
+check('the workflow reads the user-agent move from the committed label change, reading the whole diff', typeof cond === 'string');
 
-const git = (cwd, ...args) => spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+const git = (cwd, ...args) => {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
+  return r;
+};
+// A 4 MB prompt right after the moved header: well past a pipe's buffer.
+const big = 'x'.repeat(4 * 1024 * 1024);
 const bundle = (headers) => JSON.stringify({
-  _version: '2.1.333', _supportedMaxTested: '2.1.333', _capturedVersion: '2.1.333', header_values: headers,
+  _version: '2.1.333', _supportedMaxTested: '2.1.333', _capturedVersion: '2.1.333', header_values: headers, system_prompt: big,
 }, null, 2) + '\n';
 
 for (const [name, headers, expect] of [
@@ -39,8 +48,11 @@ for (const [name, headers, expect] of [
     writeFileSync(join(dir, 'src', 'cc-template-data.json'), moved.text);
     git(dir, 'add', '-A');
     git(dir, 'commit', '-q', '-m', 'label');
-    const r = cond ? spawnSync('bash', ['-c', cond], { cwd: dir }) : { status: -1 };
+    check(`${name}: the label commit exists`, git(dir, 'rev-list', '--count', 'HEAD').stdout.trim() === '2');
+    const r = cond ? spawnSync('bash', ['-eo', 'pipefail', '-c', cond], { cwd: dir }) : { status: -1 };
     check(`${name}: the body lists the user-agent move ${expect ? 'once it is committed' : 'never'}`, (r.status === 0) === expect, `status ${r.status}`);
+  } catch (err) {
+    check(`${name}: setup`, false, err.message);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
