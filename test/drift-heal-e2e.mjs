@@ -60,7 +60,7 @@ check('the Heal step reads Redline\'s runs, steps over held versions and checks 
 const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=master', ...a],
   { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 // The release scripts the step runs from each branch, and the plan it copies out of master.
-const SCRIPTS = ['renumber-release-version.mjs', 'resolve-release-conflicts.mjs', 'fold-unreleased.mjs', 'version-advances.sh', '_drift-patch-helpers.mjs', 'drift-heal-plan.mjs'];
+const SCRIPTS = ['renumber-release-version.mjs', 'resolve-release-conflicts.mjs', 'fold-unreleased.mjs', 'version-advances.sh', '_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-heal-plan.mjs'];
 const fixtures = [];
 process.on('exit', () => { for (const d of fixtures) rmSync(d, { recursive: true, force: true }); });
 

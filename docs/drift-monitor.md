@@ -118,6 +118,12 @@ user-agent header) — never the wire shape — patch-bumps `package.json`,
 promotes the CHANGELOG, opens a `bot/template-label-*` PR, and turns on
 **auto-merge**.
 
+A label move never touches `_capturedVersion`, the Claude Code release the
+bundled shape was captured on; only `scripts/capture-and-bake.mjs` writes it.
+`dario doctor` and proxy startup compare the installed Claude Code with that
+field, not with `_version`, so a relabelled bundle is never reported as a
+capture on the new release. Both label moves refuse a template without it.
+
 An exit 3 PR merges on the review and the required checks alone: an empty
 `computeDrift` means the live capture shows no difference in the fields listed under
 [What --check considers drift](#what---check-considers-drift). It is not a
