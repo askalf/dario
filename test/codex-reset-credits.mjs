@@ -67,18 +67,24 @@ const state = {
   usageLags: false,       // a used reset leaves usage at 100% (the list moves first)
   resetAtSec: Math.floor(Date.now() / 1000) + 86400,
   usageSeq: null,         // usage bodies answered one per read, ahead of everything else
+  gates: {},              // usage | list | consume: the next such request waits here until the test opens it
+  usageDelayBody: null,   // the body the delayed usage answer gives
   usageDelayRoom: false,  // the delayed usage answer shows room (40%)
   listDelayMs: 0,         // the next reset list answers this late
 };
 const hits = [];
+/** A gate: `reached` resolves when the stub holds a request at it, `open()` lets that request go on. */
+const makeGate = () => { let arrive, open; const reached = new Promise((r) => { arrive = r; }); const opened = new Promise((r) => { open = r; }); return { reached, opened, arrive, open }; };
 const stub = createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
-  req.on('end', () => {
+  req.on('end', async () => {
     hits.push({ url: req.url, method: req.method, body, auth: req.headers['authorization'] || '', ctype: req.headers['content-type'] || null });
     const json = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
     // Matched on the path: a reset endpoint override may carry a query or a trailing slash.
     const path = req.url.split('?')[0].replace(/\/+$/, '');
+    const kind = path === '/backend-api/wham/usage' ? 'usage' : path === '/backend-api/wham/rate-limit-reset-credits' ? 'list' : path === '/backend-api/wham/rate-limit-reset-credits/consume' ? 'consume' : null;
+    if (kind && state.gates[kind]) { const g = state.gates[kind]; state.gates[kind] = null; if (kind === 'consume') state.posted = true; g.arrive(); await g.opened; }
     // A token refresh that answers without an id token (it is optional on a refresh).
     if (path === '/oauth/token' && req.method === 'POST') { json(200, { access_token: jwt('alpha-refreshed'), refresh_token: 'rt-alpha-refreshed', expires_in: 3600 }); return; }
     if (path === '/backend-api/wham/usage' && req.method === 'GET') {
@@ -86,7 +92,7 @@ const stub = createServer((req, res) => {
       if (state.usageStatus !== 200 || (state.failUsageAfterConsume && state.consumed)) { json(state.usageStatus !== 200 ? state.usageStatus : 500, { error: 'nope' }); return; }
       if (state.usageRaw !== null) { res.writeHead(200, { 'content-type': 'text/html' }); res.end(state.usageRaw); return; }
       if (state.usageRawJson !== null) { json(200, state.usageRawJson); return; }
-      if (state.usageDelayMs) { const d = state.usageDelayMs; state.usageDelayMs = 0; setTimeout(() => { const o = { rate_limit: { limit_reached: false, primary_window: { used_percent: state.usageDelayRoom ? 40 : 100, limit_window_seconds: 604800, reset_at: state.resetAtSec } } }; json(200, o); }, d); return; }
+      if (state.usageDelayMs) { const d = state.usageDelayMs; state.usageDelayMs = 0; setTimeout(() => { const o = state.usageDelayBody ?? { rate_limit: { limit_reached: false, primary_window: { used_percent: state.usageDelayRoom ? 40 : 100, limit_window_seconds: 604800, reset_at: state.resetAtSec } } }; json(200, o); }, d); return; }
       const resetAt = state.usageResetPast ? Math.floor(Date.now() / 1000) - 60 : state.resetAtSec;
       const out = state.noWindows
         ? { rate_limit: { limit_reached: state.limitReached } }
@@ -264,7 +270,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
     backend._resetCodexResetStateForTest();
     Object.assign(state, { weekly: 100, limitReached: false, usable: 2, held: 2, withCounts: true, usageStatus: 200, consume: 'ok', usageRaw: null, usageResetPast: false, noWindows: false, listRaw: null, failUsageAfterConsume: false, consumed: false, consumeDelayMs: 0, usageDelayMs: 0, usageRawJson: null, listAfterRaw: null, posted: false, consumeStatus: 0, expireOnConsume: false, usageLags: false });
     state.credits = [credit('RateLimitResetCredit_a'), credit('RateLimitResetCredit_b')];
-    state.usageSeq = null; state.usageDelayRoom = false; state.listDelayMs = 0;
+    state.usageSeq = null; state.usageDelayRoom = false; state.listDelayMs = 0; state.gates = {}; state.usageDelayBody = null;
     hits.length = 0;
   };
 
@@ -387,23 +393,26 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
 
   // #5: a read that started before the seat was forgotten is not recorded.
   reset();
-  state.usageDelayMs = 80;
+  const lateGate = (state.gates.usage = makeGate());
   const late = backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'r', expiresAt: Date.now() + 3_600_000 });
-  await new Promise((r) => setTimeout(r, 20));
+  await lateGate.reached;
   usage.forgetCodexUsage('alpha');
+  lateGate.open();
   const lateResult = await late;
   check('a read out while the seat is forgotten does not put its numbers back', lateResult === false && usage.codexUsageView('alpha') === null, JSON.stringify({ lateResult, view: usage.codexUsageView('alpha') }));
 
   // #6: a seat replaced while its call waits for the account's lock spends nothing.
   reset();
-  state.consumeDelayMs = 150;
+  const queuedGate = (state.gates.consume = makeGate());
+  // Both calls start together, so both read the seat before it is replaced; the second waits on the lock.
   const p1 = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  await new Promise((r) => setTimeout(r, 30));
   const p2 = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  await new Promise((r) => setTimeout(r, 30));
+  await queuedGate.reached;
   await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 5 }));
+  queuedGate.open();
   const [r1, r2] = await Promise.all([p1, p2]);
-  check('a call queued behind another, whose seat was replaced meanwhile, is 409 and spends nothing', r1.status === 200 && r2.status === 409 && /removed or replaced/.test(r2.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([r1.status, r2.body.error]));
+  const [served, queued] = r1.status === 200 ? [r1, r2] : [r2, r1];
+  check('a call queued behind another, whose seat was replaced meanwhile, is 409 and spends nothing', served.status === 200 && queued.status === 409 && /removed or replaced/.test(queued.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([r1.status, r1.body.error, r2.status, r2.body.error]));
   // The hold is the limit, by what stays the same while it lasts, for the whole account.
   await seat('alpha');
   const week = (pct, extra = {}) => ({ used_percent: pct, limit_window_seconds: 604800, reset_at: state.resetAtSec, ...extra });
@@ -460,13 +469,14 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   check('a model answer to a request sent before the seat was forgotten records nothing', usage.codexUsageView('alpha') === null, JSON.stringify(usage.codexUsageView('alpha')));
 
   reset();
-  state.consumeDelayMs = 120;
+  const replaceGate = (state.gates.consume = makeGate());
   const pending = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  await new Promise((r) => setTimeout(r, 40));
+  await replaceGate.reached;
   await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 7 }));
   usage.forgetCodexUsage('alpha');
   usage.recordCodexUsage('alpha', { primary: { usedPercent: 40, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('alpha'), backend.codexGrantKey({ alias: 'alpha', grantedAt: 7 }));
   const usageReadsBefore = upstreamCalls('/wham/usage').length;
+  replaceGate.open();
   const replacedMeanwhile = await pending;
   check('a reset confirmed after its seat was replaced leaves the new login\'s usage as it was, and answers with no stale reading of the old one', replacedMeanwhile.status === 200 && usage.codexUsageView('alpha')?.windows?.[0]?.usedPercent === 40 && replacedMeanwhile.body.usage === null && upstreamCalls('/wham/usage').length === usageReadsBefore,
     JSON.stringify({ status: replacedMeanwhile.status, view: usage.codexUsageView('alpha'), reads: upstreamCalls('/wham/usage').length - usageReadsBefore }));
@@ -501,11 +511,12 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
 
   // refresh statuses belong to the login that was read.
   reset();
-  state.usageDelayMs = 80;
+  const refreshGate = (state.gates.usage = makeGate());
   const refreshing = (async () => { const res = mockRes(); await handleAdminRequest(mockReq('GET', '/admin/codex/accounts?refresh=1'), res, '/admin/codex/accounts', deps); return JSON.parse(res.body); })();
-  await new Promise((r) => setTimeout(r, 20));
+  await refreshGate.reached;
   await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 9 }));
   await seat('charlie');
+  refreshGate.open();
   const mid = await refreshing;
   check('a seat replaced or added while the reads are out is marked not read, and listed', /^not read/.test(mid.refresh?.alpha ?? '') && /^not read/.test(mid.refresh?.charlie ?? '') && mid.refresh?.bravo === 'read'
     && mid.accounts.some((a) => a.alias === 'charlie') && Object.keys(mid.refresh).sort().join(',') === mid.accounts.map((a) => a.alias).sort().join(','), JSON.stringify(mid.refresh));
@@ -556,22 +567,27 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
 
   reset();
   state.usageLags = true;
-  state.usageDelayMs = 150; state.usageDelayRoom = true;
+  const earlyGate = (state.gates.usage = makeGate());
   const early = backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
-  await sleep(10);
+  await earlyGate.reached;
   const spentWhileOut = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  // The held read answers now, after the spend, with room.
+  state.weekly = 40;
+  earlyGate.open();
   await early;
+  state.weekly = 100;
   const afterEarly = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('room shown by a read that began before the spend does not release it, though it ended after', spentWhileOut.status === 200 && afterEarly.status === 409 && /already used on this limit/.test(afterEarly.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([spentWhileOut.status, afterEarly.body.error]));
 
   // readings belong to the login that read them.
   reset();
-  state.listDelayMs = 80;
+  const listGate = (state.gates.list = makeGate());
   const duringList = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  await sleep(30);
+  await listGate.reached;
   await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 11 }));
   const newGrant = backend.codexGrantKey({ alias: 'alpha', grantedAt: 11 });
   usage.recordCodexUsage('alpha', { primary: { usedPercent: 40, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('alpha'), newGrant);
+  listGate.open();
   const listReplaced = await duringList;
   check('a seat replaced while the reset list is read keeps its own usage: the old login\'s read is not its', listReplaced.status === 409 && /removed or replaced/.test(listReplaced.body.error)
     && usage.codexUsageView('alpha', Date.now(), newGrant)?.windows?.[0]?.usedPercent === 40 && usage.codexHeadroom('alpha', Date.now(), newGrant) === 0.6 && upstreamCalls('/consume').length === 0,
@@ -611,14 +627,17 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
 
   // Counts belong to the login that read them: an old login's late read leaves the new one's.
   reset();
-  state.usageDelayMs = 80;
+  const lateOldGate = (state.gates.usage = makeGate());
   const oldLogin = { alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') };
   const lateOld = backend.seedCodexUsage(oldLogin);
-  await sleep(20);
+  await lateOldGate.reached;
   const newLogin = { ...oldLogin, grantedAt: 13 };
   await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify(newLogin));
   state.weekly = 20; state.held = 3; state.usable = 1;
   const newRead = await backend.seedCodexUsage(newLogin);
+  // The old login's read answers last, with other numbers and no counts.
+  state.weekly = 90; state.withCounts = false;
+  lateOldGate.open();
   await lateOld;
   const newView = usage.codexUsageView('alpha', Date.now(), backend.codexGrantKey(newLogin));
   check('a replacement\'s counts and windows survive the old login\'s read that ends after them', newRead === true && newView?.resetCredits?.availableCount === 3 && newView?.windows?.[0]?.usedPercent === 20, JSON.stringify(newView));
@@ -644,14 +663,16 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   check('a count string too long to be a finite number is not a count', usage.readCodexResetCredits({ rate_limit_reset_credits: { available_count: '9'.repeat(400) } }).ok === false);
   // A poll that starts and returns while the consume is pending is not evidence, though it shows room.
   reset();
-  state.usageLags = true; state.consumeDelayMs = 400;
+  state.usageLags = true;
+  const pendingGate = (state.gates.consume = makeGate());
   const pendingUse = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  // The poll starts once the consume has reached the stub and before the stub commits it.
-  for (let i = 0; i < 400 && !state.posted; i++) await sleep(5);
+  // The stub holds the consume until the poll has returned: the poll starts and ends while it is pending.
+  await pendingGate.reached;
   check('...the consume is out when the poll starts', state.posted === true && state.consumed === false);
   state.weekly = 40;
   const midPoll = await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
   state.weekly = 100;
+  pendingGate.open();
   const usedWhilePolled = await pendingUse;
   const afterMidPoll = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('room from a poll that started and returned while the consume was pending does not release the hold', midPoll === true && usedWhilePolled.status === 200 && afterMidPoll.status === 409 && /already used on this limit/.test(afterMidPoll.body.error) && upstreamCalls('/consume').length === 1,
@@ -667,14 +688,15 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
 
   // A read the old login had out when that login was forgotten records nothing; the replacement's stands.
   reset();
-  state.usageDelayMs = 80;
+  const forgetGate = (state.gates.usage = makeGate());
   const forgottenLogin = { alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') };
   const lateOldLogin = backend.seedCodexUsage(forgottenLogin);
-  await sleep(20);
+  await forgetGate.reached;
   const forgottenGrant = backend.codexGrantKey(forgottenLogin);
   const nextGrant = backend.codexGrantKey({ ...forgottenLogin, grantedAt: 21 });
   usage.forgetCodexLogin('alpha', forgottenGrant);
   usage.recordCodexUsage('alpha', { primary: { usedPercent: 40, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('alpha', nextGrant), nextGrant);
+  forgetGate.open();
   const lateOldResult = await lateOldLogin;
   check('a read the forgotten login had out does not put its reading back, and the replacement\'s stands', lateOldResult === false && usage.codexUsageFor('alpha', forgottenGrant) === null && usage.codexUsageFor('alpha', nextGrant)?.primary?.usedPercent === 40,
     JSON.stringify({ lateOldResult, old: usage.codexUsageFor('alpha', forgottenGrant), next: usage.codexUsageFor('alpha', nextGrant) }));
@@ -706,6 +728,38 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   check('...and the pool still lists and orders every seat with it in', listed.status === 200 && listed.body.accounts.some((a) => a.alias === 'alpha') && Array.isArray(ordered) && ordered.includes('alpha') && ordered.includes('bravo'), JSON.stringify({ status: listed.status, ordered }));
   check('the account id of a token that is not a string is none', backend.extractChatGPTAccountId(123) === null && backend.extractChatGPTAccountId({}) === null);
   await seat('bravo');
+  // Room a read of the account finds while the last login check runs refuses the consume.
+  reset();
+  backend._setCodexBeforeDispatchForTest(async () => {
+    state.weekly = 40;
+    await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
+    state.weekly = 100;
+  });
+  const roomAtDispatch = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexBeforeDispatchForTest(null);
+  check('room seen by a read during the last login check refuses the consume: 409, nothing used', roomAtDispatch.status === 409 && /shows the seat with room/.test(roomAtDispatch.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(roomAtDispatch.body));
+
+  // A relative reset time is counted from when the read started, so a slow answer cannot extend a window.
+  reset();
+  const slowGate = (state.gates.usage = makeGate());
+  state.usageSeq = [reading({ primary_window: { used_percent: 100, limit_window_seconds: 604800, reset_after_seconds: 1 } }), reading({ primary_window: week(100) })];
+  const slowCall = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  await slowGate.reached;
+  await sleep(1300);
+  slowGate.open();
+  const slowResult = await slowCall;
+  check('a window whose relative reset time ran out while its answer was in flight is not at the limit: 409, nothing used', slowResult.status === 409 && upstreamCalls('/consume').length === 0, JSON.stringify(slowResult.body));
+
+  // A model answer that carries only the limit flag is a reading; one with neither windows nor the flag is not.
+  reset();
+  const H = (o) => ({ get: (k) => o[k] ?? null });
+  usage.noteCodexUsageHeaders('alpha', H({ 'x-codex-primary-used-percent': '30', 'x-codex-primary-window-minutes': '10080' }));
+  const roomBefore = usage.codexHeadroom('alpha');
+  usage.noteCodexUsageHeaders('alpha', H({ 'x-codex-rate-limit-reached-type': 'usage_limit_reached' }));
+  const flaggedHeadroom = usage.codexHeadroom('alpha');
+  usage.noteCodexUsageHeaders('alpha', H({}));
+  check('a model answer with only the limit flag replaces a reading with room, and one with neither changes nothing', roomBefore === 0.7 && flaggedHeadroom === 0 && usage.codexHeadroom('alpha') === 0 && usage.codexUsageView('alpha')?.limitReached === 'usage_limit_reached',
+    JSON.stringify({ roomBefore, flaggedHeadroom, after: usage.codexUsageView('alpha') }));
   await seat('alpha');
   reset();
 }

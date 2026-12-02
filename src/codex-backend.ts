@@ -159,6 +159,9 @@ const spentLimits = new Map<string, ResetHold>();
 /** The clock the last check before a consume reads (test seam: _setCodexResetClockForTest). */
 let resetClock: () => number = () => Date.now();
 export function _setCodexResetClockForTest(clock: (() => number) | null): void { resetClock = clock ?? (() => Date.now()); }
+/** Test seam: awaited after the last login check, just before the last check at the POST. */
+let beforeDispatch: (() => Promise<void>) | null = null;
+export function _setCodexBeforeDispatchForTest(fn: (() => Promise<void>) | null): void { beforeDispatch = fn; }
 /** Test seam. */
 export function _resetCodexResetStateForTest(): void { spentLimits.clear(); }
 /** The statuses a reset list gives a credit once it has been redeemed. Anything else proves nothing. */
@@ -256,12 +259,18 @@ async function consumeHeld(
   // the same slot and length has filled since, is not the limit this call checked.
   let firstAuthorizing: CodexUsage | null = null;
   let authorizing: CodexUsage | null = null;
+  // The ticket the first check's read took: any room seen by a read started after it contradicts the limit.
+  let firstTicket = 0;
   const checkLimit = async (again: boolean): Promise<CodexResetCreditOutcome | null> => {
     const ticket = codexReadTicket();
+    if (!again) firstTicket = ticket;
+    // A reset time the answer gives relative to itself (reset_after_seconds) is counted from when this
+    // read started, never from when its answer was received: a slow answer cannot extend a window.
+    const startedAt = Date.now();
     const u = await getJson(CODEX_USAGE_URL);
     if (!u.ok) return { ok: false, status: 502, outcome: 'not_spent', error: `reading usage failed (${u.error})` };
     const now = Date.now();
-    const read = readCodexUsageBody(u.body, now);
+    const read = readCodexUsageBody(u.body, startedAt);
     if (read === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'reading usage failed (the answer is not a usage reading)' };
     const reading = read.usage;
     for (const key of keys) noteCodexRoom(key, reading, ticket);
@@ -328,8 +337,13 @@ async function consumeHeld(
   const again = await checkLimit(true);
   if (again) return again;
   if (!(await sameLogin())) return changed;
+  if (beforeDispatch) await beforeDispatch();
   // The last await is behind us: the limit that authorized the consume must still be live now. A window
-  // whose reset time has passed meanwhile, or a limit that is no longer the one checked, uses nothing.
+  // whose reset time has passed meanwhile, or a limit that is no longer the one checked, uses nothing; nor
+  // does one that any read of the account started since the first check has seen with room.
+  if (identity.some((s) => keys.some((k) => codexRoomSeenSince(k, codexLimitKey(s.slot, s.windowMinutes), firstTicket))) || keys.some((k) => codexRoomSeenSince(k, 'any', firstTicket))) {
+    return { ok: false, status: 409, outcome: 'not_spent', error: 'a read since this call began shows the seat with room on this limit; nothing was used' };
+  }
   {
     const at = resetClock();
     const stillLive = (r: CodexUsage | null): boolean => {

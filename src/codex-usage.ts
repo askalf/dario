@@ -74,9 +74,12 @@ function headerWindow(h: HeaderReader, prefix: string): CodexUsageWindow | null 
 export function parseCodexUsageHeaders(h: HeaderReader, now: number = Date.now()): CodexUsage | null {
   const primary = headerWindow(h, 'x-codex-primary');
   const secondary = headerWindow(h, 'x-codex-secondary');
-  if (!primary && !secondary) return null;
   const reached = h.get('x-codex-rate-limit-reached-type');
-  return { primary, secondary, limitReached: reached && reached.trim() ? reached.trim() : null, observedAt: now, source: 'headers' };
+  const limitReached = reached && reached.trim() ? reached.trim() : null;
+  // The limit flag alone is a reading, as the usage endpoint's is: the seat is at its limit. Neither a
+  // window nor the flag is no reading, and changes nothing.
+  if (!primary && !secondary && !limitReached) return null;
+  return { primary, secondary, limitReached, observedAt: now, source: 'headers' };
 }
 
 interface UsageEndpointWindow {
