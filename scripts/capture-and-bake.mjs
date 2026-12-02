@@ -54,7 +54,7 @@ import { fileURLToPath } from 'node:url';
 import { captureLiveTemplateAsync, findInstalledCC, promptVariantsOf, TEMPLATE_BASE_MODEL, VARIANT_FAMILIES, unclassifiedToolDrops, variantShapeHash, classifyVariantShape, decideVariant } from '../dist/live-fingerprint.js';
 import { scrubTemplate, findUserPathHits } from '../dist/scrub-template.js';
 import { PLATFORM_ONLY_TOOLS, INTERACTIVE_ONLY_TOOLS, CONFIG_SCOPED_TOOLS, DEFERRED_TOOLS } from '../dist/cc-template.js';
-import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
+import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, isOlderCCVersion, labelSyncTarget, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
 import { stampBundleProvenance } from './_drift-patch-helpers.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -166,11 +166,13 @@ const prev = JSON.parse(readFileSync(OUT, 'utf-8'));
 // runner message instead of reaching the ship gate. A deliberate downgrade
 // bake (e.g. an upstream CC release gets pulled and the bundle must go
 // backward) bypasses with --allow-older-cc.
-if (isOlderCCVersion(captured._version, prev._version)) {
+// The installed release is the binary's own (ccVersion, checked above), not
+// the request's header token, which can be absent or prefixed.
+if (isOlderCCVersion(ccVersion, prev._version)) {
   if (ALLOW_OLDER_CC) {
-    log(`warning: installed CC v${captured._version} is older than the bundle's version label (v${prev._version}); proceeding because --allow-older-cc was passed.`);
+    log(`warning: installed CC v${ccVersion} is older than the bundle's version label (v${prev._version}); proceeding because --allow-older-cc was passed.`);
   } else {
-    log(`error: installed CC v${captured._version} is OLDER than the current bundle's version label (v${prev._version}).`);
+    log(`error: installed CC v${ccVersion} is OLDER than the current bundle's version label (v${prev._version}).`);
     log('error: an older binary cannot observe forward drift; any "drift" it reports would re-bake the previous wire shape (a downgrade).');
     log('error: update CC on this machine (npm i -g @anthropic-ai/claude-code@latest) and re-run, or pass --allow-older-cc for a deliberate downgrade bake.');
     process.exit(1);
@@ -532,10 +534,16 @@ if (CHECK_MODE) {
     // ship a deterministic label bump (scripts/label-sync.mjs). Safe to
     // auto-merge precisely because this empty diff PROVES the shape is
     // identical at the live version — only the label moves.
-    if (prev._version !== captured._version) {
-      log(`check: no wire-shape drift, but bundled _version (${prev._version}) lags live CC (${captured._version}) — label-only drift.`);
-      writeFileSync(join(repoRoot, 'label-target.txt'), captured._version + '\n');
+    // The target is the binary's release, and only a forward plain release
+    // (labelSyncTarget): label-sync refuses anything else.
+    const labelTarget = labelSyncTarget(prev._version, ccVersion);
+    if (labelTarget) {
+      log(`check: no wire-shape drift, but bundled _version (${prev._version}) lags live CC (${labelTarget}); label-only drift.`);
+      writeFileSync(join(repoRoot, 'label-target.txt'), labelTarget + '\n');
       process.exit(3);
+    }
+    if (prev._version !== ccVersion) {
+      log(`check: no wire-shape drift; installed CC ${ccVersion} is no forward release label-sync can move the ${prev._version} label to, so the label stays.`);
     }
     log('check: no drift detected. Bundled template matches live capture.');
     process.exit(0);

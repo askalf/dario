@@ -4,7 +4,7 @@
 // too, but the existing pattern groups script-imports in serial).
 
 import { unifiedDiff, computeDrift, meaningfulTemplateKeys, TRANSIENT_TEMPLATE_FIELDS, describeTool, formatDriftReport, interpretDrift, formatDriftSummary, MODEL_CONDITIONAL_BETAS, REMOTE_CONFIG_CONDITIONAL_BETAS, normalizeMemoryPath, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning, ISSUE_881_MARKER, ISSUE_881_BASELINE_LEN, ISSUE_881_ANOMALY_LEN } from '../scripts/drift-report.mjs';
-import { describeBundleChange, formatRebakeSummary, formatRebakeChangelog, formatVariantOnlySummary, familyLabel, rebakePrAction } from '../scripts/drift-report.mjs';
+import { describeBundleChange, formatRebakeSummary, formatRebakeChangelog, formatVariantOnlySummary, familyLabel, rebakePrAction, labelSyncTarget } from '../scripts/drift-report.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -443,8 +443,29 @@ header('isOlderCCVersion — stale-binary guard (PR #632 regression)');
   check('missing live version fails open', isOlderCCVersion(undefined, '2.1.198') === false);
   check('missing bundled version fails open', isOlderCCVersion('2.1.198', undefined) === false);
   check('non-numeric live version fails open', isOlderCCVersion('unknown', '2.1.198') === false);
-  check('prerelease-style suffix fails open', isOlderCCVersion('2.1.197-beta.1', '2.1.198') === false);
+  // A prerelease compares by its release numbers and sits just before that release.
+  check('a prerelease of an older release is older', isOlderCCVersion('2.1.197-beta.1', '2.1.198') === true);
+  check('a prerelease is older than its own release', isOlderCCVersion('2.1.198-beta.1', '2.1.198') === true);
+  check('a release is not older than its prerelease', isOlderCCVersion('2.1.198', '2.1.198-beta.1') === false);
+  check('a prerelease of a newer release is not older', isOlderCCVersion('2.1.199-beta.1', '2.1.198') === false);
   check('non-string fails open', isOlderCCVersion(2, '2.1.198') === false);
+}
+
+header('labelSyncTarget: only a forward plain release of the binary moves the label');
+{
+  check('newer binary release: the target', labelSyncTarget('2.1.333', '2.1.334') === '2.1.334');
+  check('same release: no move', labelSyncTarget('2.1.333', '2.1.333') === null);
+  // The runner on the capture release behind a moved label (2.1.332 under a
+  // 2.1.333 label) never moves it backwards.
+  check('older binary release: no move', labelSyncTarget('2.1.333', '2.1.332') === null);
+  check('a prerelease: no move (label-sync takes plain releases only)', labelSyncTarget('2.1.333', '2.1.334-beta.1') === null);
+  check('no release (a capture whose header named none is never the target)', labelSyncTarget('2.1.333', null) === null && labelSyncTarget('2.1.333', 'unknown') === null);
+
+  // The bake asks it with the binary's release, never the header token.
+  const bake = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'capture-and-bake.mjs'), 'utf8');
+  check('capture-and-bake picks the label target from the binary release',
+    bake.includes('labelSyncTarget(prev._version, ccVersion)') && !bake.includes("'label-target.txt'), captured._version"));
+  check('capture-and-bake guards on the binary release', bake.includes('isOlderCCVersion(ccVersion, prev._version)') && !bake.includes('isOlderCCVersion(captured._version'));
 }
 
 

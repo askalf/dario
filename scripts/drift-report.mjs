@@ -79,27 +79,44 @@ export function stripModelConditionalBetas(beta) {
  * template DOWNGRADE on 2026-07-02 (PR #632: runner at 2.1.197 against a
  * 2.1.198-baked bundle). An older binary cannot observe forward drift.
  *
+ * A prerelease (`2.1.198-beta.1`, the suffix the installed-version probe
+ * reads) compares by its dotted numbers, and sits just before the release
+ * of the same numbers.
+ *
  * Fails OPEN: if either version is missing or doesn't parse as dotted
- * numerics (optional leading `v`), returns false — the guard must never
- * block a legitimate bake over a weird version string; shape detection
- * still applies downstream.
+ * numerics with an optional prerelease suffix (optional leading `v`),
+ * returns false; the guard must never block a legitimate bake over a weird
+ * version string, and shape detection still applies downstream.
  */
 export function isOlderCCVersion(live, bundled) {
   const parse = (v) => {
     if (typeof v !== 'string') return null;
-    const m = v.trim().replace(/^v/, '');
-    if (!/^\d+(\.\d+)*$/.test(m)) return null;
-    return m.split('.').map(Number);
+    const m = /^(\d+(?:\.\d+)*)(?:[.\-]([A-Za-z][\w.\-]*))?$/.exec(v.trim().replace(/^v/, ''));
+    if (!m) return null;
+    return { nums: m[1].split('.').map(Number), pre: m[2] !== undefined };
   };
   const a = parse(live);
   const b = parse(bundled);
   if (!a || !b) return false;
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const x = a[i] ?? 0;
-    const y = b[i] ?? 0;
+  for (let i = 0; i < Math.max(a.nums.length, b.nums.length); i++) {
+    const x = a.nums[i] ?? 0;
+    const y = b.nums[i] ?? 0;
     if (x !== y) return x < y;
   }
-  return false;
+  return a.pre && !b.pre;
+}
+
+/**
+ * The version label-sync should move the bundle's label to after a --check
+ * run whose wire shape matched, or null for no label move. `release` is the
+ * capturing binary's own release (the installed-version probe), never the
+ * request's header token. Only a plain dotted release strictly newer than
+ * the bundle's label qualifies: label-sync refuses anything else, and an
+ * older or equal one is no forward move.
+ */
+export function labelSyncTarget(bundledLabel, release) {
+  if (typeof release !== 'string' || !/^\d+(?:\.\d+)+$/.test(release)) return null;
+  return isOlderCCVersion(bundledLabel, release) ? release : null;
 }
 
 /**
