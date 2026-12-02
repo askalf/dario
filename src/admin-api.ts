@@ -95,9 +95,9 @@ import {
   parseCodexManualPaste,
   clearCodexDecline,
 } from './codex-accounts.js';
-import { consumeCodexResetCredit } from './codex-backend.js';
+import { consumeCodexResetCredit, codexGrantKey, seedCodexUsage } from './codex-backend.js';
 import type { CodexSeatState } from './codex-accounts.js';
-import { codexUsageView, type CodexUsageView } from './codex-usage.js';
+import { codexUsageView, forgetCodexUsage, type CodexUsageView } from './codex-usage.js';
 import { parseManualPaste } from './oauth.js';
 import type { LoginEngine, SharedPendingLogins } from './account-sync.js';
 import { grantAge } from './refresh-grant.js';
@@ -609,7 +609,7 @@ async function doCompleteCodexLogin(
 async function listCodexAccountRecords(): Promise<AdminCodexAccountRecord[]> {
   const all = await loadAllCodexAccounts();
   return all
-    .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias), usage: codexUsageView(a.alias) }))
+    .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias), usage: codexUsageView(a.alias, Date.now(), codexGrantKey(a)) }))
     .sort((x, y) => x.alias.localeCompare(y.alias));
 }
 
@@ -836,6 +836,13 @@ export async function handleAdminRequest(
     // GET /admin/codex/accounts
     if (urlPath === '/admin/codex/accounts') {
       if (method !== 'GET') { send(res, 405, { error: 'Method not allowed (use GET)' }); return true; }
+      // ?refresh=1 reads each seat's usage and reset counts from ChatGPT first (a read: no model call,
+      // no reset used), so the answer is current even with background polling off. A seat that cannot
+      // be read is shown with what is cached.
+      if (/[?&]refresh=1(&|$)/.test(req.url ?? '')) {
+        const seats = (await loadAllCodexAccounts()).filter((a) => !codexAccountNeedsRefresh(a));
+        await Promise.all(seats.map((a) => seedCodexUsage(a).catch(() => false)));
+      }
       const accounts = await listCodexAccountRecords();
       send(res, 200, { accounts, count: accounts.length });
       return true;
@@ -855,7 +862,7 @@ export async function handleAdminRequest(
       if (outcome.ok) clearCodexDecline(alias);
       const status = outcome.ok ? 200 : outcome.status;
       deps.audit?.({ action: 'reset_credit_consume', ok: outcome.ok, status, alias, remote, engine: 'codex', detail: outcome.creditId });
-      send(res, status, { alias, ...outcome, usage: codexUsageView(alias) });
+      send(res, status, { alias, ...outcome, usage: codexUsageView(alias, Date.now(), codexGrantKey(account)) });
       return true;
     }
     // DELETE /admin/codex/accounts/<alias>
@@ -864,6 +871,7 @@ export async function handleAdminRequest(
       try { alias = decodeURIComponent(urlPath.slice(CODEX_ACCOUNTS_PREFIX.length)); }
       catch { send(res, 400, { error: 'malformed alias' }); return true; }
       const removed = await removeCodexAccount(alias);
+      if (removed) forgetCodexUsage(alias);
       if (removed) await deps.onCodexAccountsChanged?.();
       deps.audit?.({ action: 'account_remove', ok: removed, status: removed ? 200 : 404, alias, remote, engine: 'codex' });
       send(res, removed ? 200 : 404, removed ? { alias, removed: true } : { error: `no codex account "${alias}"` });

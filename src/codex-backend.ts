@@ -46,7 +46,7 @@ import { BAKED_BASE_MODELS } from './model-catalog.js';
 import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, parseCodexResetCredits, recordCodexResetCredits, codexResetCreditsFor } from './codex-usage.js';
+import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, parseCodexResetCredits, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage } from './codex-usage.js';
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
 
 export const CODEX_BACKEND_BASE_URL =
@@ -75,7 +75,7 @@ export async function seedCodexUsage(
     const res = await fetchImpl(CODEX_USAGE_URL, { method: 'GET', headers: codexWhamHeaders(creds, false), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) { await res.text().catch(() => ''); return false; }
     const body: unknown = await res.json();
-    recordCodexResetCredits(creds.alias, parseCodexResetCredits(body, Date.now()));
+    recordCodexResetCredits(creds.alias, parseCodexResetCredits(body, Date.now()), codexGrantKey(creds));
     const usage = parseCodexUsageEndpoint(body, Date.now());
     if (!usage) return false;
     recordCodexUsage(creds.alias, usage);
@@ -94,74 +94,179 @@ export async function seedStaleCodexUsage(
 ): Promise<string[]> {
   const stale = seats.filter((s) => {
     const u = codexUsageFor(s.alias);
-    const credits = codexResetCreditsFor(s.alias);
+    const credits = codexResetCreditsFor(s.alias, codexGrantKey(s));
     return !u || now - u.observedAt > maxAgeMs || !credits || now - credits.observedAt > maxAgeMs;
   });
   const results = await Promise.all(stale.map(async (s) => ((await seedCodexUsage(s, fetchImpl)) ? s.alias : null)));
   return results.filter((a): a is string => a !== null);
 }
 
-export const CODEX_RESET_CREDITS_URL = CODEX_USAGE_URL.replace(/\/usage$/, '/rate-limit-reset-credits');
+/**
+ * The reset-credit endpoint, beside /wham/usage on the backend base. Its own setting: a working
+ * DARIO_CODEX_USAGE_URL override says nothing about where the resets are listed.
+ */
+export const CODEX_RESET_CREDITS_URL =
+  process.env.DARIO_CODEX_RESET_CREDITS_URL || `${CODEX_BACKEND_BASE_URL.replace(/\/+$/, '').replace(/\/codex$/, '')}/wham/rate-limit-reset-credits`;
+
+/**
+ * Which login a seat's readings belong to: its ChatGPT account and when it was granted. A seat removed
+ * and added again under the same alias, even for the same account, is another grant.
+ */
+export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'idToken' | 'grantedAt'>): string {
+  return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
+}
+
+/**
+ * Whether a /wham/usage body puts the seat at its limit now, by the rule codexHeadroom applies: a window
+ * at 100% that has not rolled over, or the backend's limit flag unless every window it could refer to
+ * has rolled. The flag counts with no window at all. Null when the body is not a usage reading.
+ */
+export function codexUsageAtLimit(body: unknown, now: number = Date.now()): boolean | null {
+  if (!body || typeof body !== 'object') return null;
+  const b = body as { rate_limit?: { limit_reached?: unknown } | null; rate_limit_reached_type?: unknown };
+  const rl = b.rate_limit;
+  if (!rl || typeof rl !== 'object') return null;
+  const flag = (typeof b.rate_limit_reached_type === 'string' && b.rate_limit_reached_type.length > 0) || rl.limit_reached === true;
+  const reading = parseCodexUsageEndpoint(body, now);
+  const windows = reading ? [reading.primary, reading.secondary].filter((w): w is NonNullable<typeof w> => w !== null) : [];
+  const live = (w: (typeof windows)[number]): boolean => w.resetAt === null || w.resetAt > now;
+  if (windows.some((w) => live(w) && w.usedPercent >= 100)) return true;
+  if (flag) return windows.length === 0 || windows.some(live);
+  return false;
+}
+
+/** One reset at a time per ChatGPT account, in this process (another dario sharing the seat is not held). */
+const resetLocks = new Map<string, Promise<unknown>>();
+function withResetLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = resetLocks.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(() => undefined, () => undefined);
+  resetLocks.set(key, tail);
+  void tail.then(() => { if (resetLocks.get(key) === tail) resetLocks.delete(key); });
+  return run;
+}
 
 export type CodexResetCreditOutcome =
-  | { ok: true; creditId: string; redeemRequestId: string; expiresAt: string | null }
-  | { ok: false; status: 409 | 502; error: string; creditId?: string; redeemRequestId?: string; upstream?: string };
+  | { ok: true; creditId: string; redeemRequestId: string; expiresAt: string | null; usageFresh: boolean }
+  | {
+      ok: false; status: 409 | 502;
+      /** not_spent: no reset was used. unknown: one may have been; read the account before trying again. */
+      outcome: 'not_spent' | 'unknown';
+      error: string; creditId?: string; redeemRequestId?: string; upstream?: string;
+    };
 
+type ResetCredit = { id?: unknown; status?: unknown; is_supported_by_plan?: unknown; expires_at?: unknown };
+
+/**
+ * Use one of a seat's one-time rate-limit resets, if the seat is at its limit and holds one.
+ *
+ * Held per ChatGPT account (withResetLock), so two overlapping calls for one account cannot both see
+ * the limit and each spend a reset. Inside the hold: read usage (409 unless at the limit), list the
+ * resets, read usage again just before the POST (a window may have rolled, or another reset landed),
+ * POST the consume, then list the resets again. That list is the acknowledgement: the credit no longer
+ * listed as available is a reset used (200, the seat's cooldown cleared by the route); still available
+ * after a refusal is a reset not used (502, not_spent); anything else (a 2xx the list does not bear
+ * out, a request that did not complete, a list that cannot be read) is outcome unknown (502), with the
+ * credit and redeem_request_id kept, and the seat's cached usage forgotten. After a reset is used the
+ * usage is read again; when that read fails the cached usage is forgotten too (usageFresh false), never
+ * shown as current.
+ */
 export async function consumeCodexResetCredit(
   creds: CodexAccountCredentials,
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 15_000,
 ): Promise<CodexResetCreditOutcome> {
+  return withResetLock(extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`, () => consumeHeld(creds, fetchImpl, timeoutMs));
+}
+
+async function consumeHeld(
+  creds: CodexAccountCredentials,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<CodexResetCreditOutcome> {
   const read = codexWhamHeaders(creds, false);
-  const get = async (url: string): Promise<Response | string> => {
-    try { return await fetchImpl(url, { method: 'GET', headers: read, signal: AbortSignal.timeout(timeoutMs) }); }
-    catch (err) { return err instanceof Error ? err.message : String(err); }
+  const grant = codexGrantKey(creds);
+  /** A GET whose body is JSON; any failure, an unreadable body included, is a message. */
+  const getJson = async (url: string): Promise<{ ok: true; body: unknown } | { ok: false; error: string }> => {
+    let res: Response;
+    try { res = await fetchImpl(url, { method: 'GET', headers: read, signal: AbortSignal.timeout(timeoutMs) }); }
+    catch (err) { return { ok: false, error: err instanceof Error ? err.message : String(err) }; }
+    if (!res.ok) { await res.text().catch(() => ''); return { ok: false, error: `upstream HTTP ${res.status}` }; }
+    try { return { ok: true, body: JSON.parse(await res.text()) as unknown }; }
+    catch { return { ok: false, error: 'the body is not JSON' }; }
   };
-  const usageRes = await get(CODEX_USAGE_URL);
-  if (typeof usageRes === 'string') return { ok: false, status: 502, error: `reading usage failed (${usageRes})` };
-  if (!usageRes.ok) {
-    await usageRes.text().catch(() => '');
-    return { ok: false, status: 502, error: `reading usage failed: upstream HTTP ${usageRes.status}` };
-  }
-  const usageBody: unknown = await usageRes.json();
-  recordCodexResetCredits(creds.alias, parseCodexResetCredits(usageBody, Date.now()));
-  const reading = parseCodexUsageEndpoint(usageBody, Date.now());
-  if (reading) recordCodexUsage(creds.alias, reading);
-  const atLimit = reading !== null
-    && (reading.limitReached !== null || [reading.primary, reading.secondary].some((w) => w !== null && w.usedPercent >= 100));
-  if (!atLimit) {
-    return { ok: false, status: 409, error: 'this seat is not at its limit (no window at 100% and limit_reached is false); a reset would be wasted' };
-  }
-  const listRes = await get(CODEX_RESET_CREDITS_URL);
-  if (typeof listRes === 'string') return { ok: false, status: 502, error: `listing resets failed (${listRes})` };
-  if (!listRes.ok) {
-    const upstream = (await listRes.text().catch(() => '')).slice(0, 500);
-    return { ok: false, status: 502, error: `listing resets failed: upstream HTTP ${listRes.status}`, upstream };
-  }
-  const list = (await listRes.json()) as { credits?: unknown };
-  const credits = Array.isArray(list?.credits) ? (list.credits as Array<{ id?: unknown; status?: unknown; is_supported_by_plan?: unknown; expires_at?: unknown }>) : [];
-  const credit = credits.find((c) => c && c.status === 'available' && c.is_supported_by_plan !== false && typeof c.id === 'string');
-  if (!credit) return { ok: false, status: 409, error: 'this seat holds no available reset' };
+  const checkLimit = async (again: boolean): Promise<CodexResetCreditOutcome | null> => {
+    const u = await getJson(CODEX_USAGE_URL);
+    if (!u.ok) return { ok: false, status: 502, outcome: 'not_spent', error: `reading usage failed (${u.error})` };
+    const now = Date.now();
+    const atLimit = codexUsageAtLimit(u.body, now);
+    if (atLimit === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'reading usage failed (the answer is not a usage reading)' };
+    recordCodexResetCredits(creds.alias, parseCodexResetCredits(u.body, now), grant);
+    const reading = parseCodexUsageEndpoint(u.body, now);
+    if (reading) recordCodexUsage(creds.alias, reading);
+    if (atLimit) return null;
+    return {
+      ok: false, status: 409, outcome: 'not_spent',
+      error: again
+        ? 'the seat came off its limit before the reset was used (a window rolled over, or another reset landed); a reset now would be wasted'
+        : 'this seat is not at its limit (no live window at 100%, and no limit flag that a live window could carry); a reset would be wasted',
+    };
+  };
+  const listCredits = async (): Promise<{ ok: true; credits: ResetCredit[] } | { ok: false; error: string }> => {
+    const r = await getJson(CODEX_RESET_CREDITS_URL);
+    if (!r.ok) return r;
+    const list = r.body as { credits?: unknown } | null;
+    if (!list || typeof list !== 'object' || !Array.isArray(list.credits)) return { ok: false, error: 'the answer is not a list of resets' };
+    return { ok: true, credits: list.credits as ResetCredit[] };
+  };
+
+  const first = await checkLimit(false);
+  if (first) return first;
+  const listed = await listCredits();
+  if (!listed.ok) return { ok: false, status: 502, outcome: 'not_spent', error: `listing resets failed (${listed.error})` };
+  const credit = listed.credits.find((c) => c && c.status === 'available' && c.is_supported_by_plan !== false && typeof c.id === 'string');
+  if (!credit) return { ok: false, status: 409, outcome: 'not_spent', error: 'this seat holds no available reset' };
+  const again = await checkLimit(true);
+  if (again) return again;
+
   const creditId = credit.id as string;
   const redeemRequestId = randomUUID();
-  let consumeRes: Response;
+  let posted: { status: number; upstream: string } | { error: string };
   try {
-    consumeRes = await fetchImpl(`${CODEX_RESET_CREDITS_URL}/consume`, {
+    const res = await fetchImpl(`${CODEX_RESET_CREDITS_URL}/consume`, {
       method: 'POST',
       headers: codexWhamHeaders(creds, true),
       body: JSON.stringify({ credit_id: creditId, redeem_request_id: redeemRequestId }),
       signal: AbortSignal.timeout(timeoutMs),
     });
+    posted = { status: res.status, upstream: (await res.text()).slice(0, 500) };
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    return { ok: false, status: 502, error: `consume outcome unknown (${reason}); read GET /admin/codex/accounts before trying again`, creditId, redeemRequestId };
+    posted = { error: err instanceof Error ? err.message : String(err) };
   }
-  const upstream = (await consumeRes.text().catch(() => '')).slice(0, 500);
-  if (!consumeRes.ok) {
-    return { ok: false, status: 502, error: `consuming the reset failed: upstream HTTP ${consumeRes.status}`, creditId, redeemRequestId, upstream };
+  // The acknowledgement: the account's own list, read again.
+  const after = await listCredits();
+  const state = !after.ok ? 'unreadable'
+    : after.credits.some((c) => c && c.id === creditId && c.status === 'available') ? 'available' : 'used';
+  const expiresAt = typeof credit.expires_at === 'string' ? credit.expires_at : null;
+  if (state === 'used') {
+    const usageFresh = await seedCodexUsage(creds, fetchImpl);
+    if (!usageFresh) forgetCodexUsage(creds.alias);
+    return { ok: true, creditId, redeemRequestId, expiresAt, usageFresh };
   }
-  await seedCodexUsage(creds, fetchImpl);
-  return { ok: true, creditId, redeemRequestId, expiresAt: typeof credit.expires_at === 'string' ? credit.expires_at : null };
+  if (state === 'available' && 'status' in posted && (posted.status < 200 || posted.status >= 300)) {
+    return { ok: false, status: 502, outcome: 'not_spent', error: `consuming the reset failed: upstream HTTP ${posted.status}; the reset is still listed as available`, creditId, redeemRequestId, upstream: posted.upstream };
+  }
+  forgetCodexUsage(creds.alias);
+  const why = 'error' in posted
+    ? `the consume request did not complete (${posted.error})`
+    : state === 'available'
+      ? `ChatGPT answered ${posted.status} but still lists the reset as available`
+      : `ChatGPT answered ${posted.status} and the resets could not be listed again (${after.ok ? '' : after.error})`;
+  return {
+    ok: false, status: 502, outcome: 'unknown',
+    error: `consume outcome unknown: ${why}; read GET /admin/codex/accounts?refresh=1 before trying again`,
+    creditId, redeemRequestId, ...('upstream' in posted ? { upstream: posted.upstream } : {}),
+  };
 }
 
 /** Originator string the codex CLI identifies itself with. */

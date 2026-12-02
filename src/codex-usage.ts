@@ -125,6 +125,11 @@ export interface CodexResetCredits {
   availableCount: number | null;
   applicableAvailableCount: number | null;
   observedAt: number;
+  /**
+   * The login the counts were read with (codexGrantKey): a seat removed and added again under the same
+   * alias is another account, and the old account's counts are not its. Null when the reader named none.
+   */
+  grant?: string | null;
 }
 
 const resetCredits = new Map<string, CodexResetCredits>();
@@ -139,13 +144,31 @@ export function parseCodexResetCredits(body: unknown, now: number = Date.now()):
   return { availableCount, applicableAvailableCount, observedAt: now };
 }
 
-export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null): void {
-  if (credits) resetCredits.set(alias, credits);
+export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null): void {
+  if (credits) resetCredits.set(alias, { ...credits, grant });
   else resetCredits.delete(alias);
 }
 
-export function codexResetCreditsFor(alias: string): CodexResetCredits | null {
-  return resetCredits.get(alias) ?? null;
+/**
+ * The seat's last read counts. With `grant`, only counts read with that same login: counts from an
+ * account since replaced under the alias read as none, and so does a read of the old account that
+ * completes after the replacement.
+ */
+export function codexResetCreditsFor(alias: string, grant?: string | null): CodexResetCredits | null {
+  const c = resetCredits.get(alias) ?? null;
+  if (!c) return null;
+  if (grant !== undefined && (c.grant ?? null) !== grant) return null;
+  return c;
+}
+
+/**
+ * Forget what is known of a seat's usage and counts: when a reset may have changed them and they could
+ * not be read again, or when the seat is removed. The seat then reads as unknown, not as the stale
+ * numbers (a 100% window a reset has already rolled back would keep it parked).
+ */
+export function forgetCodexUsage(alias: string): void {
+  readings.delete(alias);
+  resetCredits.delete(alias);
 }
 
 /** Record a reading for a seat. A newer reading replaces an older one; an older one never replaces a newer one. */
@@ -216,7 +239,7 @@ export interface CodexUsageView {
   resetCredits: { availableCount: number | null; applicableAvailableCount: number | null; observedAt: string } | null;
 }
 
-export function codexUsageView(alias: string, now: number = Date.now()): CodexUsageView | null {
+export function codexUsageView(alias: string, now: number = Date.now(), grant?: string | null): CodexUsageView | null {
   const u = readings.get(alias);
   if (!u) return null;
   const windows: CodexUsageView['windows'] = [];
@@ -224,7 +247,7 @@ export function codexUsageView(alias: string, now: number = Date.now()): CodexUs
     const w = u[slot];
     if (w) windows.push({ slot, usedPercent: w.usedPercent, windowMinutes: w.windowMinutes, resetAt: w.resetAt === null ? null : new Date(w.resetAt).toISOString() });
   }
-  const credits = resetCredits.get(alias);
+  const credits = codexResetCreditsFor(alias, grant);
   return {
     headroom: codexHeadroom(alias, now), limitReached: u.limitReached, source: u.source, observedAt: new Date(u.observedAt).toISOString(), windows,
     resetCredits: credits ? { availableCount: credits.availableCount, applicableAvailableCount: credits.applicableAvailableCount, observedAt: new Date(credits.observedAt).toISOString() } : null,

@@ -2,6 +2,7 @@
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
@@ -45,6 +46,14 @@ const state = {
   usageStatus: 200,
   credits: [],
   consume: 'ok',
+  // Faults for the hardening cases.
+  usageRaw: null,          // a raw usage body (string) in place of the JSON reading
+  usageResetPast: false,   // the weekly window's reset time has already passed
+  noWindows: false,        // a usage reading with the limit flag and no window
+  listRaw: null,           // a raw reset-list body in place of the list
+  failUsageAfterConsume: false,
+  consumed: false,
+  consumeDelayMs: 0,
 };
 const hits = [];
 const stub = createServer((req, res) => {
@@ -54,24 +63,32 @@ const stub = createServer((req, res) => {
     hits.push({ url: req.url, method: req.method, body, auth: req.headers['authorization'] || '', ctype: req.headers['content-type'] || null });
     const json = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
     if (req.url === '/backend-api/wham/usage' && req.method === 'GET') {
-      if (state.usageStatus !== 200) { json(state.usageStatus, { error: 'nope' }); return; }
-      const out = { rate_limit: { limit_reached: state.limitReached, primary_window: { used_percent: state.weekly, limit_window_seconds: 604800, reset_at: Math.floor(Date.now() / 1000) + 86400 } } };
+      if (state.usageStatus !== 200 || (state.failUsageAfterConsume && state.consumed)) { json(state.usageStatus !== 200 ? state.usageStatus : 500, { error: 'nope' }); return; }
+      if (state.usageRaw !== null) { res.writeHead(200, { 'content-type': 'text/html' }); res.end(state.usageRaw); return; }
+      const resetAt = Math.floor(Date.now() / 1000) + (state.usageResetPast ? -60 : 86400);
+      const out = state.noWindows
+        ? { rate_limit: { limit_reached: state.limitReached } }
+        : { rate_limit: { limit_reached: state.limitReached, primary_window: { used_percent: state.weekly, limit_window_seconds: 604800, reset_at: resetAt } } };
       if (state.withCounts) out.rate_limit_reset_credits = { available_count: state.held, applicable_available_count: state.usable };
       json(200, out);
       return;
     }
     if (req.url === '/backend-api/wham/rate-limit-reset-credits' && req.method === 'GET') {
+      if (state.listRaw !== null) { json(200, state.listRaw); return; }
       json(200, { credits: state.credits, available_count: state.credits.length });
       return;
     }
     if (req.url === '/backend-api/wham/rate-limit-reset-credits/consume' && req.method === 'POST') {
       if (state.consume === 'drop') { req.socket.destroy(); return; }
       if (state.consume === 'refuse') { json(400, { detail: 'credit already redeemed' }); return; }
-      state.credits = state.credits.filter((c) => c.id !== JSON.parse(body).credit_id);
-      state.held = state.credits.length;
-      state.usable = 0;
-      state.weekly = 1;
-      state.limitReached = false;
+      if (state.consume === 'ack-missing') { json(200, { detail: 'accepted' }); return; }
+      const commit = () => {
+        state.credits = state.credits.filter((c) => c.id !== JSON.parse(body).credit_id);
+        state.held = state.credits.length; state.usable = 0; state.weekly = 1; state.limitReached = false; state.consumed = true;
+      };
+      if (state.consume === 'drop-body') { commit(); res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"status":'); setTimeout(() => req.socket.destroy(), 20); return; }
+      if (state.consumeDelayMs) { setTimeout(() => { commit(); json(200, { status: 'redeemed', windows_reset: 1 }); }, state.consumeDelayMs); return; }
+      commit();
       json(200, { status: 'redeemed', windows_reset: 1 });
       return;
     }
@@ -203,6 +220,93 @@ header('POST /admin/codex/accounts/<alias>/reset-credit');
   const unread = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('502 when usage cannot be read, and nothing is consumed', unread.status === 502 && upstreamCalls('/consume').length === 0, JSON.stringify(unread));
   state.usageStatus = 200;
+}
+
+// ---------------------------------------------------------------------------
+header('reset-credit hardening: one reset per limit, an acknowledged use, honest reads');
+// ---------------------------------------------------------------------------
+{
+  const credit = (id) => ({ id, status: 'available', is_supported_by_plan: true, expires_at: '2026-12-20T00:00:00Z' });
+  const reset = () => {
+    usage._resetCodexUsageForTest();
+    Object.assign(state, { weekly: 100, limitReached: false, usable: 2, held: 2, withCounts: true, usageStatus: 200, consume: 'ok', usageRaw: null, usageResetPast: false, noWindows: false, listRaw: null, failUsageAfterConsume: false, consumed: false, consumeDelayMs: 0 });
+    state.credits = [credit('RateLimitResetCredit_a'), credit('RateLimitResetCredit_b')];
+    hits.length = 0;
+  };
+
+  reset();
+  state.consumeDelayMs = 50;
+  const [one, two] = await Promise.all([admin('POST', '/admin/codex/accounts/alpha/reset-credit'), admin('POST', '/admin/codex/accounts/alpha/reset-credit')]);
+  const statuses = [one.status, two.status].sort().join(',');
+  check('two overlapping calls for one seat spend one reset: one 200, one 409', statuses === '200,409' && upstreamCalls('/consume').length === 1, `${statuses} consumes=${upstreamCalls('/consume').length}`);
+  check('...the second saw the seat come off its limit', [one, two].some((r) => r.status === 409 && /off its limit|not at its limit/.test(r.body.error)), JSON.stringify([one.body.error, two.body.error]));
+
+  reset();
+  state.consume = 'ack-missing';
+  accounts.noteCodexDecline('alpha', 10 * 60_000);
+  const unacked = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a 2xx the list does not bear out is outcome unknown, with its ids', unacked.status === 502 && unacked.body.outcome === 'unknown' && /still lists the reset as available/.test(unacked.body.error) && unacked.body.creditId === 'RateLimitResetCredit_a' && /^[0-9a-f-]{36}$/.test(unacked.body.redeemRequestId), JSON.stringify(unacked.body));
+  check('...the seat stays cooling', accounts.codexCooldownRemainingMs('alpha') > 0);
+  check('...and its cached usage is forgotten, not shown as current', unacked.body.usage === null, JSON.stringify(unacked.body.usage));
+  accounts.clearCodexDecline?.('alpha');
+
+  reset();
+  state.consume = 'drop-body';
+  const lostBody = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a committed consume whose answer is lost is confirmed by the list: 200', lostBody.status === 200 && lostBody.body.ok === true && lostBody.body.creditId === 'RateLimitResetCredit_a', JSON.stringify(lostBody.body));
+
+  reset();
+  state.failUsageAfterConsume = true;
+  const stale = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a reset used, then usage that cannot be read: 200 with usageFresh false', stale.status === 200 && stale.body.usageFresh === false, JSON.stringify(stale.body));
+  check('...and no pre-reset 100% reading is shown', stale.body.usage === null && usage.codexHeadroom('alpha') === null, JSON.stringify(stale.body.usage));
+
+  reset();
+  state.noWindows = true; state.limitReached = true;
+  const flagOnly = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('the limit flag with no window is at the limit', flagOnly.status === 200 && upstreamCalls('/consume').length === 1, JSON.stringify(flagOnly.body));
+
+  reset();
+  state.usageResetPast = true;
+  const rolled = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a 100% window whose reset time has passed is not at the limit: 409, nothing listed or used', rolled.status === 409 && upstreamCalls('/rate-limit-reset-credits').length === 0 && upstreamCalls('/consume').length === 0, JSON.stringify(rolled.body));
+  check('backend agrees with the headroom rule', backend.codexUsageAtLimit({ rate_limit: { limit_reached: true, primary_window: { used_percent: 100, reset_at: Math.floor(Date.now() / 1000) - 5 } } }) === false
+    && backend.codexUsageAtLimit({ rate_limit: { limit_reached: true } }) === true
+    && backend.codexUsageAtLimit({ nope: 1 }) === null);
+
+  reset();
+  state.usageRaw = '<html>sign in</html>';
+  const html = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a usage answer that is not JSON is 502, not a 400 or 409', html.status === 502 && html.body.outcome === 'not_spent' && upstreamCalls('/consume').length === 0, JSON.stringify(html.body));
+
+  reset();
+  state.listRaw = { error: { message: 'forbidden' } };
+  const badList = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a reset list that is not a list is 502, not "no available reset"', badList.status === 502 && /not a list of resets/.test(badList.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(badList.body));
+
+  // Counts belong to the login they were read with.
+  reset();
+  usage.recordCodexResetCredits('alpha', { availableCount: 3, applicableAvailableCount: 1, observedAt: Date.now() }, 'acct-old@1');
+  usage.recordCodexUsage('alpha', { primary: { usedPercent: 10, windowMinutes: 10080, resetAt: Date.now() + 86400000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'headers' });
+  check('a seat re-added under the alias does not show the old account\'s counts', usage.codexUsageView('alpha', Date.now(), 'acct-new@2').resetCredits === null
+    && usage.codexUsageView('alpha', Date.now(), 'acct-old@1').resetCredits?.availableCount === 3);
+  check('the grant key names the login: alias and grant time without an id token', backend.codexGrantKey({ alias: 'alpha', grantedAt: 5 }) === 'alias:alpha@5');
+
+  reset();
+  hits.length = 0;
+  // The proxy routes on the path and leaves the query on req.url.
+  const refreshRes = mockRes();
+  await handleAdminRequest(mockReq('GET', '/admin/codex/accounts?refresh=1'), refreshRes, '/admin/codex/accounts', deps);
+  const refreshed = { status: refreshRes.statusCode };
+  check('GET /admin/codex/accounts?refresh=1 reads each seat from ChatGPT first, and uses nothing', refreshed.status === 200 && upstreamCalls('/wham/usage').length >= 1 && upstreamCalls('/consume').length === 0, JSON.stringify({ status: refreshed.status, usage: upstreamCalls('/wham/usage').length }));
+  hits.length = 0;
+  const cached = await admin('GET', '/admin/codex/accounts');
+  check('without it the route reads only what is cached', cached.status === 200 && hits.length === 0);
+
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', "const b = await import(process.argv[1]); console.log(b.CODEX_RESET_CREDITS_URL);", new URL('../dist/codex-backend.js', import.meta.url).href],
+    { env: { ...process.env, DARIO_CODEX_USAGE_URL: 'http://127.0.0.1:1/custom/usage-here?x=1' }, encoding: 'utf8' }).trim();
+  check('the reset endpoint does not follow a usage URL override', out === `http://127.0.0.1:${STUB_PORT}/backend-api/wham/rate-limit-reset-credits`, out);
+  reset();
 }
 
 // ---------------------------------------------------------------------------
