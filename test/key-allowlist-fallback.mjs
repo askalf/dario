@@ -45,6 +45,7 @@ const PORT_B = await freePort();
 const PORT_C = await freePort();
 const PORT_D = await freePort();
 const PORT_E = await freePort();
+const PORT_F = await freePort();
 const ROOT_KEY = 'root-secret-for-the-test';
 const GPT_SLUG = 'gpt-6.2-sol';
 
@@ -209,6 +210,7 @@ const claudeA = { rateLimit: false, calls: 0 };
 const claudeB = { rateLimit: true, calls: 0 };
 const claudeC = { rateLimit: false, calls: 0, models: [] };
 const claudeD = { rateLimit: false, calls: 0, models: [] };
+const claudeF = { rateLimit: false, calls: 0, models: [] };
 // E: the seat (a bearer) always 429s; the credits key (x-api-key) is served, and its calls recorded.
 const credits = { calls: 0, models: [] };
 const fetchE = async (url, init) => {
@@ -234,7 +236,8 @@ await startProxy({ ...common, port: PORT_B, poolFallbackModel: GPT_SLUG, fetchIm
 await startProxy({ ...common, port: PORT_C, model: 'claude-opus-5-5', poolFallbackModel: `${GPT_SLUG},claude-sonnet-5`, fetchImpl: makeFetch(claudeC) });
 await startProxy({ ...common, port: PORT_D, poolFallbackModel: `${GPT_SLUG},claude-sonnet-5[1m]`, fetchImpl: makeFetch(claudeD) });
 await startProxy({ ...common, port: PORT_E, poolFallbackModel: 'credits:claude-opus-5-5', creditsApiKey: 'sk-ant-test-credits', fetchImpl: fetchE });
-for (const port of [PORT_A, PORT_B, PORT_C, PORT_D, PORT_E]) {
+await startProxy({ ...common, port: PORT_F, passthrough: true, fetchImpl: makeFetch(claudeF) });
+for (const port of [PORT_A, PORT_B, PORT_C, PORT_D, PORT_E, PORT_F]) {
   for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
 }
 const chat = (port, key, model) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -281,6 +284,12 @@ header('B: the Claude pool limited, the chain names a GPT model');
   check('a continuation hop to a model the carried list leaves out is refused before it goes upstream', r.status === 429 && codex.responses === seen && hb.includes('does not fall back'), `${r.status} ${codex.responses - seen} ${hb.slice(0, 200)}`);
   r = await messages(PORT_B, ROOT_KEY, `codex:${GPT_SLUG}`, { [HOP]: enc(['gpt-*']), 'x-dario-continuation': '1' }); await r.text();
   check('...and one to a model it allows is served', r.status === 200 && codex.responses === seen + 1, `${r.status} ${codex.responses - seen}`);
+  // A list whose bytes are canonical base64url but not valid UTF-8 allows nothing. ChatGPT is serving
+  // here (the case above), so a decoder that replaced the bad bytes and kept "gpt-*" would let it.
+  const badUtf8 = Buffer.concat([Buffer.from('["gpt-*","'), Buffer.from([0xff, 0xfe]), Buffer.from('"]')]).toString('base64url');
+  seen = codex.responses;
+  r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: badUtf8 }); await r.text();
+  check('a carried list that is not valid UTF-8 allows nothing, with ChatGPT able to serve', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
 }
 
 header('A: ChatGPT limited, the chain names claude-sonnet-5');
@@ -319,17 +328,11 @@ header('D: the chain names claude-sonnet-5[1m], which the template sends as the 
   before = claudeD.calls;
   r = await chat(PORT_D, gptTagged, GPT_SLUG); await r.text();
   check('a key that allows only the tagged name is refused: the base id is what would go up', r.status === 429 && claudeD.calls === before, `${r.status} ${claudeD.calls - before}`);
-  // A replay whose body is not JSON never reaches a send: the front door turns it away. (The send
-  // check's refusal of an unreadable model is a guard no outside request can reach.)
+  // A replay whose body is not JSON never reaches a send: the front door turns it away.
   before = claudeD.calls;
   r = await fetch(`http://127.0.0.1:${PORT_D}/v1/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': ROOT_KEY, 'x-dario-key-models': Buffer.from('["*"]').toString('base64url'), 'x-dario-continuation': '1' }, body: 'not json at all' });
   const eb = await r.text();
   check('a replay whose body is not JSON is turned away at the front door with 400, and nothing goes up', r.status === 400 && claudeD.calls === before, `${r.status} ${claudeD.calls - before} ${eb.slice(0, 200)}`);
-  // A list whose bytes are canonical base64url but not valid UTF-8 allows nothing.
-  const badUtf8 = Buffer.concat([Buffer.from('["gpt-*","'), Buffer.from([0xff, 0xfe]), Buffer.from('"]')]).toString('base64url');
-  const seenB = codex.responses;
-  r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { 'x-dario-key-models': badUtf8 }); await r.text();
-  check('a carried list that is not valid UTF-8 allows nothing', r.status === 429 && codex.responses === seenB, `${r.status} ${codex.responses - seenB}`);
 }
 
 header('E: the Claude seat 429s mid-flight, the chain names credits:claude-opus-5-5');
@@ -347,6 +350,20 @@ header('E: the Claude seat 429s mid-flight, the chain names credits:claude-opus-
   const nm = await fetch(`http://127.0.0.1:${PORT_E}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': sonnetOpus }, body: JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 16 }) });
   const nmb = await nm.text();
   check('a chat body with no messages goes to the credits key as the credits target', credits.calls === before + 1 && credits.models.at(-1) === 'claude-opus-5-5', `${nm.status} ${credits.calls - before} ${credits.models.at(-1)} ${nmb.slice(0, 160)}`);
+}
+
+header('F: passthrough, a healthy seat: a replay whose body names no model');
+{
+  // Passthrough sends the body as the client wrote it, so a JSON object with no model reaches the send
+  // check with nothing to judge: it is refused there, a `*` list included, and nothing goes up.
+  const before = claudeF.calls;
+  const r = await fetch(`http://127.0.0.1:${PORT_F}/v1/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': ROOT_KEY, 'x-dario-key-models': Buffer.from('["*"]').toString('base64url'), 'x-dario-continuation': '1' },
+    body: JSON.stringify({ max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] }),
+  });
+  const b = await r.text();
+  check('the send check refuses a replay with no model, before any pattern', r.status === 429 && claudeF.calls === before && b.includes('does not fall back'), `${r.status} ${claudeF.calls - before} ${b.slice(0, 200)}`);
 }
 
 header('the carried allowlist stays inside dario');
