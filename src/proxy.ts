@@ -555,6 +555,14 @@ export const FAMILY_FALLBACK_LEG_HEADER = 'x-dario-family-fallback-leg';
  */
 export const KEY_MODELS_HEADER = 'x-dario-key-models';
 
+/** The `model` of a JSON request body, '' when there is none or the body is not JSON. */
+function wireModelOf(body: Buffer): string {
+  try {
+    const m = (JSON.parse(body.toString('utf-8')) as { model?: unknown } | null)?.model;
+    return typeof m === 'string' ? m : '';
+  } catch { return ''; }
+}
+
 /**
  * Whether the policy lets a chain entry's own rung send it: a credits entry through the credits
  * rung's resolution and test, a plain entry as the openai-compat backend sends it.
@@ -575,7 +583,7 @@ export function parseKeyModelsHeader(v: string | string[] | undefined): string[]
   if (v === undefined) return null;
   try {
     const parsed = JSON.parse(Array.isArray(v) ? v[0] ?? '' : v) as unknown;
-    if (Array.isArray(parsed) && parsed.length > 0 && parsed.length <= 256 && parsed.every((e) => typeof e === 'string' && e.length > 0 && e.length <= 200)) return parsed as string[];
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((e) => typeof e === 'string' && e.length > 0)) return parsed as string[];
   } catch { /* falls through: allows nothing */ }
   return [];
 }
@@ -3802,12 +3810,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       ? (model: string) => policyModels.length > 0 && keyAllowsModel({ models: [...policyModels] }, model)
       : undefined;
     // Each rung judged as the model it would send: a Claude pool target after the server's
-    // --model / --fast-model override (as dispatch applies it), a credits target without the
-    // long-context label thinCreditsBody strips.
+    // --model / --fast-model override and the long-context label strip (as dispatch applies them),
+    // a credits target without the label thinCreditsBody strips.
     const fallbackPolicy: FallbackPolicy | undefined = fallbackAllows
       ? {
           allows: fallbackAllows,
-          claude: (m: string) => fallbackAllows(selectModelOverride(m, modelOverride, fastModelOverride) ?? m),
+          // Dispatch strips the `[1m]` label everywhere but a passthrough /v1/messages request.
+          claude: (m: string) => {
+            const wire = selectModelOverride(m, modelOverride, fastModelOverride) ?? m;
+            return fallbackAllows(!passthrough || isCountTokens ? stripContext1mTag(wire) : wire);
+          },
           credits: (m: string) => fallbackAllows(stripContext1mTag(m)),
         }
       : undefined;
@@ -4702,19 +4714,21 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         return h;
       };
       /**
-       * The last word on a fallback: the model this request is about to go upstream as, when a
-       * fallback chose it (a pool, family or credits fallback marked the response) or dario's own
-       * continuation hop named it (a provider-prefixed model on a continuation leg). The picks already
-       * judge each candidate as it would be sent; this catches any rewrite after them. True when it
-       * refused and answered the client.
+       * The last word on a fallback: the model in the body about to go upstream, read on every
+       * dispatch path (Claude and credits after the body is final, ChatGPT, the openai-compat
+       * backend), when a fallback chose it (a pool, family or credits fallback marked the response)
+       * or dario's own continuation hop named it (a provider-prefixed model on a continuation leg).
+       * The picks already judge each candidate as it would be sent; this catches any rewrite after
+       * them. True when it refused and answered the client.
        */
-      const fallbackWireRefused = (wire: string): boolean => {
+      const fallbackWireRefused = (wire: () => string): boolean => {
         if (!fallbackAllows) return false;
         const clientModel = parseClientBody()?.model;
         const byFallback = res.getHeader('x-dario-pool-fallback') !== undefined
           || res.getHeader('x-dario-family-fallback') !== undefined
           || (requestDepth > 0 && typeof clientModel === 'string' && parseProviderPrefix(clientModel) !== null);
-        if (!byFallback || fallbackAllows(wire)) return false;
+        // A body whose model cannot be read allows nothing.
+        if (!byFallback || fallbackAllows(wire())) return false;
         console.log(`[dario] #${requestCount} a fallback would go upstream as a model the key's allowlist leaves out; refused`);
         res.removeHeader('x-dario-pool-fallback');
         res.removeHeader('x-dario-family-fallback');
@@ -5320,7 +5334,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           if (rawModel && codexCreds && decision.provider === 'codex') {
-            if (fallbackWireRefused(rawModel)) return;
+            if (fallbackWireRefused(() => wireModelOf(body))) return;
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → codex account ${codexCreds.alias}`);
             }
@@ -5535,6 +5549,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // fall through to Claude's turn below
           }
           if (rawModel && openaiBackend && decision.provider === 'openai') {
+            if (fallbackWireRefused(() => wireModelOf(body))) return;
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → openai backend`);
             }
@@ -5851,7 +5866,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       };
       if (creditsRung) {
-        if (fallbackWireRefused(stripContext1mTag(creditsRung.model))) return;
         const thin = thinCreditsBody(creditsRung);
         if (!thin) {
           console.log(`[dario] #${requestCount} credits rung: the request body could not be re-pointed at ${creditsRung.model}`);
@@ -5879,7 +5893,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const result = isOpenAI ? openaiToAnthropic(parsed, effectiveOverride) : (effectiveOverride ? { ...parsed, model: effectiveOverride } : parsed);
           const r = result as Record<string, unknown>;
           requestModel = (r.model as string || '').toLowerCase();
-          if (fallbackWireRefused(requestModel)) return;
           // Suspended-model guard. Empty by default (Fable 5 returned globally
           // 2026-07-01, so nothing is suspended out of the box). Operators can
           // still suspend a family via DARIO_SUSPENDED_MODELS — e.g. a model
@@ -6173,6 +6186,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           finalBody = Buffer.from(outboundText);
         } catch { /* not JSON, send as-is */ }
       }
+      // On the body exactly as it goes upstream: after every rewrite above, or as sent when the
+      // transformation threw. Credits requests too (finalBody is thinCreditsBody's).
+      if (fallbackWireRefused(() => (finalBody ? wireModelOf(finalBody) : ''))) return;
 
       if (verbose) {
         const modelInfo = modelOverride ? ` (model: ${modelOverride})` : '';

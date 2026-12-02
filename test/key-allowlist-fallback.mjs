@@ -40,6 +40,7 @@ const CODEX_PORT = await freePort();
 const PORT_A = await freePort();
 const PORT_B = await freePort();
 const PORT_C = await freePort();
+const PORT_D = await freePort();
 const ROOT_KEY = 'root-secret-for-the-test';
 const GPT_SLUG = 'gpt-6.2-sol';
 
@@ -164,7 +165,8 @@ const claudeOnly = secretIn((await runCli(['keys', 'create', 'claudeonly', '--mo
 const open = secretIn((await runCli(['keys', 'create', 'open'])).out);
 const gptSonnet = secretIn((await runCli(['keys', 'create', 'gptsonnet', `--models=gpt-*,claude-sonnet-5`])).out);
 const gptOpus = secretIn((await runCli(['keys', 'create', 'gptopus', `--models=gpt-*,claude-opus-5-5`])).out);
-check('five named keys were created', Boolean(gptOnly && claudeOnly && open && gptSonnet && gptOpus));
+const gptTagged = secretIn((await runCli(['keys', 'create', 'gpttagged', `--models=gpt-*,claude-sonnet-5[1m]`])).out);
+check('six named keys were created', Boolean(gptOnly && claudeOnly && open && gptSonnet && gptOpus && gptTagged));
 
 // The Anthropic upstream, per proxy: `claude.rateLimit` makes the seat answer a rejecting 429.
 const upstreamHeaderNames = new Set();
@@ -200,10 +202,12 @@ const common = { host: '127.0.0.1', passthrough: false, verbose: false, noLiveCa
 const claudeA = { rateLimit: false, calls: 0 };
 const claudeB = { rateLimit: true, calls: 0 };
 const claudeC = { rateLimit: false, calls: 0 };
+const claudeD = { rateLimit: false, calls: 0 };
 await startProxy({ ...common, port: PORT_A, poolFallbackModel: `${GPT_SLUG},claude-sonnet-5`, fetchImpl: makeFetch(claudeA) });
 await startProxy({ ...common, port: PORT_B, poolFallbackModel: GPT_SLUG, fetchImpl: makeFetch(claudeB) });
 await startProxy({ ...common, port: PORT_C, model: 'claude-opus-5-5', poolFallbackModel: `${GPT_SLUG},claude-sonnet-5`, fetchImpl: makeFetch(claudeC) });
-for (const port of [PORT_A, PORT_B, PORT_C]) {
+await startProxy({ ...common, port: PORT_D, poolFallbackModel: `${GPT_SLUG},claude-sonnet-5[1m]`, fetchImpl: makeFetch(claudeD) });
+for (const port of [PORT_A, PORT_B, PORT_C, PORT_D]) {
   for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
 }
 const chat = (port, key, model) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -272,6 +276,17 @@ header('C: --model forces claude-opus-5-5, the chain names claude-sonnet-5, Chat
   before = claudeC.calls;
   r = await chat(PORT_C, gptOpus, GPT_SLUG); await r.text();
   check('a key that allows Opus is served, as Opus', r.status === 200 && claudeC.calls === before + 1 && claudeC.models.at(-1) === 'claude-opus-5-5', `${r.status} ${claudeC.calls - before} ${claudeC.models.at(-1)}`);
+}
+
+header('D: the chain names claude-sonnet-5[1m], which the template sends as the base id');
+{
+  codex.rateLimit = true;
+  let before = claudeD.calls;
+  let r = await chat(PORT_D, gptSonnet, GPT_SLUG); await r.text();
+  check('a key that allows the base id is served, and the upstream body names the base id', r.status === 200 && claudeD.calls === before + 1 && claudeD.models.at(-1) === 'claude-sonnet-5', `${r.status} ${claudeD.calls - before} ${claudeD.models?.at(-1)}`);
+  before = claudeD.calls;
+  r = await chat(PORT_D, gptTagged, GPT_SLUG); await r.text();
+  check('a key that allows only the tagged name is refused: the base id is what would go up', r.status === 429 && claudeD.calls === before, `${r.status} ${claudeD.calls - before}`);
 }
 
 header('the carried allowlist stays inside dario');
