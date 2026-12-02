@@ -1,9 +1,11 @@
 // cc-drift-template-watch.yml builds its label-sync PR body after committing
-// the label move, so its user-agent bullet must read the commit, not the (by
-// then clean) working tree. This runs the workflow's own condition, under the
-// workflow's pipefail, against real commits of a normal and of a headerless
-// label move, each bundle followed by a context line large enough that a
-// reader stopping at the first match would make git die on SIGPIPE.
+// the label move, so whether the user-agent token moved must be read from the
+// commit, not the (by then clean) working tree. The workflow reads it once,
+// right after the commit and before the push, into ua_moved. This test runs
+// that snippet itself, under the step's set -eo pipefail, against real
+// commits of a normal and a headerless label move (each bundle followed by a
+// 4 MB context line), and in a repository where git cannot read HEAD: there
+// the step must end with an error and give no answer, never "not moved".
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,8 +20,26 @@ function check(name, cond, detail) {
 }
 
 const yml = readFileSync(new URL('../.github/workflows/cc-drift-template-watch.yml', import.meta.url), 'utf8');
-const cond = /^\s*if (git show --format= HEAD -- src\/cc-template-data\.json \| grep '[^']+' >\/dev\/null); then\s*$/m.exec(yml)?.[1];
-check('the workflow reads the user-agent move from the committed label change, reading the whole diff', typeof cond === 'string');
+
+// The snippet: from the label_diff assignment through the fi that closes the
+// ua_moved if/else, with the step's indentation removed.
+const block = /^( *)label_diff=\$\(git show --format= HEAD -- src\/cc-template-data\.json\)\n[\s\S]*?^\1fi\n/m.exec(yml);
+const snippet = block ? block[0].replace(new RegExp(`^${block[1]}`, 'gm'), '') : null;
+check('the workflow reads the label commit once into ua_moved', typeof snippet === 'string' && /ua_moved=true/.test(snippet) && /ua_moved=false/.test(snippet));
+
+const commitAt = yml.indexOf('git commit -m "chore(template): label refresh');
+const pushAt = yml.indexOf('git push origin "$branch"', commitAt);
+const readAt = block ? block.index : -1;
+check('it is read after the label commit and before the branch is pushed', commitAt >= 0 && commitAt < readAt && readAt < pushAt);
+const bodyAt = yml.indexOf('pr_body_file=$(mktemp)', pushAt);
+check('the PR body lists the user-agent move from ua_moved alone',
+  bodyAt > pushAt && /if \[ "\$ua_moved" = true \]; then\n\s*echo "- the \\`claude-cli\/<version>\\` token/.test(yml.slice(bodyAt))
+  && !/git show/.test(yml.slice(bodyAt, yml.indexOf('gh pr create', bodyAt))));
+
+// The repository cases run the workflow's Linux shell, so they need a POSIX
+// bash and git; elsewhere only the workflow text above is checked.
+const posix = process.platform !== 'win32' && spawnSync('bash', ['-c', 'git --version']).status === 0;
+if (!posix) console.log('  skip: the workflow snippet needs a POSIX bash and git');
 
 const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
 const git = (cwd, ...args) => {
@@ -32,15 +52,12 @@ const big = 'x'.repeat(4 * 1024 * 1024);
 const bundle = (headers) => JSON.stringify({
   _version: '2.1.333', _supportedMaxTested: '2.1.333', _capturedVersion: '2.1.333', header_values: headers, system_prompt: big,
 }, null, 2) + '\n';
+// Runs the snippet as the step does and reports what the body would read.
+const runSnippet = (cwd) => spawnSync('bash', ['-eo', 'pipefail', '-c', `${snippet}\necho "ua_moved=$ua_moved"`], { cwd, encoding: 'utf8', env });
 
-// The repository cases run the workflow's Linux shell condition, so they need
-// a POSIX bash and git; elsewhere only the workflow text above is checked.
-const posix = process.platform !== 'win32' && spawnSync('bash', ['-c', 'git --version']).status === 0;
-if (!posix) console.log('  skip: the workflow condition needs a POSIX bash and git');
-
-for (const [name, headers, expect] of posix ? [
-  ['a normal move', { 'user-agent': 'claude-cli/2.1.333 (external, sdk-cli)' }, true],
-  ['a headerless move', {}, false],
+for (const [name, headers, expect] of posix && snippet ? [
+  ['a normal move', { 'user-agent': 'claude-cli/2.1.333 (external, sdk-cli)' }, 'true'],
+  ['a headerless move', {}, 'false'],
 ] : []) {
   const dir = mkdtempSync(join(tmpdir(), 'dario-watch-body-'));
   try {
@@ -54,16 +71,25 @@ for (const [name, headers, expect] of posix ? [
     git(dir, 'add', '-A');
     git(dir, 'commit', '-q', '-m', 'label');
     check(`${name}: the label commit exists`, git(dir, 'rev-list', '--count', 'HEAD').stdout.trim() === '2');
-    const r = cond ? spawnSync('bash', ['-eo', 'pipefail', '-c', cond], { cwd: dir }) : { status: -1 };
-    check(`${name}: the body lists the user-agent move ${expect ? 'once it is committed' : 'never'}`, r.status === (expect ? 0 : 1), `status ${r.status}`);
-    // The pipeline's status alone cannot tell a clean no-match from git
-    // failing (grep then reads nothing and also exits 1), so the same
-    // condition is run once more to read each command's own status: git must
-    // succeed, and grep must answer 0 (matched) or 1 (read it all, no match).
-    const parts = cond ? spawnSync('bash', ['-o', 'pipefail', '-c', `${cond} ; echo "\${PIPESTATUS[0]} \${PIPESTATUS[1]}"`], { cwd: dir, encoding: 'utf8' }) : { stdout: '' };
-    check(`${name}: git produced the diff and grep answered ${expect ? 'match' : 'no match'}`, parts.stdout.trim() === `0 ${expect ? 0 : 1}`, `statuses ${parts.stdout.trim()}`);
+    const r = runSnippet(dir);
+    check(`${name}: the step goes on with ua_moved=${expect}`, r.status === 0 && r.stdout.trim() === `ua_moved=${expect}`, `status ${r.status} stdout ${r.stdout.trim()} stderr ${r.stderr.trim().slice(0, 200)}`);
   } catch (err) {
     check(`${name}: setup`, false, err.message);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+if (posix && snippet) {
+  // A repository with no commit: git show HEAD fails, as it would on a
+  // broken or missing commit. The step must stop before deciding anything.
+  const dir = mkdtempSync(join(tmpdir(), 'dario-watch-body-'));
+  try {
+    git(dir, 'init', '-q');
+    const r = runSnippet(dir);
+    check('git cannot read the commit: the step ends with an error and no answer', r.status !== 0 && !/ua_moved=/.test(r.stdout), `status ${r.status} stdout ${r.stdout.trim()}`);
+  } catch (err) {
+    check('git failure: setup', false, err.message);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

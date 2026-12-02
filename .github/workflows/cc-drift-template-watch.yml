@@ -783,6 +783,22 @@ jobs:
           # (would sweep in drift-output.txt / label-target.txt CI artifacts).
           git add src/cc-template-data.json package.json package-lock.json CHANGELOG.md
           git commit -m "chore(template): label refresh _version -> v$target (clears sdk-drift) (v$new_version)"
+
+          # Did the label commit move the user-agent token? A bundle with no
+          # user-agent value has none to move (bumpTemplateLabels). Read the
+          # commit once, before anything is pushed: under set -e a git failure
+          # in this assignment ends the step here, so no branch or PR goes out
+          # whose body silently drops the bullet. grep answers 0 (moved) or 1
+          # (not moved); any other status is an error and also ends the step.
+          label_diff=$(git show --format= HEAD -- src/cc-template-data.json)
+          if grep '^+ *"user-agent"' <<<"$label_diff" >/dev/null; then
+            ua_moved=true
+          else
+            grep_status=$?
+            [ "$grep_status" -eq 1 ] || exit "$grep_status"
+            ua_moved=false
+          fi
+
           git push origin "$branch"
 
           pr_body_file=$(mktemp)
@@ -791,11 +807,7 @@ jobs:
             echo "## Template labels follow Claude Code $target"
             echo ""
             echo "- \`_version\` and \`_supportedMaxTested\` -> \`$target\`"
-            # A bundle with no user-agent value has none to move (bumpTemplateLabels).
-            # Read the commit made above: the working tree is clean by now. grep
-            # reads the whole diff (no -q), so under pipefail git never dies on
-            # SIGPIPE after an early match.
-            if git show --format= HEAD -- src/cc-template-data.json | grep '^+ *"user-agent"' >/dev/null; then
+            if [ "$ua_moved" = true ]; then
               echo "- the \`claude-cli/<version>\` token in the \`user-agent\` header -> \`$target\`"
             fi
             echo ""
