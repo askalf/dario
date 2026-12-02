@@ -77,6 +77,21 @@ for (const [script, args, expectVersions] of [
   }
 }
 
+// A bundle with no user-agent value: label-sync moves the other labels and
+// neither its log nor its note claims a user-agent moved.
+header('label-sync.mjs on a bundle with no user-agent value');
+{
+  const { status, stderr, bullet } = runBot('label-sync.mjs', ['2.1.281'], (root) => {
+    writeFileSync(join(root, 'src', 'cc-template-data.json'), JSON.stringify({
+      _version: '2.1.280', _captured: '2026-09-01T00:00:00.000Z', header_values: {},
+      _supportedMaxTested: '2.1.280', _capturedVersion: '2.1.279',
+    }, null, 2) + '\n');
+  });
+  check('exits 0', status === 0, stderr);
+  check('the log says there was no user-agent value to move', stderr.includes('no user-agent value to move') && !stderr.includes(', user-agent)'), stderr);
+  check('the note names the label and the capture release, and no user-agent', bullet.includes('labelled Claude Code 2.1.281') && bullet.includes('captured on Claude Code 2.1.279,') && !bullet.includes('user-agent'), bullet);
+}
+
 // A rebake's release note and its PR summary are written from the diff between the
 // committed bundle and the baked one.
 header('rebake-release-prep.mjs describes the bake');

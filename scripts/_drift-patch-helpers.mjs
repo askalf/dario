@@ -224,18 +224,23 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   }
   // The user-agent is edited as its decoded value, the way the bake judged it
   // (replayToken): only the release token after `claude-cli/` changes, and
-  // whatever follows it (a space, a tab, a quote) is kept byte for byte. The
-  // field is then swapped in its JSON spelling, so the diff stays one line. A
-  // bundle with no user-agent value (the bake allows one) has none to move.
+  // whatever follows it (a space, a tab) is kept byte for byte. The value is
+  // found by its path, `header_values` at the top level (two-space indent, as
+  // the bake writes it) then `user-agent` inside it, never by searching the
+  // file for the same text (a tool schema can hold an equal property), and it
+  // must decode to the value judged. Only that one line changes. A bundle
+  // with no user-agent value (the bake allows one) has none to move.
   let agentAfter = null;
   if (typeof agent === 'string') {
     const token = replayToken(agent);
     agentAfter = `claude-cli/${target}${agent.slice(`claude-cli/${token}`.length)}`;
-    const field = new RegExp(`("user-agent":\\s*)${JSON.stringify(agent).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
-    if (!field.test(text)) {
+    const block = /^ {2}"header_values": \{\n([\s\S]*?)^ {2}\}/m.exec(text);
+    const line = block && /^( {4}"user-agent": )("(?:[^"\\]|\\.)*")/m.exec(block[1]);
+    if (!line || JSON.parse(line[2]) !== agent) {
       throw new Error('label field not found (template shape drifted?): user-agent');
     }
-    text = text.replace(field, (_m, key) => `${key}${JSON.stringify(agentAfter)}`);
+    const at = block.index + block[0].indexOf(block[1]) + line.index + line[1].length;
+    text = `${text.slice(0, at)}${JSON.stringify(agentAfter)}${text.slice(at + line[2].length)}`;
   }
   return { text, before: current, after: target, captured, agent: agentAfter };
 }
@@ -328,9 +333,10 @@ export function syncLockfileVersion(lockJsonString, version) {
  * entry for newDarioVersion; the body claims neither unless it is true. labelBefore, when given, is
  * the template label the PR moved from; labelSkipped, when given instead, is why the label was left
  * alone. Either one adds the one sentence about the template. capturedOn, when given with
- * labelBefore, is the template's `_capturedVersion`, which the sentence names.
+ * labelBefore, is the template's `_capturedVersion`, which the sentence names. userAgentMoved says
+ * whether the move rewrote a user-agent value (a bundle with none has none to move).
  */
-export function buildPrBody(ccVersion, before, newDarioVersion, pinnedTest, changelogEntry, labelBefore = null, labelSkipped = '', capturedOn = null) {
+export function buildPrBody(ccVersion, before, newDarioVersion, pinnedTest, changelogEntry, labelBefore = null, labelSkipped = '', capturedOn = null, userAgentMoved = true) {
   const pkg = changelogEntry
     ? `The package version is ${newDarioVersion} and the changelog has an entry for it`
     : `The package version is ${newDarioVersion}, but the changelog could not be updated and has no entry for it`;
@@ -338,7 +344,7 @@ export function buildPrBody(ccVersion, before, newDarioVersion, pinnedTest, chan
     ? `its contents are still the capture made on Claude Code ${capturedOn}, the version \`dario doctor\` compares with the installed one`
     : 'its captured contents are unchanged';
   const label = labelBefore !== null
-    ? `The bundled template is labelled Claude Code ${ccVersion} (it was ${labelBefore}): its \`user-agent\` value and \`_supportedMaxTested\` follow, and ${contents}.`
+    ? `The bundled template is labelled Claude Code ${ccVersion} (it was ${labelBefore}): ${userAgentMoved ? 'its \`user-agent\` value and \`_supportedMaxTested\` follow' : 'its \`_supportedMaxTested\` follows (it has no \`user-agent\` value to move)'}, and ${contents}.`
     : (labelSkipped ? `The bundled template label was left alone: ${labelSkipped}.` : '');
   return [
     `Claude Code ${ccVersion} is now in \`SUPPORTED_CC_RANGE\` (the ceiling was ${before}), so \`dario doctor\` and proxy startup no longer warn that it is untested.`,

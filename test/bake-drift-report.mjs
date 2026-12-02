@@ -596,6 +596,36 @@ header('bakeReleaseCheck and replayLabelRefusal: the bake decisions');
     noAgentMoved = bumpTemplateLabels(JSON.stringify({ _version: '2.1.334', _supportedMaxTested: '2.1.334', _capturedVersion: '2.1.334', header_values: {} }, null, 2) + '\n', '2.1.335');
   } catch { noAgentMoved = null; }
   check('no user-agent: moved, with no user-agent to report', JSON.parse(noAgentMoved?.text ?? '{}')._version === '2.1.335' && noAgentMoved.agent === null);
+
+  // The token is a release in the domain's spelling, underscores included:
+  // baked, moved to, and moved past.
+  check('underscore prerelease user-agent: baked',
+    replayLabelRefusal({ header: '2.1.334-beta_1', userAgent: 'claude-cli/2.1.334-beta_1 (external)', prevLabel: '2.1.333', allowOlder: false }) === null);
+  let underscore = null;
+  try {
+    const toIt = bumpTemplateLabels(withAgent('2.1.333', 'claude-cli/2.1.333 (external)'), '2.1.334-beta_1');
+    underscore = { toIt, past: bumpTemplateLabels(toIt.text, '2.1.335') };
+  } catch { underscore = null; }
+  check('underscore prerelease: moved to, then past it',
+    underscore?.toIt.agent === 'claude-cli/2.1.334-beta_1 (external)' && underscore?.past.agent === 'claude-cli/2.1.335 (external)');
+
+  // The header is found by its path: an equal property in a tool schema stays
+  // as it is, and the returned agent is the header written.
+  const withSchema = JSON.stringify({
+    _version: '2.1.334', _supportedMaxTested: '2.1.334', _capturedVersion: '2.1.334',
+    tools: [{ name: 'fetch', input_schema: { properties: { headers: { default: { 'user-agent': 'claude-cli/2.1.334' } } } } }],
+    header_values: { 'user-agent': 'claude-cli/2.1.334' },
+  }, null, 2) + '\n';
+  const schemaMove = bumpTemplateLabels(withSchema, '2.1.335');
+  const schemaOut = JSON.parse(schemaMove.text);
+  check('a tool schema with the same property: untouched; the header moved and reported',
+    schemaOut.tools[0].input_schema.properties.headers.default['user-agent'] === 'claude-cli/2.1.334'
+    && schemaOut.header_values['user-agent'] === 'claude-cli/2.1.335' && schemaMove.agent === schemaOut.header_values['user-agent']);
+  // An equivalent JSON spelling of the header (an escaped slash) is the same value.
+  const escaped = withAgent('2.1.334', 'claude-cli/2.1.334 (x)').replace('"claude-cli/2.1.334 (x)"', '"claude-cli\\/2.1.334 (x)"');
+  let escapedMove = null;
+  try { escapedMove = bumpTemplateLabels(escaped, '2.1.335'); } catch { escapedMove = null; }
+  check('an escaped slash in the header: moved', escaped.includes('claude-cli\\/') && JSON.parse(escapedMove?.text ?? '{}').header_values?.['user-agent'] === 'claude-cli/2.1.335 (x)');
 }
 
 header('labelNote: the changelog note for a label move');

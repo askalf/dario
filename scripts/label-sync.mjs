@@ -61,7 +61,7 @@ try {
 writeFileSync(OUT, result.text, 'utf-8');
 console.error(
   `[label-sync] cc-template-data.json: _version ${result.before} → ${result.after} ` +
-  `(+ _supportedMaxTested, user-agent); wire shape untouched`,
+  `(+ _supportedMaxTested${result.agent === null ? '; no user-agent value to move' : ', user-agent'}); wire shape untouched`,
 );
 
 // 2) Release-prep: patch-bump package.json + promote the CHANGELOG, so the PR
