@@ -3,7 +3,7 @@
 // of the proxy's openai-compat fallbacks: the one taken after the Claude seat answers 429 (mid-flight)
 // and the one taken when the pool is already exhausted at selection.
 //
-// The chain is REFUSED,ALLOWED (two plain entries, no codex seat, no credits key). The one Claude
+// The chain is REFUSED,ALLOWED (two plain entries, neither listed by the ChatGPT seat; no credits key). The one Claude
 // seat answers 429 and parks. A key allowed claude-sonnet-5 and ALLOWED must reach the backend as
 // ALLOWED on both paths, never as REFUSED, the chain's first plain entry. A key allowed only
 // claude-sonnet-5 must reach the backend not at all. A key with no allowlist is asked as REFUSED, the
@@ -69,7 +69,7 @@ const oaiStub = createServer((req, res) => {
 await new Promise((r) => oaiStub.listen(OAI_PORT, '127.0.0.1', r));
 
 // The ChatGPT seat: lists TERRA and answers every response with a 429 that names the seat.
-const codex = { responses: 0 };
+const codex = { responses: 0, models: [] };
 const codexStub = createServer((req, res) => {
   if (req.url.startsWith('/models')) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -77,9 +77,11 @@ const codexStub = createServer((req, res) => {
     return;
   }
   if (req.url.startsWith('/responses')) {
-    req.on('data', () => {});
+    let raw = '';
+    req.on('data', (d) => { raw += d; });
     req.on('end', () => {
       codex.responses++;
+      try { codex.models.push(JSON.parse(raw).model ?? null); } catch { codex.models.push(null); }
       res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '120' });
       res.end(JSON.stringify({ error: { message: 'the seat itself is rate limited', type: 'rate_limit_error' } }));
     });
@@ -211,7 +213,7 @@ header('an effort-suffixed entry the seat may serve and the backend may not');
   const before = asked.length;
   const seen = codex.responses;
   const r = await chat(terra, PROXY_PORT_2);
-  check('the ChatGPT seat is asked, as the slug the key allows', codex.responses === seen + 1, codex.responses - seen);
+  check('the ChatGPT seat is asked, as the slug the key allows', codex.responses === seen + 1 && codex.models.at(-1) === TERRA, `${codex.responses - seen} ${JSON.stringify(codex.models)}`);
   check('the openai-compat backend, which would be asked for the suffixed id the key refuses, is no next option: the client gets the seat\'s own 429, and the backend is not asked',
     r.status === 429 && r.body.includes('Upstream Codex backend error') && r.body.includes('"account":"solo"') && asked.length === before,
     `${r.status} ${JSON.stringify(asked.slice(before))} ${r.body.slice(0, 300)}`);
