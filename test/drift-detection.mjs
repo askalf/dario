@@ -7,10 +7,12 @@
 import {
   CURRENT_SCHEMA_VERSION,
   detectDrift,
+  driftWarning,
   describeTemplate,
   formatCaptureAge,
   extractTemplate,
 } from '../dist/live-fingerprint.js';
+import { stampBundleProvenance } from '../scripts/_drift-patch-helpers.mjs';
 
 let pass = 0, fail = 0;
 function check(label, cond) {
@@ -61,7 +63,14 @@ header('detectDrift — cache lags installed CC');
   check('cachedVersion = captured', r.cachedVersion === '2.1.104');
   check('installedVersion = installed', r.installedVersion === '2.2.0');
   check('message identifies both versions', r.message.includes('2.1.104') && r.message.includes('2.2.0'));
-  check('message hints at refresh', r.message.includes('refresh'));
+  // The message is what doctor and --strict-template print too, so it states
+  // the two versions and promises nothing; startup adds the refresh note.
+  check('message promises no refresh', !r.message.includes('refresh'));
+  check('startup line with live capture: says the refresh will capture again',
+    driftWarning(r, true) === `template drift: ${r.message}; background refresh will re-capture`);
+  check('startup line under --no-live-capture: no refresh promised, says the bundle stays',
+    !driftWarning(r, false).includes('refresh') && driftWarning(r, false).includes('live capture is off'));
+  check('no drift: no startup line', driftWarning(detectDrift(t, '2.1.104'), true) === null);
 }
 
 // ======================================================================
@@ -177,6 +186,13 @@ header('extractTemplate — fresh captures are stamped with the current schema v
   check('_source stamped "live"', t && t._source === 'live');
   check('_version pulled from billing header', t && t._version === '2.1.104');
   check('header_order populated from rawHeaders', Array.isArray(t && t.header_order) && t.header_order.length === 2);
+
+  // No header names a release: the extractor says 'unknown', and the bake's
+  // stamp refuses it rather than write a bundle with that capture version.
+  const nameless = extractTemplate({ ...captured, headers: {}, rawHeaders: [] });
+  let refused = false;
+  try { stampBundleProvenance({}, nameless && nameless._version); } catch { refused = true; }
+  check('a capture naming no release: extracted as "unknown", and the bake stamp refuses it', nameless && nameless._version === 'unknown' && refused);
 }
 
 // ======================================================================

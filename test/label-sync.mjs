@@ -131,7 +131,8 @@ header('stampBundleProvenance: a bake records the release it captured on');
   const moved = bumpTemplateLabels(baked, '2.1.336');
   check('a baked bundle takes a label move, which keeps the capture release', moved.captured === '2.1.335' && JSON.parse(moved.text)._capturedVersion === '2.1.335');
 
-  for (const bad of ['', undefined, null]) {
+  // 'unknown' is what extractTemplate names when no header carried a release.
+  for (const bad of ['unknown', '', undefined, null, '2', 'v2.1.335']) {
     let threw = false;
     try { stampBundleProvenance({}, bad); } catch { threw = true; }
     check(`refuses a capture version of ${JSON.stringify(bad)}`, threw);

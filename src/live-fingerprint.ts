@@ -1494,8 +1494,17 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
     drifted: true,
     cachedVersion,
     installedVersion: installed,
-    message: `cache is from CC v${cachedVersion} but installed CC is v${installed} — background refresh will re-capture`,
+    message: `cache is from CC v${cachedVersion} but installed CC is v${installed}`,
   };
+}
+
+/**
+ * The startup line for a drifted template, or null when it has not drifted. It says a background
+ * refresh will capture again only when one will run: under --no-live-capture startup skips it.
+ */
+export function driftWarning(drift: DriftResult, liveCapture: boolean): string | null {
+  if (!drift.drifted) return null;
+  return `template drift: ${drift.message}${liveCapture ? '; background refresh will re-capture' : '; live capture is off, so the bundled template stays in use'}`;
 }
 
 // ============================================================

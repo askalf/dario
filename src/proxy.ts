@@ -16,7 +16,7 @@ import { CC_TOOL_DEFINITIONS_UNADVERTISABLE, CC_TEMPLATE_PROMPT_BYTES, resolveMa
 import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity } from './body-identity.js';
 import { foldTiming, timingHeaders, timingLogFields, type RequestTiming } from './timing.js';
-import { describeTemplate, detectDrift, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
+import { describeTemplate, detectDrift, driftWarning, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
 import { AccountPool, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, maskEmail } from './pool.js';
 import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
@@ -7393,8 +7393,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // startup picks up the new capture. Drifted caches still serve the
   // current request — the shape is usually compatible — but we flag it.
   const drift = detectDrift(CC_TEMPLATE);
-  if (drift.drifted) {
-    console.log(`[dario] ⚠  template drift: ${drift.message}`);
+  const driftLine = driftWarning(drift, !opts.noLiveCapture);
+  if (driftLine) {
+    console.log(`[dario] ⚠  ${driftLine}`);
   }
 
   // Strict-template fail-closed mode. Template must be from a live capture

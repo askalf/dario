@@ -129,12 +129,13 @@ export function bumpPackageJsonPatch(pkgJsonString) {
  * Claude Code release the capture ran on. `_capturedVersion` is written here
  * and nowhere else (the label moves keep it), so it is what dario doctor and
  * startup compare with the installed Claude Code. Mutates and returns
- * `template`. Throws on a version that is not a non-empty string, so a bake
- * never writes a bundle the label moves would refuse.
+ * `template`. Throws unless the version is dotted-numeric: the capture's
+ * extractor answers `'unknown'` when no header named a release, and a bundle
+ * stamped with that would report drift against every installed release.
  */
 export function stampBundleProvenance(template, capturedVersion) {
-  if (typeof capturedVersion !== 'string' || capturedVersion === '') {
-    throw new Error(`capture has no Claude Code version: ${JSON.stringify(capturedVersion)}`);
+  if (typeof capturedVersion !== 'string' || !/^\d+(?:\.\d+)+$/.test(capturedVersion)) {
+    throw new Error(`the capture names no Claude Code release (got ${JSON.stringify(capturedVersion)}), so the bundle is not written`);
   }
   template._source = 'bundled';
   template._supportedMaxTested = capturedVersion;

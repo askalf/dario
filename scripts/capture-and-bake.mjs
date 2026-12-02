@@ -127,7 +127,12 @@ scrubbed.anthropic_beta = stripModelConditionalBetas(beforeBeta);
 if (scrubbed.anthropic_beta !== beforeBeta) {
   log(`stripped model-conditional beta(s) from baked base: ${beforeBeta} → ${scrubbed.anthropic_beta}`);
 }
-stampBundleProvenance(scrubbed, captured._version);
+try {
+  stampBundleProvenance(scrubbed, captured._version);
+} catch (err) {
+  log(`error: ${err.message}`);
+  process.exit(1);
+}
 
 const residualHits = findUserPathHits(JSON.stringify(scrubbed));
 if (residualHits.length > 0) {
