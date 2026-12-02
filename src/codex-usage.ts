@@ -40,11 +40,21 @@ function finite(raw: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-/** Unix seconds → epoch ms. A value already in ms (> ~2286 in seconds) passes through. */
+/** The largest time a Date holds, in ms either side of the epoch. */
+const MAX_DATE_MS = 8.64e15;
+/** Unix seconds → epoch ms. A value already in ms (> ~2286 in seconds) passes through; one no Date can hold is none. */
 function toMs(raw: unknown): number | null {
   const n = finite(raw);
   if (n === null) return null;
-  return n > 1e12 ? n : n * 1000;
+  const ms = n > 1e12 ? n : n * 1000;
+  return Math.abs(ms) <= MAX_DATE_MS ? ms : null;
+}
+
+/** A field of the usage endpoint's JSON: absent (null), a JSON number, or not a number at all (INVALID). */
+const INVALID = Symbol('invalid');
+function jsonNumber(raw: unknown): number | null | typeof INVALID {
+  if (raw === null || raw === undefined) return null;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : INVALID;
 }
 
 function headerWindow(h: HeaderReader, prefix: string): CodexUsageWindow | null {
@@ -76,15 +86,27 @@ interface UsageEndpointWindow {
   reset_after_seconds?: unknown;
 }
 
-function endpointWindow(w: UsageEndpointWindow | null | undefined, now: number): CodexUsageWindow | null {
-  if (!w || typeof w !== 'object') return null;
-  const used = finite(w.used_percent);
+/**
+ * One window of the usage endpoint's JSON. Its fields are JSON numbers or absent: a field of another
+ * type ([100], "100", an object), or a time no Date can hold, makes the window INVALID, and the
+ * reading with it, so it can neither authorize a reset nor break the answer that shows it.
+ */
+function endpointWindow(w: UsageEndpointWindow | null | undefined, now: number): CodexUsageWindow | null | typeof INVALID {
+  if (w === null || w === undefined) return null;
+  if (typeof w !== 'object' || Array.isArray(w)) return INVALID;
+  const used = jsonNumber(w.used_percent);
+  const secs = jsonNumber(w.limit_window_seconds);
+  const at = jsonNumber(w.reset_at);
+  const after = jsonNumber(w.reset_after_seconds);
+  if (used === INVALID || secs === INVALID || at === INVALID || after === INVALID) return INVALID;
   if (used === null) return null;
-  const secs = finite(w.limit_window_seconds);
-  let resetAt = toMs(w.reset_at);
-  if (resetAt === null) {
-    const after = finite(w.reset_after_seconds);
-    if (after !== null) resetAt = now + after * 1000;
+  let resetAt: number | null = null;
+  if (at !== null) {
+    resetAt = toMs(at);
+    if (resetAt === null) return INVALID;
+  } else if (after !== null) {
+    resetAt = now + after * 1000;
+    if (Math.abs(resetAt) > MAX_DATE_MS) return INVALID;
   }
   return { usedPercent: used, windowMinutes: secs === null ? null : Math.round(secs / 60), resetAt };
 }
@@ -98,6 +120,8 @@ export function parseCodexUsageEndpoint(body: unknown, now: number = Date.now())
   if (Array.isArray(rl)) return null;
   const primary = endpointWindow(rl.primary_window, now);
   const secondary = endpointWindow(rl.secondary_window, now);
+  if (primary === INVALID || secondary === INVALID) return null;
+  if (rl.limit_reached !== undefined && rl.limit_reached !== null && typeof rl.limit_reached !== 'boolean') return null;
   const type = typeof b.rate_limit_reached_type === 'string' && b.rate_limit_reached_type ? b.rate_limit_reached_type : null;
   const limitReached = type ?? (rl.limit_reached === true ? 'limit_reached' : null);
   // A reading needs a window or the backend's own flag, true or false; anything else is no reading.
@@ -190,15 +214,42 @@ export function forgetCodexUsage(alias: string): void {
  */
 export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number): void {
   if (generation !== undefined && generation !== codexUsageGeneration(alias)) return;
+  noteRoom(alias, usage);
   const prev = readings.get(alias);
   if (prev && prev.observedAt > usage.observedAt) return;
   readings.set(alias, usage);
 }
 
-/** The response hook: parse and record in one call; a header-less response changes nothing. */
-export function noteCodexUsageHeaders(alias: string, h: HeaderReader, now: number = Date.now()): void {
+/**
+ * When a seat was last seen with room, per window slot and for the seat as a whole: the newest
+ * observedAt of a reading that showed that window below 100% (or rolled over), and of one with headroom.
+ * A reset spent on a limit is held until a reading after the spend shows its window with room
+ * (codexRoomSeenSince), whichever path read it: the reset's own read, a refresh, a model response.
+ */
+const roomSeen = new Map<string, { primary?: number; secondary?: number; any?: number }>();
+function noteRoom(alias: string, u: CodexUsage): void {
+  const seen = roomSeen.get(alias) ?? {};
+  for (const slot of ['primary', 'secondary'] as const) {
+    const w = u[slot];
+    if (w && (w.usedPercent < 100 || (w.resetAt !== null && w.resetAt <= u.observedAt))) seen[slot] = Math.max(seen[slot] ?? 0, u.observedAt);
+  }
+  if ((usageHeadroom(u, u.observedAt) ?? 0) > 0) seen.any = Math.max(seen.any ?? 0, u.observedAt);
+  roomSeen.set(alias, seen);
+}
+/** Whether a reading observed after `since` showed room in `slot` ('any': headroom for the seat as a whole). */
+export function codexRoomSeenSince(alias: string, slot: 'primary' | 'secondary' | 'any', since: number): boolean {
+  const t = roomSeen.get(alias)?.[slot];
+  return t !== undefined && t > since;
+}
+
+/**
+ * The response hook: parse and record in one call; a header-less response changes nothing. With
+ * `generation` (taken when the request was sent), a response to a request sent before the seat's
+ * readings were forgotten records nothing.
+ */
+export function noteCodexUsageHeaders(alias: string, h: HeaderReader, now: number = Date.now(), generation?: number): void {
   const u = parseCodexUsageHeaders(h, now);
-  if (u) recordCodexUsage(alias, u);
+  if (u) recordCodexUsage(alias, u, generation);
 }
 
 export function codexUsageFor(alias: string): CodexUsage | null {
@@ -210,6 +261,7 @@ export function _resetCodexUsageForTest(): void {
   readings.clear();
   resetCredits.clear();
   generations.clear();
+  roomSeen.clear();
 }
 
 /** A window whose reset time has passed has rolled over: it counts as empty until the next reading says otherwise. */

@@ -606,8 +606,8 @@ async function doCompleteCodexLogin(
   }
 }
 
-async function listCodexAccountRecords(): Promise<AdminCodexAccountRecord[]> {
-  const all = await loadAllCodexAccounts();
+async function listCodexAccountRecords(snapshot?: Awaited<ReturnType<typeof loadAllCodexAccounts>>): Promise<AdminCodexAccountRecord[]> {
+  const all = snapshot ?? await loadAllCodexAccounts();
   return all
     .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias), usage: codexUsageView(a.alias, Date.now(), codexGrantKey(a)) }))
     .sort((x, y) => x.alias.localeCompare(y.alias));
@@ -836,20 +836,32 @@ export async function handleAdminRequest(
     // GET /admin/codex/accounts
     if (urlPath === '/admin/codex/accounts') {
       if (method !== 'GET') { send(res, 405, { error: 'Method not allowed (use GET)' }); return true; }
-      // ?refresh=1 reads each seat's usage and reset counts from ChatGPT first (a read: no model call,
-      // no reset used), so the answer is current even with background polling off. A seat that cannot
-      // be read is shown with what is cached.
-      let refresh: Record<string, 'read' | 'failed' | 'skipped: token needs a refresh'> | undefined;
+      // ?refresh=1 first tries a read of each seat's usage and reset counts from ChatGPT (a read: no
+      // model call, no reset used). Only a seat marked `read` is shown as just read; a seat that failed
+      // or was skipped shows what is cached. Each status belongs to the login that was read (by grant):
+      // the list and the statuses come from one snapshot taken after the reads, so a seat added or
+      // replaced while they were out is marked as not read, never with another login's result.
+      let refreshed: Map<string, { grant: string; status: 'read' | 'failed' | 'skipped: token needs a refresh' }> | undefined;
       if (/[?&]refresh=1(&|$)/.test(req.url ?? '')) {
-        refresh = {};
+        refreshed = new Map();
         const seats = await loadAllCodexAccounts();
         await Promise.all(seats.map(async (a) => {
-          if (codexAccountNeedsRefresh(a)) { refresh![a.alias] = 'skipped: token needs a refresh'; return; }
-          refresh![a.alias] = (await seedCodexUsage(a).catch(() => false)) ? 'read' : 'failed';
+          const grant = codexGrantKey(a);
+          if (codexAccountNeedsRefresh(a)) { refreshed!.set(a.alias, { grant, status: 'skipped: token needs a refresh' }); return; }
+          refreshed!.set(a.alias, { grant, status: (await seedCodexUsage(a).catch(() => false)) ? 'read' : 'failed' });
         }));
       }
-      const accounts = await listCodexAccountRecords();
-      if (refresh) { send(res, 200, { accounts, count: accounts.length, refresh }); return true; }
+      const snapshot = await loadAllCodexAccounts();
+      const accounts = await listCodexAccountRecords(snapshot);
+      if (refreshed) {
+        const refresh: Record<string, string> = {};
+        for (const a of snapshot) {
+          const r = refreshed.get(a.alias);
+          refresh[a.alias] = r && r.grant === codexGrantKey(a) ? r.status : 'not read: added or replaced during the refresh';
+        }
+        send(res, 200, { accounts, count: accounts.length, refresh });
+        return true;
+      }
       send(res, 200, { accounts, count: accounts.length });
       return true;
     }

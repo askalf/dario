@@ -46,7 +46,7 @@ import { BAKED_BASE_MODELS } from './model-catalog.js';
 import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, parseCodexResetCredits, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, codexUsageGeneration, usageHeadroom, type CodexUsage } from './codex-usage.js';
+import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, parseCodexResetCredits, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, type CodexUsage } from './codex-usage.js';
 import { loadCodexAccount } from './codex-accounts.js';
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
 
@@ -131,19 +131,25 @@ export function codexUsageAtLimit(body: unknown, now: number = Date.now()): bool
 }
 
 /**
- * Which limit a reading is at: the live windows at 100% (slot and reset time) and the flag. A reset
- * spent on a limit is remembered by this, so a second reset is not spent on the same limit while usage
- * still reports it (the reset list can move before the usage reading does).
+ * Which limit a reading is at, by what stays the same while it lasts: the live windows at 100%, each
+ * by its slot and length. A flag, another window, or a reset time worked out from a relative
+ * `reset_after_seconds` (it moves on every read) is not part of it. A limit on the flag alone, with no
+ * window at 100%, is the slot 'any'.
  */
-function limitFingerprint(u: CodexUsage, now: number): string {
-  const at = (['primary', 'secondary'] as const)
-    .map((slot) => ({ slot, w: u[slot] }))
-    .filter(({ w }) => w !== null && (w.resetAt === null || w.resetAt > now) && w.usedPercent >= 100)
-    .map(({ slot, w }) => `${slot}@${w!.resetAt ?? 'none'}`);
-  return [...at, u.limitReached ? `flag:${u.limitReached}` : ''].filter(Boolean).join('|');
+type HeldSlot = { slot: 'primary' | 'secondary' | 'any'; windowMinutes: number | null };
+function limitIdentity(u: CodexUsage, now: number): HeldSlot[] {
+  const at: HeldSlot[] = (['primary', 'secondary'] as const)
+    .filter((slot) => { const w = u[slot]; return w !== null && (w.resetAt === null || w.resetAt > now) && w.usedPercent >= 100; })
+    .map((slot) => ({ slot, windowMinutes: u[slot]!.windowMinutes }));
+  return at.length ? at : [{ slot: 'any', windowMinutes: null }];
 }
-/** Per login: the limit a reset was last spent on, and whether that spend was confirmed or is unresolved. */
-const spentLimits = new Map<string, { fingerprint: string; state: 'confirmed' | 'unresolved'; redeemRequestId: string }>();
+const sameSlot = (a: HeldSlot, b: HeldSlot): boolean => a.slot === b.slot && a.windowMinutes === b.windowMinutes;
+/**
+ * Per ChatGPT account (the lock's key, so every login of the account shares it): the limit a reset was
+ * last spent on, when, and whether that spend was confirmed or is unresolved. Held until a reading
+ * after the spend shows the held window with room (codexRoomSeenSince).
+ */
+const spentLimits = new Map<string, { slots: HeldSlot[]; spentAt: number; state: 'confirmed' | 'unresolved'; redeemRequestId: string }>();
 /** Test seam. */
 export function _resetCodexResetStateForTest(): void { spentLimits.clear(); }
 /** The statuses a reset list gives a credit once it has been redeemed. Anything else proves nothing. */
@@ -190,11 +196,24 @@ export async function consumeCodexResetCredit(
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 15_000,
 ): Promise<CodexResetCreditOutcome> {
-  return withResetLock(extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`, () => consumeHeld(creds, fetchImpl, timeoutMs));
+  const account = extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`;
+  return withResetLock(account, () => consumeHeld(creds, account, fetchImpl, timeoutMs));
+}
+
+/** The consume endpoint beside a reset list URL: `/consume` on its path, its query kept. Null for a URL that is none. */
+export function consumeUrlOf(listUrl: string): string | null {
+  try {
+    const u = new URL(listUrl);
+    u.pathname = `${u.pathname.replace(/\/+$/, '')}/consume`;
+    return u.toString();
+  } catch {
+    return null;
+  }
 }
 
 async function consumeHeld(
   creds: CodexAccountCredentials,
+  account: string,
   fetchImpl: typeof fetch,
   timeoutMs: number,
 ): Promise<CodexResetCreditOutcome> {
@@ -215,7 +234,7 @@ async function consumeHeld(
     try { return { ok: true, body: JSON.parse(await res.text()) as unknown }; }
     catch { return { ok: false, error: 'the body is not JSON' }; }
   };
-  let fingerprint = '';
+  let identity: HeldSlot[] = [];
   const checkLimit = async (again: boolean): Promise<CodexResetCreditOutcome | null> => {
     const generation = codexUsageGeneration(creds.alias);
     const u = await getJson(CODEX_USAGE_URL);
@@ -225,9 +244,9 @@ async function consumeHeld(
     if (reading === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'reading usage failed (the answer is not a usage reading)' };
     recordCodexResetCredits(creds.alias, parseCodexResetCredits(u.body, now), grant, generation);
     recordCodexUsage(creds.alias, reading, generation);
-    const spent = spentLimits.get(grant);
+    const spent = spentLimits.get(account);
     if (usageHeadroom(reading, now) !== 0) {
-      spentLimits.delete(grant);
+      spentLimits.delete(account);
       return {
         ok: false, status: 409, outcome: 'not_spent',
         error: again
@@ -235,8 +254,15 @@ async function consumeHeld(
           : 'this seat is not at its limit (no live window at 100%, and no limit flag that a live window could carry); a reset would be wasted',
       };
     }
-    fingerprint = limitFingerprint(reading, now);
-    if (spent && spent.fingerprint === fingerprint) {
+    const seen = limitIdentity(reading, now);
+    if (again && (seen.length !== identity.length || !seen.every((s) => identity.some((i) => sameSlot(i, s))))) {
+      return { ok: false, status: 409, outcome: 'not_spent', error: 'the limit changed while this call ran (another window reached it, or one rolled over); nothing was used: call again to act on the limit as it is now' };
+    }
+    identity = seen;
+    // A held limit that a reading after the spend has shown with room is released.
+    const stillHeld = spent ? spent.slots.filter((h) => seen.some((s) => sameSlot(h, s)) && !codexRoomSeenSince(creds.alias, h.slot, spent.spentAt)) : [];
+    if (spent && stillHeld.length === 0) spentLimits.delete(account);
+    if (spent && stillHeld.length > 0) {
       return {
         ok: false, status: 409, outcome: 'not_spent',
         error: spent.state === 'confirmed'
@@ -255,6 +281,9 @@ async function consumeHeld(
     if (!list.credits.every((c) => c !== null && typeof c === 'object' && typeof (c as ResetCredit).id === 'string' && typeof (c as ResetCredit).status === 'string')) {
       return { ok: false, error: 'the list holds entries without an id and a status' };
     }
+    const ids = list.credits.map((c) => (c as ResetCredit).id);
+    if (list.credits.some((c) => !(c as ResetCredit).id || !(c as ResetCredit).status)) return { ok: false, error: 'the list holds an entry with an empty id or status' };
+    if (new Set(ids).size !== ids.length) return { ok: false, error: 'the list names one id more than once' };
     return { ok: true, credits: list.credits as Array<ResetCredit & { id: string; status: string }> };
   };
 
@@ -270,16 +299,22 @@ async function consumeHeld(
 
   const creditId = credit.id;
   const redeemRequestId = randomUUID();
-  const spentOn = fingerprint;
+  const consumeUrl = consumeUrlOf(CODEX_RESET_CREDITS_URL);
+  if (consumeUrl === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'the reset endpoint setting is no URL' };
+  const spentOn = identity;
+  const spentAt = Date.now();
   let posted: { status: number; upstream: string } | { error: string };
   try {
-    const res = await fetchImpl(`${CODEX_RESET_CREDITS_URL}/consume`, {
+    const res = await fetchImpl(consumeUrl, {
       method: 'POST',
       headers: codexWhamHeaders(creds, true),
       body: JSON.stringify({ credit_id: creditId, redeem_request_id: redeemRequestId }),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    posted = { status: res.status, upstream: (await res.text()).slice(0, 500) };
+    // The status stands on its own: a body that cannot be read leaves the status as ChatGPT gave it.
+    let upstream = '';
+    try { upstream = (await res.text()).slice(0, 500); } catch { /* the status is the answer */ }
+    posted = { status: res.status, upstream };
   } catch (err) {
     posted = { error: err instanceof Error ? err.message : String(err) };
   }
@@ -288,17 +323,22 @@ async function consumeHeld(
   const entry = after.ok ? after.credits.find((c) => c.id === creditId) : undefined;
   const state = !after.ok || !entry ? 'unknown' : entry.status === 'available' ? 'available' : USED_STATUSES.has(entry.status) ? 'used' : 'unknown';
   const expiresAt = typeof credit.expires_at === 'string' ? credit.expires_at : null;
+  // The seat's cached usage is this login's to forget and read again: a seat replaced meanwhile is left as it is.
+  const stillThisLogin = await sameLogin();
   if (state === 'used') {
-    spentLimits.set(grant, { fingerprint: spentOn, state: 'confirmed', redeemRequestId });
-    forgetCodexUsage(creds.alias);
-    const usageFresh = await seedCodexUsage(creds, fetchImpl);
+    spentLimits.set(account, { slots: spentOn, spentAt, state: 'confirmed', redeemRequestId });
+    let usageFresh = false;
+    if (stillThisLogin) {
+      forgetCodexUsage(creds.alias);
+      usageFresh = await seedCodexUsage(creds, fetchImpl);
+    }
     return { ok: true, creditId, redeemRequestId, expiresAt, usageFresh, grant };
   }
   if (state === 'available' && 'status' in posted && posted.status >= 400 && posted.status < 500) {
     return { ok: false, status: 502, outcome: 'not_spent', error: `consuming the reset failed: upstream HTTP ${posted.status}; the reset is still listed as available`, creditId, redeemRequestId, upstream: posted.upstream };
   }
-  spentLimits.set(grant, { fingerprint: spentOn, state: 'unresolved', redeemRequestId });
-  forgetCodexUsage(creds.alias);
+  spentLimits.set(account, { slots: spentOn, spentAt, state: 'unresolved', redeemRequestId });
+  if (stillThisLogin) forgetCodexUsage(creds.alias);
   const why = 'error' in posted
     ? `the consume request did not complete (${posted.error})`
     : !after.ok
@@ -1391,10 +1431,12 @@ export async function forwardResponsesToCodex(
   let upstreamHeadersAt = 0;
   const timedFetch: typeof fetch = async (input, init) => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
+    // Taken as the request is sent: a reset or a removal that forgets the seat meanwhile makes the answer's reading stale.
+    const usageGeneration = codexUsageGeneration(creds.alias);
     const r = await fetchImpl(input, init);
     upstreamHeadersAt = Date.now();
     // Every answer, 429s included, carries the seat's utilisation.
-    try { noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt); } catch { /* best-effort */ }
+    try { noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt, usageGeneration); } catch { /* best-effort */ }
     return r;
   };
   const ttfbMs = (): number => (fetchStartedAt && upstreamHeadersAt ? Math.max(0, upstreamHeadersAt - fetchStartedAt) : 0);
@@ -1627,10 +1669,12 @@ export async function forwardToCodex(
   let upstreamHeadersAt = 0;
   const timedFetch: typeof fetch = async (input, init) => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
+    // Taken as the request is sent: a reset or a removal that forgets the seat meanwhile makes the answer's reading stale.
+    const usageGeneration = codexUsageGeneration(creds.alias);
     const r = await fetchImpl(input, init);
     upstreamHeadersAt = Date.now();
     // Every answer, 429s included, carries the seat's utilisation.
-    try { noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt); } catch { /* best-effort */ }
+    try { noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt, usageGeneration); } catch { /* best-effort */ }
     return r;
   };
   const ttfbMs = (): number => (fetchStartedAt && upstreamHeadersAt ? Math.max(0, upstreamHeadersAt - fetchStartedAt) : 0);
