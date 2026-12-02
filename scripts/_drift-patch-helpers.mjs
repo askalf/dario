@@ -194,6 +194,16 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   if (typeof captured !== 'string' || captured === '') {
     throw new Error('template JSON has no string _capturedVersion field, so a moved label would read as a capture on the new version');
   }
+  // One replay label: the user-agent token must name the release `_version`
+  // does (the bake's replayLabelRefusal holds the same rule), so the forward
+  // check on `_version` below is a forward check on the user-agent too.
+  const agent = parsed.header_values?.['user-agent'];
+  if (typeof agent === 'string') {
+    const token = /^claude-cli\/([^\s]+)/.exec(agent)?.[1];
+    if (compareRelease(token, current) !== 0) {
+      throw new Error(`the user-agent token ${JSON.stringify(token ?? null)} and _version ${current} disagree, so the replay label cannot move as one`);
+    }
+  }
   if (compareRelease(target, current) !== 1) {
     throw new Error(`refusing to bump _version ${current} → ${target} (not strictly newer)`);
   }

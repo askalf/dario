@@ -158,6 +158,12 @@ export function replayLabelRefusal({ header, userAgent, prevLabel, allowOlder })
       return `${what} of the capture is ${v}, older than the bundle's replay label ${prevLabel}; writing it would move the label backwards, so nothing is written (--allow-older-cc for a deliberate downgrade).`;
     }
   }
+  // One replay label: `_version` and the user-agent token name the same
+  // release in every bundle written (bumpTemplateLabels holds the same rule),
+  // so checking a later write against `_version` also checks the user-agent.
+  if (labels.length === 2 && compareRelease(labels[0][1], labels[1][1]) !== 0) {
+    return `the extracted version ${labels[0][1]} and the user-agent token ${labels[1][1]} of the capture disagree; the bundle keeps one replay label, so nothing is written.`;
+  }
   return null;
 }
 

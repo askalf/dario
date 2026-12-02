@@ -533,6 +533,25 @@ header('bakeReleaseCheck and replayLabelRefusal: the bake decisions');
   const bakeSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'capture-and-bake.mjs'), 'utf8');
   check('the bake passes the user-agent it will replay',
     bakeSrc.includes("replayLabelRefusal({ header: scrubbed._version, userAgent: scrubbed.header_values?.['user-agent']"));
+
+  // One replay label across consecutive writes: billing 2.1.333 with a
+  // user-agent of 2.1.335 is never written, so a later 2.1.334 write cannot
+  // move the replayed user-agent backwards; and the label writer refuses a
+  // bundle whose two labels already disagree.
+  check('billing 2.1.333 with user-agent 2.1.335 over a 2.1.333 bundle: refused (the labels disagree)',
+    typeof replayLabelRefusal({ header: '2.1.333', userAgent: ua('2.1.335'), prevLabel: '2.1.333', allowOlder: false }) === 'string');
+  const bundleAt = (version, agent) => JSON.stringify({
+    _version: version, _supportedMaxTested: version, _capturedVersion: version,
+    header_values: { 'user-agent': ua(agent) },
+  }, null, 2) + '\n';
+  let refusedMove = false;
+  try { bumpTemplateLabels(bundleAt('2.1.333', '2.1.335'), '2.1.334'); } catch { refusedMove = true; }
+  check('label writer: a bundle whose user-agent (2.1.335) disagrees with _version (2.1.333) is not moved to 2.1.334', refusedMove);
+  // Consecutive agreeing writes move both labels forward together.
+  const first = bumpTemplateLabels(bundleAt('2.1.333', '2.1.333'), '2.1.334').text;
+  const second = JSON.parse(bumpTemplateLabels(first, '2.1.335').text);
+  check('consecutive label moves keep _version and the user-agent token equal',
+    second._version === '2.1.335' && second.header_values['user-agent'] === ua('2.1.335'));
 }
 
 
