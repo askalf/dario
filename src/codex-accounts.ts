@@ -28,8 +28,8 @@ import {
 import { credentialsAreNewer, grantedAfter } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
-import { codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
-import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolStrategy } from './pool.js';
+import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
+import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
 const CODEX_ACCOUNTS_DIR = join(DARIO_DIR, 'codex-accounts');
@@ -578,14 +578,20 @@ async function refreshNow(creds: CodexAccountCredentials): Promise<CodexAccountC
  * each seat's utilisation (codex-usage.ts); an unread seat counts as full
  * headroom so a new seat gets used. Cooling still overrides any reading.
  */
-let codexRouting: { strategy: PoolStrategy; floor: number } | null = null;
+interface CodexRouting {
+  strategy: PoolStrategy;
+  floor: number;
+  overrides?: Partial<PoolHeadroomFloors>;
+}
+
+let codexRouting: CodexRouting | null = null;
 
 /** The proxy sets this from the same resolved values the Claude pool runs with. */
-export function setCodexRouting(routing: { strategy: PoolStrategy; floor: number }): void {
+export function setCodexRouting(routing: CodexRouting): void {
   codexRouting = routing;
 }
 
-function currentCodexRouting(): { strategy: PoolStrategy; floor: number } {
+function currentCodexRouting(): CodexRouting {
   return codexRouting ?? { strategy: resolvePoolStrategy(), floor: DEFAULT_POOL_HEADROOM_FLOOR };
 }
 
@@ -593,14 +599,19 @@ function currentCodexRouting(): { strategy: PoolStrategy; floor: number } {
 export function orderCodexSeats<T extends { alias: string }>(
   seats: readonly T[],
   now: number = Date.now(),
-  routing: { strategy: PoolStrategy; floor: number } = currentCodexRouting(),
+  routing: CodexRouting = currentCodexRouting(),
 ): T[] {
   const byAlias = (a: T, b: T): number => a.alias.localeCompare(b.alias);
   const head = (s: T): number => codexHeadroom(s.alias, now) ?? 1;
   const byHeadroom = (a: T, b: T): number => head(b) - head(a) || byAlias(a, b);
   const alpha = [...seats].sort(byAlias);
-  const over = alpha.filter((s) => head(s) > routing.floor);
-  const under = alpha.filter((s) => head(s) <= routing.floor).sort(byHeadroom);
+  const over: T[] = [];
+  const under: T[] = [];
+  for (const seat of alpha) {
+    const group = codexAboveHeadroomFloor(seat.alias, now, routing.floor, routing.overrides) ? over : under;
+    group.push(seat);
+  }
+  under.sort(byHeadroom);
   if (routing.strategy === 'fill-first') return [...over, ...under];
   if (routing.strategy === 'expiring-first') {
     const soon = (s: T): number => codexLongWindowResetAt(s.alias, now) ?? Number.POSITIVE_INFINITY;

@@ -1348,8 +1348,11 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
           // The preview must use the strategy the proxy will run, not the
           // default: `new AccountPool()` here always predicted a max-headroom
           // pick, which is the wrong seat on a fill-first pool.
-          const routing = configuredPoolRouting(loadConfig().config.pool);
-          const pool = new AccountPool(routing.strategy, routing.headroomFloorExplicit ? routing.headroomFloor : undefined);
+          const poolConfig = loadConfig().config.pool;
+          const routing = configuredPoolRouting(poolConfig);
+          const pool = new AccountPool(
+            routing.strategy, routing.headroomFloorExplicit ? routing.headroomFloor : undefined, routing.overrides,
+          );
           for (const acc of loaded) {
             pool.add(acc.alias, {
               accessToken: acc.accessToken,
@@ -1367,16 +1370,23 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
             detail: (next
               ? `next: ${next.alias}  (${ps.healthy}/${ps.accounts} healthy)`
               : `no eligible account — all rejected or near-expiry (${ps.exhausted}/${ps.accounts} exhausted)`)
-              + ` · ${describePoolStrategy(routing.strategy, routing.headroomFloor)} (env/config; a running proxy's --pool-strategy flag shows in GET /status)`,
+              + ` · ${describePoolStrategy(routing.strategy, routing.headroomFloor, routing.overrides)} (env/config; a running proxy's --pool-strategy flag shows in GET /status)`,
           });
           // Same precedence as configuredPoolRouting: the env var shadows the config file.
-          const floorCandidate = process.env['DARIO_POOL_HEADROOM_FLOOR'] ?? loadConfig().config.pool?.headroomFloor;
+          const floorCandidate = process.env['DARIO_POOL_HEADROOM_FLOOR'] ?? poolConfig?.headroomFloor;
           const floorProblem = headroomFloorProblem(floorCandidate);
           if (floorProblem) {
             checks.push({
               status: 'warn',
               label: 'Pool headroom floor',
               detail: `${process.env['DARIO_POOL_HEADROOM_FLOOR'] !== undefined ? 'DARIO_POOL_HEADROOM_FLOOR' : 'pool.headroomFloor'}: ${floorProblem} The default 2% is in effect.`,
+            });
+          }
+          for (const { source, problem } of routing.issues) {
+            checks.push({
+              status: 'warn',
+              label: 'Pool headroom floor',
+              detail: `${source}: ${problem} The shared ${Math.round(routing.headroomFloor * 1000) / 10}% floor is in effect for that window.`,
             });
           }
         } catch (err) {

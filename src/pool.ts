@@ -702,8 +702,16 @@ export function resolvePoolStrategy(
  * default, and nothing else reported it, so a deployment whose compose file
  * overrode the default ran that way unnoticed (fleet box, 2026-09-22).
  */
-export function describePoolStrategy(strategy: PoolStrategy, floor: number = DEFAULT_POOL_HEADROOM_FLOOR): string {
-  const pct = `${Math.round(floor * 100)}% floor`;
+export function describePoolStrategy(
+  strategy: PoolStrategy,
+  floor: number = DEFAULT_POOL_HEADROOM_FLOOR,
+  overrides: Partial<PoolHeadroomFloors> = {},
+): string {
+  const fiveHour = overrides.fiveHour ?? floor;
+  const sevenDay = overrides.sevenDay ?? floor;
+  const pct = fiveHour === sevenDay
+    ? `${Math.round(fiveHour * 100)}% floor`
+    : `5h ${floorPct(fiveHour)} / 7d ${floorPct(sevenDay)} floors`;
   switch (strategy) {
     case 'headroom-by-plan':
       return `headroom-by-plan: new conversations go to the seat with the most headroom counted by the plan's weekly size (Ultra counts 10, Max 5, Pro 1); ${pct}`;
@@ -723,14 +731,15 @@ export function describePoolStrategy(strategy: PoolStrategy, floor: number = DEF
  * CLI flag, which only the running process knows (GET /status reports it).
  */
 export function configuredPoolRouting(
-  file: { strategy?: string; headroomFloor?: number } | undefined,
+  file: (PoolFloorConfig & { strategy?: string; headroomFloor?: number }) | undefined,
   env: NodeJS.ProcessEnv = process.env,
-): { strategy: PoolStrategy; headroomFloor: number; headroomFloorExplicit: boolean } {
+) {
   const floorCandidate = env.DARIO_POOL_HEADROOM_FLOOR ?? file?.headroomFloor;
   return {
     strategy: resolvePoolStrategy(env.DARIO_POOL_STRATEGY ?? file?.strategy, env),
     headroomFloor: resolvePoolHeadroomFloor(floorCandidate, env),
     headroomFloorExplicit: parsePoolHeadroomFloor(floorCandidate) !== null,
+    ...resolvePoolHeadroomOverrides(file, env),
   };
 }
 
@@ -994,14 +1003,18 @@ export function computeHeadroom(
   now: number = Date.now(),
 ): number {
   const rl = expireElapsedWindow(snapshot, now);
-  const utils = [rl.util5h, rl.util7d];
+  return 1 - Math.max(rl.util5h, weeklyUtilization(rl, family));
+}
+
+function weeklyUtilization(rl: RateLimitSnapshot, family?: string | null): number {
+  let utilization = rl.util7d;
   if (family) {
     for (const bucket of bucketsBindingFamily(rl, family)) {
-      const util = rl.perModel7d[bucket];
-      if (util !== undefined) utils.push(util);
+      const used = rl.perModel7d[bucket];
+      if (used !== undefined) utilization = Math.max(utilization, used);
     }
   }
-  return 1 - Math.max(...utils);
+  return utilization;
 }
 
 /**
@@ -1207,6 +1220,42 @@ export function resolvePoolHeadroomFloor(
   return DEFAULT_POOL_HEADROOM_FLOOR;
 }
 
+export interface PoolHeadroomFloors {
+  fiveHour: number;
+  sevenDay: number;
+}
+
+type PoolFloorConfig = {
+  headroomFloor5h?: string | number;
+  headroomFloor7d?: string | number;
+};
+
+export function resolvePoolHeadroomOverrides(
+  file: PoolFloorConfig | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  args: readonly string[] = [],
+) {
+  const overrides: Partial<PoolHeadroomFloors> = {};
+  const issues: Array<{ source: string; problem: string; isFlag: boolean }> = [];
+  for (const { window, flag, envKey, configKey } of [
+    { window: 'fiveHour', flag: '--pool-headroom-floor-5h', envKey: 'DARIO_POOL_HEADROOM_FLOOR_5H', configKey: 'headroomFloor5h' },
+    { window: 'sevenDay', flag: '--pool-headroom-floor-7d', envKey: 'DARIO_POOL_HEADROOM_FLOOR_7D', configKey: 'headroomFloor7d' },
+  ] as const) {
+    const flagArg = args.find((arg) => arg === flag || arg.startsWith(`${flag}=`));
+    const isFlag = flagArg !== undefined;
+    const source = isFlag ? flag : env[envKey] !== undefined ? envKey : `pool.${configKey}`;
+    const raw = isFlag ? flagArg.slice(flag.length + 1) : env[envKey] ?? file?.[configKey];
+    const value = parsePoolHeadroomFloor(raw);
+    if (value !== null) {
+      overrides[window] = value;
+      continue;
+    }
+    const problem = isFlag ? headroomFloorFlagProblem(String(raw)) : headroomFloorProblem(raw);
+    if (problem) issues.push({ source, problem, isFlag });
+  }
+  return { overrides, issues };
+}
+
 // Pick the account with the most headroom in a single pass. The prior
 // `.reduce()` form recomputed the incumbent's headroom every iteration
 // (~2n computeHeadroom calls); this computes each once (#642-audit).
@@ -1231,6 +1280,17 @@ function isAboveHeadroomFloor(headroom: number, floor: number): boolean {
   return headroom - floor > Number.EPSILON;
 }
 
+function isAbovePoolFloors(
+  snapshot: RateLimitSnapshot,
+  family: string | null | undefined,
+  floors: PoolHeadroomFloors,
+  now: number,
+): boolean {
+  const rl = expireElapsedWindow(snapshot, now);
+  return isAboveHeadroomFloor(1 - rl.util5h, floors.fiveHour)
+    && isAboveHeadroomFloor(1 - weeklyUtilization(rl, family), floors.sevenDay);
+}
+
 /**
  * When a below-floor reading can retire without an upstream probe, return when
  * it does, in epoch ms: the latest future reset among the buckets keeping the
@@ -1246,23 +1306,20 @@ function isAboveHeadroomFloor(headroom: number, floor: number): boolean {
 function floorParkedUntil(
   snapshot: RateLimitSnapshot,
   family: string | null | undefined,
-  floor: number,
+  floors: PoolHeadroomFloors,
   now: number,
 ): number | null {
   const rl = expireElapsedWindow(snapshot, now);
-  const limiting = (util: number): boolean => !isAboveHeadroomFloor(1 - util, floor);
   const reset7d = (): number => ((rl.reset7d ?? 0) * 1000 > now
     ? (rl.reset7d ?? 0) * 1000
     : rl.claim.startsWith('seven_day') ? rl.reset * 1000 : 0);
   const resets: number[] = [];
 
-  if (limiting(rl.util5h)) resets.push(rl.claim === 'five_hour' ? rl.reset * 1000 : 0);
-  if (limiting(rl.util7d)) resets.push(reset7d());
-  if (family) {
-    for (const bucket of bucketsBindingFamily(rl, family)) {
-      const util = rl.perModel7d[bucket];
-      if (util !== undefined && limiting(util)) resets.push(reset7d());
-    }
+  if (!isAboveHeadroomFloor(1 - rl.util5h, floors.fiveHour)) {
+    resets.push(rl.claim === 'five_hour' ? rl.reset * 1000 : 0);
+  }
+  if (!isAboveHeadroomFloor(1 - weeklyUtilization(rl, family), floors.sevenDay)) {
+    resets.push(reset7d());
   }
 
   const known = resets.filter((reset) => reset > now);
@@ -1272,10 +1329,10 @@ function floorParkedUntil(
 function pickFloorProbe(
   accounts: PoolAccount[],
   family: string | null | undefined,
-  floor: number,
+  floors: PoolHeadroomFloors,
   now: number,
 ): PoolAccount | null {
-  const stale = accounts.filter(a => floorParkedUntil(a.rateLimit, family, floor, now) === null);
+  const stale = accounts.filter(a => floorParkedUntil(a.rateLimit, family, floors, now) === null);
   return stale.length > 0 ? pickMaxHeadroom(stale, family) : null;
 }
 
@@ -1294,20 +1351,20 @@ export function seatExpiry(account: PoolAccount, now: number = Date.now()): numb
   return r > now ? r : Number.POSITIVE_INFINITY;
 }
 
-function pickExpiringFirst(accounts: PoolAccount[], family?: string | null, floor: number = DEFAULT_POOL_HEADROOM_FLOOR, now: number = Date.now()): PoolAccount | null {
+function pickExpiringFirst(accounts: PoolAccount[], family: string | null | undefined, floors: PoolHeadroomFloors, now: number): PoolAccount | null {
   const order = [...accounts].sort((a, b) =>
     (seatExpiry(a, now) - seatExpiry(b, now)) || (a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0));
   for (const a of order) {
-    if (isAboveHeadroomFloor(computeHeadroom(a.rateLimit, family), floor)) return a;
+    if (isAbovePoolFloors(a.rateLimit, family, floors, now)) return a;
   }
   return null;
 }
 
-function pickFillFirst(accounts: PoolAccount[], family?: string | null, floor: number = DEFAULT_POOL_HEADROOM_FLOOR): PoolAccount | null {
+function pickFillFirst(accounts: PoolAccount[], family: string | null | undefined, floors: PoolHeadroomFloors, now: number): PoolAccount | null {
   let best: PoolAccount | null = null;
   for (const a of accounts) {
     if (best !== null && a.alias >= best.alias) continue;
-    if (isAboveHeadroomFloor(computeHeadroom(a.rateLimit, family), floor)) best = a;
+    if (isAbovePoolFloors(a.rateLimit, family, floors, now)) best = a;
   }
   return best;
 }
@@ -1324,15 +1381,22 @@ export class AccountPool {
 
   /** Headroom at/below which a seat counts as drained — see DEFAULT_POOL_HEADROOM_FLOOR. */
   readonly headroomFloor: number;
+  readonly headroomFloors: Readonly<PoolHeadroomFloors>;
   /** Only an explicitly configured floor is a hard stop; the implicit 2% remains a preference. */
   readonly hardHeadroomFloor: boolean;
 
   constructor(
     readonly strategy: PoolStrategy = 'headroom',
     headroomFloor?: number,
+    overrides: Partial<PoolHeadroomFloors> = {},
   ) {
     this.headroomFloor = headroomFloor ?? DEFAULT_POOL_HEADROOM_FLOOR;
-    this.hardHeadroomFloor = headroomFloor !== undefined;
+    this.headroomFloors = {
+      fiveHour: overrides.fiveHour ?? this.headroomFloor,
+      sevenDay: overrides.sevenDay ?? this.headroomFloor,
+    };
+    this.hardHeadroomFloor = headroomFloor !== undefined
+      || overrides.fiveHour !== undefined || overrides.sevenDay !== undefined;
   }
 
   add(alias: string, opts: {
@@ -1532,7 +1596,7 @@ export class AccountPool {
       }
       if (isCoolingAfterRejection(a, now)) return a.rateLimit.cooldownUntil ?? now;
       if (this.hardHeadroomFloor && isAccountEligible(a, now, family)) {
-        return floorParkedUntil(a.rateLimit, family, this.headroomFloor, now);
+        return floorParkedUntil(a.rateLimit, family, this.headroomFloors, now);
       }
       return null;
     });
@@ -1574,7 +1638,7 @@ export class AccountPool {
       const bound = this.accounts.get(binding.alias);
       if (bound
         && isAccountEligible(bound, now, family)
-        && isAboveHeadroomFloor(computeHeadroom(bound.rateLimit, family), this.headroomFloor)
+        && isAbovePoolFloors(bound.rateLimit, family, this.headroomFloors, now)
       ) {
         // Refresh the idle timer. A session that keeps taking turns must never
         // be reaped or rebound while active — that would strand its warm prompt
@@ -1660,17 +1724,17 @@ export class AccountPool {
   private pickEligible(eligible: PoolAccount[], family: string | null | undefined, now: number): PoolAccount | null {
     if (this.strategy === 'fill-first' || this.strategy === 'expiring-first') {
       const first = this.strategy === 'fill-first'
-        ? pickFillFirst(eligible, family, this.headroomFloor)
-        : pickExpiringFirst(eligible, family, this.headroomFloor, now);
+        ? pickFillFirst(eligible, family, this.headroomFloors, now)
+        : pickExpiringFirst(eligible, family, this.headroomFloors, now);
       if (first) return first;
     }
     if (!this.hardHeadroomFloor) return pickMaxHeadroom(eligible, family, this.strategy === 'headroom-by-plan');
     const aboveFloor = eligible.filter(a =>
-      isAboveHeadroomFloor(computeHeadroom(a.rateLimit, family, now), this.headroomFloor),
+      isAbovePoolFloors(a.rateLimit, family, this.headroomFloors, now),
     );
     return aboveFloor.length > 0
       ? pickMaxHeadroom(aboveFloor, family, this.strategy === 'headroom-by-plan')
-      : pickFloorProbe(eligible, family, this.headroomFloor, now);
+      : pickFloorProbe(eligible, family, this.headroomFloors, now);
   }
 
   /**
@@ -1694,7 +1758,7 @@ export class AccountPool {
       && !excluded.has(a.alias)
       && a.organizationId === organizationId
       && isAccountEligible(a, now, family)
-      && isAboveHeadroomFloor(computeHeadroom(a.rateLimit, family, now), this.headroomFloor),
+      && isAbovePoolFloors(a.rateLimit, family, this.headroomFloors, now),
     );
     return peers.length > 0 ? this.pickEligible(peers, family, now) : null;
   }
@@ -1842,10 +1906,10 @@ export class AccountPool {
   canPrefer(account: PoolAccount, now = Date.now(), family?: string | null): boolean {
     if (!isAccountEligible(account, now, family)) return false;
     if (!this.hardHeadroomFloor) return true;
-    if (isAboveHeadroomFloor(computeHeadroom(account.rateLimit, family, now), this.headroomFloor)) return true;
+    if (isAbovePoolFloors(account.rateLimit, family, this.headroomFloors, now)) return true;
     // A stale below-floor reading needs one probe to refresh it; a reading
     // with a known future reset remains hard-parked until that reset.
-    return floorParkedUntil(account.rateLimit, family, this.headroomFloor, now) === null;
+    return floorParkedUntil(account.rateLimit, family, this.headroomFloors, now) === null;
   }
 
   all(): PoolAccount[] {
@@ -1885,7 +1949,7 @@ export class AccountPool {
   async waitForAccount(): Promise<PoolAccount> {
     const immediate = this.select();
     if (immediate && (this.hardHeadroomFloor
-      || isAboveHeadroomFloor(computeHeadroom(immediate.rateLimit), this.headroomFloor))) return immediate;
+      || isAbovePoolFloors(immediate.rateLimit, undefined, this.headroomFloors, Date.now()))) return immediate;
 
     if (this.queue.length >= this.queueMaxSize) {
       throw new Error('Queue full — all accounts exhausted');
@@ -1931,7 +1995,7 @@ export class AccountPool {
       // The implicit floor keeps its historical queueing behavior. In hard
       // mode select() has already applied the floor, including stale probes.
       if (!this.hardHeadroomFloor
-          && !isAboveHeadroomFloor(computeHeadroom(account.rateLimit), this.headroomFloor)) break;
+          && !isAbovePoolFloors(account.rateLimit, undefined, this.headroomFloors, Date.now())) break;
 
       const entry = this.queue.shift();
       if (entry) entry.resolve(account);
