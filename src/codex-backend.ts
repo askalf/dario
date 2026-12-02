@@ -47,7 +47,7 @@ import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
-import { loadCodexAccount } from './codex-accounts.js';
+import { loadCodexAccount, loadAllCodexAccounts } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey } from './codex-identity.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
@@ -415,6 +415,13 @@ async function consumeWatched(
   // The hold's epoch: the outcome is classified here, before any read-back starts, so only a read that
   // starts from now on can show the limit with room.
   const epoch = codexReadEpoch();
+  // A reset used, or whose use is unresolved, changes the account's usage for every login of it: the other
+  // seats on this account are forgotten too (their generation advances, so a read they have out records
+  // nothing). A seat on another account, a replacement included, is left as it is.
+  if (state === 'used' || !(state === 'available' && 'status' in posted && posted.status >= 400 && posted.status < 500)) {
+    const siblings = await loadAllCodexAccounts().catch(() => [] as CodexAccountCredentials[]);
+    for (const a of siblings) if (a.alias !== creds.alias && codexAccountKey(a) === keys[0]) forgetCodexUsage(a.alias);
+  }
   if (state === 'used') {
     for (const key of keys) spentLimits.set(key, { slots: spentOn, epoch, state: 'confirmed', redeemRequestId });
     let usageFresh = false;

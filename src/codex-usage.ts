@@ -269,7 +269,8 @@ export function recordCodexResetCredits(alias: string, credits: CodexResetCredit
   const m = resetCredits.get(alias) ?? new Map<string, CodexResetCredits>();
   const key = grant ?? '';
   if (credits) { m.delete(key); m.set(key, { ...credits, grant }); } else m.delete(key);
-  while (m.size > 4) m.delete(m.keys().next().value as string);
+  // A login evicted from the cache takes its read order with it.
+  while (m.size > 4) { const old = m.keys().next().value as string; m.delete(old); countTickets.delete(`${alias}\n${old}`); }
   if (m.size) resetCredits.set(alias, m); else resetCredits.delete(alias);
 }
 
@@ -332,8 +333,9 @@ export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: 
   if (ticket === undefined && prev && prev.observedAt > usage.observedAt) return;
   m.delete(key);
   m.set(key, usage);
-  // The readings of a seat's last few logins; older ones belong to logins long replaced.
-  while (m.size > 4) m.delete(m.keys().next().value as string);
+  // The readings of a seat's last few logins; older ones belong to logins long replaced, and take their
+  // read order with them.
+  while (m.size > 4) { const old = m.keys().next().value as string; m.delete(old); readingTickets.delete(`${alias}\n${old}`); }
   readings.set(alias, m);
 }
 

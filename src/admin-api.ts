@@ -884,7 +884,9 @@ export async function handleAdminRequest(
       }
       const status = outcome.ok ? 200 : outcome.status;
       deps.audit?.({ action: 'reset_credit_consume', ok: outcome.ok, status, alias, remote, engine: 'codex', detail: outcome.creditId });
-      send(res, status, { alias, ...outcome, usage: codexUsageView(alias, Date.now(), codexGrantKey(account)) });
+      // The login key the outcome carries (it names the upstream account) is internal: it is not answered.
+      const { grant: _grant, ...shown } = outcome as typeof outcome & { grant?: string };
+      send(res, status, { alias, ...shown, usage: codexUsageView(alias, Date.now(), codexGrantKey(account)) });
       return true;
     }
     // DELETE /admin/codex/accounts/<alias>

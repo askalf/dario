@@ -834,6 +834,30 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   check('a nearer deadline superseded by a newer poll that still shows the week full and live: the reset is used', superseded.status === 200 && upstreamCalls('/consume').length === 1, JSON.stringify(superseded.body));
   check('...and no call is left watching once the calls are done', usage._codexReadingWatchCountForTest() === 0);
 
+  // A reset changes the account's usage for every login of it: a sibling's cached and in-flight readings go.
+  reset();
+  const sibId = idOf('acct-sib-reset');
+  for (const a of ['alpha', 'bravo']) await writeFile(join(accountsDir, `${a}.json`), JSON.stringify({ alias: a, accessToken: jwt(a), refreshToken: `rt-${a}`, expiresAt: Date.now() + 3_600_000, idToken: sibId }));
+  const bravoLogin = (await accounts.loadAllCodexAccounts()).find((a) => a.alias === 'bravo');
+  const bravoGrant = backend.codexGrantKey(bravoLogin);
+  usage.recordCodexUsage('bravo', { primary: { usedPercent: 100, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('bravo', bravoGrant), bravoGrant);
+  const sibConsume = (state.gates.consume = makeGate());
+  const sibUse = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  await sibConsume.reached;
+  const sibPollGate = (state.gates.usage = makeGate());
+  const sibPoll = backend.seedCodexUsage(bravoLogin);
+  await sibPollGate.reached;
+  sibConsume.open();
+  const sibUsed = await sibUse;
+  check('a reset used through one login forgets the cached reading of another login of the account', sibUsed.status === 200 && usage.codexUsageFor('bravo', bravoGrant) === null, JSON.stringify({ status: sibUsed.status, bravo: usage.codexUsageFor('bravo', bravoGrant) }));
+  state.weekly = 100;
+  sibPollGate.open();
+  const sibPolled = await sibPoll;
+  check('...and a poll that login had out across the reset records nothing', sibPolled === false && usage.codexUsageFor('bravo', bravoGrant) === null, JSON.stringify({ sibPolled, bravo: usage.codexUsageFor('bravo', bravoGrant) }));
+  check('the reset answer does not carry the internal login key', !('grant' in sibUsed.body), JSON.stringify(Object.keys(sibUsed.body)));
+  await seat('alpha');
+  await seat('bravo');
+
   // Percentages outside 0-100 are no reading: they neither authorize a reset nor release a hold.
   reset();
   state.usageRawJson = { rate_limit: { limit_reached: false, primary_window: { used_percent: 101, limit_window_seconds: 604800 } } };
