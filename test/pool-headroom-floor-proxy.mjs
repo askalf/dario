@@ -46,9 +46,9 @@ const fetchImpl = async (url) => {
   }), { status: 200, headers: {
     'content-type': 'application/json',
     'anthropic-ratelimit-unified-status': 'allowed_warning',
-    'anthropic-ratelimit-unified-5h-utilization': '0.96',
-    'anthropic-ratelimit-unified-7d-utilization': '0.10',
-    'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+    'anthropic-ratelimit-unified-5h-utilization': '0.89',
+    'anthropic-ratelimit-unified-7d-utilization': '0.80',
+    'anthropic-ratelimit-unified-representative-claim': 'seven_day',
     'anthropic-ratelimit-unified-reset': String(reset),
   } });
 };
@@ -57,7 +57,7 @@ const { startProxy } = await import('../dist/proxy.js');
 const port = await freePort();
 await startProxy({
   host: '127.0.0.1', port, passthrough: true, noLiveCapture: true,
-  poolHeadroomFloor: '5%', fetchImpl,
+  poolHeadroomFloor: '5%', poolHeadroomFloor7d: '20%', fetchImpl,
 });
 const base = `http://127.0.0.1:${port}`;
 for (let i = 0; i < 50; i++) {
@@ -73,6 +73,10 @@ const first = await messages();
 await first.text();
 check('the first request learns the below-floor reading upstream', first.status === 200 && inferenceCalls === 1,
   `${first.status}, calls=${inferenceCalls}`);
+
+const { pool } = await (await fetch(`${base}/status`)).json();
+check('/status keeps the shared floor and reports both effective floors',
+  pool?.headroomFloor === 0.05 && pool.headroomFloor5h === 0.05 && pool.headroomFloor7d === 0.2, JSON.stringify(pool));
 
 const second = await messages();
 const secondBody = await second.text();

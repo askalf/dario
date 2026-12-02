@@ -48,7 +48,7 @@ function readBudgetFlags(args: string[]): KeyBudget | undefined {
   return budget;
 }
 import { loadAllAccounts as loadAllAccountsForIdentity, regenerateClientIdentity } from './accounts.js';
-import { maskEmail, parsePoolHeadroomFloor, headroomFloorProblem, headroomFloorFlagProblem, configuredPoolRouting, describePoolStrategy } from './pool.js';
+import { maskEmail, parsePoolHeadroomFloor, headroomFloorProblem, headroomFloorFlagProblem, resolvePoolHeadroomFloor, resolvePoolHeadroomOverrides, configuredPoolRouting, describePoolStrategy } from './pool.js';
 import { realpathSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -597,6 +597,18 @@ async function proxy() {
     if (floorProblem) console.warn(`[dario] ${floorSource}: ${floorProblem} Using the default 2%.`);
   }
 
+  const { overrides, issues } = resolvePoolHeadroomOverrides(fileCfg.pool, process.env, args);
+  for (const { source, problem, isFlag } of issues) {
+    if (isFlag) {
+      console.error(`[dario] Invalid ${source}: ${problem}`);
+      process.exit(1);
+    }
+    const shared = resolvePoolHeadroomFloor(poolHeadroomFloor);
+    console.warn(`[dario] ${source}: ${problem} Using the shared ${Math.round(shared * 1000) / 10}% floor.`);
+  }
+  const poolHeadroomFloor5h = overrides.fiveHour;
+  const poolHeadroomFloor7d = overrides.sevenDay;
+
   // --pool-shared-state — share rate-limit readings and sticky bindings with
   // the other instances through the refresh-lock service (docs/multi-instance.md).
   const poolSharedState = args.includes('--pool-shared-state')
@@ -852,7 +864,7 @@ async function proxy() {
     process.exit(1);
   }
 
-  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, thinkTimeBaseMs, thinkTimePerTokenMs, thinkTimeJitterMs, thinkTimeMaxMs, sessionStartMinMs, sessionStartJitterMs, stealth, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, preserveOutputFormat, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
+  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, thinkTimeBaseMs, thinkTimePerTokenMs, thinkTimeJitterMs, thinkTimeMaxMs, sessionStartMinMs, sessionStartJitterMs, stealth, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, preserveOutputFormat, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
 }
 
 /**
@@ -1596,7 +1608,7 @@ async function accounts() {
     {
       const { loadConfig } = await import('./config-file.js');
       const routing = configuredPoolRouting(loadConfig().config.pool);
-      console.log(`  Routing: ${describePoolStrategy(routing.strategy, routing.headroomFloor)}`);
+      console.log(`  Routing: ${describePoolStrategy(routing.strategy, routing.headroomFloor, routing.overrides)}`);
     }
     if (aliases.length === 1) {
       console.log('  (A pool of one — add another with `dario accounts add <alias>` to load-balance.)');
@@ -2558,6 +2570,15 @@ export const FULL_HELP = `
                              of a window (dario#1333).
                              Env: DARIO_POOL_HEADROOM_FLOOR;
                              config: pool.headroomFloor.
+    --pool-headroom-floor-5h=<ratio|percent>
+    --pool-headroom-floor-7d=<ratio|percent>
+                             Override the shared floor for one window.
+                             Per window: flag, env, then config. Either
+                             override also makes the Claude floors hard.
+                             Env: DARIO_POOL_HEADROOM_FLOOR_5H and
+                             DARIO_POOL_HEADROOM_FLOOR_7D.
+                             Config: pool.headroomFloor5h and
+                             pool.headroomFloor7d.
     --pool-fallback=<model>  When every pool seat is drained or cooling,
                              serve the request as <model> from whichever
                              provider can, instead of surfacing the

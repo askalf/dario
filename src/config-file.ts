@@ -120,6 +120,9 @@ export interface DarioConfig {
     strategy?: 'headroom' | 'headroom-by-plan' | 'fill-first' | 'expiring-first';
     /** Headroom at/below which a seat counts as drained — ratio 0.02..0.5 (dario#1333). */
     headroomFloor?: number;
+    /** Optional ratio or percent overrides for each window. */
+    headroomFloor5h?: string | number;
+    headroomFloor7d?: string | number;
   };
 
   // Per-request overrides
@@ -480,6 +483,12 @@ function sanitize(parsed: Record<string, unknown>): DarioConfig {
     }
     if (typeof parsed.pool.headroomFloor === 'number' && Number.isFinite(parsed.pool.headroomFloor)) {
       out.pool.headroomFloor = parsed.pool.headroomFloor;
+    }
+    for (const key of ['headroomFloor5h', 'headroomFloor7d'] as const) {
+      const value = parsed.pool[key];
+      if (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) {
+        out.pool[key] = value;
+      }
     }
   }
 
