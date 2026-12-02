@@ -3814,7 +3814,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // the one it names. Every fallback below picks only among the models it allows: the pool chain in
     // both directions, the credits rung, the openai-compat backend, a continuation and the family
     // fallback. With none allowed the request gets what it would get with no fallback configured.
-    // Undefined for a request whose key names no models, so its fallbacks are exactly as before.
+    // Undefined when neither the key nor a carried list names models: then no fallback candidate is
+    // filtered.
     // A request dario sent back through its own front door (KEY_MODELS_HEADER) carries the allowlist
     // of the key the client used; a request on a named key with an allowlist keeps its own.
     const policyModels: readonly string[] | null = requestAuth.ok && requestAuth.key?.models?.length
@@ -3826,12 +3827,29 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // Each rung judged as the model it would send: a Claude pool target after the server's
     // --model / --fast-model override and the long-context label strip (as dispatch applies them),
     // a credits target without the label thinCreditsBody strips.
+    // openaiToAnthropic hands a chat body with no `messages` back as it came, the server's override
+    // unapplied, so a Claude target goes up as itself there. Judged once, from the body as it was
+    // received (set where it is read), and only when a fallback asks.
+    let receivedBody: Buffer | null = null;
+    let overrideReachesMemo: boolean | null = null;
+    const overrideReaches = (): boolean => {
+      if (overrideReachesMemo !== null) return overrideReachesMemo;
+      let reaches = true;
+      if (isOpenAI && receivedBody) {
+        try {
+          const b = JSON.parse(receivedBody.toString()) as unknown;
+          reaches = !(b !== null && typeof b === 'object' && !Array.isArray(b) && !(b as { messages?: unknown }).messages);
+        } catch { reaches = true; }
+      }
+      overrideReachesMemo = reaches;
+      return reaches;
+    };
     const fallbackPolicy: FallbackPolicy | undefined = fallbackAllows
       ? {
           allows: fallbackAllows,
           // Dispatch strips the `[1m]` label everywhere but a passthrough /v1/messages request.
           claude: (m: string) => {
-            const wire = selectModelOverride(m, modelOverride, fastModelOverride) ?? m;
+            const wire = (overrideReaches() ? selectModelOverride(m, modelOverride, fastModelOverride) : null) ?? m;
             return fallbackAllows(!passthrough || isCountTokens ? stripContext1mTag(wire) : wire);
           },
           credits: (m: string) => fallbackAllows(stripContext1mTag(m)),
@@ -4659,6 +4677,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         clearTimeout(bodyTimeout);
       }
       let body = Buffer.concat(chunks);
+      receivedBody = body;
       // A key armed with `dario keys transcript` keeps what was said and what came
       // back (transcripts.ts). Here, ahead of the model and budget guards, so a refusal
       // is on the record too, and ahead of the rewrites: below this line `body` is

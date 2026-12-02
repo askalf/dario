@@ -315,6 +315,20 @@ header('C: --model forces claude-opus-5-5, the chain names claude-sonnet-5, Chat
   before = claudeC.calls;
   r = await chat(PORT_C, gptOpus, GPT_SLUG); await r.text();
   check('a key that allows Opus is served, as Opus', r.status === 200 && claudeC.calls === before + 1 && claudeC.models.at(-1) === 'claude-opus-5-5', `${r.status} ${claudeC.calls - before} ${claudeC.models.at(-1)}`);
+  // A chat body with no messages is handed on as it came, the --model override unapplied: Sonnet
+  // goes up as Sonnet, so the pick judges Sonnet.
+  const bare = (key) => fetch(`http://127.0.0.1:${PORT_C}/v1/chat/completions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': key },
+    body: JSON.stringify({ model: GPT_SLUG, max_tokens: 16 }),
+  });
+  before = claudeC.calls;
+  r = await bare(gptSonnet); const b3 = await r.text();
+  check('a chat body with no messages: a key that allows Sonnet is served, and Sonnet is what goes up',
+    r.status === 200 && claudeC.calls === before + 1 && claudeC.models.at(-1) === 'claude-sonnet-5', `${r.status} ${claudeC.calls - before} ${claudeC.models.at(-1)} ${b3.slice(0, 200)}`);
+  before = claudeC.calls;
+  r = await bare(gptOpus); const b4 = await r.text();
+  check('...and a key that allows Opus but not Sonnet is not: Sonnet, not Opus, is what would go up',
+    r.status === 429 && claudeC.calls === before, `${r.status} ${claudeC.calls - before} ${b4.slice(0, 200)}`);
 }
 
 header('D: the chain names claude-sonnet-5[1m], which the template sends as the base id');
