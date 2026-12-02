@@ -18,6 +18,6 @@ concurrency:
 
 jobs:
   public-text:
-    uses: askalf/ci/.github/workflows/public-text.yml@876960bbc7e3bd712c9e933a2612247f224e300e # main 2026-12-02, askalf/ci#284
+    uses: askalf/ci/.github/workflows/public-text.yml@5785869efd90099bb859e6db702defe002ffa4c4 # main 2026-12-02, askalf/ci#287
     with:
-      redline-ref: 876960bbc7e3bd712c9e933a2612247f224e300e
+      redline-ref: 5785869efd90099bb859e6db702defe002ffa4c4
