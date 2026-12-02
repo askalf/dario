@@ -98,6 +98,14 @@ header('detectDrift: compares the capture version, not the replay label');
 
   const blank = detectDrift(templateFixture({ _version: '2.1.104', _capturedVersion: '' }), '2.1.104');
   check('an empty _capturedVersion falls back to _version', blank.drifted === false && blank.cachedVersion === '2.1.104');
+
+  // A live capture whose header token carries a leading v names the same
+  // release the installed-version probe reads without one.
+  const prefixed = detectDrift(templateFixture({ _version: 'v2.1.281-beta.1', _source: 'live' }), '2.1.281-beta.1');
+  check('header token v2.1.281-beta.1 vs probed 2.1.281-beta.1: the same release, no drift', prefixed.drifted === false);
+  check('a different release still drifts', detectDrift(templateFixture({ _version: 'v2.1.281-beta.1' }), '2.1.281').drifted === true);
+  check('the template line adds no replay note for a v-prefixed copy of the capture release',
+    !describeTemplate(templateFixture({ _version: 'v2.1.334', _capturedVersion: '2.1.334' })).includes('replayed as'));
 }
 
 // ======================================================================

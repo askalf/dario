@@ -5,7 +5,7 @@
  * side-effect chain.
  */
 
-import { compareRelease, isRelease } from './_cc-release.mjs';
+import { compareRelease, isRelease, replayToken } from './_cc-release.mjs';
 
 /**
  * Compare two dotted-numeric version strings. Returns true iff `a` is
@@ -199,7 +199,7 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   // check on `_version` below is a forward check on the user-agent too.
   const agent = parsed.header_values?.['user-agent'];
   if (typeof agent === 'string') {
-    const token = /^claude-cli\/([^\s]+)/.exec(agent)?.[1];
+    const token = replayToken(agent);
     if (compareRelease(token, current) !== 0) {
       throw new Error(`the user-agent token ${JSON.stringify(token ?? null)} and _version ${current} disagree, so the replay label cannot move as one`);
     }
@@ -214,7 +214,7 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   const subs = [
     ['_version', /("_version":\s*")[^"]+(")/],
     ['_supportedMaxTested', /("_supportedMaxTested":\s*")[^"]+(")/],
-    ['user-agent', /("user-agent":\s*"claude-cli\/)[^\s"]+(\s[^"]*")/],
+    ['user-agent', /("user-agent":\s*"claude-cli\/)[^\s"]+((?:\s[^"]*)?")/],
   ];
 
   let text = jsonText;
@@ -224,7 +224,23 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
     }
     text = text.replace(re, `$1${target}$2`);
   }
-  return { text, before: current, after: target, captured };
+  const agentAfter = JSON.parse(text).header_values?.['user-agent'];
+  return { text, before: current, after: target, captured, agent: typeof agentAfter === 'string' ? agentAfter : null };
+}
+
+/**
+ * The changelog note for a label move, written word for word by both label
+ * movers (scripts/label-sync.mjs and scripts/auto-draft-drift-fix.mjs), from
+ * bumpTemplateLabels' result: the new and the old label, the user-agent value
+ * the bundle now replays (when it has one), and the release its contents were
+ * captured on, which the label move does not change.
+ */
+export function labelNote({ after, before, captured, agent }) {
+  return [
+    `- **The bundled template is labelled Claude Code ${after}.** It was labelled ${before}.`,
+    ...(typeof agent === 'string' ? [`Its \`user-agent\` value is \`${agent}\`.`] : []),
+    `Its contents are still the ones captured on Claude Code ${captured}, the release \`dario doctor\` and proxy startup name when they use the bundle.`,
+  ].join(' ');
 }
 
 /**

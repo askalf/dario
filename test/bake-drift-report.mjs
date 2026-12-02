@@ -5,7 +5,7 @@
 
 import { unifiedDiff, computeDrift, meaningfulTemplateKeys, TRANSIENT_TEMPLATE_FIELDS, describeTool, formatDriftReport, interpretDrift, formatDriftSummary, MODEL_CONDITIONAL_BETAS, REMOTE_CONFIG_CONDITIONAL_BETAS, normalizeMemoryPath, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning, ISSUE_881_MARKER, ISSUE_881_BASELINE_LEN, ISSUE_881_ANOMALY_LEN } from '../scripts/drift-report.mjs';
 import { describeBundleChange, formatRebakeSummary, formatRebakeChangelog, formatVariantOnlySummary, familyLabel, rebakePrAction, labelSyncTarget, bakeReleaseCheck, replayLabelRefusal } from '../scripts/drift-report.mjs';
-import { bumpTemplateLabels } from '../scripts/_drift-patch-helpers.mjs';
+import { bumpTemplateLabels, labelNote } from '../scripts/_drift-patch-helpers.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -552,6 +552,36 @@ header('bakeReleaseCheck and replayLabelRefusal: the bake decisions');
   const second = JSON.parse(bumpTemplateLabels(first, '2.1.335').text);
   check('consecutive label moves keep _version and the user-agent token equal',
     second._version === '2.1.335' && second.header_values['user-agent'] === ua('2.1.335'));
+
+  // One user-agent shape for the bake and the writer (replayToken): a bare
+  // `claude-cli/<v>` is baked and later moved; a token after a prefix is
+  // neither baked nor moved.
+  const bareBundle = (version) => JSON.stringify({
+    _version: version, _supportedMaxTested: version, _capturedVersion: version,
+    header_values: { 'user-agent': `claude-cli/${version}` },
+  }, null, 2) + '\n';
+  check('bare user-agent claude-cli/2.1.334: baked', replayLabelRefusal({ header: '2.1.334', userAgent: 'claude-cli/2.1.334', prevLabel: '2.1.333', allowOlder: false }) === null);
+  let bareMoved = null;
+  try { bareMoved = JSON.parse(bumpTemplateLabels(bareBundle('2.1.334'), '2.1.335').text); } catch { bareMoved = null; }
+  check('bare user-agent: the next label move applies, token included', bareMoved?._version === '2.1.335' && bareMoved?.header_values['user-agent'] === 'claude-cli/2.1.335');
+  check('prefixed user-agent: not baked', typeof replayLabelRefusal({ header: '2.1.334', userAgent: 'sdk claude-cli/2.1.334 (external)', prevLabel: '2.1.333', allowOlder: false }) === 'string');
+  let prefixedMoved = true;
+  try {
+    bumpTemplateLabels(JSON.stringify({ _version: '2.1.334', _supportedMaxTested: '2.1.334', _capturedVersion: '2.1.334', header_values: { 'user-agent': 'sdk claude-cli/2.1.334 (external)' } }, null, 2) + '\n', '2.1.335');
+  } catch { prefixedMoved = false; }
+  check('prefixed user-agent: not moved', prefixedMoved === false);
+}
+
+header('labelNote: the changelog note for a label move');
+{
+  const note = labelNote({ after: '2.1.334', before: '2.1.333', captured: '2.1.332', agent: 'claude-cli/2.1.334 (external, sdk-cli)' });
+  check('names the new and the old label, the user-agent written and the capture release',
+    note.startsWith('- **The bundled template is labelled Claude Code 2.1.334.** It was labelled 2.1.333.')
+    && note.includes('`claude-cli/2.1.334 (external, sdk-cli)`') && note.includes('captured on Claude Code 2.1.332,'));
+  const noAgent = labelNote({ after: '2.1.334', before: '2.1.333', captured: '2.1.332', agent: null });
+  check('a bundle with no user-agent: no user-agent sentence', !noAgent.includes('user-agent') && noAgent.includes('captured on Claude Code 2.1.332,'));
+  const dash = [0x2013, 0x2014].some((c) => note.includes(String.fromCharCode(c)));
+  check('no em or en dash', !dash);
 }
 
 

@@ -54,6 +54,7 @@ import {
   buildPrBody,
   addPinnedVersion,
   bumpTemplateLabels,
+  labelNote,
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
 import { compareRelease } from './_cc-release.mjs';
@@ -170,6 +171,7 @@ const templatePath = join(repoRoot, templateRel);
 let labelBefore = null;
 let labelSkipped = '';
 let capturedOn = null;
+let labelAgent = null;
 try {
   const templateText = readFileSync(templatePath, 'utf-8');
   const currentLabel = JSON.parse(templateText)._version;
@@ -183,6 +185,7 @@ try {
     writeFileSync(templatePath, labels.text, 'utf-8');
     labelBefore = labels.before;
     capturedOn = labels.captured;
+    labelAgent = labels.agent;
   } else {
     labelSkipped = `the template is labelled ${currentLabel}, already at or past ${ccVersion}`;
   }
@@ -249,8 +252,7 @@ const driftBullet = rangeBullet(ccVersion, before);
 // The note scripts/label-sync.mjs writes, word for word, so the released changelog reads the same
 // whichever path moved the label.
 const labelBullet = labelBefore === null ? '' :
-  `\n- **The bundled template is labelled Claude Code ${ccVersion}.** It was labelled ${labelBefore}. ` +
-  `Its \`user-agent\` value is \`claude-cli/${ccVersion} (external, sdk-cli)\`.`;
+  `\n${labelNote({ after: ccVersion, before: labelBefore, captured: capturedOn, agent: labelAgent })}`;
 const changelogUpdated = appendUnreleased(
   promoted,
   driftBullet + labelBullet,

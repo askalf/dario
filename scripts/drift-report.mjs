@@ -6,7 +6,7 @@
 //
 // Added in v4.5.0 — unified-diff snippets in drift reports.
 
-import { compareRelease, isRelease, parseRelease } from './_cc-release.mjs';
+import { compareRelease, isRelease, parseRelease, replayToken } from './_cc-release.mjs';
 
 /**
  * Betas that `betaForModel()` (src/proxy.ts) appends to the base set per-request
@@ -149,7 +149,7 @@ export function bakeReleaseCheck({ binary, prevLabel, prevCaptured, allowOlder }
  */
 export function replayLabelRefusal({ header, userAgent, prevLabel, allowOlder }) {
   const labels = [['the extracted version', header]];
-  if (typeof userAgent === 'string') labels.push(['the user-agent token', /claude-cli\/([^\s"]+)/.exec(userAgent)?.[1] ?? null]);
+  if (typeof userAgent === 'string') labels.push(['the user-agent token', replayToken(userAgent)]);
   for (const [what, v] of labels) {
     if (!isRelease(v)) {
       return `${what} of the capture names no release (${JSON.stringify(v ?? null)}), so the bundle's replay label would be unusable; nothing is written.`;

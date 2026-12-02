@@ -401,6 +401,8 @@ header('auto-draft-drift-fix.mjs end to end: the body matches whether the versio
   const moved = JSON.parse(ok.template);
   check('the template label: moved to the new version in all three fields and staged', ok.out.changedFiles.includes(TEMPLATE) && moved._version === next && moved._supportedMaxTested === next && moved.header_values['user-agent'] === `claude-cli/${next} (external, sdk-cli)` && moved._captured === '2026-10-01T00:00:00Z' && moved._capturedVersion === '2.1.100');
   check('the template label: the changelog carries the label note under the range note', ok.changelog.includes(`- **The bundled template is labelled Claude Code ${next}.** It was labelled ${maxTested}.`) && ok.changelog.indexOf('is in the supported range') < ok.changelog.indexOf('is labelled Claude Code'));
+  check('the template label: the changelog note names the user-agent written and the release the contents were captured on',
+    ok.changelog.includes(`Its \`user-agent\` value is \`claude-cli/${next} (external, sdk-cli)\`.`) && ok.changelog.includes('captured on Claude Code 2.1.100,'));
   check('the template label: the body and the reason say it moved', ok.out.prBody.includes(`labelled Claude Code ${next}`) && ok.out.prBody.includes(`it was ${maxTested}`) && ok.out.reason.includes(`template label ${maxTested} to ${next}`));
   check('the template label: the body names the capture version doctor compares, not the new label', ok.out.prBody.includes('still the capture made on Claude Code 2.1.100') && !ok.out.prBody.includes('captured contents are unchanged'));
   const uncaptured = draft(undefined, undefined, templateAt(maxTested, {}));

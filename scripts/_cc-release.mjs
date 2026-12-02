@@ -73,3 +73,14 @@ export function compareRelease(a, b) {
   }
   return 0;
 }
+
+/**
+ * The release token of a replayed user-agent value, `claude-cli/<token>` at
+ * the start with anything or nothing after it, or null for any other shape.
+ * The bake (replayLabelRefusal) and the label writer (bumpTemplateLabels)
+ * both read the token here, so a user-agent one accepts the other can move.
+ */
+export function replayToken(userAgent) {
+  if (typeof userAgent !== 'string') return null;
+  return /^claude-cli\/([^\s"]+)/.exec(userAgent)?.[1] ?? null;
+}

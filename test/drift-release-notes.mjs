@@ -66,11 +66,14 @@ for (const [script, args, expectVersions] of [
   const m = NARRATION.exec(bullet);
   check('no workflow or merge narration', m === null, m && m[0]);
   if (script === 'label-sync.mjs') {
-    // The note names the old label, the new label and the user-agent value, with no capture or comparison claim.
+    // The note names the old label, the new label, the user-agent value and the
+    // release the contents were captured on (the bundle's _capturedVersion,
+    // which the move keeps), and no other capture or comparison claim.
     check('names the label it moved to and the one it held', bullet.includes('labelled Claude Code 2.1.281') && bullet.includes('It was labelled 2.1.280.'), bullet);
     check('names the user-agent value', bullet.includes('`claude-cli/2.1.281 (external, sdk-cli)`'), bullet);
-    const claim = /captur|compar|matched|unchanged|no difference|identical|verified/i.exec(bullet);
-    check('makes no claim about a capture or comparison', claim === null, claim && claim[0]);
+    check('names the release the contents were captured on', bullet.includes('captured on Claude Code 2.1.279,'), bullet);
+    const claim = /captur|compar|matched|unchanged|no difference|identical|verified/i.exec(bullet.replace('captured on Claude Code 2.1.279,', ''));
+    check('makes no other claim about a capture or comparison', claim === null, claim && claim[0]);
   }
 }
 
