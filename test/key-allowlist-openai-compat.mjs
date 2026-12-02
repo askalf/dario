@@ -9,8 +9,13 @@
 // claude-sonnet-5 must reach the backend not at all. A key with no allowlist is asked as REFUSED, the
 // first plain entry, as before.
 //
-// Hermetic: mkdtemp HOME with one Claude seat and an openai-compat backend record pointing at a local
-// stub; Anthropic via fetchImpl. No network.
+// A second proxy's chain is only TERRA_HIGH (an effort-suffixed entry). Its ChatGPT seat lists TERRA and
+// answers 429. A key allowed TERRA but not TERRA_HIGH may be served by the seat (its pick strips the
+// suffix), but the openai-compat backend would be asked for TERRA_HIGH, which the key refuses: so it is
+// no next option, the seat keeps its own 429, and the client gets that 429, not another.
+//
+// Hermetic: mkdtemp HOME with one Claude seat, one ChatGPT seat (a local stub) and an openai-compat
+// backend record pointing at a local stub; Anthropic via fetchImpl. No network.
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -31,7 +36,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const CLI = join(here, '..', 'dist', 'cli.js');
 
 const OAI_PORT = await freePort();
+const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
+const PROXY_PORT_2 = await freePort();
+const TERRA = 'gpt-5.6-terra';
+const TERRA_HIGH = `${TERRA}:high`;
 const ROOT_KEY = 'root-secret-for-the-test';
 const REFUSED = 'gpt-4.1';
 const ALLOWED = 'gpt-4o-mini';
@@ -59,11 +68,33 @@ const oaiStub = createServer((req, res) => {
 });
 await new Promise((r) => oaiStub.listen(OAI_PORT, '127.0.0.1', r));
 
+// The ChatGPT seat: lists TERRA and answers every response with a 429 that names the seat.
+const codex = { responses: 0 };
+const codexStub = createServer((req, res) => {
+  if (req.url.startsWith('/models')) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ models: [{ slug: TERRA, visibility: 'list' }] }));
+    return;
+  }
+  if (req.url.startsWith('/responses')) {
+    req.on('data', () => {});
+    req.on('end', () => {
+      codex.responses++;
+      res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '120' });
+      res.end(JSON.stringify({ error: { message: 'the seat itself is rate limited', type: 'rate_limit_error' } }));
+    });
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise((r) => codexStub.listen(CODEX_PORT, '127.0.0.1', r));
+
 // HOME before importing any dist module: the accounts and backend modules resolve their dirs at load.
 const tmpHome = await mkdtemp(join(tmpdir(), 'dario-key-allowlist-openai-compat-'));
 process.env.HOME = tmpHome; process.env.USERPROFILE = tmpHome;
 process.env.DARIO_API_KEY = ROOT_KEY;
 process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
+process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
 delete process.env.DARIO_CODEX_ACCOUNT;
 delete process.env.DARIO_KEYS; delete process.env.DARIO_KEYS_PATH;
 delete process.env.DARIO_LEDGER; delete process.env.DARIO_LEDGER_PATH;
@@ -72,6 +103,10 @@ await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
 await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify({
   alias: 'main', accessToken: 'claude-at', refreshToken: 'claude-rt',
   expiresAt: SIX_HOURS, scopes: ['user:inference'], deviceId: 'dev-1', accountUuid: 'uuid-1',
+}));
+await mkdir(join(tmpHome, '.dario', 'codex-accounts'), { recursive: true });
+await writeFile(join(tmpHome, '.dario', 'codex-accounts', 'solo.json'), JSON.stringify({
+  alias: 'solo', accessToken: 'codex-at-solo', refreshToken: 'codex-rt-solo', expiresAt: SIX_HOURS,
 }));
 await mkdir(join(tmpHome, '.dario', 'backends'), { recursive: true });
 await writeFile(join(tmpHome, '.dario', 'backends', 'stub.json'), JSON.stringify({
@@ -87,7 +122,8 @@ const secretIn = (s) => (s.match(/dk_[0-9a-f]{48}/) ?? [null])[0];
 const narrow = secretIn((await runCli(['keys', 'create', 'narrow', `--models=claude-sonnet-5,${ALLOWED}`])).out);
 const claudeOnly = secretIn((await runCli(['keys', 'create', 'claude-only', '--models=claude-sonnet-5'])).out);
 const open = secretIn((await runCli(['keys', 'create', 'open'])).out);
-check('three named keys were created', Boolean(narrow && claudeOnly && open));
+const terra = secretIn((await runCli(['keys', 'create', 'terra', `--models=claude-sonnet-5,${TERRA}`])).out);
+check('four named keys were created', Boolean(narrow && claudeOnly && open && terra));
 
 // The Claude seat answers every request with a rejecting 429, which parks it.
 const claude = { calls: 0 };
@@ -116,9 +152,16 @@ await startProxy({
   pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false,
   poolFallbackModel: `${REFUSED},${ALLOWED}`, fetchImpl: anthropicFetch,
 });
-for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); } }
-const chat = async (key) => {
-  const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+await startProxy({
+  port: PROXY_PORT_2, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
+  pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false,
+  poolFallbackModel: TERRA_HIGH, fetchImpl: anthropicFetch,
+});
+for (const port of [PROXY_PORT, PROXY_PORT_2]) {
+  for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
+}
+const chat = async (key, port = PROXY_PORT) => {
+  const r = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
     method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body: JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: `openai-compat probe ${Math.random()}` }] }),
   });
@@ -163,7 +206,19 @@ header('a key with no allowlist');
     `${r.status} ${JSON.stringify(asked.slice(before))}`);
 }
 
+header('an effort-suffixed entry the seat may serve and the backend may not');
+{
+  const before = asked.length;
+  const seen = codex.responses;
+  const r = await chat(terra, PROXY_PORT_2);
+  check('the ChatGPT seat is asked, as the slug the key allows', codex.responses === seen + 1, codex.responses - seen);
+  check('the openai-compat backend, which would be asked for the suffixed id the key refuses, is no next option: the client gets the seat\'s own 429, and the backend is not asked',
+    r.status === 429 && r.body.includes('Upstream Codex backend error') && r.body.includes('"account":"solo"') && asked.length === before,
+    `${r.status} ${JSON.stringify(asked.slice(before))} ${r.body.slice(0, 300)}`);
+}
+
 console.log = origLog;
 console.log(`\n${pass} pass, ${fail} fail`);
 oaiStub.close();
+codexStub.close();
 process.exit(fail ? 1 : 0);
