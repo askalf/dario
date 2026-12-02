@@ -81,9 +81,9 @@ export function stripModelConditionalBetas(beta) {
  * template DOWNGRADE on 2026-07-02 (PR #632: runner at 2.1.197 against a
  * 2.1.198-baked bundle). An older binary cannot observe forward drift.
  *
- * Two releases (scripts/_cc-release.mjs, prereleases included) compare by
- * compareRelease. Other dotted numerics (`2.1`, `2.1.1.4`) compare number by
- * number, as before.
+ * Two releases (scripts/_cc-release.mjs: three or more dotted numbers, a
+ * prerelease suffix allowed) compare by compareRelease. A shorter dotted
+ * numeric (`2.1`) on either side compares number by number, as before.
  *
  * Fails OPEN: if either version is missing or is neither, returns false; the
  * guard must never block a legitimate bake over a weird version string, and
@@ -140,17 +140,23 @@ export function bakeReleaseCheck({ binary, prevLabel, prevCaptured, allowOlder }
 }
 
 /**
- * Whether a bake may write the capture's header token as the bundle's replay
- * label (`_version`, the claude-cli/<v> dario sends): null when it may, else
- * the reason. The token must be a release, so the label stays usable, and must
- * not be older than the current label unless `allowOlder`.
+ * Whether a bake may write the capture's version labels: `header`, the
+ * extracted `_version`, and the `claude-cli/<v>` token of `userAgent`, the
+ * user-agent value dario will replay. null when it may, else the reason. Each
+ * must be a release, so the label stays usable, and must not be older than
+ * the current label unless `allowOlder`. A capture with no user-agent value
+ * is judged on `header` alone.
  */
-export function replayLabelRefusal({ header, prevLabel, allowOlder }) {
-  if (!isRelease(header)) {
-    return `the capture's headers name no release (${JSON.stringify(header ?? null)}), so the bundle's replay label would be unusable; nothing is written.`;
-  }
-  if (!allowOlder && isOlderCCVersion(header, prevLabel)) {
-    return `the capture's headers name ${header}, older than the bundle's replay label ${prevLabel}; writing it would move the label backwards, so nothing is written (--allow-older-cc for a deliberate downgrade).`;
+export function replayLabelRefusal({ header, userAgent, prevLabel, allowOlder }) {
+  const labels = [['the extracted version', header]];
+  if (typeof userAgent === 'string') labels.push(['the user-agent token', /claude-cli\/([^\s"]+)/.exec(userAgent)?.[1] ?? null]);
+  for (const [what, v] of labels) {
+    if (!isRelease(v)) {
+      return `${what} of the capture names no release (${JSON.stringify(v ?? null)}), so the bundle's replay label would be unusable; nothing is written.`;
+    }
+    if (!allowOlder && isOlderCCVersion(v, prevLabel)) {
+      return `${what} of the capture is ${v}, older than the bundle's replay label ${prevLabel}; writing it would move the label backwards, so nothing is written (--allow-older-cc for a deliberate downgrade).`;
+    }
   }
   return null;
 }

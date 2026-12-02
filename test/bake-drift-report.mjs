@@ -513,6 +513,26 @@ header('bakeReleaseCheck and replayLabelRefusal: the bake decisions');
   check('header at or past the label: written', replayLabelRefusal({ header: '2.1.334', prevLabel: '2.1.333', allowOlder: false }) === null && replayLabelRefusal({ header: '2.1.333', prevLabel: '2.1.333', allowOlder: false }) === null);
   check('--allow-older-cc lets an older header label through, never one naming no release',
     replayLabelRefusal({ header: '2.1.332', prevLabel: '2.1.333', allowOlder: true }) === null && typeof replayLabelRefusal({ header: 'unknown', prevLabel: '2.1.333', allowOlder: true }) === 'string');
+
+  // Four-part releases keep their numeric order in the guard and the target.
+  check('2.1.1 binary under a 2.1.1.4 label: refused as older',
+    bakeReleaseCheck({ binary: '2.1.1', prevLabel: '2.1.1.4', prevCaptured: '2.1.1.4', allowOlder: false }).older === true);
+  check('2.1.1.4 binary over a 2.1.1 label: goes on', bakeReleaseCheck({ binary: '2.1.1.4', prevLabel: '2.1.1', prevCaptured: '2.1.1', allowOlder: false }).ok === true);
+  check('label target 2.1.1.4 -> 2.1.1: none; 2.1.1 -> 2.1.1.4: 2.1.1.4',
+    labelSyncTarget('2.1.1.4', '2.1.1') === null && labelSyncTarget('2.1.1', '2.1.1.4') === '2.1.1.4');
+
+  // The user-agent token dario replays is judged too, not only the
+  // extracted version (which prefers the billing header).
+  const ua = (v) => `claude-cli/${v} (external, sdk-cli)`;
+  check('billing 2.1.334 but user-agent 2.1.332 under a 2.1.333 label: refused',
+    typeof replayLabelRefusal({ header: '2.1.334', userAgent: ua('2.1.332'), prevLabel: '2.1.333', allowOlder: false }) === 'string');
+  check('a user-agent with no claude-cli release: refused',
+    typeof replayLabelRefusal({ header: '2.1.334', userAgent: 'claude-cli/unknown (external, sdk-cli)', prevLabel: '2.1.333', allowOlder: false }) === 'string'
+    && typeof replayLabelRefusal({ header: '2.1.334', userAgent: 'node-fetch', prevLabel: '2.1.333', allowOlder: false }) === 'string');
+  check('both at or past the label: written', replayLabelRefusal({ header: '2.1.334', userAgent: ua('2.1.334'), prevLabel: '2.1.333', allowOlder: false }) === null);
+  const bakeSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'capture-and-bake.mjs'), 'utf8');
+  check('the bake passes the user-agent it will replay',
+    bakeSrc.includes("replayLabelRefusal({ header: scrubbed._version, userAgent: scrubbed.header_values?.['user-agent']"));
 }
 
 

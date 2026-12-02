@@ -538,8 +538,8 @@ if (CHECK_MODE) {
     // ship a deterministic label bump (scripts/label-sync.mjs). Safe to
     // auto-merge precisely because this empty diff PROVES the shape is
     // identical at the live version — only the label moves.
-    // The target is the binary's release, and only a forward plain release
-    // (labelSyncTarget): label-sync refuses anything else.
+    // The target is the binary's release when it sorts after the label
+    // (labelSyncTarget), prereleases included; label-sync applies exactly those.
     const labelTarget = labelSyncTarget(prev._version, ccVersion);
     if (labelTarget) {
       log(`check: no wire-shape drift, but bundled _version (${prev._version}) lags live CC (${labelTarget}); label-only drift.`);
@@ -587,7 +587,7 @@ if (CHECK_MODE) {
 // ── Default mode: write the new template ─────────────────────────────
 // The header token becomes the replay label: it must be a release and must
 // not move the label backwards (unless --allow-older-cc).
-const labelRefusal = replayLabelRefusal({ header: scrubbed._version, prevLabel: prev._version, allowOlder: ALLOW_OLDER_CC });
+const labelRefusal = replayLabelRefusal({ header: scrubbed._version, userAgent: scrubbed.header_values?.['user-agent'], prevLabel: prev._version, allowOlder: ALLOW_OLDER_CC });
 if (labelRefusal) {
   log(`error: ${labelRefusal}`);
   process.exit(1);

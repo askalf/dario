@@ -37,6 +37,15 @@ for (let i = 0; i < order.length; i++) {
   }
 }
 check('releases sort: numbers first, a prerelease just before its release, numeric identifiers numerically and below words', sorted);
+// Further numeric parts extend the numbers (they are no prerelease).
+check('2.1.1 sorts before 2.1.1.4, and back', compareRelease('2.1.1', '2.1.1.4') === -1 && compareRelease('2.1.1.4', '2.1.1') === 1);
+check('a missing part counts as 0', compareRelease('2.1.333.0', '2.1.333') === 0);
+check('2.1.1.4 is no prerelease', parseRelease('2.1.1.4')?.pre === null);
+// Numbers compare by value at any length, leading zeros ignored, so no two
+// releases are each newer than the other.
+check('rc.01 and rc.1 are the same release, both ways', compareRelease('2.1.334-rc.01', '2.1.334-rc.1') === 0 && compareRelease('2.1.334-rc.1', '2.1.334-rc.01') === 0);
+check('identifiers past exact Number range still order',
+  compareRelease('2.1.1-99999999999999999999', '2.1.1-99999999999999999998') === 1 && compareRelease('2.1.1-99999999999999999998', '2.1.1-99999999999999999999') === -1);
 check('either side no release: null', compareRelease('unknown', '2.1.334') === null && compareRelease('2.1.334', '2.1') === null);
 
 console.log(`\n${pass} pass, ${fail} fail`);
