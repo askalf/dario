@@ -4,8 +4,9 @@
 // right after the commit and before the push, into ua_moved. This test runs
 // that snippet itself, under the step's set -eo pipefail, against real
 // commits of a normal and a headerless label move (each bundle followed by a
-// 4 MB context line), and in a repository where git cannot read HEAD: there
-// the step must end with an error and give no answer, never "not moved".
+// 4 MB context line), with a grep that fails (status 2), and in a repository
+// where git cannot read HEAD: in both error cases the step must end with an
+// error and give no answer, never "not moved".
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,7 +20,8 @@ function check(name, cond, detail) {
   else { console.log(`  FAIL ${name}${detail ? ` :: ${detail}` : ''}`); fail++; }
 }
 
-const yml = readFileSync(new URL('../.github/workflows/cc-drift-template-watch.yml', import.meta.url), 'utf8');
+// LF throughout, so a Windows checkout with core.autocrlf reads the same text.
+const yml = readFileSync(new URL('../.github/workflows/cc-drift-template-watch.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 // The snippet: from the label_diff assignment through the fi that closes the
 // ua_moved if/else, with the step's indentation removed.
@@ -53,7 +55,7 @@ const bundle = (headers) => JSON.stringify({
   _version: '2.1.333', _supportedMaxTested: '2.1.333', _capturedVersion: '2.1.333', header_values: headers, system_prompt: big,
 }, null, 2) + '\n';
 // Runs the snippet as the step does and reports what the body would read.
-const runSnippet = (cwd) => spawnSync('bash', ['-eo', 'pipefail', '-c', `${snippet}\necho "ua_moved=$ua_moved"`], { cwd, encoding: 'utf8', env });
+const runSnippet = (cwd, runEnv = env) => spawnSync('bash', ['-eo', 'pipefail', '-c', `${snippet}\necho "ua_moved=$ua_moved"`], { cwd, encoding: 'utf8', env: runEnv });
 
 for (const [name, headers, expect] of posix && snippet ? [
   ['a normal move', { 'user-agent': 'claude-cli/2.1.333 (external, sdk-cli)' }, 'true'],
@@ -73,6 +75,14 @@ for (const [name, headers, expect] of posix && snippet ? [
     check(`${name}: the label commit exists`, git(dir, 'rev-list', '--count', 'HEAD').stdout.trim() === '2');
     const r = runSnippet(dir);
     check(`${name}: the step goes on with ua_moved=${expect}`, r.status === 0 && r.stdout.trim() === `ua_moved=${expect}`, `status ${r.status} stdout ${r.stdout.trim()} stderr ${r.stderr.trim().slice(0, 200)}`);
+    // The same readable commit, with a grep that fails (status 2) placed
+    // first on PATH: an error is neither answer, so the step must end with
+    // grep's status and never decide ua_moved.
+    const bin = join(dir, 'failing-grep');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'grep'), '#!/bin/sh\necho "grep: simulated read error" >&2\nexit 2\n', { mode: 0o755 });
+    const broken = runSnippet(dir, { ...env, PATH: `${bin}:${env.PATH}` });
+    check(`${name}: a grep error ends the step with status 2 and no answer`, broken.status === 2 && !/ua_moved=/.test(broken.stdout), `status ${broken.status} stdout ${broken.stdout.trim()}`);
   } catch (err) {
     check(`${name}: setup`, false, err.message);
   } finally {
