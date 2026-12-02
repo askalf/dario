@@ -132,7 +132,7 @@ function runStep({ prs = [], codes = '', residue = '', signal = '', masterCheck 
   git(root, 'clone', '-q', ORIGIN, work);
   mkdirSync(join(work, 'scripts'));
   writeFileSync(join(work, 'scripts', 'capture-and-bake.mjs'), CAPTURE);
-  for (const f of ['rebake-pr-action.mjs', 'drift-report.mjs']) copyFileSync(join(REPO, 'scripts', f), join(work, 'scripts', f));
+  for (const f of ['rebake-pr-action.mjs', 'drift-report.mjs', '_cc-release.mjs']) copyFileSync(join(REPO, 'scripts', f), join(work, 'scripts', f));
   writeFileSync(join(work, 'drift-summary.md'), 'MASTER SUMMARY\n');
   if (masterCheck === '3') writeFileSync(join(work, 'label-target.txt'), MASTER_LABEL);
   writeFileSync(join(stub, 'step.sh'), SCRIPT);
