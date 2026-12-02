@@ -33,7 +33,7 @@
  * chain's own left-to-right order decides.
  */
 
-import { resolveClaudeTarget, type ClaudeTarget, type ModelResolver } from './claude-model.js';
+import { resolveClaudeTarget, type ClaudeTarget, type ModelResolver, type ModelAllows } from './claude-model.js';
 
 export const CREDITS_PREFIX = 'credits:';
 
@@ -86,12 +86,15 @@ export function withoutCreditsEntries(chain: readonly string[]): string[] {
 /**
  * True when the credits rung is asked before the openai-compat backend: the
  * first credits entry precedes every plain entry, or there is no plain entry.
- * False when the chain has no credits entry at all.
+ * False when the chain has no credits entry at all. With `eligible` (a named
+ * key's allowlist, as each rung would apply it) only the entries it passes
+ * count: an entry the key refuses is never sent, so it cannot put its rung first.
  */
-export function creditsBeforePlain(chain: readonly string[]): boolean {
-  const credits = chain.findIndex((entry) => isCreditsEntry(entry));
+export function creditsBeforePlain(chain: readonly string[], eligible?: (entry: string) => boolean): boolean {
+  const ok = (entry: string): boolean => !eligible || eligible(entry);
+  const credits = chain.findIndex((entry) => isCreditsEntry(entry) && ok(entry));
   if (credits < 0) return false;
-  const plain = chain.findIndex((entry) => !isCreditsEntry(entry));
+  const plain = chain.findIndex((entry) => !isCreditsEntry(entry) && ok(entry));
   return plain < 0 || credits < plain;
 }
 
@@ -107,12 +110,13 @@ export function pickCreditsTarget(
   chain: readonly string[],
   bases?: readonly string[],
   resolve?: ModelResolver,
+  allows?: ModelAllows,
 ): ClaudeTarget | null {
   for (const entry of chain) {
     const model = creditsEntryModel(entry);
     if (!model) continue;
     const target = resolveClaudeTarget(model, bases, resolve);
-    if (target) return target;
+    if (target && (!allows || allows(target.model))) return target;
   }
   return null;
 }
