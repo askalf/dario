@@ -380,14 +380,21 @@ export function noteCodexRoom(key: string, u: CodexUsage, ticket: number, arrive
 const deadlines = new Map<string, Map<string, { ticket: number; resetAt: number }>>();
 function noteDeadlines(key: string, u: CodexUsage, ticket: number): void {
   const seen = deadlines.get(key) ?? new Map<string, { ticket: number; resetAt: number }>();
-  for (const slot of ['primary', 'secondary'] as const) {
-    const w = u[slot];
-    if (!w || w.resetAt === null) continue;
-    const limit = codexLimitKey(slot, w.windowMinutes);
+  const put = (limit: string, resetAt: number): void => {
     const prev = seen.get(limit);
-    if (!prev || ticket >= prev.ticket) seen.set(limit, { ticket, resetAt: w.resetAt });
+    if (!prev || ticket >= prev.ticket) seen.set(limit, { ticket, resetAt });
+  };
+  const windows = (['primary', 'secondary'] as const).map((slot) => ({ slot, w: u[slot] })).filter((x) => x.w !== null);
+  for (const { slot, w } of windows) if (w!.resetAt !== null) put(codexLimitKey(slot, w!.windowMinutes), w!.resetAt);
+  // A limit the flag stands for ('any') clears, by the headroom rule, once every window it could refer to
+  // has rolled: its deadline is the last of their reset times. A window with none never rolls, so none.
+  if (u.limitReached && windows.length > 0 && windows.every(({ w }) => w!.resetAt !== null)) {
+    put('any', Math.max(...windows.map(({ w }) => w!.resetAt as number)));
   }
+  deadlines.delete(key);
   deadlines.set(key, seen);
+  // Only a reset in flight reads deadlines newer than its first read: a bounded set of accounts is enough.
+  while (deadlines.size > 256) deadlines.delete(deadlines.keys().next().value as string);
 }
 /** The reset time the newest read started after `epoch` reported for `limit` under `key`, or null. */
 export function codexDeadlineSince(key: string, limit: string, epoch: number): number | null {

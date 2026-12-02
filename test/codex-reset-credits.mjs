@@ -783,6 +783,22 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   backend._setCodexResetClockForTest(null);
   check('...and so does a newer poll whose deadline for the week passes before the POST', newerDeadline.status === 409 && upstreamCalls('/consume').length === 0, JSON.stringify(newerDeadline.body));
 
+  // The same for a limit the flag stands for: a newer poll whose windows have all rolled by the POST refuses it.
+  reset();
+  const flagFar = Math.floor(Date.now() / 1000) + 3600;
+  const flagNear = Math.floor(Date.now() / 1000) + 60;
+  state.usageSeq = [reading({ limit_reached: true, primary_window: week(80, { reset_at: flagFar }) }), reading({ limit_reached: true, primary_window: week(80, { reset_at: flagFar }) })];
+  backend._setCodexBeforeDispatchForTest(async () => {
+    state.usageRawJson = reading({ limit_reached: true, primary_window: week(80, { reset_at: flagNear }) });
+    await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
+    state.usageRawJson = null;
+    backend._setCodexResetClockForTest(() => flagNear * 1000 + 1);
+  });
+  const flagRolled = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexBeforeDispatchForTest(null);
+  backend._setCodexResetClockForTest(null);
+  check('...and a flag-only limit whose newer poll shows every window rolled by the POST', flagRolled.status === 409 && upstreamCalls('/consume').length === 0, JSON.stringify(flagRolled.body));
+
   // Percentages outside 0-100 are no reading: they neither authorize a reset nor release a hold.
   reset();
   state.usageRawJson = { rate_limit: { limit_reached: false, primary_window: { used_percent: 101, limit_window_seconds: 604800 } } };
