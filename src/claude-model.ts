@@ -47,6 +47,26 @@ const CLAUDE_PREFIXES = new Set(['claude', 'anthropic']);
 export type ModelResolver = (model: string) => string;
 
 /**
+ * Whether a model may be served for this request: a named key's allowlist (keys.ts keyAllowsModel),
+ * asked of the model a fallback would serve. The fallback pickers pass over an entry it refuses as
+ * they pass over one no account can serve. Absent = every model may be served.
+ */
+export type ModelAllows = (model: string) => boolean;
+
+/**
+ * A request's fallback policy, from its named key's allowlist: `allows` is asked of a model as it
+ * would go upstream on the ChatGPT and openai-compat rungs, `claude` of a Claude pool target before
+ * the server's --model / --fast-model override, and `credits` of a credits target before its
+ * long-context label is stripped. Each applies the same rewrite dispatch does, so a candidate is
+ * judged as the model actually sent.
+ */
+export interface FallbackPolicy {
+  allows: ModelAllows;
+  claude: ModelAllows;
+  credits: ModelAllows;
+}
+
+/**
  * What the pool would serve a chain entry as: the canonical id, plus the effort
  * the entry ASKED FOR when it carried a suffix (`claude:opus:high`). Both
  * halves travel together because the caller needs both — the id goes into the
