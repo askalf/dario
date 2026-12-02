@@ -791,7 +791,13 @@ jobs:
             echo "## Template labels follow Claude Code $target"
             echo ""
             echo "- \`_version\` and \`_supportedMaxTested\` -> \`$target\`"
-            echo "- the \`claude-cli/<version>\` token in the \`user-agent\` header -> \`$target\`"
+            # A bundle with no user-agent value has none to move (bumpTemplateLabels).
+            # Read the commit made above: the working tree is clean by now. grep
+            # reads the whole diff (no -q), so under pipefail git never dies on
+            # SIGPIPE after an early match.
+            if git show --format= HEAD -- src/cc-template-data.json | grep '^+ *"user-agent"' >/dev/null; then
+              echo "- the \`claude-cli/<version>\` token in the \`user-agent\` header -> \`$target\`"
+            fi
             echo ""
             echo "\`_captured\` and \`x-stainless-package-version\` are unchanged. The package version moves to \`v$new_version\`, with the release note in the CHANGELOG."
           } > "$pr_body_file"

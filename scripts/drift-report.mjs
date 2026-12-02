@@ -6,7 +6,7 @@
 //
 // Added in v4.5.0 — unified-diff snippets in drift reports.
 
-import { compareRelease, isRelease, parseRelease } from './_cc-release.mjs';
+import { compareRelease, isRelease, parseRelease, replayToken } from './_cc-release.mjs';
 
 /**
  * Betas that `betaForModel()` (src/proxy.ts) appends to the base set per-request
@@ -145,11 +145,12 @@ export function bakeReleaseCheck({ binary, prevLabel, prevCaptured, allowOlder }
  * user-agent value dario will replay. null when it may, else the reason. Each
  * must be a release, so the label stays usable, and must not be older than
  * the current label unless `allowOlder`. A capture with no user-agent value
- * is judged on `header` alone.
+ * (`userAgent` undefined) is judged on `header` alone; one present but not a
+ * string has no release token and is refused like any unusable label.
  */
 export function replayLabelRefusal({ header, userAgent, prevLabel, allowOlder }) {
   const labels = [['the extracted version', header]];
-  if (typeof userAgent === 'string') labels.push(['the user-agent token', /claude-cli\/([^\s"]+)/.exec(userAgent)?.[1] ?? null]);
+  if (userAgent !== undefined) labels.push(['the user-agent token', replayToken(userAgent)]);
   for (const [what, v] of labels) {
     if (!isRelease(v)) {
       return `${what} of the capture names no release (${JSON.stringify(v ?? null)}), so the bundle's replay label would be unusable; nothing is written.`;
