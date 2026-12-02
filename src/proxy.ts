@@ -16,7 +16,7 @@ import { CC_TOOL_DEFINITIONS_UNADVERTISABLE, CC_TEMPLATE_PROMPT_BYTES, resolveMa
 import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity } from './body-identity.js';
 import { foldTiming, timingHeaders, timingLogFields, type RequestTiming } from './timing.js';
-import { describeTemplate, detectDrift, driftWarning, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
+import { describeTemplate, detectDrift, backgroundRefreshNote, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
 import { AccountPool, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, maskEmail } from './pool.js';
 import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
@@ -7393,9 +7393,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // startup picks up the new capture. Drifted caches still serve the
   // current request — the shape is usually compatible — but we flag it.
   const drift = detectDrift(CC_TEMPLATE);
-  const driftLine = driftWarning(drift, !opts.noLiveCapture);
-  if (driftLine) {
-    console.log(`[dario] ⚠  ${driftLine}`);
+  if (drift.drifted) {
+    console.log(`[dario] ⚠  template drift: ${drift.message}`);
   }
 
   // Strict-template fail-closed mode. Template must be from a live capture
@@ -7442,12 +7441,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // Skipped entirely under --no-live-capture / DARIO_NO_LIVE_CAPTURE=1 —
   // the operator has opted into a bundled-only shape (air-gapped runs,
   // reproducible-build CI, deliberate pinning). dario#77.
+  // The note is printed here, where the refresh is scheduled or skipped, after
+  // --strict-template has had its chance to exit.
+  const refreshNote = backgroundRefreshNote(drift, !opts.noLiveCapture);
+  if (refreshNote) console.log(`[dario] ${refreshNote}`);
   if (!opts.noLiveCapture) {
     void import('./live-fingerprint.js').then(({ refreshLiveFingerprintAsync }) =>
       refreshLiveFingerprintAsync({ silent: false, force: drift.drifted }).catch(() => { /* noop */ }),
     );
-  } else {
-    console.log('[dario] --no-live-capture: background live fingerprint refresh skipped; using bundled template.');
   }
 
   // Key sockets: each connection is handed to the same HTTP server, tagged with

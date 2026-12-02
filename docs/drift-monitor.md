@@ -122,7 +122,9 @@ A label move never touches `_capturedVersion`, the Claude Code release the
 bundled shape was captured on; only `scripts/capture-and-bake.mjs` writes it.
 `dario doctor` and proxy startup compare the installed Claude Code with that
 field, not with `_version`, so a relabelled bundle is never reported as a
-capture on the new release. Both label moves refuse a template without it.
+capture on the new release. Both label moves refuse a template without it,
+and the bake's older-runner guard compares a runner's release with it, so a
+runner on the capture release is not refused as older than the label.
 
 An exit 3 PR merges on the review and the required checks alone: an empty
 `computeDrift` means the live capture shows no difference in the fields listed under
