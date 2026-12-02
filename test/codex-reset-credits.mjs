@@ -813,6 +813,22 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   await olderRead;
   check('...end to end: a poll without counts that lands after a newer refresh with them leaves them', usage.codexResetCreditsFor('alpha', backend.codexGrantKey(countLogin))?.availableCount === 4, JSON.stringify(usage.codexResetCreditsFor('alpha', backend.codexGrantKey(countLogin))));
 
+  // A blank reached-type names no limit: it never overrides an explicit limit_reached false.
+  reset();
+  state.usageRawJson = { rate_limit: { limit_reached: false }, rate_limit_reached_type: ' ' };
+  const blankType = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a blank rate_limit_reached_type with no window is not a limit: 409, nothing listed or used', blankType.status === 409 && upstreamCalls('/rate-limit-reset-credits').length === 0 && upstreamCalls('/consume').length === 0, JSON.stringify(blankType.body));
+
+  // Windows follow read order per login too, so equal timestamps cannot pair newer counts with older windows.
+  reset();
+  const W = (pct) => ({ primary: { usedPercent: pct, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: 5000, source: 'usage-endpoint' });
+  usage.recordCodexUsage('alpha', W(20), undefined, 'g', 20);
+  usage.recordCodexUsage('alpha', W(90), undefined, 'g', 10);
+  check('an older read of windows with the same timestamp that answers later changes nothing', usage.codexUsageFor('alpha', 'g')?.primary?.usedPercent === 20);
+  usage.forgetCodexUsage('alpha');
+  usage.recordCodexUsage('alpha', W(55), undefined, 'g', 1);
+  check('...and forgetting the seat clears its read order, so a new read is taken', usage.codexUsageFor('alpha', 'g')?.primary?.usedPercent === 55);
+
   // A model answer that carries only the limit flag is a reading; one with neither windows nor the flag is not.
   reset();
   const H = (o) => ({ get: (k) => o[k] ?? null });

@@ -94,7 +94,7 @@ export async function seedCodexUsage(
     if (roomKey) noteCodexRoom(roomKey, read.usage, ticket, Date.now());
     if (generation !== codexUsageGeneration(creds.alias, grant)) return false;
     recordCodexResetCredits(creds.alias, read.credits, grant, generation, ticket);
-    recordCodexUsage(creds.alias, read.usage, generation, grant);
+    recordCodexUsage(creds.alias, read.usage, generation, grant, ticket);
     return true;
   } catch {
     return false;
@@ -277,7 +277,7 @@ async function consumeHeld(
     const reading = read.usage;
     for (const key of keys) noteCodexRoom(key, reading, ticket, now);
     recordCodexResetCredits(creds.alias, read.credits, grant, generation, ticket);
-    recordCodexUsage(creds.alias, reading, generation, grant);
+    recordCodexUsage(creds.alias, reading, generation, grant, ticket);
     // Not at the limit: no reset now. A hold stands; only the per-limit room check below releases it.
     if (usageHeadroom(reading, now) !== 0) {
       return {
@@ -1497,7 +1497,7 @@ export async function forwardResponsesToCodex(
     upstreamHeadersAt = Date.now();
     // Every answer, 429s included, carries the seat's utilisation, recorded for the login that asked.
     try {
-      const u = noteCodexUsageHeaders(who.alias, r.headers, upstreamHeadersAt, usageGeneration, grant);
+      const u = noteCodexUsageHeaders(who.alias, r.headers, upstreamHeadersAt, usageGeneration, grant, ticket);
       if (u && roomKey) noteCodexRoom(roomKey, u, ticket, upstreamHeadersAt);
     } catch { /* best-effort */ }
     return r;
@@ -1744,7 +1744,7 @@ export async function forwardToCodex(
     upstreamHeadersAt = Date.now();
     // Every answer, 429s included, carries the seat's utilisation, recorded for the login that asked.
     try {
-      const u = noteCodexUsageHeaders(who.alias, r.headers, upstreamHeadersAt, usageGeneration, grant);
+      const u = noteCodexUsageHeaders(who.alias, r.headers, upstreamHeadersAt, usageGeneration, grant, ticket);
       if (u && roomKey) noteCodexRoom(roomKey, u, ticket, upstreamHeadersAt);
     } catch { /* best-effort */ }
     return r;

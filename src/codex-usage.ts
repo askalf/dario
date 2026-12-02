@@ -124,7 +124,8 @@ export function parseCodexUsageEndpoint(body: unknown, now: number = Date.now())
   const secondary = endpointWindow(rl.secondary_window, now);
   if (primary === INVALID || secondary === INVALID) return null;
   if (rl.limit_reached !== undefined && rl.limit_reached !== null && typeof rl.limit_reached !== 'boolean') return null;
-  const type = typeof b.rate_limit_reached_type === 'string' && b.rate_limit_reached_type ? b.rate_limit_reached_type : null;
+  // A blank type names no limit (as in the header parser): it never overrides an explicit limit_reached false.
+  const type = typeof b.rate_limit_reached_type === 'string' && b.rate_limit_reached_type.trim() ? b.rate_limit_reached_type.trim() : null;
   const limitReached = type ?? (rl.limit_reached === true ? 'limit_reached' : null);
   // A reading needs a window or the backend's own flag, true or false; anything else is no reading.
   if (!primary && !secondary && type === null && typeof rl.limit_reached !== 'boolean') return null;
@@ -196,6 +197,15 @@ export interface CodexResetCredits {
 const resetCredits = new Map<string, Map<string, CodexResetCredits>>();
 /** The ticket of the last read whose counts were recorded, per `${alias}\n${grant}`, counts or none. */
 const countTickets = new Map<string, number>();
+/** The ticket of the last read whose windows were recorded, per `${alias}\n${grant}`. */
+const readingTickets = new Map<string, number>();
+/** Drop the read-order entries of an alias (every login under it), or of one login. */
+function forgetOrder(alias: string, grant?: string): void {
+  for (const m of [countTickets, readingTickets]) {
+    if (grant !== undefined) { m.delete(`${alias}\n${grant}`); continue; }
+    for (const k of [...m.keys()]) if (k.startsWith(`${alias}\n`)) m.delete(k);
+  }
+}
 
 /** A reset count: a JSON number or a string of digits (the endpoint has sent both); absent is null. */
 function countOf(raw: unknown): number | null | typeof INVALID {
@@ -285,6 +295,7 @@ export function codexResetCreditsFor(alias: string, grant?: string | null): Code
 export function forgetCodexLogin(alias: string, grant: string): void {
   readings.get(alias)?.delete(grant);
   resetCredits.get(alias)?.delete(grant);
+  forgetOrder(alias, grant);
   // Reads this login has out (a poll, a model request) took the old generation and now record nothing.
   const key = `${alias}\n${grant}`;
   loginGenerations.set(key, (loginGenerations.get(key) ?? 0) + 1);
@@ -293,6 +304,7 @@ export function forgetCodexLogin(alias: string, grant: string): void {
 export function forgetCodexUsage(alias: string): void {
   readings.delete(alias);
   resetCredits.delete(alias);
+  forgetOrder(alias);
   generations.set(alias, codexUsageGeneration(alias) + 1);
 }
 
@@ -301,12 +313,19 @@ export function forgetCodexUsage(alias: string): void {
  * older one never replaces a newer one. With `generation`, a read that started before the seat's readings
  * were last forgotten is dropped.
  */
-export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number, grant?: string | null): void {
+export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number, grant?: string | null, ticket?: number): void {
   if (generation !== undefined && generation !== codexUsageGeneration(alias, grant)) return;
+  // With `ticket`, windows follow read order per login, as counts do: a read that started before the last
+  // one recorded changes nothing, whatever its observedAt.
+  if (ticket !== undefined) {
+    const order = `${alias}\n${grant ?? ''}`;
+    if (ticket < (readingTickets.get(order) ?? 0)) return;
+    readingTickets.set(order, ticket);
+  }
   const m = readings.get(alias) ?? new Map<string, CodexUsage>();
   const key = grant ?? '';
   const prev = m.get(key);
-  if (prev && prev.observedAt > usage.observedAt) return;
+  if (ticket === undefined && prev && prev.observedAt > usage.observedAt) return;
   m.delete(key);
   m.set(key, usage);
   // The readings of a seat's last few logins; older ones belong to logins long replaced.
@@ -358,9 +377,9 @@ export function codexRoomSeenSince(key: string, limit: string, epoch: number): b
  * response changes nothing. With `generation` (taken when the request was sent), a response to a request
  * sent before the seat's readings were forgotten records nothing.
  */
-export function noteCodexUsageHeaders(alias: string, h: HeaderReader, now: number = Date.now(), generation?: number, grant?: string | null): CodexUsage | null {
+export function noteCodexUsageHeaders(alias: string, h: HeaderReader, now: number = Date.now(), generation?: number, grant?: string | null, ticket?: number): CodexUsage | null {
   const u = parseCodexUsageHeaders(h, now);
-  if (u) recordCodexUsage(alias, u, generation, grant);
+  if (u) recordCodexUsage(alias, u, generation, grant, ticket);
   // The reading, recorded or not, so the caller can note the room it shows for the account (noteCodexRoom).
   return u;
 }
@@ -376,6 +395,7 @@ export function _resetCodexUsageForTest(): void {
   generations.clear();
   loginGenerations.clear();
   countTickets.clear();
+  readingTickets.clear();
   roomSeen.clear();
 }
 
