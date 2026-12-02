@@ -404,15 +404,16 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   // #6: a seat replaced while its call waits for the account's lock spends nothing.
   reset();
   const queuedGate = (state.gates.consume = makeGate());
-  // Both calls start together, so both read the seat before it is replaced; the second waits on the lock.
-  const p1 = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  const p2 = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  // Both calls are made with the login as it is now, in order, so the second queues on the account's lock
+  // behind the first before the seat is replaced.
+  const queuedLogin = (await accounts.loadAllCodexAccounts()).find((a) => a.alias === 'alpha');
+  const p1 = backend.consumeCodexResetCredit(queuedLogin);
+  const p2 = backend.consumeCodexResetCredit(queuedLogin);
   await queuedGate.reached;
   await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 5 }));
   queuedGate.open();
   const [r1, r2] = await Promise.all([p1, p2]);
-  const [served, queued] = r1.status === 200 ? [r1, r2] : [r2, r1];
-  check('a call queued behind another, whose seat was replaced meanwhile, is 409 and spends nothing', served.status === 200 && queued.status === 409 && /removed or replaced/.test(queued.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([r1.status, r1.body.error, r2.status, r2.body.error]));
+  check('a call queued behind another, whose seat was replaced meanwhile, is 409 and spends nothing', r1.ok === true && r2.ok === false && r2.status === 409 && /removed or replaced/.test(r2.error) && upstreamCalls('/consume').length === 1, JSON.stringify([r1.ok, r2.status, r2.error]));
   // The hold is the limit, by what stays the same while it lasts, for the whole account.
   await seat('alpha');
   const week = (pct, extra = {}) => ({ used_percent: pct, limit_window_seconds: 604800, reset_at: state.resetAtSec, ...extra });
@@ -739,6 +740,17 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   backend._setCodexBeforeDispatchForTest(null);
   check('room seen by a read during the last login check refuses the consume: 409, nothing used', roomAtDispatch.status === 409 && /shows the seat with room/.test(roomAtDispatch.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(roomAtDispatch.body));
 
+  // Room on another window, read during the last login check, is not room on the full week.
+  reset();
+  backend._setCodexBeforeDispatchForTest(async () => {
+    state.usageRawJson = reading({ primary_window: { used_percent: 40, limit_window_seconds: 18000, reset_at: state.resetAtSec - 3600 } });
+    await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
+    state.usageRawJson = null;
+  });
+  const otherWindowRoom = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexBeforeDispatchForTest(null);
+  check('...while room on another window then does not refuse a reset on the full week', otherWindowRoom.status === 200 && upstreamCalls('/consume').length === 1, JSON.stringify(otherWindowRoom.body));
+
   // A relative reset time is counted from when the read started, so a slow answer cannot extend a window.
   reset();
   const slowGate = (state.gates.usage = makeGate());
@@ -749,6 +761,16 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   slowGate.open();
   const slowResult = await slowCall;
   check('a window whose relative reset time ran out while its answer was in flight is not at the limit: 409, nothing used', slowResult.status === 409 && upstreamCalls('/consume').length === 0, JSON.stringify(slowResult.body));
+
+  reset();
+  const slowSeedGate = (state.gates.usage = makeGate());
+  state.usageRawJson = reading({ primary_window: { used_percent: 100, limit_window_seconds: 604800, reset_after_seconds: 1 } });
+  const slowSeed = backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
+  await slowSeedGate.reached;
+  await sleep(1300);
+  slowSeedGate.open();
+  await slowSeed;
+  check('...and a poll counts it from when it started too: the window is already rolled when the answer lands', usage.codexHeadroom('alpha') === 1, JSON.stringify(usage.codexUsageView('alpha')));
 
   // A model answer that carries only the limit flag is a reading; one with neither windows nor the flag is not.
   reset();

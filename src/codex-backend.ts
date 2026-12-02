@@ -79,13 +79,15 @@ export async function seedCodexUsage(
   const grant = codexGrantKey(creds);
   const generation = codexUsageGeneration(creds.alias, grant);
   const ticket = codexReadTicket();
+  // A relative reset time (reset_after_seconds) is counted from when this read started.
+  const startedAt = Date.now();
   try {
     const res = await fetchImpl(CODEX_USAGE_URL, { method: 'GET', headers: codexWhamHeaders(creds, false), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) { await res.text().catch(() => ''); return false; }
     const body: unknown = await res.json();
     // The whole answer is read before anything is recorded: one with a part that is not valid leaves what
     // was known, windows and counts, as it was.
-    const read = readCodexUsageBody(body, Date.now());
+    const read = readCodexUsageBody(body, startedAt);
     if (!read) return false;
     // Room is noted for the account the login names, with the ticket this read took as it began.
     const roomKey = codexAccountKey(creds);
@@ -340,8 +342,9 @@ async function consumeHeld(
   if (beforeDispatch) await beforeDispatch();
   // The last await is behind us: the limit that authorized the consume must still be live now. A window
   // whose reset time has passed meanwhile, or a limit that is no longer the one checked, uses nothing; nor
-  // does one that any read of the account started since the first check has seen with room.
-  if (identity.some((s) => keys.some((k) => codexRoomSeenSince(k, codexLimitKey(s.slot, s.windowMinutes), firstTicket))) || keys.some((k) => codexRoomSeenSince(k, 'any', firstTicket))) {
+  // does one that a read of the account started since the first check has seen with room. Only the limits
+  // that authorized it count (a flag-only limit is 'any'): room on another window is not room on this one.
+  if (identity.some((s) => keys.some((k) => codexRoomSeenSince(k, codexLimitKey(s.slot, s.windowMinutes), firstTicket)))) {
     return { ok: false, status: 409, outcome: 'not_spent', error: 'a read since this call began shows the seat with room on this limit; nothing was used' };
   }
   {
