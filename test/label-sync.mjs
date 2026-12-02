@@ -86,12 +86,16 @@ header('bumpTemplateLabels — guards');
   check('rejects older target (no backward bump)', threw);
 
   threw = false;
-  try { bumpTemplateLabels(fixture('2.1.162'), 'v2.1.168'); } catch { threw = true; }
-  check('rejects non-numeric target', threw);
+  try { bumpTemplateLabels(fixture('2.1.162'), 'unknown'); } catch { threw = true; }
+  check('rejects a target that is no release', threw);
 
   threw = false;
   try { bumpTemplateLabels(fixture('2.1.162'), '2.1.168-rc1'); } catch { threw = true; }
-  check('rejects pre-release suffix', threw);
+  check('takes a newer prerelease target (the release domain labelSyncTarget uses)', !threw);
+
+  threw = false;
+  try { bumpTemplateLabels(fixture('2.1.168'), '2.1.168-rc1'); } catch { threw = true; }
+  check('rejects a prerelease of the current label (it sorts before it)', threw);
 
   // Shape drifted: no _supportedMaxTested field → must fail loud, not no-op.
   threw = false;
@@ -145,11 +149,11 @@ header('stampBundleProvenance: a bake records the release it captured on');
   // binary names none, and sets the provenance fields nowhere else.
   const bake = readFileSync(new URL('../scripts/capture-and-bake.mjs', import.meta.url), 'utf8');
   const stampAt = bake.indexOf('stampBundleProvenance(scrubbed, ccVersion);');
-  const refuseAt = bake.indexOf('if (!ccVersion) {');
+  const refuseAt = bake.indexOf('if (!isRelease(ccVersion)) {');
   check('capture-and-bake stamps with the binary\'s reported release, once',
     (bake.match(/stampBundleProvenance\(/g) ?? []).length === 1 && stampAt > 0 && !bake.includes('stampBundleProvenance(scrubbed, captured._version)'));
   check('capture-and-bake exits before the stamp when the binary names no release',
-    refuseAt > 0 && refuseAt < stampAt && /if \(!ccVersion\) \{[^}]*process\.exit\(1\);/.test(bake));
+    refuseAt > 0 && refuseAt < stampAt && /if \(!isRelease\(ccVersion\)\) \{\n[^\n]*\n\s*process\.exit\(1\);/.test(bake));
   check('capture-and-bake sets no provenance field by hand',
     !/scrubbed\._(capturedVersion|supportedMaxTested|source)\s*=/.test(bake));
 }

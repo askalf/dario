@@ -56,6 +56,7 @@ import {
   bumpTemplateLabels,
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
+import { compareRelease } from './_cc-release.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -174,7 +175,10 @@ try {
   const currentLabel = JSON.parse(templateText)._version;
   if (typeof currentLabel !== 'string') {
     labelSkipped = 'the template has no string _version field';
-  } else if (isOlderThan(currentLabel, ccVersion)) {
+  } else if (compareRelease(ccVersion, currentLabel) === null) {
+    labelSkipped = `the template label ${currentLabel} is no Claude Code release`;
+  } else if (compareRelease(ccVersion, currentLabel) === 1) {
+    // The writer's own rule (bumpTemplateLabels), so a move decided here applies.
     const labels = bumpTemplateLabels(templateText, ccVersion);
     writeFileSync(templatePath, labels.text, 'utf-8');
     labelBefore = labels.before;

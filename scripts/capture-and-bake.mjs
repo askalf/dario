@@ -54,8 +54,9 @@ import { fileURLToPath } from 'node:url';
 import { captureLiveTemplateAsync, findInstalledCC, promptVariantsOf, TEMPLATE_BASE_MODEL, VARIANT_FAMILIES, unclassifiedToolDrops, variantShapeHash, classifyVariantShape, decideVariant } from '../dist/live-fingerprint.js';
 import { scrubTemplate, findUserPathHits } from '../dist/scrub-template.js';
 import { PLATFORM_ONLY_TOOLS, INTERACTIVE_ONLY_TOOLS, CONFIG_SCOPED_TOOLS, DEFERRED_TOOLS } from '../dist/cc-template.js';
-import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, isOlderCCVersion, labelSyncTarget, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
+import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, labelSyncTarget, bakeReleaseCheck, replayLabelRefusal, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
 import { stampBundleProvenance } from './_drift-patch-helpers.mjs';
+import { isRelease } from './_cc-release.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -131,8 +132,8 @@ if (scrubbed.anthropic_beta !== beforeBeta) {
 // the same probe as dario's installed-version check; a header token can carry
 // a prefix the probe does not. A binary that names no release leaves the
 // capture's release unknown, and no bundle is written from it.
-if (!ccVersion) {
-  log('error: the claude binary did not report its version, so the release this capture ran on is unknown and no bundle is written.');
+if (!isRelease(ccVersion)) {
+  log(`error: the claude binary reported no release (${ccVersion ?? 'none'}), so the release this capture ran on is unknown and no bundle is written.`);
   process.exit(1);
 }
 if (captured._version !== ccVersion) {
@@ -166,15 +167,18 @@ const prev = JSON.parse(readFileSync(OUT, 'utf-8'));
 // runner message instead of reaching the ship gate. A deliberate downgrade
 // bake (e.g. an upstream CC release gets pulled and the bundle must go
 // backward) bypasses with --allow-older-cc.
-// The installed release is the binary's own (ccVersion, checked above), not
-// the request's header token, which can be absent or prefixed.
-if (isOlderCCVersion(ccVersion, prev._version)) {
-  if (ALLOW_OLDER_CC) {
-    log(`warning: installed CC v${ccVersion} is older than the bundle's version label (v${prev._version}); proceeding because --allow-older-cc was passed.`);
+// Judged on the binary's own release (ccVersion), never the request's header
+// token, against both the bundle's version label and its capture release.
+const releaseCheck = bakeReleaseCheck({ binary: ccVersion, prevLabel: prev._version, prevCaptured: prev._capturedVersion, allowOlder: false });
+if (releaseCheck.refuse) {
+  if (releaseCheck.older && ALLOW_OLDER_CC) {
+    log(`warning: ${releaseCheck.refuse} Proceeding because --allow-older-cc was passed.`);
   } else {
-    log(`error: installed CC v${ccVersion} is OLDER than the current bundle's version label (v${prev._version}).`);
-    log('error: an older binary cannot observe forward drift; any "drift" it reports would re-bake the previous wire shape (a downgrade).');
-    log('error: update CC on this machine (npm i -g @anthropic-ai/claude-code@latest) and re-run, or pass --allow-older-cc for a deliberate downgrade bake.');
+    log(`error: ${releaseCheck.refuse}`);
+    if (releaseCheck.older) {
+      log('error: an older binary cannot observe forward drift; any "drift" it reports would re-bake the previous wire shape (a downgrade).');
+      log('error: update CC on this machine (npm i -g @anthropic-ai/claude-code@latest) and re-run, or pass --allow-older-cc for a deliberate downgrade bake.');
+    }
     process.exit(1);
   }
 }
@@ -581,6 +585,13 @@ if (CHECK_MODE) {
 }
 
 // ── Default mode: write the new template ─────────────────────────────
+// The header token becomes the replay label: it must be a release and must
+// not move the label backwards (unless --allow-older-cc).
+const labelRefusal = replayLabelRefusal({ header: scrubbed._version, prevLabel: prev._version, allowOlder: ALLOW_OLDER_CC });
+if (labelRefusal) {
+  log(`error: ${labelRefusal}`);
+  process.exit(1);
+}
 writeFileSync(OUT, JSON.stringify(scrubbed, null, 2) + '\n');
 log(`wrote ${OUT}`);
 log(`summary: CC v${prev._version} → v${scrubbed._version}, tools ${prev.tools.length} → ${scrubbed.tools.length}, system_prompt ${prev.system_prompt.length} → ${scrubbed.system_prompt.length} chars`);

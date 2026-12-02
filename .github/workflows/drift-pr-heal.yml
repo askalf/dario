@@ -156,7 +156,7 @@ jobs:
           # checked out in turn and may predate them.
           plan_dir="$RUNNER_TEMP/drift-heal-plan"
           mkdir -p "$plan_dir"
-          cp scripts/drift-heal-plan.mjs scripts/_drift-patch-helpers.mjs "$plan_dir/"
+          cp scripts/drift-heal-plan.mjs scripts/_drift-patch-helpers.mjs scripts/_cc-release.mjs "$plan_dir/"
           plan_js="$plan_dir/drift-heal-plan.mjs"
 
           # Why Redline is at work on PR #$1 at head $2, or nothing. drift-heal-plan.mjs

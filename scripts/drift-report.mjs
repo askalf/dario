@@ -6,6 +6,8 @@
 //
 // Added in v4.5.0 — unified-diff snippets in drift reports.
 
+import { compareRelease, isRelease, parseRelease } from './_cc-release.mjs';
+
 /**
  * Betas that `betaForModel()` (src/proxy.ts) appends to the base set per-request
  * based on the model — they are deliberately NOT part of the baked base set. A
@@ -79,44 +81,78 @@ export function stripModelConditionalBetas(beta) {
  * template DOWNGRADE on 2026-07-02 (PR #632: runner at 2.1.197 against a
  * 2.1.198-baked bundle). An older binary cannot observe forward drift.
  *
- * A prerelease (`2.1.198-beta.1`, the suffix the installed-version probe
- * reads) compares by its dotted numbers, and sits just before the release
- * of the same numbers.
+ * Two releases (scripts/_cc-release.mjs, prereleases included) compare by
+ * compareRelease. Other dotted numerics (`2.1`, `2.1.1.4`) compare number by
+ * number, as before.
  *
- * Fails OPEN: if either version is missing or doesn't parse as dotted
- * numerics with an optional prerelease suffix (optional leading `v`),
- * returns false; the guard must never block a legitimate bake over a weird
- * version string, and shape detection still applies downstream.
+ * Fails OPEN: if either version is missing or is neither, returns false; the
+ * guard must never block a legitimate bake over a weird version string, and
+ * shape detection still applies downstream.
  */
 export function isOlderCCVersion(live, bundled) {
+  const c = compareRelease(live, bundled);
+  if (c !== null) return c < 0;
   const parse = (v) => {
     if (typeof v !== 'string') return null;
-    const m = /^(\d+(?:\.\d+)*)(?:[.\-]([A-Za-z][\w.\-]*))?$/.exec(v.trim().replace(/^v/, ''));
-    if (!m) return null;
-    return { nums: m[1].split('.').map(Number), pre: m[2] !== undefined };
+    const m = v.trim().replace(/^v/, '');
+    if (!/^\d+(\.\d+)*$/.test(m)) return null;
+    return m.split('.').map(Number);
   };
   const a = parse(live);
   const b = parse(bundled);
   if (!a || !b) return false;
-  for (let i = 0; i < Math.max(a.nums.length, b.nums.length); i++) {
-    const x = a.nums[i] ?? 0;
-    const y = b.nums[i] ?? 0;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
     if (x !== y) return x < y;
   }
-  return a.pre && !b.pre;
+  return false;
 }
 
 /**
  * The version label-sync should move the bundle's label to after a --check
  * run whose wire shape matched, or null for no label move. `release` is the
  * capturing binary's own release (the installed-version probe), never the
- * request's header token. Only a plain dotted release strictly newer than
- * the bundle's label qualifies: label-sync refuses anything else, and an
- * older or equal one is no forward move.
+ * request's header token. It is the target only when both are releases and
+ * `release` sorts strictly after the label: the rule bumpTemplateLabels
+ * applies, so every target emitted is one the writer takes.
  */
 export function labelSyncTarget(bundledLabel, release) {
-  if (typeof release !== 'string' || !/^\d+(?:\.\d+)+$/.test(release)) return null;
-  return isOlderCCVersion(bundledLabel, release) ? release : null;
+  return compareRelease(release, bundledLabel) === 1 ? parseRelease(release).text : null;
+}
+
+/**
+ * Whether a bake may go on, judged on the capturing binary's own release:
+ * { ok: true } or { refuse: reason }. `binary` must be a release; it must not
+ * be older than the bundle's version label or its capture release, unless
+ * `allowOlder` (--allow-older-cc). In both modes.
+ */
+export function bakeReleaseCheck({ binary, prevLabel, prevCaptured, allowOlder }) {
+  if (!isRelease(binary)) {
+    return { refuse: `the claude binary reported no release (${JSON.stringify(binary ?? null)}), so the release this capture ran on is unknown and nothing is judged or written.` };
+  }
+  for (const [what, v] of [["version label", prevLabel], ['capture release', prevCaptured]]) {
+    if (!allowOlder && isOlderCCVersion(binary, v)) {
+      return { refuse: `installed CC v${binary} is OLDER than the current bundle's ${what} (v${v}).`, older: true };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Whether a bake may write the capture's header token as the bundle's replay
+ * label (`_version`, the claude-cli/<v> dario sends): null when it may, else
+ * the reason. The token must be a release, so the label stays usable, and must
+ * not be older than the current label unless `allowOlder`.
+ */
+export function replayLabelRefusal({ header, prevLabel, allowOlder }) {
+  if (!isRelease(header)) {
+    return `the capture's headers name no release (${JSON.stringify(header ?? null)}), so the bundle's replay label would be unusable; nothing is written.`;
+  }
+  if (!allowOlder && isOlderCCVersion(header, prevLabel)) {
+    return `the capture's headers name ${header}, older than the bundle's replay label ${prevLabel}; writing it would move the label backwards, so nothing is written (--allow-older-cc for a deliberate downgrade).`;
+  }
+  return null;
 }
 
 /**

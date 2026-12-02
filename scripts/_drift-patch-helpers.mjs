@@ -5,6 +5,8 @@
  * side-effect chain.
  */
 
+import { compareRelease, isRelease } from './_cc-release.mjs';
+
 /**
  * Compare two dotted-numeric version strings. Returns true iff `a` is
  * strictly older than `b` (semver-ish, no pre-release handling — the
@@ -166,18 +168,23 @@ export function stampBundleProvenance(template, capturedVersion) {
  * (not version-coupled; flagged on its own if it ever drifts).
  *
  * Returns `{ text, before, after, captured }`, `captured` being the unchanged
- * `_capturedVersion`. Throws if `target` isn't dotted-numeric, isn't strictly
- * newer than the current `_version`, if the template has no `_capturedVersion`
+ * `_capturedVersion`. Versions are releases as scripts/_cc-release.mjs reads
+ * them, prereleases included (the domain labelSyncTarget picks targets from),
+ * and the label and the user-agent token take the target's release text.
+ * Throws if `target` or the current `_version` is no release, if `target`
+ * does not sort strictly after the current `_version` (compareRelease), if
+ * the template has no `_capturedVersion`
  * (dario would then read the moved label as the capture version and report a
  * match for a capture that never ran on `target`), or if any of the three
  * anchored fields fails to match — a no-op replace means the template shape
  * drifted out from under us, so fail loud rather than silently ship a
  * half-bumped label (the silent-no-op failure mode the hand path keeps hitting).
  */
-export function bumpTemplateLabels(jsonText, target) {
-  if (typeof target !== 'string' || !/^\d+(?:\.\d+)+$/.test(target)) {
-    throw new Error(`target version must be dotted-numeric, got: ${JSON.stringify(target)}`);
+export function bumpTemplateLabels(jsonText, targetVersion) {
+  if (!isRelease(targetVersion)) {
+    throw new Error(`target version must be a Claude Code release, got: ${JSON.stringify(targetVersion)}`);
   }
+  const target = targetVersion.trim().replace(/^v/, '');
   const parsed = JSON.parse(jsonText);
   const current = parsed._version;
   if (typeof current !== 'string') {
@@ -187,7 +194,7 @@ export function bumpTemplateLabels(jsonText, target) {
   if (typeof captured !== 'string' || captured === '') {
     throw new Error('template JSON has no string _capturedVersion field, so a moved label would read as a capture on the new version');
   }
-  if (!isOlderThan(current, target)) {
+  if (compareRelease(target, current) !== 1) {
     throw new Error(`refusing to bump _version ${current} → ${target} (not strictly newer)`);
   }
 
@@ -197,7 +204,7 @@ export function bumpTemplateLabels(jsonText, target) {
   const subs = [
     ['_version', /("_version":\s*")[^"]+(")/],
     ['_supportedMaxTested', /("_supportedMaxTested":\s*")[^"]+(")/],
-    ['user-agent', /("user-agent":\s*"claude-cli\/)\d+(?:\.\d+)+(\s[^"]*")/],
+    ['user-agent', /("user-agent":\s*"claude-cli\/)[^\s"]+(\s[^"]*")/],
   ];
 
   let text = jsonText;
