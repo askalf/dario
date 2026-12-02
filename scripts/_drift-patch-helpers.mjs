@@ -5,7 +5,7 @@
  * side-effect chain.
  */
 
-import { compareRelease, isRelease } from './_cc-release.mjs';
+import { compareRelease, isRelease, replayToken } from './_cc-release.mjs';
 
 /**
  * Compare two dotted-numeric version strings. Returns true iff `a` is
@@ -197,9 +197,14 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   // One replay label: the user-agent token must name the release `_version`
   // does (the bake's replayLabelRefusal holds the same rule), so the forward
   // check on `_version` below is a forward check on the user-agent too.
+  // Only an absent user-agent is skipped; one that is present but not a
+  // string (an array, null) is a malformed bundle and refused.
   const agent = parsed.header_values?.['user-agent'];
+  if (agent !== undefined && typeof agent !== 'string') {
+    throw new Error(`the user-agent value is not a string (${JSON.stringify(agent)}), so the replay label cannot move`);
+  }
   if (typeof agent === 'string') {
-    const token = /^claude-cli\/([^\s]+)/.exec(agent)?.[1];
+    const token = replayToken(agent);
     if (compareRelease(token, current) !== 0) {
       throw new Error(`the user-agent token ${JSON.stringify(token ?? null)} and _version ${current} disagree, so the replay label cannot move as one`);
     }
@@ -209,12 +214,10 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   }
 
   // Each sub is (label, anchored-regex). Group 1 + group 2 wrap the version
-  // token so the replacement only swaps the version, preserving quoting,
-  // spacing, and (for user-agent) the ` (external, sdk-cli)` suffix.
+  // so the replacement only swaps it, preserving quoting and spacing.
   const subs = [
     ['_version', /("_version":\s*")[^"]+(")/],
     ['_supportedMaxTested', /("_supportedMaxTested":\s*")[^"]+(")/],
-    ['user-agent', /("user-agent":\s*"claude-cli\/)[^\s"]+(\s[^"]*")/],
   ];
 
   let text = jsonText;
@@ -224,7 +227,88 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
     }
     text = text.replace(re, `$1${target}$2`);
   }
-  return { text, before: current, after: target, captured };
+  // The user-agent is edited as its decoded value, the way the bake judged it
+  // (replayToken): only the release token after `claude-cli/` changes, and
+  // whatever follows it (a space, a tab) is kept byte for byte. The value is
+  // found by its path, `header_values` at the top level (two-space indent, as
+  // the bake writes it) then `user-agent` inside it, never by searching the
+  // file for the same text (a tool schema can hold an equal property), and it
+  // must decode to the value judged. Inside its JSON literal only the token's
+  // bytes are swapped: the literal's own spelling before and after it (an
+  // escaped `\/`, any escape in the suffix) is kept as written. A token
+  // spelled with escapes of its own is refused rather than rewritten. A
+  // bundle with no user-agent value (the bake allows one) has none to move.
+  let agentAfter = null;
+  if (typeof agent === 'string') {
+    const token = replayToken(agent);
+    agentAfter = `claude-cli/${target}${agent.slice(`claude-cli/${token}`.length)}`;
+    const block = /^ {2}"header_values": \{\r?\n([\s\S]*?)^ {2}\}/m.exec(text);
+    const line = block && /^( {4}"user-agent": )("(?:[^"\\]|\\.)*")/m.exec(block[1]);
+    if (!line || JSON.parse(line[2]) !== agent) {
+      throw new Error('label field not found (template shape drifted?): user-agent');
+    }
+    const leadEnd = rawEndOfDecodedPrefix(line[2], 'claude-cli/');
+    if (leadEnd < 0 || !line[2].startsWith(token, leadEnd)) {
+      throw new Error('the user-agent token is spelled with escapes in the template, so it is not moved');
+    }
+    const tokenAt = block.index + block[0].indexOf(block[1]) + line.index + line[1].length + leadEnd;
+    text = `${text.slice(0, tokenAt)}${target}${text.slice(tokenAt + token.length)}`;
+  }
+  return { text, before: current, after: target, captured, agent: agentAfter };
+}
+
+/**
+ * The raw offset, inside the JSON string `literal` (quotes included), at which
+ * its decoded text has spelled exactly `prefix`, or -1 when the literal does
+ * not decode to that prefix there. Each character is read as JSON spells it:
+ * a plain character, a two-character escape (`\/`, `\\`, `\"`, `\n`) or a
+ * six-character `\uXXXX` escape, so any spelling of the prefix is consumed.
+ */
+export function rawEndOfDecodedPrefix(literal, prefix) {
+  let i = 1;
+  let decoded = '';
+  while (decoded.length < prefix.length && i < literal.length - 1) {
+    if (literal[i] !== '\\') {
+      decoded += literal[i];
+      i += 1;
+    } else if (literal[i + 1] === 'u') {
+      const hex = literal.slice(i + 2, i + 6);
+      if (!/^[0-9A-Fa-f]{4}$/.test(hex)) return -1;
+      decoded += String.fromCharCode(parseInt(hex, 16));
+      i += 6;
+    } else {
+      decoded += JSON.parse(`"${literal.slice(i, i + 2)}"`);
+      i += 2;
+    }
+  }
+  return decoded === prefix ? i : -1;
+}
+
+/**
+ * A Markdown code span for `value`: a backtick run one longer than any in the
+ * value as its delimiter, padded with a space when the value starts or ends
+ * with a backtick, so the value always renders as one literal.
+ */
+export function codeSpan(value) {
+  const longest = Math.max(0, ...(String(value).match(/`+/g) ?? []).map((r) => r.length));
+  const fence = '`'.repeat(longest + 1);
+  const pad = /^`|`$/.test(value) ? ' ' : '';
+  return `${fence}${pad}${value}${pad}${fence}`;
+}
+
+/**
+ * The changelog note for a label move, written word for word by both label
+ * movers (scripts/label-sync.mjs and scripts/auto-draft-drift-fix.mjs), from
+ * bumpTemplateLabels' result: the new and the old label, the user-agent value
+ * the bundle now replays (when it has one), and the release its contents were
+ * captured on, which the label move does not change.
+ */
+export function labelNote({ after, before, captured, agent }) {
+  return [
+    `- **The bundled template is labelled Claude Code ${after}.** It was labelled ${before}.`,
+    ...(typeof agent === 'string' ? [`Its \`user-agent\` value is ${codeSpan(agent)}.`] : []),
+    `Its contents are still the ones captured on Claude Code ${captured}, the release \`dario doctor\` and proxy startup name when they use the bundle.`,
+  ].join(' ');
 }
 
 /**
@@ -288,9 +372,10 @@ export function syncLockfileVersion(lockJsonString, version) {
  * entry for newDarioVersion; the body claims neither unless it is true. labelBefore, when given, is
  * the template label the PR moved from; labelSkipped, when given instead, is why the label was left
  * alone. Either one adds the one sentence about the template. capturedOn, when given with
- * labelBefore, is the template's `_capturedVersion`, which the sentence names.
+ * labelBefore, is the template's `_capturedVersion`, which the sentence names. userAgentMoved says
+ * whether the move rewrote a user-agent value (a bundle with none has none to move).
  */
-export function buildPrBody(ccVersion, before, newDarioVersion, pinnedTest, changelogEntry, labelBefore = null, labelSkipped = '', capturedOn = null) {
+export function buildPrBody(ccVersion, before, newDarioVersion, pinnedTest, changelogEntry, labelBefore = null, labelSkipped = '', capturedOn = null, userAgentMoved = true) {
   const pkg = changelogEntry
     ? `The package version is ${newDarioVersion} and the changelog has an entry for it`
     : `The package version is ${newDarioVersion}, but the changelog could not be updated and has no entry for it`;
@@ -298,7 +383,7 @@ export function buildPrBody(ccVersion, before, newDarioVersion, pinnedTest, chan
     ? `its contents are still the capture made on Claude Code ${capturedOn}, the version \`dario doctor\` compares with the installed one`
     : 'its captured contents are unchanged';
   const label = labelBefore !== null
-    ? `The bundled template is labelled Claude Code ${ccVersion} (it was ${labelBefore}): its \`user-agent\` value and \`_supportedMaxTested\` follow, and ${contents}.`
+    ? `The bundled template is labelled Claude Code ${ccVersion} (it was ${labelBefore}): ${userAgentMoved ? 'its \`user-agent\` value and \`_supportedMaxTested\` follow' : 'its \`_supportedMaxTested\` follows (it has no \`user-agent\` value to move)'}, and ${contents}.`
     : (labelSkipped ? `The bundled template label was left alone: ${labelSkipped}.` : '');
   return [
     `Claude Code ${ccVersion} is now in \`SUPPORTED_CC_RANGE\` (the ceiling was ${before}), so \`dario doctor\` and proxy startup no longer warn that it is untested.`,

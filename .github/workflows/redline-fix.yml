@@ -43,9 +43,9 @@ concurrency:
 jobs:
   fix:
     # Pinned so a change to the fix workflow reaches this repo only through a reviewed bump here.
-    uses: askalf/ci/.github/workflows/redline-fix-run.yml@876960bbc7e3bd712c9e933a2612247f224e300e # main 2026-12-02, askalf/ci#284
+    uses: askalf/ci/.github/workflows/redline-fix-run.yml@5785869efd90099bb859e6db702defe002ffa4c4 # main 2026-12-02, askalf/ci#287
     with:
-      redline-ref: 876960bbc7e3bd712c9e933a2612247f224e300e
+      redline-ref: 5785869efd90099bb859e6db702defe002ffa4c4
       # dario-fix is this repository's fix-lane runner: its own non-root account, one job
       # per registration. Only this workflow targets that label.
       runner-label: dario-fix
