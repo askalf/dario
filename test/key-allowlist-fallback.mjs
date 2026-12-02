@@ -275,8 +275,6 @@ header('B: the Claude pool limited, the chain names a GPT model');
   check('a value that is not base64url of a list allows no fallback', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
   r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: enc(['gpt-*']) + '*' }); await r.text();
   check('a damaged encoding of a valid list allows nothing either', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
-  r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: 'not json' }); await r.text();
-  check('a malformed allowlist allows no fallback at all', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
   r = await messages(PORT_B, claudeOnly, 'claude-sonnet-5', { [HOP]: enc(['gpt-*']) }); await r.text();
   check('a named key cannot widen its own list with the header', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
   // A continuation hop dario names itself (provider-prefixed, on a continuation leg) is checked as sent.
