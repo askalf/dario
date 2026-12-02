@@ -83,7 +83,7 @@ jobs:
       actions: read
     steps:
       - name: Check out with an identity whose pushes trigger CI
-        uses: askalf/ci/actions/checkout-with-retry@cbbfa2841bf500c72ce69dd15a07bb2420d17d28 # main 2026-12-01, askalf/ci#280
+        uses: askalf/ci/actions/checkout-with-retry@876960bbc7e3bd712c9e933a2612247f224e300e # main 2026-12-02, askalf/ci#284
         with:
           fetch-depth: 0
           # Load-bearing, not attribution garnish. A push made with
