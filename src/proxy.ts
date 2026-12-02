@@ -549,9 +549,10 @@ export const FAMILY_FALLBACK_LEG_HEADER = 'x-dario-family-fallback-leg';
 /**
  * The model allowlist of the named key a request came in on, carried by the requests dario sends
  * back through its own front door (a mid-stream continuation, the family fallback's re-send), which
- * authenticate with the root key. JSON: an array of allowlist entries. It only ever narrows: a
- * request on a named key with an allowlist keeps its own, and a value that is not a list of strings
- * allows no fallback at all. A client that sends it only limits its own fallbacks.
+ * authenticate with the root key. The value is base64url of a JSON array of the key's allowlist
+ * entries (any entry survives as a header value). It only ever narrows: a request on a named key
+ * with an allowlist keeps its own, and a value that is not such a list allows no fallback at all. A
+ * client that sends it only limits its own fallbacks.
  */
 export const KEY_MODELS_HEADER = 'x-dario-key-models';
 
@@ -579,10 +580,13 @@ function meteredEligible(policy: FallbackPolicy, resolve: (m: string) => string)
  * The allowlist a KEY_MODELS_HEADER value carries: null when the header is absent, [] when it is
  * present but not a non-empty JSON array of strings (which allows nothing).
  */
+export function encodeKeyModelsHeader(models: readonly string[]): string {
+  return Buffer.from(JSON.stringify(models), 'utf-8').toString('base64url');
+}
 export function parseKeyModelsHeader(v: string | string[] | undefined): string[] | null {
   if (v === undefined) return null;
   try {
-    const parsed = JSON.parse(Array.isArray(v) ? v[0] ?? '' : v) as unknown;
+    const parsed = JSON.parse(Buffer.from(Array.isArray(v) ? v[0] ?? '' : v, 'base64url').toString('utf-8')) as unknown;
     if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((e) => typeof e === 'string' && e.length > 0)) return parsed as string[];
   } catch { /* falls through: allows nothing */ }
   return [];
@@ -3363,6 +3367,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       const fallbackModel = fallbackPick.model;
       const fallbackBody = buildPoolFallbackBody(body, fallbackModel);
       if (!fallbackBody) return false;
+      // The body as built, at the send: under a key's allowlist its model must be one the key allows.
+      if (allows) { const w = wireModelOf(fallbackBody); if (w.length === 0 || !allows(w)) return false; }
       const reqNo = requestCount;
       console.log(`[dario] #${reqNo} ${why} → codex account ${seat.alias} as ${fallbackModel}`);
       requestCount++;
@@ -3462,7 +3468,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     if (creditsFirst && tryCredits()) return 'credits';
     if (isOpenAI && plainModel && openaiBackend) {
       const fallbackBody = buildPoolFallbackBody(body, plainModel);
-      if (fallbackBody) {
+      const sendable = fallbackBody !== null && (!allows || (wireModelOf(fallbackBody).length > 0 && allows(wireModelOf(fallbackBody))));
+      if (fallbackBody && sendable) {
         console.log(`[dario] #${requestCount} pool exhausted mid-flight (429, no peer) → ${openaiBackend.name} as ${plainModel}`);
         requestCount++;
         await forwardToOpenAI(
@@ -4710,25 +4717,29 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         const c = req.headers[CONSUMER_HEADER];
         if (typeof c === 'string' && c.length > 0) h[CONSUMER_HEADER] = c;
         // The hop authenticates with the root key; the client's key's allowlist goes with it.
-        if (policyModels) h[KEY_MODELS_HEADER] = JSON.stringify(policyModels);
+        if (policyModels) h[KEY_MODELS_HEADER] = encodeKeyModelsHeader(policyModels);
         return h;
       };
       /**
-       * The last word on a fallback: the model in the body about to go upstream, read on every
-       * dispatch path (Claude and credits after the body is final, ChatGPT, the openai-compat
-       * backend), when a fallback chose it (a pool, family or credits fallback marked the response)
-       * or dario's own continuation hop named it (a provider-prefixed model on a continuation leg).
+       * The last word on a fallback: the model in the body about to go upstream, read at each send
+       * (every pass of the Claude and credits dispatch loop, the ChatGPT route, the openai-compat
+       * route), when a fallback chose it (a pool, family or credits fallback marked the response) or
+       * the request is one of dario's own replays (a continuation leg, the family fallback's re-send).
        * The picks already judge each candidate as it would be sent; this catches any rewrite after
        * them. True when it refused and answered the client.
        */
       const fallbackWireRefused = (wire: () => string): boolean => {
         if (!fallbackAllows) return false;
-        const clientModel = parseClientBody()?.model;
+        // Every continuation leg is a replay of the client's request under the list it carries,
+        // whatever model the hop names, and so is the family fallback's re-send.
         const byFallback = res.getHeader('x-dario-pool-fallback') !== undefined
           || res.getHeader('x-dario-family-fallback') !== undefined
-          || (requestDepth > 0 && typeof clientModel === 'string' && parseProviderPrefix(clientModel) !== null);
-        // A body whose model cannot be read allows nothing.
-        if (!byFallback || fallbackAllows(wire())) return false;
+          || requestDepth > 0
+          || req.headers[FAMILY_FALLBACK_LEG_HEADER] !== undefined;
+        if (!byFallback) return false;
+        // A body whose model cannot be read allows nothing, a `*` entry included.
+        const w = wire();
+        if (w.length > 0 && fallbackAllows(w)) return false;
         console.log(`[dario] #${requestCount} a fallback would go upstream as a model the key's allowlist leaves out; refused`);
         res.removeHeader('x-dario-pool-fallback');
         res.removeHeader('x-dario-family-fallback');
@@ -5741,7 +5752,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // Served below, on the key.
         } else if (openaiCanServe) {
           const fallbackBody = buildPoolFallbackBody(body, plainModel!);
-          if (!fallbackBody) {
+          // The body as built, at the send: under a key's allowlist its model must be one the key allows.
+          const refusedByKey = fallbackBody !== null && fallbackAllows !== undefined
+            && (wireModelOf(fallbackBody).length === 0 || !fallbackAllows(wireModelOf(fallbackBody)));
+          if (!fallbackBody || refusedByKey) {
             writePoolUnavailable();
             return;
           }
@@ -5849,7 +5863,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const client = parsed as Record<string, unknown>;
           sanitizeMessages(client, opts.preserveOrchestrationTags);
           const r = (isOpenAI ? openaiToAnthropic(client, target.model) : { ...client, model: target.model }) as Record<string, unknown>;
-          r.model = stripContext1mTag(typeof r.model === 'string' ? r.model : target.model);
+          // The credits target, whatever the translation left: a chat body with no messages comes
+          // back from openaiToAnthropic as it was, client model and all.
+          r.model = stripContext1mTag(target.model);
           const effort = requestEffort ?? pinnedEffort ?? keyDefaultEffort;
           if (effort) {
             const oc = (r.output_config && typeof r.output_config === 'object' && !Array.isArray(r.output_config))
@@ -6186,9 +6202,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           finalBody = Buffer.from(outboundText);
         } catch { /* not JSON, send as-is */ }
       }
-      // On the body exactly as it goes upstream: after every rewrite above, or as sent when the
-      // transformation threw. Credits requests too (finalBody is thinCreditsBody's).
-      if (fallbackWireRefused(() => (finalBody ? wireModelOf(finalBody) : ''))) return;
 
       if (verbose) {
         const modelInfo = modelOverride ? ` (model: ${modelOverride})` : '';
@@ -6496,6 +6509,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // request to look like CC," and reordering is a form of shaping.
         // Skipped on the credits rung too: a plain API request has no CC order.
         const outboundHeaders = (passthrough || creditsRung) ? headers : orderHeadersForOutbound(headers);
+        // At each send, on the body exactly as it goes up: after every rewrite above, as sent when the
+        // transformation threw, and after a mid-flight switch to the credits rung rebuilt it.
+        if (fallbackWireRefused(() => (finalBody ? wireModelOf(finalBody) : ''))) return;
         fetchStartedAt ??= Date.now();
         upstream = await upstreamFetch(targetBase, {
           method: req.method ?? 'POST',

@@ -8,6 +8,10 @@
 // would be served by ChatGPT and streamed to the client. A key with no allowlist, in the same
 // situation, is resumed on ChatGPT: the scenario does reach the codex fallback.
 //
+// A second proxy runs with --model claude-opus-5-5. A key that allows only Sonnet has its stream die,
+// and the same-model replay would go up as Opus: the replay is refused at the send, so Claude is not
+// asked again, though the replay names Sonnet and needs no fallback of its own.
+//
 // Hermetic: HOME is a mkdtemp'd dir with one Claude seat and one codex account, the ChatGPT backend
 // is a local stub, the Anthropic upstream is ProxyOptions.fetchImpl. No network. What is real: the
 // handler, the continuation guard and its loopback through dario's own front door.
@@ -32,6 +36,7 @@ const CLI = join(here, '..', 'dist', 'cli.js');
 
 const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
+const PROXY_OVERRIDE_PORT = await freePort();
 const ROOT_KEY = 'root-secret-for-the-test';
 const CODEX_SLUG = 'gpt-6.2-sol';
 const CLAUDE_MODEL = 'claude-sonnet-5';
@@ -64,7 +69,7 @@ await new Promise((r) => codexStub.listen(CODEX_PORT, '127.0.0.1', r));
 
 // ---- the fake Anthropic upstream: each of this test's requests takes the next plan entry ----
 let plan = [];
-const anthropicSeen = { calls: 0, keyHeader: 0 };
+const anthropicSeen = { calls: 0, keyHeader: 0, models: [] };
 const dyingStream = () => new ReadableStream({
   async start(c) {
     const enc = new TextEncoder();
@@ -88,7 +93,9 @@ const fakeFetch = async (url, init) => {
   if (!raw.includes(PROMPT)) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
   anthropicSeen.calls++;
   const mode = plan.shift() ?? 'limit';
+  anthropicSeen.models.push(JSON.parse(raw).model);
   if (mode === 'die') return new Response(dyingStream(), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  if (mode === 'serve') return new Response(JSON.stringify({ id: 'msg_2', type: 'message', role: 'assistant', model: CLAUDE_MODEL, content: [{ type: 'text', text: ' resumed by claude' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } });
   // A short-window 429 that does not park the seat for long.
   return new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }), {
     status: 429,
@@ -125,7 +132,8 @@ const runCli = (args) => new Promise((resolve) => {
 const secretIn = (s) => (s.match(/dk_[0-9a-f]{48}/) ?? [null])[0];
 const claudeOnly = secretIn((await runCli(['keys', 'create', 'claudeonly', '--models=claude-*'])).out);
 const open = secretIn((await runCli(['keys', 'create', 'open'])).out);
-check('two named keys were created', Boolean(claudeOnly && open));
+const sonnetOnly = secretIn((await runCli(['keys', 'create', 'sonnetonly', '--models=claude-sonnet-5'])).out);
+check('three named keys were created', Boolean(claudeOnly && open && sonnetOnly));
 
 const logs = [];
 const origLog = console.log;
@@ -136,10 +144,17 @@ await startProxy({
   pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false,
   poolFallbackModel: CODEX_SLUG, fetchImpl: fakeFetch,
 });
-for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); } }
+await startProxy({
+  host: '127.0.0.1', port: PROXY_OVERRIDE_PORT, verbose: false, noLiveCapture: true, passthrough: false,
+  pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, model: 'claude-opus-5-5',
+  poolFallbackModel: CODEX_SLUG, fetchImpl: fakeFetch,
+});
+for (const port of [PROXY_PORT, PROXY_OVERRIDE_PORT]) {
+  for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
+}
 
-const stream = async (key) => {
-  const res = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
+const stream = async (key, port = PROXY_PORT) => {
+  const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': key },
     body: JSON.stringify({ model: CLAUDE_MODEL, max_tokens: 64, stream: true, messages: [{ role: 'user', content: PROMPT }] }),
   });
@@ -165,6 +180,18 @@ header('a key with no allowlist, the same situation: resumed on ChatGPT');
   const seen = codexSeen.responses;
   const r = await stream(open);
   check('ChatGPT resumed it, so the scenario does reach the codex fallback', codexSeen.responses > seen && r.text.includes('resumed by codex'), `${codexSeen.responses - seen} ${r.text.slice(-300)}`);
+}
+
+await sleep(2500);
+
+header('--model forces Opus: a Sonnet-only key\'s stream dies, and the replay would go up as Opus');
+{
+  plan = ['die', 'serve'];
+  const calls = anthropicSeen.calls;
+  const seen = codexSeen.responses;
+  const r = await stream(sonnetOnly, PROXY_OVERRIDE_PORT);
+  check('the replay is refused at the send: Claude is not asked again', anthropicSeen.calls === calls + 1, `${anthropicSeen.calls - calls} calls, models ${anthropicSeen.models.slice(-2)}`);
+  check('...nor ChatGPT, and no resumed text reaches the client', codexSeen.responses === seen && !r.text.includes('resumed by'), `${codexSeen.responses - seen} ${r.text.slice(-200)}`);
 }
 
 header('the carried list stays inside dario');

@@ -12,6 +12,9 @@
 //      loopback hop carries (x-dario-key-models) holds the same way, and only narrows.
 //   C: --model forces claude-opus-5-5 and the chain names claude-sonnet-5. A key that allows the GPT
 //      model and Sonnet but not Opus gets no Claude answer: Sonnet would go upstream as Opus.
+//   D: the chain names claude-sonnet-5[1m], which the template sends as the base id.
+//   E: the Claude seat 429s mid-flight and the chain names credits:claude-opus-5-5. A key that allows
+//      only Sonnet gets no credits call; one that allows Opus is served on the key as exactly Opus.
 //
 // Hermetic: HOME is a mkdtemp'd dir with one Claude account and one codex account; the ChatGPT
 // backend is a local stub; the Anthropic upstream is ProxyOptions.fetchImpl. No network.
@@ -41,6 +44,7 @@ const PORT_A = await freePort();
 const PORT_B = await freePort();
 const PORT_C = await freePort();
 const PORT_D = await freePort();
+const PORT_E = await freePort();
 const ROOT_KEY = 'root-secret-for-the-test';
 const GPT_SLUG = 'gpt-6.2-sol';
 
@@ -166,7 +170,9 @@ const open = secretIn((await runCli(['keys', 'create', 'open'])).out);
 const gptSonnet = secretIn((await runCli(['keys', 'create', 'gptsonnet', `--models=gpt-*,claude-sonnet-5`])).out);
 const gptOpus = secretIn((await runCli(['keys', 'create', 'gptopus', `--models=gpt-*,claude-opus-5-5`])).out);
 const gptTagged = secretIn((await runCli(['keys', 'create', 'gpttagged', `--models=gpt-*,claude-sonnet-5[1m]`])).out);
-check('six named keys were created', Boolean(gptOnly && claudeOnly && open && gptSonnet && gptOpus && gptTagged));
+const sonnetOnly = secretIn((await runCli(['keys', 'create', 'sonnetonly', '--models=claude-sonnet-5'])).out);
+const sonnetOpus = secretIn((await runCli(['keys', 'create', 'sonnetopus', '--models=claude-sonnet-5,claude-opus-5-5'])).out);
+check('eight named keys were created', Boolean(gptOnly && claudeOnly && open && gptSonnet && gptOpus && gptTagged && sonnetOnly && sonnetOpus));
 
 // The Anthropic upstream, per proxy: `claude.rateLimit` makes the seat answer a rejecting 429.
 const upstreamHeaderNames = new Set();
@@ -203,11 +209,32 @@ const claudeA = { rateLimit: false, calls: 0 };
 const claudeB = { rateLimit: true, calls: 0 };
 const claudeC = { rateLimit: false, calls: 0 };
 const claudeD = { rateLimit: false, calls: 0 };
+// E: the seat (a bearer) always 429s; the credits key (x-api-key) is served, and its calls recorded.
+const credits = { calls: 0, models: [] };
+const fetchE = async (url, init) => {
+  const target = String(url);
+  if (target.includes('/v1/models')) return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-5', type: 'model' }, { id: 'claude-opus-5-5', type: 'model' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  if (target.includes('/client/presence')) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  const h = init?.headers;
+  const pairs = Array.isArray(h) ? h : h instanceof Headers ? [...h.entries()] : Object.entries(h ?? {});
+  for (const [k] of pairs) upstreamHeaderNames.add(String(k).toLowerCase());
+  const apiKey = (pairs.find(([k]) => String(k).toLowerCase() === 'x-api-key') ?? [, null])[1];
+  if (apiKey === 'sk-ant-test-credits') {
+    credits.calls++;
+    try { credits.models.push(JSON.parse(typeof init.body === 'string' ? init.body : Buffer.from(init.body).toString()).model); } catch { credits.models.push(null); }
+    return new Response(JSON.stringify({ id: 'msg_c', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'hi from credits' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  return new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }), {
+    status: 429,
+    headers: { 'content-type': 'application/json', 'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-5h-status': 'rejected', 'anthropic-ratelimit-unified-5h-utilization': '1.0', 'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 3600), 'retry-after': '3600' },
+  });
+};
 await startProxy({ ...common, port: PORT_A, poolFallbackModel: `${GPT_SLUG},claude-sonnet-5`, fetchImpl: makeFetch(claudeA) });
 await startProxy({ ...common, port: PORT_B, poolFallbackModel: GPT_SLUG, fetchImpl: makeFetch(claudeB) });
 await startProxy({ ...common, port: PORT_C, model: 'claude-opus-5-5', poolFallbackModel: `${GPT_SLUG},claude-sonnet-5`, fetchImpl: makeFetch(claudeC) });
 await startProxy({ ...common, port: PORT_D, poolFallbackModel: `${GPT_SLUG},claude-sonnet-5[1m]`, fetchImpl: makeFetch(claudeD) });
-for (const port of [PORT_A, PORT_B, PORT_C, PORT_D]) {
+await startProxy({ ...common, port: PORT_E, poolFallbackModel: 'credits:claude-opus-5-5', creditsApiKey: 'sk-ant-test-credits', fetchImpl: fetchE });
+for (const port of [PORT_A, PORT_B, PORT_C, PORT_D, PORT_E]) {
   for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
 }
 const chat = (port, key, model) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -237,17 +264,18 @@ header('B: the Claude pool limited, the chain names a GPT model');
 
   // A loopback hop authenticates with the root key and carries the client key's allowlist.
   const HOP = 'x-dario-key-models';
+  const enc = (list) => Buffer.from(JSON.stringify(list)).toString('base64url');
   seen = codex.responses;
-  r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: '["claude-*"]' }); await r.text();
+  r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: enc(['claude-*']) }); await r.text();
   check('a root request carrying a claude-only allowlist gets no GPT fallback', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
   r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: 'not json' }); await r.text();
   check('a malformed allowlist allows no fallback at all', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
-  r = await messages(PORT_B, claudeOnly, 'claude-sonnet-5', { [HOP]: '["gpt-*"]' }); await r.text();
+  r = await messages(PORT_B, claudeOnly, 'claude-sonnet-5', { [HOP]: enc(['gpt-*']) }); await r.text();
   check('a named key cannot widen its own list with the header', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
   // A continuation hop dario names itself (provider-prefixed, on a continuation leg) is checked as sent.
-  r = await messages(PORT_B, ROOT_KEY, `codex:${GPT_SLUG}`, { [HOP]: '["claude-*"]', 'x-dario-continuation': '1' }); const hb = await r.text();
+  r = await messages(PORT_B, ROOT_KEY, `codex:${GPT_SLUG}`, { [HOP]: enc(['claude-*']), 'x-dario-continuation': '1' }); const hb = await r.text();
   check('a continuation hop to a model the carried list leaves out is refused before it goes upstream', r.status === 429 && codex.responses === seen && hb.includes('does not fall back'), `${r.status} ${codex.responses - seen} ${hb.slice(0, 200)}`);
-  r = await messages(PORT_B, ROOT_KEY, `codex:${GPT_SLUG}`, { [HOP]: '["gpt-*"]', 'x-dario-continuation': '1' }); await r.text();
+  r = await messages(PORT_B, ROOT_KEY, `codex:${GPT_SLUG}`, { [HOP]: enc(['gpt-*']), 'x-dario-continuation': '1' }); await r.text();
   check('...and one to a model it allows is served', r.status === 200 && codex.responses === seen + 1, `${r.status} ${codex.responses - seen}`);
 }
 
@@ -287,6 +315,16 @@ header('D: the chain names claude-sonnet-5[1m], which the template sends as the 
   before = claudeD.calls;
   r = await chat(PORT_D, gptTagged, GPT_SLUG); await r.text();
   check('a key that allows only the tagged name is refused: the base id is what would go up', r.status === 429 && claudeD.calls === before, `${r.status} ${claudeD.calls - before}`);
+}
+
+header('E: the Claude seat 429s mid-flight, the chain names credits:claude-opus-5-5');
+{
+  let before = credits.calls;
+  let r = await messages(PORT_E, sonnetOnly, 'claude-sonnet-5'); await r.text();
+  check('a key that allows only Sonnet gets no credits call', r.status === 429 && credits.calls === before, `${r.status} ${credits.calls - before}`);
+  before = credits.calls;
+  r = await chat(PORT_E, sonnetOpus, 'claude-sonnet-5'); const b = await r.text();
+  check('a key that allows Opus is served on the key, as exactly claude-opus-5-5', r.status === 200 && credits.calls === before + 1 && credits.models.at(-1) === 'claude-opus-5-5' && b.includes('hi from credits'), `${r.status} ${credits.calls - before} ${credits.models.at(-1)} ${b.slice(0, 160)}`);
 }
 
 header('the carried allowlist stays inside dario');
