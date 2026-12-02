@@ -463,10 +463,10 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   await new Promise((r) => setTimeout(r, 40));
   await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 7 }));
   usage.forgetCodexUsage('alpha');
-  usage.recordCodexUsage('alpha', { primary: { usedPercent: 40, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('alpha'));
+  usage.recordCodexUsage('alpha', { primary: { usedPercent: 40, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('alpha'), backend.codexGrantKey({ alias: 'alpha', grantedAt: 7 }));
   const usageReadsBefore = upstreamCalls('/wham/usage').length;
   const replacedMeanwhile = await pending;
-  check('a reset confirmed after its seat was replaced leaves the new login\'s usage as it was', replacedMeanwhile.status === 200 && usage.codexUsageView('alpha')?.windows?.[0]?.usedPercent === 40 && upstreamCalls('/wham/usage').length === usageReadsBefore,
+  check('a reset confirmed after its seat was replaced leaves the new login\'s usage as it was, and answers with no stale reading of the old one', replacedMeanwhile.status === 200 && usage.codexUsageView('alpha')?.windows?.[0]?.usedPercent === 40 && replacedMeanwhile.body.usage === null && upstreamCalls('/wham/usage').length === usageReadsBefore,
     JSON.stringify({ status: replacedMeanwhile.status, view: usage.codexUsageView('alpha'), reads: upstreamCalls('/wham/usage').length - usageReadsBefore }));
   await seat('alpha');
 
@@ -630,7 +630,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const loaded = (await accounts.loadAllCodexAccounts()).find((a) => a.alias === 'alpha');
   const tokenRefreshed = await accounts.refreshCodexAccount(loaded);
   const afterRefresh = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  check('a refresh with no id token keeps the one the login had', tokenRefreshed.idToken === loaded.idToken && tokenRefreshed.accessToken === jwt('alpha-refreshed') && backend.codexAccountKey(tokenRefreshed) === 'acct-refresh', JSON.stringify({ id: tokenRefreshed.idToken === loaded.idToken, key: backend.codexAccountKey(tokenRefreshed) }));
+  check('a refresh with no id token keeps the one the login had', tokenRefreshed.idToken === loaded.idToken && tokenRefreshed.accessToken === jwt('alpha-refreshed') && backend.codexIdentityKeys(tokenRefreshed).includes('acct:acct-refresh'), JSON.stringify({ id: tokenRefreshed.idToken === loaded.idToken, keys: backend.codexIdentityKeys(tokenRefreshed) }));
   check('...so a limit held before it is still held after it: one reset used', beforeRefresh.status === 200 && afterRefresh.status === 409 && /already used on this limit/.test(afterRefresh.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([beforeRefresh.status, afterRefresh.status, afterRefresh.body.error]));
   await seat('alpha');
 
@@ -640,6 +640,29 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const farTime = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('a window with only a reset time no Date can hold makes the answer no reading: 502, nothing used', farTime.status === 502 && upstreamCalls('/consume').length === 0, JSON.stringify(farTime.body));
   check('a count string too long to be a finite number is not a count', usage.readCodexResetCredits({ rate_limit_reset_credits: { available_count: '9'.repeat(400) } }).ok === false);
+  // A read started while the consume is pending is not evidence, though it ends with room after it.
+  reset();
+  state.usageLags = true; state.consumeDelayMs = 120;
+  const pendingUse = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  await sleep(50);
+  check('...the consume is out when the poll starts', state.posted === true && state.consumed === false);
+  state.weekly = 40;
+  const midPoll = await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000 });
+  state.weekly = 100;
+  const usedWhilePolled = await pendingUse;
+  const afterMidPoll = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('room from a read started while the consume was pending does not release the hold', midPoll === true && usedWhilePolled.status === 200 && afterMidPoll.status === 409 && /already used on this limit/.test(afterMidPoll.body.error) && upstreamCalls('/consume').length === 1,
+    JSON.stringify([midPoll, usedWhilePolled.status, afterMidPoll.status, afterMidPoll.body.error]));
+
+  // A login that gains an id token keeps its own key, so a limit it held is still held.
+  reset();
+  state.usageLags = true;
+  const noId = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-late') }));
+  const withId = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a login that gains an id token after a reset still holds its limit', noId.status === 200 && withId.status === 409 && /already used on this limit/.test(withId.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([noId.status, withId.status, withId.body.error]));
+  check('...its keys: its own, and its account\'s once it has one', backend.codexIdentityKeys({ alias: 'alpha' }).join() === 'login:alpha@0' && backend.codexIdentityKeys({ alias: 'alpha', idToken: idOf('acct-late') }).join() === 'acct:acct-late,login:alpha@0');
+  await seat('alpha');
   await seat('alpha');
   reset();
 }

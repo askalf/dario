@@ -35,10 +35,17 @@ export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'id
   return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
 }
 
+/** A login's own key, the same for its whole life: its alias and when it was granted, whatever its id token says. */
+export function codexLoginKey(creds: Pick<CodexAccountCredentials, 'alias' | 'grantedAt'>): string {
+  return `login:${creds.alias}@${creds.grantedAt ?? 0}`;
+}
+
 /**
- * The key a seat's reset lock, its reset holds and the room seen on it share: its ChatGPT account, so
- * every login of one account is one key; the login itself when the token names no account.
+ * Every key a login's reset lock, reset holds and room evidence go under: its own (codexLoginKey), and its
+ * ChatGPT account's when its token names one, so every login of an account shares that one. A login that
+ * gains an id token later keeps its own key, so what was held under it is still found.
  */
-export function codexAccountKey(creds: Pick<CodexAccountCredentials, 'alias' | 'idToken' | 'grantedAt'>): string {
-  return extractChatGPTAccountId(creds.idToken) ?? `login:${codexGrantKey(creds)}`;
+export function codexIdentityKeys(creds: Pick<CodexAccountCredentials, 'alias' | 'idToken' | 'grantedAt'>): string[] {
+  const account = extractChatGPTAccountId(creds.idToken);
+  return account ? [`acct:${account}`, codexLoginKey(creds)] : [codexLoginKey(creds)];
 }

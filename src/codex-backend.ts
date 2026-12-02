@@ -46,10 +46,10 @@ import { BAKED_BASE_MODELS } from './model-catalog.js';
 import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, noteCodexRoom, codexLimitKey, type CodexUsage } from './codex-usage.js';
+import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { loadCodexAccount } from './codex-accounts.js';
-import { extractChatGPTAccountId, codexGrantKey, codexAccountKey } from './codex-identity.js';
-export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
+import { extractChatGPTAccountId, codexGrantKey, codexLoginKey, codexIdentityKeys } from './codex-identity.js';
+export { extractChatGPTAccountId, codexGrantKey, codexLoginKey, codexIdentityKeys };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
 
 export const CODEX_BACKEND_BASE_URL =
@@ -76,7 +76,7 @@ export async function seedCodexUsage(
   if (typeof creds.accessToken !== 'string' || creds.accessToken.split('.').length !== 3) return false;
   // Taken before the read: a reset or a removal that forgets the seat while this read is out makes it stale.
   const generation = codexUsageGeneration(creds.alias);
-  const startedAt = Date.now();
+  const ticket = codexReadTicket();
   try {
     const res = await fetchImpl(CODEX_USAGE_URL, { method: 'GET', headers: codexWhamHeaders(creds, false), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) { await res.text().catch(() => ''); return false; }
@@ -85,8 +85,8 @@ export async function seedCodexUsage(
     // was known, windows and counts, as it was.
     const read = readCodexUsageBody(body, Date.now());
     if (!read) return false;
-    // Room is the account's, whichever login read it, from when the read began.
-    noteCodexRoom(codexAccountKey(creds), read.usage, startedAt);
+    // Room is noted under every key of the login that read it, with the ticket this read took as it began.
+    for (const key of codexIdentityKeys(creds)) noteCodexRoom(key, read.usage, ticket);
     if (generation !== codexUsageGeneration(creds.alias)) return false;
     const grant = codexGrantKey(creds);
     recordCodexResetCredits(creds.alias, read.credits, grant, generation);
@@ -146,12 +146,14 @@ function limitIdentity(u: CodexUsage, now: number): HeldSlot[] {
 }
 const sameSlot = (a: HeldSlot, b: HeldSlot): boolean => a.slot === b.slot && a.windowMinutes === b.windowMinutes;
 /**
- * Per ChatGPT account (codexAccountKey, the lock's key, so every login of the account shares it): the
- * limit a reset was last spent on, when, and whether that spend was confirmed or is unresolved. Each
- * held limit stays held until a read begun after the spend shows it with room (codexRoomSeenSince),
- * through any login of the account; a reading that shows another window, or the flag alone, is not room.
+ * Per identity key (codexIdentityKeys: the login's own, and its ChatGPT account's, the lock's keys): the
+ * limit a reset was last spent on, the read sequence's value when the spend was classified (its epoch),
+ * and whether that spend was confirmed or is unresolved. Set under every key of the login. Each held limit
+ * stays held until a read that started after the epoch shows it with room (codexRoomSeenSince), under any
+ * key of the login asking; a reading that shows another window, or the flag alone, is not room.
  */
-const spentLimits = new Map<string, { slots: HeldSlot[]; spentAt: number; state: 'confirmed' | 'unresolved'; redeemRequestId: string }>();
+type ResetHold = { slots: HeldSlot[]; epoch: number; state: 'confirmed' | 'unresolved'; redeemRequestId: string };
+const spentLimits = new Map<string, ResetHold>();
 /** Test seam. */
 export function _resetCodexResetStateForTest(): void { spentLimits.clear(); }
 /** The statuses a reset list gives a credit once it has been redeemed. Anything else proves nothing. */
@@ -198,8 +200,14 @@ export async function consumeCodexResetCredit(
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 15_000,
 ): Promise<CodexResetCreditOutcome> {
-  const account = codexAccountKey(creds);
-  return withResetLock(account, () => consumeHeld(creds, account, fetchImpl, timeoutMs));
+  // Every key of the login is locked, in one order everywhere, so a call by another login of the account,
+  // or by this login once it has an id token, waits for this one.
+  const keys = codexIdentityKeys(creds);
+  const locked = [...keys].sort().reduceRight<() => Promise<CodexResetCreditOutcome>>(
+    (inner, key) => () => withResetLock(key, inner),
+    () => consumeHeld(creds, keys, fetchImpl, timeoutMs),
+  );
+  return locked();
 }
 
 /** The consume endpoint beside a reset list URL: `/consume` on its path, its query kept. Null for a URL that is none. */
@@ -215,7 +223,7 @@ export function consumeUrlOf(listUrl: string): string | null {
 
 async function consumeHeld(
   creds: CodexAccountCredentials,
-  account: string,
+  keys: string[],
   fetchImpl: typeof fetch,
   timeoutMs: number,
 ): Promise<CodexResetCreditOutcome> {
@@ -240,17 +248,16 @@ async function consumeHeld(
   };
   let identity: HeldSlot[] = [];
   const checkLimit = async (again: boolean): Promise<CodexResetCreditOutcome | null> => {
-    const startedAt = Date.now();
+    const ticket = codexReadTicket();
     const u = await getJson(CODEX_USAGE_URL);
     if (!u.ok) return { ok: false, status: 502, outcome: 'not_spent', error: `reading usage failed (${u.error})` };
     const now = Date.now();
     const read = readCodexUsageBody(u.body, now);
     if (read === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'reading usage failed (the answer is not a usage reading)' };
     const reading = read.usage;
-    noteCodexRoom(account, reading, startedAt);
+    for (const key of keys) noteCodexRoom(key, reading, ticket);
     recordCodexResetCredits(creds.alias, read.credits, grant, generation);
     recordCodexUsage(creds.alias, reading, generation, grant);
-    const spent = spentLimits.get(account);
     // Not at the limit: no reset now. A hold stands; only the per-limit room check below releases it.
     if (usageHeadroom(reading, now) !== 0) {
       return {
@@ -265,11 +272,18 @@ async function consumeHeld(
       return { ok: false, status: 409, outcome: 'not_spent', error: 'the limit changed while this call ran (another window reached it, or one rolled over); nothing was used: call again to act on the limit as it is now' };
     }
     identity = seen;
-    // Each held limit is released only by a read begun after the spend that showed it with room, whatever
-    // the reading now shows: a window in place of the flag, or the flag in place of a window, is not room.
-    const stillHeld = spent ? spent.slots.filter((h) => !codexRoomSeenSince(account, codexLimitKey(h.slot, h.windowMinutes), spent.spentAt)) : [];
-    if (spent && stillHeld.length === 0) spentLimits.delete(account);
-    if (spent && stillHeld.length > 0) {
+    // Each held limit is released only by a read that started after the hold's epoch and showed it with
+    // room, under any key of this login, whatever the reading now shows: a window in place of the flag, or
+    // the flag in place of a window, is not room.
+    let spent: ResetHold | undefined;
+    for (const key of keys) {
+      const hold = spentLimits.get(key);
+      if (!hold) continue;
+      const still = hold.slots.filter((h) => !keys.some((k) => codexRoomSeenSince(k, codexLimitKey(h.slot, h.windowMinutes), hold.epoch)));
+      if (still.length === 0) spentLimits.delete(key);
+      else spent ??= hold;
+    }
+    if (spent) {
       return {
         ok: false, status: 409, outcome: 'not_spent',
         error: spent.state === 'confirmed'
@@ -309,7 +323,6 @@ async function consumeHeld(
   const consumeUrl = consumeUrlOf(CODEX_RESET_CREDITS_URL);
   if (consumeUrl === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'the reset endpoint setting is no URL' };
   const spentOn = identity;
-  const spentAt = Date.now();
   let posted: { status: number; upstream: string } | { error: string };
   try {
     const res = await fetchImpl(consumeUrl, {
@@ -332,20 +345,24 @@ async function consumeHeld(
   const expiresAt = typeof credit.expires_at === 'string' ? credit.expires_at : null;
   // The seat's cached usage is this login's to forget and read again: a seat replaced meanwhile is left as it is.
   const stillThisLogin = await sameLogin();
+  // The hold's epoch: the outcome is classified here, before any read-back starts, so only a read that
+  // starts from now on can show the limit with room.
+  const epoch = codexReadEpoch();
   if (state === 'used') {
-    spentLimits.set(account, { slots: spentOn, spentAt, state: 'confirmed', redeemRequestId });
+    for (const key of keys) spentLimits.set(key, { slots: spentOn, epoch, state: 'confirmed', redeemRequestId });
     let usageFresh = false;
     if (stillThisLogin) {
       forgetCodexUsage(creds.alias);
       usageFresh = await seedCodexUsage(creds, fetchImpl);
-    }
+    } else forgetCodexLogin(creds.alias, grant);
     return { ok: true, creditId, redeemRequestId, expiresAt, usageFresh, grant };
   }
   if (state === 'available' && 'status' in posted && posted.status >= 400 && posted.status < 500) {
     return { ok: false, status: 502, outcome: 'not_spent', error: `consuming the reset failed: upstream HTTP ${posted.status}; the reset is still listed as available`, creditId, redeemRequestId, upstream: posted.upstream };
   }
-  spentLimits.set(account, { slots: spentOn, spentAt, state: 'unresolved', redeemRequestId });
+  for (const key of keys) spentLimits.set(key, { slots: spentOn, epoch, state: 'unresolved', redeemRequestId });
   if (stillThisLogin) forgetCodexUsage(creds.alias);
+  else forgetCodexLogin(creds.alias, grant);
   const why = 'error' in posted
     ? `the consume request did not complete (${posted.error})`
     : !after.ok
@@ -1425,18 +1442,22 @@ export async function forwardResponsesToCodex(
   // the rejected attempt was the seat's time too.
   let fetchStartedAt = 0;
   let upstreamHeadersAt = 0;
-  const timedFetch: typeof fetch = async (input, init) => {
+  // `who` is the login this attempt is sent with: a retry after a forced refresh may be another login (the
+  // seat replaced meanwhile), and what its answer shows is that login's, not the first attempt's.
+  const timedFetch = async (input: Parameters<typeof fetch>[0], init: RequestInit, who: CodexAccountCredentials): Promise<Response> => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
-    // Taken as the request is sent: a reset or a removal that forgets the seat meanwhile makes the answer's
-    // reading stale, and room the answer shows counts from when the request went out.
-    const usageGeneration = codexUsageGeneration(creds.alias);
-    const sentAt = Date.now();
+    // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
+    // meanwhile makes the answer's reading stale, and room it shows counts from this read's ticket.
+    const usageGeneration = codexUsageGeneration(who.alias);
+    const grant = codexGrantKey(who);
+    const keys = codexIdentityKeys(who);
+    const ticket = codexReadTicket();
     const r = await fetchImpl(input, init);
     upstreamHeadersAt = Date.now();
     // Every answer, 429s included, carries the seat's utilisation, recorded for the login that asked.
     try {
-      const u = noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt, usageGeneration, codexGrantKey(creds));
-      if (u) noteCodexRoom(codexAccountKey(creds), u, sentAt);
+      const u = noteCodexUsageHeaders(who.alias, r.headers, upstreamHeadersAt, usageGeneration, grant);
+      if (u) for (const key of keys) noteCodexRoom(key, u, ticket);
     } catch { /* best-effort */ }
     return r;
   };
@@ -1501,13 +1522,13 @@ export async function forwardResponsesToCodex(
     // pass through dario, so its cache affinity is rebuilt here from the key
     // it sends in the body.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
-    let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal });
+    let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
     if (isCodexAuthFailure(upstream.status)) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
         activeCreds = fresh;
-        upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal });
+        upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
       }
     }
     if (!upstream.ok || !upstream.body) {
@@ -1668,18 +1689,22 @@ export async function forwardToCodex(
   // the rejected attempt was the seat's time too.
   let fetchStartedAt = 0;
   let upstreamHeadersAt = 0;
-  const timedFetch: typeof fetch = async (input, init) => {
+  // `who` is the login this attempt is sent with: a retry after a forced refresh may be another login (the
+  // seat replaced meanwhile), and what its answer shows is that login's, not the first attempt's.
+  const timedFetch = async (input: Parameters<typeof fetch>[0], init: RequestInit, who: CodexAccountCredentials): Promise<Response> => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
-    // Taken as the request is sent: a reset or a removal that forgets the seat meanwhile makes the answer's
-    // reading stale, and room the answer shows counts from when the request went out.
-    const usageGeneration = codexUsageGeneration(creds.alias);
-    const sentAt = Date.now();
+    // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
+    // meanwhile makes the answer's reading stale, and room it shows counts from this read's ticket.
+    const usageGeneration = codexUsageGeneration(who.alias);
+    const grant = codexGrantKey(who);
+    const keys = codexIdentityKeys(who);
+    const ticket = codexReadTicket();
     const r = await fetchImpl(input, init);
     upstreamHeadersAt = Date.now();
     // Every answer, 429s included, carries the seat's utilisation, recorded for the login that asked.
     try {
-      const u = noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt, usageGeneration, codexGrantKey(creds));
-      if (u) noteCodexRoom(codexAccountKey(creds), u, sentAt);
+      const u = noteCodexUsageHeaders(who.alias, r.headers, upstreamHeadersAt, usageGeneration, grant);
+      if (u) for (const key of keys) noteCodexRoom(key, u, ticket);
     } catch { /* best-effort */ }
     return r;
   };
@@ -1802,7 +1827,7 @@ export async function forwardToCodex(
       headers: buildCodexHeaders(activeCreds, requestHeaders),
       body: JSON.stringify(scrubbed),
       signal: abort.signal,
-    });
+    }, activeCreds);
     // An auth failure on a token the clock still trusts: refresh it once and
     // ask again, before any of the decline/report machinery below runs.
     if (isCodexAuthFailure(upstream.status)) {
@@ -1815,7 +1840,7 @@ export async function forwardToCodex(
           headers: buildCodexHeaders(activeCreds, requestHeaders),
           body: JSON.stringify(scrubbed),
           signal: abort.signal,
-        });
+        }, activeCreds);
       }
     }
 

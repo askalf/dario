@@ -260,6 +260,15 @@ export function codexResetCreditsFor(alias: string, grant?: string | null): Code
  * not be read again, or when the seat is removed. The seat then reads as unknown, not as the stale
  * numbers (a 100% window a reset has already rolled back would keep it parked).
  */
+/**
+ * Forget one login's reading and counts under an alias, leaving any other login's (a replacement's) and
+ * the alias's generation as they are: for a login a reset was used on after the seat was replaced.
+ */
+export function forgetCodexLogin(alias: string, grant: string): void {
+  readings.get(alias)?.delete(grant);
+  resetCredits.get(alias)?.delete(grant);
+}
+
 export function forgetCodexUsage(alias: string): void {
   readings.delete(alias);
   resetCredits.delete(alias);
@@ -285,30 +294,40 @@ export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: 
 }
 
 /**
- * Room seen per ChatGPT account (codexAccountKey) and per limit: a window by its slot and length
+ * Every usage read (a poll, a refresh, a reset's own read, a model request) takes a ticket from this
+ * sequence as it starts (codexReadTicket). A reset hold takes the sequence's value as its epoch when the
+ * spend is classified (codexReadEpoch): a read with a later ticket started after that point, one with an
+ * earlier ticket (begun before the consume, or while it was pending) did not, however late it ends.
+ */
+let readSeq = 0;
+export function codexReadTicket(): number { return ++readSeq; }
+export function codexReadEpoch(): number { return readSeq; }
+
+/**
+ * Room seen per identity key (codexIdentityKeys) and per limit: a window by its slot and length
  * (`primary:10080`) seen below 100% or rolled over, and 'any' for headroom on the seat as a whole. Each
- * holds the newest time a read that showed it BEGAN. A reset spent on a limit is held until a read begun
- * after the spend shows that limit with room (codexRoomSeenSince): the reset's own read-back, a refresh,
- * a model answer, through any login of the account. Missing detail (no such window) is not room.
+ * holds the newest ticket of a read that showed it. A reset spent on a limit is held until a read that
+ * started after the hold's epoch shows that limit with room (codexRoomSeenSince): the reset's own
+ * read-back, a refresh, a model answer, through any login sharing a key. Missing detail is not room.
  */
 const roomSeen = new Map<string, Map<string, number>>();
 export function codexLimitKey(slot: 'primary' | 'secondary' | 'any', windowMinutes: number | null): string {
   return slot === 'any' ? 'any' : `${slot}:${windowMinutes ?? '?'}`;
 }
-export function noteCodexRoom(account: string, u: CodexUsage, startedAt: number): void {
-  const seen = roomSeen.get(account) ?? new Map<string, number>();
-  const mark = (key: string): void => { seen.set(key, Math.max(seen.get(key) ?? 0, startedAt)); };
+export function noteCodexRoom(key: string, u: CodexUsage, ticket: number): void {
+  const seen = roomSeen.get(key) ?? new Map<string, number>();
+  const mark = (limit: string): void => { seen.set(limit, Math.max(seen.get(limit) ?? 0, ticket)); };
   for (const slot of ['primary', 'secondary'] as const) {
     const w = u[slot];
     if (w && (w.usedPercent < 100 || (w.resetAt !== null && w.resetAt <= u.observedAt))) mark(codexLimitKey(slot, w.windowMinutes));
   }
   if ((usageHeadroom(u, u.observedAt) ?? 0) > 0) mark('any');
-  roomSeen.set(account, seen);
+  roomSeen.set(key, seen);
 }
-/** Whether a read begun after `since` showed room in `limit` (codexLimitKey) for the account. */
-export function codexRoomSeenSince(account: string, limit: string, since: number): boolean {
-  const at = roomSeen.get(account)?.get(limit);
-  return at !== undefined && at > since;
+/** Whether a read that started after `epoch` (codexReadEpoch) showed room in `limit` (codexLimitKey) under `key`. */
+export function codexRoomSeenSince(key: string, limit: string, epoch: number): boolean {
+  const at = roomSeen.get(key)?.get(limit);
+  return at !== undefined && at > epoch;
 }
 
 /**
