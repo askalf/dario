@@ -751,6 +751,22 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   backend._setCodexBeforeDispatchForTest(null);
   check('...while room on another window then does not refuse a reset on the full week', otherWindowRoom.status === 200 && upstreamCalls('/consume').length === 1, JSON.stringify(otherWindowRoom.body));
 
+  // A slow poll during the last login check whose answer shows the authorizing week rolled refuses the consume.
+  reset();
+  backend._setCodexBeforeDispatchForTest(async () => {
+    state.usageRawJson = reading({ primary_window: { used_percent: 100, limit_window_seconds: 604800, reset_after_seconds: 1 } });
+    const g = (state.gates.usage = makeGate());
+    const poll = backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
+    await g.reached;
+    await sleep(1300);
+    g.open();
+    await poll;
+    state.usageRawJson = null;
+  });
+  const rolledInFlight = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexBeforeDispatchForTest(null);
+  check('...and so does a slow poll then whose answer lands after the week it reports has rolled', rolledInFlight.status === 409 && /shows the seat with room/.test(rolledInFlight.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(rolledInFlight.body));
+
   // A relative reset time is counted from when the read started, so a slow answer cannot extend a window.
   reset();
   const slowGate = (state.gates.usage = makeGate());
@@ -771,6 +787,11 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   slowSeedGate.open();
   await slowSeed;
   check('...and a poll counts it from when it started too: the window is already rolled when the answer lands', usage.codexHeadroom('alpha') === 1, JSON.stringify(usage.codexUsageView('alpha')));
+
+  reset();
+  usage.recordCodexResetCredits('alpha', { availableCount: 2, applicableAvailableCount: 1, observedAt: 2000 }, 'g');
+  usage.recordCodexResetCredits('alpha', { availableCount: 5, applicableAvailableCount: 5, observedAt: 1000 }, 'g');
+  check('an older count read that answers after a newer one changes nothing', usage.codexResetCreditsFor('alpha', 'g')?.availableCount === 2);
 
   // A model answer that carries only the limit flag is a reading; one with neither windows nor the flag is not.
   reset();

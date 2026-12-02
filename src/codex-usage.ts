@@ -245,6 +245,9 @@ export function recordCodexResetCredits(alias: string, credits: CodexResetCredit
   // Only this login's counts are set or cleared: another login's under the alias are left as they are.
   const m = resetCredits.get(alias) ?? new Map<string, CodexResetCredits>();
   const key = grant ?? '';
+  // An older read that answers after a newer one changes nothing, as with windows.
+  const prev = m.get(key);
+  if (prev && credits && prev.observedAt > credits.observedAt) return;
   if (credits) { m.delete(key); m.set(key, { ...credits, grant }); } else m.delete(key);
   while (m.size > 4) m.delete(m.keys().next().value as string);
   if (m.size) resetCredits.set(alias, m); else resetCredits.delete(alias);
@@ -326,14 +329,16 @@ const roomSeen = new Map<string, Map<string, number>>();
 export function codexLimitKey(slot: 'primary' | 'secondary' | 'any', windowMinutes: number | null): string {
   return slot === 'any' ? 'any' : `${slot}:${windowMinutes ?? '?'}`;
 }
-export function noteCodexRoom(key: string, u: CodexUsage, ticket: number): void {
+export function noteCodexRoom(key: string, u: CodexUsage, ticket: number, arrivedAt: number = Date.now()): void {
   const seen = roomSeen.get(key) ?? new Map<string, number>();
   const mark = (limit: string): void => { seen.set(limit, Math.max(seen.get(limit) ?? 0, ticket)); };
+  // Room is judged when the reading arrives, on one clock for windows and the flag: a window whose reset
+  // time passed while the answer was in flight has rolled.
   for (const slot of ['primary', 'secondary'] as const) {
     const w = u[slot];
-    if (w && (w.usedPercent < 100 || (w.resetAt !== null && w.resetAt <= u.observedAt))) mark(codexLimitKey(slot, w.windowMinutes));
+    if (w && (w.usedPercent < 100 || (w.resetAt !== null && w.resetAt <= arrivedAt))) mark(codexLimitKey(slot, w.windowMinutes));
   }
-  if ((usageHeadroom(u, u.observedAt) ?? 0) > 0) mark('any');
+  if ((usageHeadroom(u, arrivedAt) ?? 0) > 0) mark('any');
   roomSeen.set(key, seen);
 }
 /** Whether a read that started after `epoch` (codexReadEpoch) showed room in `limit` (codexLimitKey) under `key`. */
