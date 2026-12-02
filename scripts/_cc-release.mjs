@@ -75,12 +75,16 @@ export function compareRelease(a, b) {
 }
 
 /**
- * The release token of a replayed user-agent value, `claude-cli/<token>` at
- * the start with anything or nothing after it, or null for any other shape.
- * The bake (replayLabelRefusal) and the label writer (bumpTemplateLabels)
- * both read the token here, so a user-agent one accepts the other can move.
+ * The release token of a decoded, replayed user-agent value, or null for any
+ * other shape. The one accepted shape: `claude-cli/` at the very start, then
+ * the token, then the end of the value or whitespace (a space, a tab) and
+ * anything after it. A token run into another character (`2.1.334"x`,
+ * `2.1.334;x`) is no token. The bake (replayLabelRefusal) and the label writer
+ * (bumpTemplateLabels) both read the token here, so a user-agent one accepts
+ * the other can move. A bundle may have no user-agent value at all; both
+ * allow that, and the writer then has none to move.
  */
 export function replayToken(userAgent) {
   if (typeof userAgent !== 'string') return null;
-  return /^claude-cli\/([^\s"]+)/.exec(userAgent)?.[1] ?? null;
+  return /^claude-cli\/([0-9A-Za-z.\-]+)(?=$|\s)/.exec(userAgent)?.[1] ?? null;
 }

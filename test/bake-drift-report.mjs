@@ -5,7 +5,7 @@
 
 import { unifiedDiff, computeDrift, meaningfulTemplateKeys, TRANSIENT_TEMPLATE_FIELDS, describeTool, formatDriftReport, interpretDrift, formatDriftSummary, MODEL_CONDITIONAL_BETAS, REMOTE_CONFIG_CONDITIONAL_BETAS, normalizeMemoryPath, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning, ISSUE_881_MARKER, ISSUE_881_BASELINE_LEN, ISSUE_881_ANOMALY_LEN } from '../scripts/drift-report.mjs';
 import { describeBundleChange, formatRebakeSummary, formatRebakeChangelog, formatVariantOnlySummary, familyLabel, rebakePrAction, labelSyncTarget, bakeReleaseCheck, replayLabelRefusal } from '../scripts/drift-report.mjs';
-import { bumpTemplateLabels, labelNote } from '../scripts/_drift-patch-helpers.mjs';
+import { bumpTemplateLabels, labelNote, codeSpan } from '../scripts/_drift-patch-helpers.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -570,6 +570,32 @@ header('bakeReleaseCheck and replayLabelRefusal: the bake decisions');
     bumpTemplateLabels(JSON.stringify({ _version: '2.1.334', _supportedMaxTested: '2.1.334', _capturedVersion: '2.1.334', header_values: { 'user-agent': 'sdk claude-cli/2.1.334 (external)' } }, null, 2) + '\n', '2.1.335');
   } catch { prefixedMoved = false; }
   check('prefixed user-agent: not moved', prefixedMoved === false);
+
+  // Bake to writer, on decoded values: whatever follows the token is kept
+  // byte for byte across the JSON encoding; a token run into a delimiter is
+  // refused by both; a bundle with no user-agent is allowed by both.
+  const withAgent = (version, agent) => JSON.stringify({
+    _version: version, _supportedMaxTested: version, _capturedVersion: version, header_values: { 'user-agent': agent },
+  }, null, 2) + '\n';
+  const tabbed = 'claude-cli/2.1.334\t(external)';
+  check('tab after the token: baked', replayLabelRefusal({ header: '2.1.334', userAgent: tabbed, prevLabel: '2.1.333', allowOlder: false }) === null);
+  let tabMoved = null;
+  try { tabMoved = bumpTemplateLabels(withAgent('2.1.334', tabbed), '2.1.335'); } catch { tabMoved = null; }
+  check('tab after the token: moved, the tab kept and the diff one line per label',
+    JSON.parse(tabMoved?.text ?? '{}').header_values?.['user-agent'] === 'claude-cli/2.1.335\t(external)'
+    && tabMoved.agent === 'claude-cli/2.1.335\t(external)'
+    && tabMoved.text.split('\n').filter((l, i) => l !== withAgent('2.1.334', tabbed).split('\n')[i]).length === 3);
+  const quoted = 'claude-cli/2.1.334"x';
+  check('a quote run into the token: not baked', typeof replayLabelRefusal({ header: '2.1.334', userAgent: quoted, prevLabel: '2.1.333', allowOlder: false }) === 'string');
+  let quotedMoved = true;
+  try { bumpTemplateLabels(withAgent('2.1.334', quoted), '2.1.335'); } catch { quotedMoved = false; }
+  check('a quote run into the token: not moved', quotedMoved === false);
+  check('no user-agent: baked', replayLabelRefusal({ header: '2.1.334', userAgent: undefined, prevLabel: '2.1.333', allowOlder: false }) === null);
+  let noAgentMoved = null;
+  try {
+    noAgentMoved = bumpTemplateLabels(JSON.stringify({ _version: '2.1.334', _supportedMaxTested: '2.1.334', _capturedVersion: '2.1.334', header_values: {} }, null, 2) + '\n', '2.1.335');
+  } catch { noAgentMoved = null; }
+  check('no user-agent: moved, with no user-agent to report', JSON.parse(noAgentMoved?.text ?? '{}')._version === '2.1.335' && noAgentMoved.agent === null);
 }
 
 header('labelNote: the changelog note for a label move');
@@ -582,6 +608,23 @@ header('labelNote: the changelog note for a label move');
   check('a bundle with no user-agent: no user-agent sentence', !noAgent.includes('user-agent') && noAgent.includes('captured on Claude Code 2.1.332,'));
   const dash = [0x2013, 0x2014].some((c) => note.includes(String.fromCharCode(c)));
   check('no em or en dash', !dash);
+
+  // The note takes the writer's result, so a v-prefixed target reads as the
+  // label actually written.
+  const moved = bumpTemplateLabels(JSON.stringify({
+    _version: '2.1.334', _supportedMaxTested: '2.1.334', _capturedVersion: '2.1.332',
+    header_values: { 'user-agent': 'claude-cli/2.1.334 (external, sdk-cli)' },
+  }, null, 2) + '\n', 'v2.1.335');
+  const fromMove = labelNote(moved);
+  check('a v-prefixed target: the note names the label written', fromMove.includes('labelled Claude Code 2.1.335.') && !fromMove.includes('v2.1.335') && fromMove.includes('`claude-cli/2.1.335 (external, sdk-cli)`'));
+  const autoDraft = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'auto-draft-drift-fix.mjs'), 'utf8');
+  check('the drift bot writes its note from the writer\'s result', autoDraft.includes('labelNote(labelMove)') && autoDraft.includes('labelMove = labels;'));
+
+  // A backtick in the user-agent stays inside one code span.
+  check('code span around a backtick: a longer fence', codeSpan('claude-cli/2.1.334 (a`b)') === '``claude-cli/2.1.334 (a`b)``');
+  check('code span with a leading or trailing backtick: padded', codeSpan('`x`') === '`` `x` ``');
+  check('code span without a backtick: one backtick', codeSpan('claude-cli/2.1.334') === '`claude-cli/2.1.334`');
+  check('the note puts a backticked user-agent in one span', labelNote({ after: '2.1.334', before: '2.1.333', captured: '2.1.332', agent: 'claude-cli/2.1.334 (a`b)' }).includes('``claude-cli/2.1.334 (a`b)``'));
 }
 
 

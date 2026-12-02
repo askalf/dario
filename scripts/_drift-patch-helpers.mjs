@@ -209,12 +209,10 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   }
 
   // Each sub is (label, anchored-regex). Group 1 + group 2 wrap the version
-  // token so the replacement only swaps the version, preserving quoting,
-  // spacing, and (for user-agent) the ` (external, sdk-cli)` suffix.
+  // so the replacement only swaps it, preserving quoting and spacing.
   const subs = [
     ['_version', /("_version":\s*")[^"]+(")/],
     ['_supportedMaxTested', /("_supportedMaxTested":\s*")[^"]+(")/],
-    ['user-agent', /("user-agent":\s*"claude-cli\/)[^\s"]+((?:\s[^"]*)?")/],
   ];
 
   let text = jsonText;
@@ -224,8 +222,34 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
     }
     text = text.replace(re, `$1${target}$2`);
   }
-  const agentAfter = JSON.parse(text).header_values?.['user-agent'];
-  return { text, before: current, after: target, captured, agent: typeof agentAfter === 'string' ? agentAfter : null };
+  // The user-agent is edited as its decoded value, the way the bake judged it
+  // (replayToken): only the release token after `claude-cli/` changes, and
+  // whatever follows it (a space, a tab, a quote) is kept byte for byte. The
+  // field is then swapped in its JSON spelling, so the diff stays one line. A
+  // bundle with no user-agent value (the bake allows one) has none to move.
+  let agentAfter = null;
+  if (typeof agent === 'string') {
+    const token = replayToken(agent);
+    agentAfter = `claude-cli/${target}${agent.slice(`claude-cli/${token}`.length)}`;
+    const field = new RegExp(`("user-agent":\\s*)${JSON.stringify(agent).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
+    if (!field.test(text)) {
+      throw new Error('label field not found (template shape drifted?): user-agent');
+    }
+    text = text.replace(field, (_m, key) => `${key}${JSON.stringify(agentAfter)}`);
+  }
+  return { text, before: current, after: target, captured, agent: agentAfter };
+}
+
+/**
+ * A Markdown code span for `value`: a backtick run one longer than any in the
+ * value as its delimiter, padded with a space when the value starts or ends
+ * with a backtick, so the value always renders as one literal.
+ */
+export function codeSpan(value) {
+  const longest = Math.max(0, ...(String(value).match(/`+/g) ?? []).map((r) => r.length));
+  const fence = '`'.repeat(longest + 1);
+  const pad = /^`|`$/.test(value) ? ' ' : '';
+  return `${fence}${pad}${value}${pad}${fence}`;
 }
 
 /**
@@ -238,7 +262,7 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
 export function labelNote({ after, before, captured, agent }) {
   return [
     `- **The bundled template is labelled Claude Code ${after}.** It was labelled ${before}.`,
-    ...(typeof agent === 'string' ? [`Its \`user-agent\` value is \`${agent}\`.`] : []),
+    ...(typeof agent === 'string' ? [`Its \`user-agent\` value is ${codeSpan(agent)}.`] : []),
     `Its contents are still the ones captured on Claude Code ${captured}, the release \`dario doctor\` and proxy startup name when they use the bundle.`,
   ].join(' ');
 }

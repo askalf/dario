@@ -14,7 +14,7 @@ and CI fails a bump that strands one.
 ## [Unreleased]
 
 - **`dario doctor` reads a `v`-prefixed Claude Code version as the same release.** A request can name its version as `v2.1.281-beta.1` where the installed-version probe reads `2.1.281-beta.1`; with a live capture like that, doctor and startup reported template drift on the very release that made it, and the template line added a replay note. The leading `v` is now ignored when the two are compared.
-- **Label moves and bakes read the replayed user-agent the same way.** A bake accepted a bare `claude-cli/2.1.334` user-agent, or one with the token after a prefix, that the next label move could not update, so a later label-only release failed. Both now take a user-agent that starts with `claude-cli/<release>`, with or without text after it, and refuse any other shape. The changelog note for a label move names the user-agent value actually written and the Claude Code release the bundled contents were captured on.
+- **Label moves and bakes read the replayed user-agent the same way.** A bake accepted a bare `claude-cli/2.1.334` user-agent, or one with the token after a prefix, that the next label move could not update, so a later label-only release failed. Both now take a user-agent that starts with `claude-cli/<release>` followed by the end of the value or whitespace, keep whatever follows byte for byte, and refuse any other shape; a bundle with no user-agent is allowed by both. The changelog note for a label move names the user-agent value actually written and the Claude Code release the bundled contents were captured on.
 
 ## [6.25.2] - 2026-12-01
 

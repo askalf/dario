@@ -171,7 +171,7 @@ const templatePath = join(repoRoot, templateRel);
 let labelBefore = null;
 let labelSkipped = '';
 let capturedOn = null;
-let labelAgent = null;
+let labelMove = null;
 try {
   const templateText = readFileSync(templatePath, 'utf-8');
   const currentLabel = JSON.parse(templateText)._version;
@@ -185,7 +185,7 @@ try {
     writeFileSync(templatePath, labels.text, 'utf-8');
     labelBefore = labels.before;
     capturedOn = labels.captured;
-    labelAgent = labels.agent;
+    labelMove = labels;
   } else {
     labelSkipped = `the template is labelled ${currentLabel}, already at or past ${ccVersion}`;
   }
@@ -252,7 +252,7 @@ const driftBullet = rangeBullet(ccVersion, before);
 // The note scripts/label-sync.mjs writes, word for word, so the released changelog reads the same
 // whichever path moved the label.
 const labelBullet = labelBefore === null ? '' :
-  `\n${labelNote({ after: ccVersion, before: labelBefore, captured: capturedOn, agent: labelAgent })}`;
+  `\n${labelNote(labelMove)}`;
 const changelogUpdated = appendUnreleased(
   promoted,
   driftBullet + labelBullet,
