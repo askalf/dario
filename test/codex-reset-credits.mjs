@@ -687,6 +687,14 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   backend._setCodexResetClockForTest(null);
   check('a window whose reset time passes after the last usage check uses nothing: 409', rolledAtDispatch.status === 409 && /rolled over or changed just before/.test(rolledAtDispatch.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(rolledAtDispatch.body));
 
+  reset();
+  const firstDeadline = Math.floor(Date.now() / 1000) + 60;
+  state.usageSeq = [reading({ primary_window: { used_percent: 100, limit_window_seconds: 18000, reset_at: firstDeadline } }), reading({ primary_window: { used_percent: 100, limit_window_seconds: 18000, reset_at: firstDeadline + 18000 } })];
+  backend._setCodexResetClockForTest(() => firstDeadline * 1000 + 1);
+  const refilled = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexResetClockForTest(null);
+  check('a window the first check saw roll over, then filled again by the second, uses nothing: 409', refilled.status === 409 && /rolled over or changed just before/.test(refilled.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(refilled.body));
+
   // A malformed id token is no token: it authorizes nothing, and the rest of the pool still lists and routes.
   reset();
   await writeFile(join(accountsDir, 'bravo.json'), JSON.stringify({ alias: 'bravo', accessToken: jwt('bravo'), refreshToken: 'rt-bravo', expiresAt: Date.now() + 3_600_000, idToken: 123 }));

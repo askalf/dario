@@ -251,7 +251,10 @@ async function consumeHeld(
     catch { return { ok: false, error: 'the body is not JSON' }; }
   };
   let identity: HeldSlot[] = [];
-  // The reading the last check authorized the consume on, read again against the clock just before the POST.
+  // The readings the two checks authorized the consume on, the first and the last. Both are read again
+  // against the clock just before the POST: a window the first saw roll over meanwhile, even if a new one of
+  // the same slot and length has filled since, is not the limit this call checked.
+  let firstAuthorizing: CodexUsage | null = null;
   let authorizing: CodexUsage | null = null;
   const checkLimit = async (again: boolean): Promise<CodexResetCreditOutcome | null> => {
     const ticket = codexReadTicket();
@@ -278,6 +281,7 @@ async function consumeHeld(
       return { ok: false, status: 409, outcome: 'not_spent', error: 'the limit changed while this call ran (another window reached it, or one rolled over); nothing was used: call again to act on the limit as it is now' };
     }
     identity = seen;
+    if (!again) firstAuthorizing = reading;
     authorizing = reading;
     // Each held limit is released only by a read that started after the hold's epoch and showed it with
     // room, under any key of this login, whatever the reading now shows: a window in place of the flag, or
@@ -328,8 +332,12 @@ async function consumeHeld(
   // whose reset time has passed meanwhile, or a limit that is no longer the one checked, uses nothing.
   {
     const at = resetClock();
-    const live = authorizing === null ? [] : limitIdentity(authorizing, at);
-    if (authorizing === null || usageHeadroom(authorizing, at) !== 0 || live.length !== identity.length || !live.every((s) => identity.some((i) => sameSlot(i, s)))) {
+    const stillLive = (r: CodexUsage | null): boolean => {
+      if (r === null || usageHeadroom(r, at) !== 0) return false;
+      const live = limitIdentity(r, at);
+      return live.length === identity.length && live.every((s) => identity.some((i) => sameSlot(i, s)));
+    };
+    if (!stillLive(firstAuthorizing) || !stillLive(authorizing)) {
       return { ok: false, status: 409, outcome: 'not_spent', error: 'the limit rolled over or changed just before the reset would have been used; nothing was used' };
     }
   }
