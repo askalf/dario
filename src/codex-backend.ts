@@ -21,7 +21,7 @@
  * client speaks — so this module owns the chat/completions ⇄ Responses
  * translation in both directions, including SSE.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { CodexAccountCredentials } from './codex-accounts.js';
 import { timingHeaders } from './timing.js';
@@ -46,7 +46,7 @@ import { BAKED_BASE_MODELS } from './model-catalog.js';
 import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor } from './codex-usage.js';
+import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, parseCodexResetCredits, recordCodexResetCredits, codexResetCreditsFor } from './codex-usage.js';
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
 
 export const CODEX_BACKEND_BASE_URL =
@@ -55,6 +55,13 @@ export const CODEX_BACKEND_BASE_URL =
 /** The usage endpoint the Codex CLI's /status reads, beside the Responses base. */
 export const CODEX_USAGE_URL =
   process.env.DARIO_CODEX_USAGE_URL || `${CODEX_BACKEND_BASE_URL.replace(/\/+$/, '').replace(/\/codex$/, '')}/wham/usage`;
+
+function codexWhamHeaders(creds: CodexAccountCredentials, withJsonBody: boolean): Record<string, string> {
+  const headers: Record<string, string> = { ...buildCodexHeaders(creds), Accept: 'application/json' };
+  if (!withJsonBody) delete headers['Content-Type'];
+  delete headers['OpenAI-Beta'];
+  return headers;
+}
 
 /** Read a seat's utilisation without a model call. Never refreshes the token; false on any failure. */
 export async function seedCodexUsage(
@@ -65,12 +72,11 @@ export async function seedCodexUsage(
   // A real access token is a JWT; anything else would 401 (and keeps test placeholders off the network).
   if (typeof creds.accessToken !== 'string' || creds.accessToken.split('.').length !== 3) return false;
   try {
-    const headers = { ...buildCodexHeaders(creds), Accept: 'application/json' };
-    delete (headers as Record<string, string>)['Content-Type'];
-    delete (headers as Record<string, string>)['OpenAI-Beta'];
-    const res = await fetchImpl(CODEX_USAGE_URL, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetchImpl(CODEX_USAGE_URL, { method: 'GET', headers: codexWhamHeaders(creds, false), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) { await res.text().catch(() => ''); return false; }
-    const usage = parseCodexUsageEndpoint(await res.json(), Date.now());
+    const body: unknown = await res.json();
+    recordCodexResetCredits(creds.alias, parseCodexResetCredits(body, Date.now()));
+    const usage = parseCodexUsageEndpoint(body, Date.now());
     if (!usage) return false;
     recordCodexUsage(creds.alias, usage);
     return true;
@@ -88,10 +94,74 @@ export async function seedStaleCodexUsage(
 ): Promise<string[]> {
   const stale = seats.filter((s) => {
     const u = codexUsageFor(s.alias);
-    return !u || now - u.observedAt > maxAgeMs;
+    const credits = codexResetCreditsFor(s.alias);
+    return !u || now - u.observedAt > maxAgeMs || !credits || now - credits.observedAt > maxAgeMs;
   });
   const results = await Promise.all(stale.map(async (s) => ((await seedCodexUsage(s, fetchImpl)) ? s.alias : null)));
   return results.filter((a): a is string => a !== null);
+}
+
+export const CODEX_RESET_CREDITS_URL = CODEX_USAGE_URL.replace(/\/usage$/, '/rate-limit-reset-credits');
+
+export type CodexResetCreditOutcome =
+  | { ok: true; creditId: string; redeemRequestId: string; expiresAt: string | null }
+  | { ok: false; status: 409 | 502; error: string; creditId?: string; redeemRequestId?: string; upstream?: string };
+
+export async function consumeCodexResetCredit(
+  creds: CodexAccountCredentials,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 15_000,
+): Promise<CodexResetCreditOutcome> {
+  const read = codexWhamHeaders(creds, false);
+  const get = async (url: string): Promise<Response | string> => {
+    try { return await fetchImpl(url, { method: 'GET', headers: read, signal: AbortSignal.timeout(timeoutMs) }); }
+    catch (err) { return err instanceof Error ? err.message : String(err); }
+  };
+  const usageRes = await get(CODEX_USAGE_URL);
+  if (typeof usageRes === 'string') return { ok: false, status: 502, error: `reading usage failed (${usageRes})` };
+  if (!usageRes.ok) {
+    await usageRes.text().catch(() => '');
+    return { ok: false, status: 502, error: `reading usage failed: upstream HTTP ${usageRes.status}` };
+  }
+  const usageBody: unknown = await usageRes.json();
+  recordCodexResetCredits(creds.alias, parseCodexResetCredits(usageBody, Date.now()));
+  const reading = parseCodexUsageEndpoint(usageBody, Date.now());
+  if (reading) recordCodexUsage(creds.alias, reading);
+  const atLimit = reading !== null
+    && (reading.limitReached !== null || [reading.primary, reading.secondary].some((w) => w !== null && w.usedPercent >= 100));
+  if (!atLimit) {
+    return { ok: false, status: 409, error: 'this seat is not at its limit (no window at 100% and limit_reached is false); a reset would be wasted' };
+  }
+  const listRes = await get(CODEX_RESET_CREDITS_URL);
+  if (typeof listRes === 'string') return { ok: false, status: 502, error: `listing resets failed (${listRes})` };
+  if (!listRes.ok) {
+    const upstream = (await listRes.text().catch(() => '')).slice(0, 500);
+    return { ok: false, status: 502, error: `listing resets failed: upstream HTTP ${listRes.status}`, upstream };
+  }
+  const list = (await listRes.json()) as { credits?: unknown };
+  const credits = Array.isArray(list?.credits) ? (list.credits as Array<{ id?: unknown; status?: unknown; is_supported_by_plan?: unknown; expires_at?: unknown }>) : [];
+  const credit = credits.find((c) => c && c.status === 'available' && c.is_supported_by_plan !== false && typeof c.id === 'string');
+  if (!credit) return { ok: false, status: 409, error: 'this seat holds no available reset' };
+  const creditId = credit.id as string;
+  const redeemRequestId = randomUUID();
+  let consumeRes: Response;
+  try {
+    consumeRes = await fetchImpl(`${CODEX_RESET_CREDITS_URL}/consume`, {
+      method: 'POST',
+      headers: codexWhamHeaders(creds, true),
+      body: JSON.stringify({ credit_id: creditId, redeem_request_id: redeemRequestId }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 502, error: `consume outcome unknown (${reason}); read GET /admin/codex/accounts before trying again`, creditId, redeemRequestId };
+  }
+  const upstream = (await consumeRes.text().catch(() => '')).slice(0, 500);
+  if (!consumeRes.ok) {
+    return { ok: false, status: 502, error: `consuming the reset failed: upstream HTTP ${consumeRes.status}`, creditId, redeemRequestId, upstream };
+  }
+  await seedCodexUsage(creds, fetchImpl);
+  return { ok: true, creditId, redeemRequestId, expiresAt: typeof credit.expires_at === 'string' ? credit.expires_at : null };
 }
 
 /** Originator string the codex CLI identifies itself with. */
