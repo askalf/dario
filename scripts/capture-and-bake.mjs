@@ -160,15 +160,11 @@ const prev = JSON.parse(readFileSync(OUT, 'utf-8'));
 // runner message instead of reaching the ship gate. A deliberate downgrade
 // bake (e.g. an upstream CC release gets pulled and the bundle must go
 // backward) bypasses with --allow-older-cc.
-// The cutoff is the release the bundle was captured on, not its replay label:
-// a range bump moves the label without a capture, and a runner on the capture
-// release is not older than the bundle.
-const prevCaptured = typeof prev._capturedVersion === 'string' && prev._capturedVersion !== '' ? prev._capturedVersion : prev._version;
-if (isOlderCCVersion(captured._version, prevCaptured)) {
+if (isOlderCCVersion(captured._version, prev._version)) {
   if (ALLOW_OLDER_CC) {
-    log(`warning: installed CC v${captured._version} is older than the bundle's capture (v${prevCaptured}); proceeding because --allow-older-cc was passed.`);
+    log(`warning: installed CC v${captured._version} is older than the bundle's capture (v${prev._version}) — proceeding because --allow-older-cc was passed.`);
   } else {
-    log(`error: installed CC v${captured._version} is OLDER than the CC that baked the current bundle (v${prevCaptured}).`);
+    log(`error: installed CC v${captured._version} is OLDER than the CC that baked the current bundle (v${prev._version}).`);
     log('error: an older binary cannot observe forward drift; any "drift" it reports would re-bake the previous wire shape (a downgrade).');
     log('error: update CC on this machine (npm i -g @anthropic-ai/claude-code@latest) and re-run, or pass --allow-older-cc for a deliberate downgrade bake.');
     process.exit(1);
