@@ -840,7 +840,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   for (const a of ['alpha', 'bravo']) await writeFile(join(accountsDir, `${a}.json`), JSON.stringify({ alias: a, accessToken: jwt(a), refreshToken: `rt-${a}`, expiresAt: Date.now() + 3_600_000, idToken: sibId }));
   const bravoLogin = (await accounts.loadAllCodexAccounts()).find((a) => a.alias === 'bravo');
   const bravoGrant = backend.codexGrantKey(bravoLogin);
-  usage.recordCodexUsage('bravo', { primary: { usedPercent: 100, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('bravo', bravoGrant), bravoGrant);
+  usage.recordCodexUsage('bravo', { primary: { usedPercent: 100, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('bravo', bravoGrant, 'acct:acct-sib-reset'), bravoGrant, undefined, 'acct:acct-sib-reset');
   const sibConsume = (state.gates.consume = makeGate());
   const sibUse = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   await sibConsume.reached;
@@ -857,6 +857,43 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   check('the reset answer does not carry the internal login key', !('grant' in sibUsed.body), JSON.stringify(Object.keys(sibUsed.body)));
   await seat('alpha');
   await seat('bravo');
+
+  // A same-account replacement during the consume: its cached reading and its poll out are the account's.
+  reset();
+  const sameAcctGate = (state.gates.consume = makeGate());
+  const sameAcctUse = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  await sameAcctGate.reached;
+  const sameAcctNew = { alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha'), grantedAt: 31 };
+  await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify(sameAcctNew));
+  const sameAcctGrant = backend.codexGrantKey(sameAcctNew);
+  usage.recordCodexUsage('alpha', { primary: { usedPercent: 100, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('alpha', sameAcctGrant, 'acct:acct-alpha'), sameAcctGrant, undefined, 'acct:acct-alpha');
+  const sameAcctPollGate = (state.gates.usage = makeGate());
+  const sameAcctPoll = backend.seedCodexUsage(sameAcctNew);
+  await sameAcctPollGate.reached;
+  sameAcctGate.open();
+  const sameAcctUsed = await sameAcctUse;
+  check('a reset used while its seat was replaced by another login of the same account forgets the new login\'s pre-reset reading', sameAcctUsed.status === 200 && usage.codexUsageFor('alpha', sameAcctGrant) === null, JSON.stringify({ status: sameAcctUsed.status, now: usage.codexUsageFor('alpha', sameAcctGrant) }));
+  state.weekly = 100;
+  sameAcctPollGate.open();
+  const sameAcctPolled = await sameAcctPoll;
+  check('...and fences the poll it had out', sameAcctPolled === false && usage.codexUsageFor('alpha', sameAcctGrant) === null, JSON.stringify({ sameAcctPolled }));
+  await seat('alpha');
+
+  // A different-account replacement during the consume keeps its reading, and nothing is read with the old login.
+  reset();
+  const otherAcctGate = (state.gates.consume = makeGate());
+  const otherAcctUse = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  await otherAcctGate.reached;
+  const otherAcctNew = { alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-other'), grantedAt: 41 };
+  await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify(otherAcctNew));
+  const otherAcctGrant = backend.codexGrantKey(otherAcctNew);
+  usage.recordCodexUsage('alpha', { primary: { usedPercent: 35, windowMinutes: 10080, resetAt: Date.now() + 86_400_000 }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'usage-endpoint' }, usage.codexUsageGeneration('alpha', otherAcctGrant, 'acct:acct-other'), otherAcctGrant, undefined, 'acct:acct-other');
+  const readsBeforeOther = upstreamCalls('/wham/usage').length;
+  otherAcctGate.open();
+  const otherAcctUsed = await otherAcctUse;
+  check('a reset used while its seat moved to another account leaves that account\'s reading, and reads nothing back with the old login', otherAcctUsed.status === 200 && usage.codexUsageFor('alpha', otherAcctGrant)?.primary?.usedPercent === 35 && upstreamCalls('/wham/usage').length === readsBeforeOther,
+    JSON.stringify({ status: otherAcctUsed.status, kept: usage.codexUsageFor('alpha', otherAcctGrant), reads: upstreamCalls('/wham/usage').length - readsBeforeOther }));
+  await seat('alpha');
 
   // Percentages outside 0-100 are no reading: they neither authorize a reset nor release a hold.
   reset();

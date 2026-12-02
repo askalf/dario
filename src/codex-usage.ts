@@ -178,12 +178,38 @@ function readingFor(alias: string, grant?: string | null): CodexUsage | null {
 const generations = new Map<string, number>();
 /** A login's own generation under an alias (forgetCodexLogin advances it), by `${alias}\n${grant}`. */
 const loginGenerations = new Map<string, number>();
+/** A ChatGPT account's generation (forgetCodexAccount advances it), by codexAccountKey. */
+const accountGenerations = new Map<string, number>();
 /**
- * The generation a read takes as it starts. With `grant`, the alias's plus that login's: both only grow, so
- * the sum changes whenever either is advanced, and a read of a login forgotten meanwhile records nothing.
+ * The generation a read takes as it starts. With `grant`, the alias's plus that login's; with `account`,
+ * plus the account's too. All only grow, so the sum changes whenever any is advanced, and a read of a seat,
+ * login or account forgotten meanwhile records nothing.
  */
-export function codexUsageGeneration(alias: string, grant?: string | null): number {
-  return (generations.get(alias) ?? 0) + (grant ? loginGenerations.get(`${alias}\n${grant}`) ?? 0 : 0);
+export function codexUsageGeneration(alias: string, grant?: string | null, account?: string | null): number {
+  return (generations.get(alias) ?? 0)
+    + (grant ? loginGenerations.get(`${alias}\n${grant}`) ?? 0 : 0)
+    + (account ? accountGenerations.get(account) ?? 0 : 0);
+}
+/** The account each cached reading or count belongs to, by `${alias}\n${grant}`, where the writer named one. */
+const entryAccounts = new Map<string, string>();
+/**
+ * Forget everything cached for a ChatGPT account, under every alias and login, and fence the reads of it
+ * that are out (their generation no longer matches): a reset used or unresolved on the account changes its
+ * usage for every login of it. Another account's readings, a replacement's under the same alias included,
+ * are left as they are.
+ */
+export function forgetCodexAccount(account: string): void {
+  accountGenerations.set(account, (accountGenerations.get(account) ?? 0) + 1);
+  for (const [entry, acct] of [...entryAccounts]) {
+    if (acct !== account) continue;
+    const cut = entry.indexOf('\n');
+    const alias = entry.slice(0, cut), grant = entry.slice(cut + 1);
+    readings.get(alias)?.delete(grant);
+    resetCredits.get(alias)?.delete(grant);
+    countTickets.delete(entry);
+    readingTickets.delete(entry);
+    entryAccounts.delete(entry);
+  }
 }
 
 export interface CodexResetCredits {
@@ -208,6 +234,9 @@ function forgetOrder(alias: string, grant?: string): void {
   for (const m of [countTickets, readingTickets]) {
     if (grant !== undefined) { m.delete(`${alias}\n${grant}`); continue; }
     for (const k of [...m.keys()]) if (k.startsWith(`${alias}\n`)) m.delete(k);
+  }
+  for (const k of [...entryAccounts.keys()]) {
+    if (grant !== undefined ? k === `${alias}\n${grant}` : k.startsWith(`${alias}\n`)) entryAccounts.delete(k);
   }
 }
 
@@ -256,8 +285,9 @@ export function readCodexUsageBody(body: unknown, now: number = Date.now()): { u
   return { usage, credits: c.credits };
 }
 
-export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null, generation?: number, ticket?: number): void {
-  if (generation !== undefined && generation !== codexUsageGeneration(alias, grant)) return;
+export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null, generation?: number, ticket?: number, account?: string | null): void {
+  if (generation !== undefined && generation !== codexUsageGeneration(alias, grant, account)) return;
+  if (account) entryAccounts.set(`${alias}\n${grant ?? ''}`, account);
   // With `ticket` (codexReadTicket, taken as the read started), counts follow read order per login, setting
   // or clearing alike: a read that started before the last one recorded changes nothing.
   if (ticket !== undefined) {
@@ -318,8 +348,9 @@ export function forgetCodexUsage(alias: string): void {
  * older one never replaces a newer one. With `generation`, a read that started before the seat's readings
  * were last forgotten is dropped.
  */
-export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number, grant?: string | null, ticket?: number): void {
-  if (generation !== undefined && generation !== codexUsageGeneration(alias, grant)) return;
+export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number, grant?: string | null, ticket?: number, account?: string | null): void {
+  if (generation !== undefined && generation !== codexUsageGeneration(alias, grant, account)) return;
+  if (account) entryAccounts.set(`${alias}\n${grant ?? ''}`, account);
   // With `ticket`, windows follow read order per login, as counts do: a read that started before the last
   // one recorded changes nothing, whatever its observedAt.
   if (ticket !== undefined) {
@@ -411,9 +442,9 @@ export function codexRoomSeenSince(key: string, limit: string, epoch: number): b
  * response changes nothing. With `generation` (taken when the request was sent), a response to a request
  * sent before the seat's readings were forgotten records nothing.
  */
-export function noteCodexUsageHeaders(alias: string, h: HeaderReader, now: number = Date.now(), generation?: number, grant?: string | null, ticket?: number): CodexUsage | null {
+export function noteCodexUsageHeaders(alias: string, h: HeaderReader, now: number = Date.now(), generation?: number, grant?: string | null, ticket?: number, account?: string | null): CodexUsage | null {
   const u = parseCodexUsageHeaders(h, now);
-  if (u) recordCodexUsage(alias, u, generation, grant, ticket);
+  if (u) recordCodexUsage(alias, u, generation, grant, ticket, account);
   // The reading, recorded or not, so the caller can note the room it shows for the account (noteCodexRoom).
   return u;
 }
@@ -428,6 +459,8 @@ export function _resetCodexUsageForTest(): void {
   resetCredits.clear();
   generations.clear();
   loginGenerations.clear();
+  accountGenerations.clear();
+  entryAccounts.clear();
   countTickets.clear();
   readingTickets.clear();
   roomSeen.clear();
