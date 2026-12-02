@@ -483,6 +483,20 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
     JSON.stringify({ status: replacedMeanwhile.status, view: usage.codexUsageView('alpha'), reads: upstreamCalls('/wham/usage').length - usageReadsBefore }));
   await seat('alpha');
 
+  // The read-back's own login lookup: a seat replaced after the outcome is classified, before the read-back,
+  // is not read with the old login.
+  reset();
+  let readsAtReplace = -1;
+  backend._setCodexBeforeReadBackForTest(async () => {
+    await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 9 }));
+    readsAtReplace = upstreamCalls('/wham/usage').length;
+  });
+  const replacedLate = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexBeforeReadBackForTest(null);
+  check('a seat replaced after the reset is classified, before the read-back, is not read with the old login', replacedLate.status === 200 && readsAtReplace >= 0 && upstreamCalls('/wham/usage').length === readsAtReplace && replacedLate.body.usageFresh === false,
+    JSON.stringify({ status: replacedLate.status, readsAtReplace, reads: upstreamCalls('/wham/usage').length, usageFresh: replacedLate.body.usageFresh }));
+  await seat('alpha');
+
   // usage fields are JSON numbers, and times a Date can hold.
   for (const [name, bad] of [['a used_percent of [100]', { used_percent: [100] }], ['a used_percent object', { used_percent: { toString: 1 } }], ['a reset_at no Date can hold', { reset_at: 1e300 }]]) {
     reset();

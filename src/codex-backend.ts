@@ -164,6 +164,9 @@ export function _setCodexResetClockForTest(clock: (() => number) | null): void {
 /** Test seam: awaited after the last login check, just before the last check at the POST. */
 let beforeDispatch: (() => Promise<void>) | null = null;
 export function _setCodexBeforeDispatchForTest(fn: (() => Promise<void>) | null): void { beforeDispatch = fn; }
+/** Test seam: awaited after a used reset is recorded, just before the read-back's last login lookup. */
+let beforeReadBack: (() => Promise<void>) | null = null;
+export function _setCodexBeforeReadBackForTest(fn: (() => Promise<void>) | null): void { beforeReadBack = fn; }
 /** Test seam. */
 export function _resetCodexResetStateForTest(): void { spentLimits.clear(); }
 /** The statuses a reset list gives a credit once it has been redeemed. Anything else proves nothing. */
@@ -422,6 +425,7 @@ async function consumeWatched(
   if (usedOrUnresolved) forgetCodexAccount(keys[0]);
   if (state === 'used') {
     for (const key of keys) spentLimits.set(key, { slots: spentOn, epoch, state: 'confirmed', redeemRequestId });
+    if (beforeReadBack) await beforeReadBack();
     // Read back only while this login is still the seat's: checked now, not by the answer taken earlier.
     const usageFresh = stillThisLogin && (await sameLogin()) ? await seedCodexUsage(creds, fetchImpl) : false;
     return { ok: true, creditId, redeemRequestId, expiresAt, usageFresh, grant };
