@@ -62,7 +62,7 @@ import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh
   setCodexRouting,
 } from './codex-accounts.js';
 import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
-import { seedStaleCodexUsage } from './codex-backend.js';
+import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
 import { selectPoolFallbackModels } from './pool-fallback-tier.js';
 import { OncePerKey, describeThinkingDrops, historyCarriesThinking, seatMoveNote, thinkingDropLogFields, thinkingDropsFrom, thinkingDropsKey, type ThinkingDrops } from './thinking-binding.js';
@@ -4021,7 +4021,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // for a minute (DEV-179a412f). Read from memory only — a status read
         // never spends or exposes a credential, so there is no token in any of it.
         ...codexSeatStatus(a.alias),
-        usage: codexUsageView(a.alias, now),
+        usage: codexUsageView(a.alias, now, codexGrantKey(a)),
       }));
       res.writeHead(200, JSON_HEADERS);
       res.end(JSON.stringify({
