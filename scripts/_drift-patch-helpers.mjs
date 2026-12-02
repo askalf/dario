@@ -234,7 +234,7 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
   if (typeof agent === 'string') {
     const token = replayToken(agent);
     agentAfter = `claude-cli/${target}${agent.slice(`claude-cli/${token}`.length)}`;
-    const block = /^ {2}"header_values": \{\n([\s\S]*?)^ {2}\}/m.exec(text);
+    const block = /^ {2}"header_values": \{\r?\n([\s\S]*?)^ {2}\}/m.exec(text);
     const line = block && /^( {4}"user-agent": )("(?:[^"\\]|\\.)*")/m.exec(block[1]);
     if (!line || JSON.parse(line[2]) !== agent) {
       throw new Error('label field not found (template shape drifted?): user-agent');

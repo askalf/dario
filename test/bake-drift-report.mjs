@@ -626,6 +626,17 @@ header('bakeReleaseCheck and replayLabelRefusal: the bake decisions');
   let escapedMove = null;
   try { escapedMove = bumpTemplateLabels(escaped, '2.1.335'); } catch { escapedMove = null; }
   check('an escaped slash in the header: moved', escaped.includes('claude-cli\\/') && JSON.parse(escapedMove?.text ?? '{}').header_values?.['user-agent'] === 'claude-cli/2.1.335 (x)');
+
+  // A CRLF checkout: the header is still found by its path, only its token
+  // moves, and the suffix, the schema property and every line ending survive.
+  const crlf = withSchema.replace('"claude-cli/2.1.334"\n  }', '"claude-cli/2.1.334 (external, sdk-cli)"\n  }').replace(/\n/g, '\r\n');
+  let crlfMove = null;
+  try { crlfMove = bumpTemplateLabels(crlf, '2.1.335'); } catch { crlfMove = null; }
+  const crlfOut = crlfMove && JSON.parse(crlfMove.text);
+  check('CRLF bundle: header moved with its suffix, schema untouched, line endings kept',
+    crlfOut?.header_values['user-agent'] === 'claude-cli/2.1.335 (external, sdk-cli)'
+    && crlfOut?.tools[0].input_schema.properties.headers.default['user-agent'] === 'claude-cli/2.1.334'
+    && (crlfMove.text.match(/\r\n/g) ?? []).length === (crlf.match(/\r\n/g) ?? []).length && !/[^\r]\n/.test(crlfMove.text));
 }
 
 header('labelNote: the changelog note for a label move');
