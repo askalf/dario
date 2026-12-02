@@ -40,7 +40,7 @@ import {
   type ResponsesUsage,
   completedArguments,
 } from './anthropic-responses-translate.js';
-import { resolveClaudeTarget, type ModelResolver, type ClaudeTarget } from './claude-model.js';
+import { resolveClaudeTarget, type ModelResolver, type ModelAllows, type ClaudeTarget } from './claude-model.js';
 import { parseEffortSuffix, type EffortValue } from './effort.js';
 import { BAKED_BASE_MODELS } from './model-catalog.js';
 import { parseRetryAfterMs } from './provider-cooldown.js';
@@ -559,6 +559,7 @@ export interface CodexTarget {
 export function pickCodexFallback(
   models: readonly string[],
   slugs: readonly string[],
+  allows?: ModelAllows,
 ): CodexTarget | null {
   for (const m of models) {
     // The name AS WRITTEN wins, and only a name that matches no slug at all is
@@ -574,9 +575,14 @@ export function pickCodexFallback(
     // Per entry rather than two passes over the whole list, because the chain is
     // priority-ordered and a full as-written sweep would let a later entry
     // overtake an earlier one purely for being spelled without a suffix.
-    if (isCodexModel(m, slugs)) return { model: m };
+    // An entry `allows` refuses (a named key's allowlist) is passed over like one no slug lists,
+    // and the next entry in the chain is asked.
+    if (isCodexModel(m, slugs)) {
+      if (!allows || allows(m)) return { model: m };
+      continue;
+    }
     const eff = parseEffortSuffix(m);
-    if (eff.effort && isCodexModel(eff.model, slugs)) return { model: eff.model, effort: eff.effort };
+    if (eff.effort && isCodexModel(eff.model, slugs) && (!allows || allows(eff.model))) return { model: eff.model, effort: eff.effort };
   }
   return null;
 }
@@ -586,6 +592,7 @@ export function pickClaudeFallback(
   slugs: readonly string[],
   bases: readonly string[] = BAKED_BASE_MODELS,
   resolve?: ModelResolver,
+  allows?: ModelAllows,
 ): string | null {
   // "Not a codex slug" is NOT the same as "the Claude pool can serve it". A
   // typo, a retired model, or an entry meant for some third provider would all
@@ -608,7 +615,7 @@ export function pickClaudeFallback(
   // Returns the RESOLVED canonical id, not the entry as written: the caller
   // swaps it into the body after the proxy's own alias pass has already run,
   // so an alias returned raw would reach Anthropic unresolved and 400.
-  return pickClaudeTarget(models, slugs, bases, resolve)?.model ?? null;
+  return pickClaudeTarget(models, slugs, bases, resolve, allows)?.model ?? null;
 }
 
 /**
@@ -627,11 +634,14 @@ export function pickClaudeTarget(
   slugs: readonly string[],
   bases: readonly string[] = BAKED_BASE_MODELS,
   resolve?: ModelResolver,
+  allows?: ModelAllows,
 ): ClaudeTarget | null {
   for (const m of models) {
     if (isCodexModel(m, slugs)) continue;
     const target = resolveClaudeTarget(m, bases, resolve);
-    if (target) return target;
+    // Asked of the resolved id, the one that would go upstream, so an alias or an effort suffix in
+    // the chain cannot slip past a key's allowlist.
+    if (target && (!allows || allows(target.model))) return target;
   }
   return null;
 }

@@ -22,7 +22,7 @@ function runBot(script, args, stage) {
   const root = mkdtempSync(join(tmpdir(), 'dario-drift-notes-'));
   mkdirSync(join(root, 'scripts'));
   mkdirSync(join(root, 'src'));
-  for (const f of ['_drift-patch-helpers.mjs', 'drift-report.mjs', script]) copyFileSync(join(SCRIPTS, f), join(root, 'scripts', f));
+  for (const f of ['_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-report.mjs', script]) copyFileSync(join(SCRIPTS, f), join(root, 'scripts', f));
   // The rebake prep reads the variant families from the build, as it does in the workflow.
   if (script === 'rebake-release-prep.mjs') cpSync(join(SCRIPTS, '..', 'dist'), join(root, 'dist'), { recursive: true });
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@askalf/dario', version: '6.11.3' }, null, 2) + '\n');
@@ -34,6 +34,7 @@ function runBot(script, args, stage) {
     _captured: '2026-09-01T00:00:00.000Z',
     header_values: { 'user-agent': 'claude-cli/2.1.280 (external, sdk-cli)' },
     _supportedMaxTested: '2.1.280',
+    _capturedVersion: '2.1.279',
   }, null, 2) + '\n');
   writeFileSync(join(root, 'drift-report.json'), JSON.stringify({
     drift: true, ccVersion: '2.1.281', pinned: { maxTested: '2.1.280' },

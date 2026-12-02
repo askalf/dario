@@ -6,6 +6,8 @@
 //
 // Added in v4.5.0 — unified-diff snippets in drift reports.
 
+import { compareRelease, isRelease, parseRelease } from './_cc-release.mjs';
+
 /**
  * Betas that `betaForModel()` (src/proxy.ts) appends to the base set per-request
  * based on the model — they are deliberately NOT part of the baked base set. A
@@ -79,12 +81,17 @@ export function stripModelConditionalBetas(beta) {
  * template DOWNGRADE on 2026-07-02 (PR #632: runner at 2.1.197 against a
  * 2.1.198-baked bundle). An older binary cannot observe forward drift.
  *
- * Fails OPEN: if either version is missing or doesn't parse as dotted
- * numerics (optional leading `v`), returns false — the guard must never
- * block a legitimate bake over a weird version string; shape detection
- * still applies downstream.
+ * Two releases (scripts/_cc-release.mjs: three or more dotted numbers, a
+ * prerelease suffix allowed) compare by compareRelease. A shorter dotted
+ * numeric (`2.1`) on either side compares number by number, as before.
+ *
+ * Fails OPEN: if either version is missing or is neither, returns false; the
+ * guard must never block a legitimate bake over a weird version string, and
+ * shape detection still applies downstream.
  */
 export function isOlderCCVersion(live, bundled) {
+  const c = compareRelease(live, bundled);
+  if (c !== null) return c < 0;
   const parse = (v) => {
     if (typeof v !== 'string') return null;
     const m = v.trim().replace(/^v/, '');
@@ -100,6 +107,64 @@ export function isOlderCCVersion(live, bundled) {
     if (x !== y) return x < y;
   }
   return false;
+}
+
+/**
+ * The version label-sync should move the bundle's label to after a --check
+ * run whose wire shape matched, or null for no label move. `release` is the
+ * capturing binary's own release (the installed-version probe), never the
+ * request's header token. It is the target only when both are releases and
+ * `release` sorts strictly after the label: the rule bumpTemplateLabels
+ * applies, so every target emitted is one the writer takes.
+ */
+export function labelSyncTarget(bundledLabel, release) {
+  return compareRelease(release, bundledLabel) === 1 ? parseRelease(release).text : null;
+}
+
+/**
+ * Whether a bake may go on, judged on the capturing binary's own release:
+ * { ok: true } or { refuse: reason }. `binary` must be a release; it must not
+ * be older than the bundle's version label or its capture release, unless
+ * `allowOlder` (--allow-older-cc). In both modes.
+ */
+export function bakeReleaseCheck({ binary, prevLabel, prevCaptured, allowOlder }) {
+  if (!isRelease(binary)) {
+    return { refuse: `the claude binary reported no release (${JSON.stringify(binary ?? null)}), so the release this capture ran on is unknown and nothing is judged or written.` };
+  }
+  for (const [what, v] of [["version label", prevLabel], ['capture release', prevCaptured]]) {
+    if (!allowOlder && isOlderCCVersion(binary, v)) {
+      return { refuse: `installed CC v${binary} is OLDER than the current bundle's ${what} (v${v}).`, older: true };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Whether a bake may write the capture's version labels: `header`, the
+ * extracted `_version`, and the `claude-cli/<v>` token of `userAgent`, the
+ * user-agent value dario will replay. null when it may, else the reason. Each
+ * must be a release, so the label stays usable, and must not be older than
+ * the current label unless `allowOlder`. A capture with no user-agent value
+ * is judged on `header` alone.
+ */
+export function replayLabelRefusal({ header, userAgent, prevLabel, allowOlder }) {
+  const labels = [['the extracted version', header]];
+  if (typeof userAgent === 'string') labels.push(['the user-agent token', /claude-cli\/([^\s"]+)/.exec(userAgent)?.[1] ?? null]);
+  for (const [what, v] of labels) {
+    if (!isRelease(v)) {
+      return `${what} of the capture names no release (${JSON.stringify(v ?? null)}), so the bundle's replay label would be unusable; nothing is written.`;
+    }
+    if (!allowOlder && isOlderCCVersion(v, prevLabel)) {
+      return `${what} of the capture is ${v}, older than the bundle's replay label ${prevLabel}; writing it would move the label backwards, so nothing is written (--allow-older-cc for a deliberate downgrade).`;
+    }
+  }
+  // One replay label: `_version` and the user-agent token name the same
+  // release in every bundle written (bumpTemplateLabels holds the same rule),
+  // so checking a later write against `_version` also checks the user-agent.
+  if (labels.length === 2 && compareRelease(labels[0][1], labels[1][1]) !== 0) {
+    return `the extracted version ${labels[0][1]} and the user-agent token ${labels[1][1]} of the capture disagree; the bundle keeps one replay label, so nothing is written.`;
+  }
+  return null;
 }
 
 /**
@@ -696,15 +761,17 @@ export function formatIssue881Warning(detection) {
 
 /**
  * Fields a bake rewrites unconditionally, independent of wire shape. Only
- * `_captured` qualifies: it is a provenance stamp for WHEN the capture ran,
- * never a statement about what the capture found.
+ * the provenance stamps qualify: `_captured` (WHEN the capture ran) and
+ * `_capturedVersion` (which Claude Code release it ran on). Neither is a
+ * statement about what the capture found, and dario never sends either, so a
+ * capture that matches the bundle on a newer release ships nothing new.
  *
  * Deliberately narrow. `_version` / `_supportedMaxTested` / the user-agent
  * header are NOT here — when those move the bundle genuinely ships something
  * (that is the whole content of a label-sync PR), so a rebake carrying only a
  * version-label move is still worth opening.
  */
-export const TRANSIENT_TEMPLATE_FIELDS = new Set(['_captured']);
+export const TRANSIENT_TEMPLATE_FIELDS = new Set(['_captured', '_capturedVersion']);
 
 /**
  * Top-level keys whose value differs between two baked templates, ignoring
