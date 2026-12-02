@@ -839,11 +839,17 @@ export async function handleAdminRequest(
       // ?refresh=1 reads each seat's usage and reset counts from ChatGPT first (a read: no model call,
       // no reset used), so the answer is current even with background polling off. A seat that cannot
       // be read is shown with what is cached.
+      let refresh: Record<string, 'read' | 'failed' | 'skipped: token needs a refresh'> | undefined;
       if (/[?&]refresh=1(&|$)/.test(req.url ?? '')) {
-        const seats = (await loadAllCodexAccounts()).filter((a) => !codexAccountNeedsRefresh(a));
-        await Promise.all(seats.map((a) => seedCodexUsage(a).catch(() => false)));
+        refresh = {};
+        const seats = await loadAllCodexAccounts();
+        await Promise.all(seats.map(async (a) => {
+          if (codexAccountNeedsRefresh(a)) { refresh![a.alias] = 'skipped: token needs a refresh'; return; }
+          refresh![a.alias] = (await seedCodexUsage(a).catch(() => false)) ? 'read' : 'failed';
+        }));
       }
       const accounts = await listCodexAccountRecords();
+      if (refresh) { send(res, 200, { accounts, count: accounts.length, refresh }); return true; }
       send(res, 200, { accounts, count: accounts.length });
       return true;
     }
@@ -855,11 +861,15 @@ export async function handleAdminRequest(
       const account = (await loadAllCodexAccounts()).find((a) => a.alias === alias);
       if (!account) { send(res, 404, { error: `no codex account "${alias}"` }); return true; }
       if (codexAccountNeedsRefresh(account)) {
-        send(res, 409, { error: 'the seat\'s token needs a refresh first; try again once dario has refreshed it' });
+        send(res, 409, { alias, ok: false, outcome: 'not_spent', error: 'the seat\'s token needs a refresh first; try again once dario has refreshed it' });
         return true;
       }
       const outcome = await consumeCodexResetCredit(account);
-      if (outcome.ok) clearCodexDecline(alias);
+      // Only the login the reset was used for: a seat replaced under the alias keeps its own cooldown.
+      if (outcome.ok) {
+        const current = (await loadAllCodexAccounts()).find((a) => a.alias === alias);
+        if (current && codexGrantKey(current) === outcome.grant) clearCodexDecline(alias);
+      }
       const status = outcome.ok ? 200 : outcome.status;
       deps.audit?.({ action: 'reset_credit_consume', ok: outcome.ok, status, alias, remote, engine: 'codex', detail: outcome.creditId });
       send(res, status, { alias, ...outcome, usage: codexUsageView(alias, Date.now(), codexGrantKey(account)) });

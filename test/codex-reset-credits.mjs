@@ -12,6 +12,7 @@ process.env.HOME = sandbox;
 process.env.USERPROFILE = sandbox;
 delete process.env.DARIO_CODEX_ACCOUNT;
 delete process.env.DARIO_CODEX_USAGE_URL;
+delete process.env.DARIO_CODEX_RESET_CREDITS_URL;
 const STUB_PORT = await freePort();
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${STUB_PORT}/backend-api/codex`;
 const accountsDir = join(sandbox, '.dario', 'codex-accounts');
@@ -54,6 +55,14 @@ const state = {
   failUsageAfterConsume: false,
   consumed: false,
   consumeDelayMs: 0,
+  usageDelayMs: 0,
+  usageRawJson: null,     // a JSON usage body in place of the reading
+  listAfterRaw: null,     // the reset list's answer once a consume has been posted
+  posted: false,
+  consumeStatus: 0,       // an HTTP status for the consume, with nothing committed (5xx tests)
+  expireOnConsume: false, // the consume is refused and the credit then lists as expired
+  usageLags: false,       // a used reset leaves usage at 100% (the list moves first)
+  resetAtSec: Math.floor(Date.now() / 1000) + 86400,
 };
 const hits = [];
 const stub = createServer((req, res) => {
@@ -65,7 +74,9 @@ const stub = createServer((req, res) => {
     if (req.url === '/backend-api/wham/usage' && req.method === 'GET') {
       if (state.usageStatus !== 200 || (state.failUsageAfterConsume && state.consumed)) { json(state.usageStatus !== 200 ? state.usageStatus : 500, { error: 'nope' }); return; }
       if (state.usageRaw !== null) { res.writeHead(200, { 'content-type': 'text/html' }); res.end(state.usageRaw); return; }
-      const resetAt = Math.floor(Date.now() / 1000) + (state.usageResetPast ? -60 : 86400);
+      if (state.usageRawJson !== null) { json(200, state.usageRawJson); return; }
+      if (state.usageDelayMs) { const d = state.usageDelayMs; state.usageDelayMs = 0; setTimeout(() => { const o = { rate_limit: { limit_reached: false, primary_window: { used_percent: 100, limit_window_seconds: 604800, reset_at: state.resetAtSec } } }; json(200, o); }, d); return; }
+      const resetAt = state.usageResetPast ? Math.floor(Date.now() / 1000) - 60 : state.resetAtSec;
       const out = state.noWindows
         ? { rate_limit: { limit_reached: state.limitReached } }
         : { rate_limit: { limit_reached: state.limitReached, primary_window: { used_percent: state.weekly, limit_window_seconds: 604800, reset_at: resetAt } } };
@@ -75,16 +86,23 @@ const stub = createServer((req, res) => {
     }
     if (req.url === '/backend-api/wham/rate-limit-reset-credits' && req.method === 'GET') {
       if (state.listRaw !== null) { json(200, state.listRaw); return; }
+      if (state.posted && state.listAfterRaw !== null) { json(200, state.listAfterRaw); return; }
       json(200, { credits: state.credits, available_count: state.credits.length });
       return;
     }
     if (req.url === '/backend-api/wham/rate-limit-reset-credits/consume' && req.method === 'POST') {
+      state.posted = true;
+      if (state.consumeStatus) { json(state.consumeStatus, { detail: 'gateway' }); return; }
+      if (state.expireOnConsume) { state.credits = state.credits.map((c) => ({ ...c, status: 'expired' })); json(400, { detail: 'credit expired' }); return; }
       if (state.consume === 'drop') { req.socket.destroy(); return; }
       if (state.consume === 'refuse') { json(400, { detail: 'credit already redeemed' }); return; }
       if (state.consume === 'ack-missing') { json(200, { detail: 'accepted' }); return; }
+      // A used credit stays in the list as redeemed, the way the account's own list reports it.
       const commit = () => {
-        state.credits = state.credits.filter((c) => c.id !== JSON.parse(body).credit_id);
-        state.held = state.credits.length; state.usable = 0; state.weekly = 1; state.limitReached = false; state.consumed = true;
+        const id = JSON.parse(body).credit_id;
+        state.credits = state.credits.map((c) => (c.id === id ? { ...c, status: 'redeemed' } : c));
+        state.held = state.credits.filter((c) => c.status === 'available').length; state.usable = 0; state.consumed = true;
+        if (!state.usageLags) { state.weekly = 1; state.limitReached = false; }
       };
       if (state.consume === 'drop-body') { commit(); res.writeHead(200, { 'content-type': 'application/json' }); res.write('{"status":'); setTimeout(() => req.socket.destroy(), 20); return; }
       if (state.consumeDelayMs) { setTimeout(() => { commit(); json(200, { status: 'redeemed', windows_reset: 1 }); }, state.consumeDelayMs); return; }
@@ -200,6 +218,7 @@ header('POST /admin/codex/accounts/<alias>/reset-credit');
   state.weekly = 100;
   state.credits = [];
   hits.length = 0;
+  backend._resetCodexResetStateForTest();
   const none = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('409 at the limit when the seat lists no available credit', none.status === 409 && upstreamCalls('/consume').length === 0, JSON.stringify(none));
 
@@ -229,7 +248,8 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const credit = (id) => ({ id, status: 'available', is_supported_by_plan: true, expires_at: '2026-12-20T00:00:00Z' });
   const reset = () => {
     usage._resetCodexUsageForTest();
-    Object.assign(state, { weekly: 100, limitReached: false, usable: 2, held: 2, withCounts: true, usageStatus: 200, consume: 'ok', usageRaw: null, usageResetPast: false, noWindows: false, listRaw: null, failUsageAfterConsume: false, consumed: false, consumeDelayMs: 0 });
+    backend._resetCodexResetStateForTest();
+    Object.assign(state, { weekly: 100, limitReached: false, usable: 2, held: 2, withCounts: true, usageStatus: 200, consume: 'ok', usageRaw: null, usageResetPast: false, noWindows: false, listRaw: null, failUsageAfterConsume: false, consumed: false, consumeDelayMs: 0, usageDelayMs: 0, usageRawJson: null, listAfterRaw: null, posted: false, consumeStatus: 0, expireOnConsume: false, usageLags: false });
     state.credits = [credit('RateLimitResetCredit_a'), credit('RateLimitResetCredit_b')];
     hits.length = 0;
   };
@@ -245,7 +265,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   state.consume = 'ack-missing';
   accounts.noteCodexDecline('alpha', 10 * 60_000);
   const unacked = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  check('a 2xx the list does not bear out is outcome unknown, with its ids', unacked.status === 502 && unacked.body.outcome === 'unknown' && /still lists the reset as available/.test(unacked.body.error) && unacked.body.creditId === 'RateLimitResetCredit_a' && /^[0-9a-f-]{36}$/.test(unacked.body.redeemRequestId), JSON.stringify(unacked.body));
+  check('a 2xx the list does not bear out is outcome unknown, with its ids', unacked.status === 502 && unacked.body.outcome === 'unknown' && /lists the reset as available/.test(unacked.body.error) && unacked.body.creditId === 'RateLimitResetCredit_a' && /^[0-9a-f-]{36}$/.test(unacked.body.redeemRequestId), JSON.stringify(unacked.body));
   check('...the seat stays cooling', accounts.codexCooldownRemainingMs('alpha') > 0);
   check('...and its cached usage is forgotten, not shown as current', unacked.body.usage === null, JSON.stringify(unacked.body.usage));
   accounts.clearCodexDecline?.('alpha');
@@ -297,15 +317,80 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   // The proxy routes on the path and leaves the query on req.url.
   const refreshRes = mockRes();
   await handleAdminRequest(mockReq('GET', '/admin/codex/accounts?refresh=1'), refreshRes, '/admin/codex/accounts', deps);
-  const refreshed = { status: refreshRes.statusCode };
-  check('GET /admin/codex/accounts?refresh=1 reads each seat from ChatGPT first, and uses nothing', refreshed.status === 200 && upstreamCalls('/wham/usage').length >= 1 && upstreamCalls('/consume').length === 0, JSON.stringify({ status: refreshed.status, usage: upstreamCalls('/wham/usage').length }));
+  const refreshed = { status: refreshRes.statusCode, body: refreshRes.body ? JSON.parse(refreshRes.body) : null };
+  const rf = refreshed.body?.refresh ?? {};
+  check('GET /admin/codex/accounts?refresh=1 reads every eligible seat, says so per seat, and uses nothing',
+    refreshed.status === 200 && rf.alpha === 'read' && rf.bravo === 'read' && /^skipped/.test(rf.stale ?? '') && upstreamCalls('/wham/usage').length === 2 && upstreamCalls('/consume').length === 0, JSON.stringify({ rf, usage: upstreamCalls('/wham/usage').length }));
   hits.length = 0;
   const cached = await admin('GET', '/admin/codex/accounts');
   check('without it the route reads only what is cached', cached.status === 200 && hits.length === 0);
 
-  const out = execFileSync(process.execPath, ['--input-type=module', '-e', "const b = await import(process.argv[1]); console.log(b.CODEX_RESET_CREDITS_URL);", new URL('../dist/codex-backend.js', import.meta.url).href],
-    { env: { ...process.env, DARIO_CODEX_USAGE_URL: 'http://127.0.0.1:1/custom/usage-here?x=1' }, encoding: 'utf8' }).trim();
+  const urlOf = (env) => {
+    const e = { ...process.env, ...env };
+    for (const [k, v] of Object.entries(env)) if (v === undefined) delete e[k];
+    return execFileSync(process.execPath, ['--input-type=module', '-e', "const b = await import(process.argv[1]); console.log(b.CODEX_RESET_CREDITS_URL);", new URL('../dist/codex-backend.js', import.meta.url).href], { env: e, encoding: 'utf8' }).trim();
+  };
+  const out = urlOf({ DARIO_CODEX_USAGE_URL: 'http://127.0.0.1:1/custom/usage-here?x=1', DARIO_CODEX_RESET_CREDITS_URL: undefined });
   check('the reset endpoint does not follow a usage URL override', out === `http://127.0.0.1:${STUB_PORT}/backend-api/wham/rate-limit-reset-credits`, out);
+  check('...and has its own override', urlOf({ DARIO_CODEX_RESET_CREDITS_URL: 'http://127.0.0.1:2/resets' }) === 'http://127.0.0.1:2/resets');
+
+  // #1: the reset list moves before usage does. The first reset is confirmed; usage still reports the
+  // same limit, so a second call spends nothing.
+  reset();
+  state.usageLags = true;
+  const firstUse = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  const secondUse = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a reset used, usage not caught up: the next call is 409 and spends nothing', firstUse.status === 200 && secondUse.status === 409 && /already used on this limit/.test(secondUse.body.error) && /until usage shows/.test(secondUse.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([firstUse.status, secondUse.body.error, upstreamCalls('/consume').length]));
+
+  // #2: only a redeemed status is a reset used.
+  reset();
+  state.expireOnConsume = true;
+  const expired = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a refusal after which the credit lists as expired is unknown, not 200', expired.status === 502 && expired.body.outcome === 'unknown' && /expired/.test(expired.body.error), JSON.stringify(expired.body));
+  reset();
+  state.consume = 'ack-missing'; state.listAfterRaw = { credits: [{}] };
+  const malformed = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a list of entries without id and status after the consume is unknown', malformed.status === 502 && malformed.body.outcome === 'unknown', JSON.stringify(malformed.body));
+  reset();
+  state.consumeStatus = 502;
+  const gateway = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a 5xx with the credit still listed available is unknown, not not_spent', gateway.status === 502 && gateway.body.outcome === 'unknown' && gateway.body.redeemRequestId, JSON.stringify(gateway.body));
+  const blocked = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('...and while that spend is unresolved on this limit, the next call spends nothing', blocked.status === 409 && /unresolved/.test(blocked.body.error), JSON.stringify(blocked.body));
+
+  // #3: JSON that is not a reading is 502.
+  reset();
+  state.usageRawJson = { rate_limit: [] };
+  const arr = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('{"rate_limit":[]} is not a usage reading: 502', arr.status === 502 && arr.body.outcome === 'not_spent', JSON.stringify(arr.body));
+
+  // #4: a flag-only reading is a reading, and routing sees it.
+  reset();
+  state.usageRawJson = { rate_limit: { limit_reached: true } };
+  hits.length = 0;
+  await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'r', expiresAt: Date.now() + 3_600_000 });
+  check('a flag-only reading is kept, and routing reads no headroom from it', usage.codexHeadroom('alpha') === 0 && usage.codexUsageView('alpha')?.limitReached === 'limit_reached', JSON.stringify(usage.codexUsageView('alpha')));
+
+  // #5: a read that started before the seat was forgotten is not recorded.
+  reset();
+  state.usageDelayMs = 80;
+  const late = backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'r', expiresAt: Date.now() + 3_600_000 });
+  await new Promise((r) => setTimeout(r, 20));
+  usage.forgetCodexUsage('alpha');
+  const lateResult = await late;
+  check('a read out while the seat is forgotten does not put its numbers back', lateResult === false && usage.codexUsageView('alpha') === null, JSON.stringify({ lateResult, view: usage.codexUsageView('alpha') }));
+
+  // #6: a seat replaced while its call waits for the account's lock spends nothing.
+  reset();
+  state.consumeDelayMs = 150;
+  const p1 = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  await new Promise((r) => setTimeout(r, 30));
+  const p2 = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  await new Promise((r) => setTimeout(r, 30));
+  await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 5 }));
+  const [r1, r2] = await Promise.all([p1, p2]);
+  check('a call queued behind another, whose seat was replaced meanwhile, is 409 and spends nothing', r1.status === 200 && r2.status === 409 && /removed or replaced/.test(r2.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([r1.status, r2.body.error]));
+  await seat('alpha');
   reset();
 }
 
@@ -323,7 +408,7 @@ header('reset-credit route: methods, aliases, auth');
   const missing = await admin('POST', '/admin/codex/accounts/nobody/reset-credit');
   check('an unknown alias is 404', missing.status === 404);
   const stale = await admin('POST', '/admin/codex/accounts/stale/reset-credit');
-  check('a seat whose token needs a refresh is 409', stale.status === 409);
+  check('a seat whose token needs a refresh is 409, with the documented body', stale.status === 409 && stale.body.ok === false && stale.body.outcome === 'not_spent', JSON.stringify(stale.body));
   const anon = await admin('POST', '/admin/codex/accounts/alpha/reset-credit', {});
   check('no admin token is 401', anon.status === 401);
   check('none of these reached ChatGPT', hits.length === 0, JSON.stringify(hits));

@@ -89,17 +89,19 @@ function endpointWindow(w: UsageEndpointWindow | null | undefined, now: number):
   return { usedPercent: used, windowMinutes: secs === null ? null : Math.round(secs / 60), resetAt };
 }
 
-/** Read a `GET /backend-api/wham/usage` body. Null when it carries no window. */
+/** Read a `GET /backend-api/wham/usage` body. Null when it carries neither a window nor the limit flag. */
 export function parseCodexUsageEndpoint(body: unknown, now: number = Date.now()): CodexUsage | null {
   if (!body || typeof body !== 'object') return null;
   const b = body as { rate_limit?: { primary_window?: UsageEndpointWindow | null; secondary_window?: UsageEndpointWindow | null; limit_reached?: unknown }; rate_limit_reached_type?: unknown };
   const rl = b.rate_limit;
   if (!rl || typeof rl !== 'object') return null;
+  if (Array.isArray(rl)) return null;
   const primary = endpointWindow(rl.primary_window, now);
   const secondary = endpointWindow(rl.secondary_window, now);
-  if (!primary && !secondary) return null;
   const type = typeof b.rate_limit_reached_type === 'string' && b.rate_limit_reached_type ? b.rate_limit_reached_type : null;
   const limitReached = type ?? (rl.limit_reached === true ? 'limit_reached' : null);
+  // A reading needs a window or the backend's own flag, true or false; anything else is no reading.
+  if (!primary && !secondary && type === null && typeof rl.limit_reached !== 'boolean') return null;
   return { primary, secondary, limitReached, observedAt: now, source: 'usage-endpoint' };
 }
 
@@ -120,6 +122,15 @@ export function resolveCodexUsagePollMs(raw: string | undefined): number {
 }
 
 const readings = new Map<string, CodexUsage>();
+/**
+ * A seat's read generation. forgetCodexUsage advances it; a read that started under an older generation
+ * (a poll, a refresh, a reset's own read) is not recorded when it completes, so it cannot put back what
+ * a reset or a removal made stale.
+ */
+const generations = new Map<string, number>();
+export function codexUsageGeneration(alias: string): number {
+  return generations.get(alias) ?? 0;
+}
 
 export interface CodexResetCredits {
   availableCount: number | null;
@@ -144,7 +155,8 @@ export function parseCodexResetCredits(body: unknown, now: number = Date.now()):
   return { availableCount, applicableAvailableCount, observedAt: now };
 }
 
-export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null): void {
+export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null, generation?: number): void {
+  if (generation !== undefined && generation !== codexUsageGeneration(alias)) return;
   if (credits) resetCredits.set(alias, { ...credits, grant });
   else resetCredits.delete(alias);
 }
@@ -169,10 +181,15 @@ export function codexResetCreditsFor(alias: string, grant?: string | null): Code
 export function forgetCodexUsage(alias: string): void {
   readings.delete(alias);
   resetCredits.delete(alias);
+  generations.set(alias, codexUsageGeneration(alias) + 1);
 }
 
-/** Record a reading for a seat. A newer reading replaces an older one; an older one never replaces a newer one. */
-export function recordCodexUsage(alias: string, usage: CodexUsage): void {
+/**
+ * Record a reading for a seat. A newer reading replaces an older one; an older one never replaces a newer
+ * one. With `generation`, a read that started before the seat's readings were last forgotten is dropped.
+ */
+export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number): void {
+  if (generation !== undefined && generation !== codexUsageGeneration(alias)) return;
   const prev = readings.get(alias);
   if (prev && prev.observedAt > usage.observedAt) return;
   readings.set(alias, usage);
@@ -192,6 +209,7 @@ export function codexUsageFor(alias: string): CodexUsage | null {
 export function _resetCodexUsageForTest(): void {
   readings.clear();
   resetCredits.clear();
+  generations.clear();
 }
 
 /** A window whose reset time has passed has rolled over: it counts as empty until the next reading says otherwise. */
@@ -208,11 +226,21 @@ function effectiveUsed(w: CodexUsageWindow | null, now: number): number | null {
  */
 export function codexHeadroom(alias: string, now: number = Date.now()): number | null {
   const u = readings.get(alias);
-  if (!u) return null;
-  const used = [effectiveUsed(u.primary, now), effectiveUsed(u.secondary, now)].filter((x): x is number => x !== null);
-  if (used.length === 0) return null;
-  const rolled = [u.primary, u.secondary].every((w) => !w || (w.resetAt !== null && w.resetAt <= now));
+  return u ? usageHeadroom(u, now) : null;
+}
+
+/**
+ * The headroom rule on one reading, the one routing and the reset gate share: 0 when a live window is
+ * at 100%, or when the limit flag is set and not every window it could refer to has rolled (a flag with
+ * no window at all stands); otherwise the tightest live window's remaining share; null when the reading
+ * says neither.
+ */
+export function usageHeadroom(u: CodexUsage, now: number = Date.now()): number | null {
+  const windows = [u.primary, u.secondary].filter((w): w is CodexUsageWindow => w !== null);
+  const rolled = windows.length > 0 && windows.every((w) => w.resetAt !== null && w.resetAt <= now);
   if (u.limitReached && !rolled) return 0;
+  const used = windows.map((w) => effectiveUsed(w, now)).filter((x): x is number => x !== null);
+  if (used.length === 0) return null;
   return (100 - Math.max(...used)) / 100;
 }
 
