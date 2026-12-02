@@ -7628,8 +7628,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       refreshLiveFingerprintAsync({ silent: false, force: drift.drifted }).catch(() => { /* noop */ }),
     );
   } else {
-    // Whichever template loaded (a live cache or the bundle) stays in use.
-    console.log('[dario] --no-live-capture: background live fingerprint refresh skipped.');
+    console.log('[dario] --no-live-capture: background live fingerprint refresh skipped; using bundled template.');
   }
 
   // Key sockets: each connection is handed to the same HTTP server, tagged with

@@ -181,12 +181,12 @@ header('extractTemplate — fresh captures are stamped with the current schema v
   check('_version pulled from billing header', t && t._version === '2.1.104');
   check('header_order populated from rawHeaders', Array.isArray(t && t.header_order) && t.header_order.length === 2);
 
-  // No header names a release: the extractor says 'unknown', and the bake's
-  // stamp refuses it rather than write a bundle with that capture version.
+  // No header names a release: the extractor says 'unknown'. A bundle stamped
+  // from that capture never reads as a match with an installed release.
   const nameless = extractTemplate({ ...captured, headers: {}, rawHeaders: [] });
-  let refused = false;
-  try { stampBundleProvenance({}, nameless && nameless._version); } catch { refused = true; }
-  check('a capture naming no release: extracted as "unknown", and the bake stamp refuses it', nameless && nameless._version === 'unknown' && refused);
+  const stamped = stampBundleProvenance({ ...nameless }, nameless && nameless._version);
+  const d = detectDrift({ ...stamped, _version: '2.1.104' }, '2.1.104');
+  check('a capture naming no release: stamped as read, and doctor reports drift, never a match', nameless && nameless._version === 'unknown' && d.drifted === true && d.message.includes('unknown'));
 }
 
 // ======================================================================

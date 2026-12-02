@@ -124,28 +124,16 @@ export function bumpPackageJsonPatch(pkgJsonString) {
 }
 
 /**
- * A Claude Code release as the installed-version probe reads one
- * (probeInstalledCCVersion in src/live-fingerprint.ts), whole: three dotted
- * numbers and an optional suffix such as `-beta.1`. test/label-sync.mjs holds
- * the two patterns equal.
- */
-export const CC_RELEASE = /^(\d+\.\d+\.\d+(?:[.\-][\w.\-]+)?)$/;
-
-/**
  * Stamp a freshly captured, scrubbed template as a bundle: `_source`, and the
  * two versions a capture vouches for, both set to `capturedVersion`, the
- * Claude Code release the capture ran on. `_capturedVersion` is written here
- * and nowhere else (the label moves keep it), so it is what dario doctor and
- * startup compare with the installed Claude Code. Mutates and returns
- * `template`. Throws unless the version is one CC_RELEASE accepts: the
- * capture's extractor answers `'unknown'` when no header named a release, and
- * a bundle stamped with that would report drift against every installed
- * release.
+ * capture's own `_version` as the extractor read it from the request headers.
+ * `_capturedVersion` is written here and nowhere else (the label moves keep
+ * it), so it is what dario doctor and startup compare with the installed
+ * Claude Code. The token is recorded as read, as `_version` always was; an
+ * unreadable one stays visible as such in doctor rather than becoming a match.
+ * Mutates and returns `template`.
  */
 export function stampBundleProvenance(template, capturedVersion) {
-  if (typeof capturedVersion !== 'string' || !CC_RELEASE.test(capturedVersion)) {
-    throw new Error(`the capture names no Claude Code release (got ${JSON.stringify(capturedVersion)}), so the bundle is not written`);
-  }
   template._source = 'bundled';
   template._supportedMaxTested = capturedVersion;
   template._capturedVersion = capturedVersion;
