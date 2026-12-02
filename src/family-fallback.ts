@@ -86,7 +86,7 @@ export function parseFamilyFallback(spec: string | Record<string, unknown> | nul
 export function familyFallbackModel(
   map: FamilyFallbackMap,
   model: string,
-  pool: { parked: (family: string) => boolean; servable: (family: string) => boolean },
+  pool: { parked: (family: string) => boolean; servable: (family: string) => boolean; allows?: (model: string) => boolean },
 ): string | null {
   if (map.size === 0) return null;
   if (!/^[\x21-\x7e]{1,256}$/.test(model)) return null;
@@ -96,7 +96,10 @@ export function familyFallbackModel(
   if (!target) return null;
   const targetFamily = modelFamily(target);
   if (!targetFamily || !pool.parked(family) || !pool.servable(targetFamily)) return null;
-  return ONE_M.test(model.trim()) && !ONE_M.test(target) ? `${target}[1m]` : target;
+  const out = ONE_M.test(model.trim()) && !ONE_M.test(target) ? `${target}[1m]` : target;
+  // A target the request's key does not allow (pool.allows, a named key's allowlist) is no fallback:
+  // the request keeps the 429 it would get with none configured.
+  return pool.allows && !pool.allows(out) ? null : out;
 }
 
 /** `fable → claude-opus-5-5, sonnet → claude-haiku-5`, for the startup banner and doctor. */
