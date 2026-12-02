@@ -98,7 +98,9 @@ for (const [name, headers, expect] of posix && snippet ? [
     // there, never read it as "not moved".
     const noWrite = join(dir, 'stub-unwritable');
     mkdirSync(noWrite);
-    writeFileSync(join(noWrite, 'mktemp'), `#!/bin/sh\necho '${join(dir, 'no-such-dir', 'label.diff')}'\n`, { mode: 0o755 });
+    // A relative path: the snippet runs in the test repository, so no host
+    // path (which may hold shell metacharacters) goes into the stub's source.
+    writeFileSync(join(noWrite, 'mktemp'), '#!/bin/sh\necho no-such-dir/label.diff\n', { mode: 0o755 });
     const unwritable = runSnippet(dir, { ...env, PATH: `${noWrite}:${env.PATH}` });
     check(`${name}: an unwritable diff file ends the step with no answer`, unwritable.status !== 0 && !/ua_moved=/.test(unwritable.stdout) && /no-such-dir/.test(unwritable.stderr), `status ${unwritable.status} stdout ${unwritable.stdout.trim()} stderr ${unwritable.stderr.trim().slice(0, 200)}`);
     // mktemp itself failing ends the step too.
