@@ -26,7 +26,7 @@ jobs:
       checks: read
       statuses: write
     steps:
-      - uses: askalf/ci/actions/fleet-status@cbbfa2841bf500c72ce69dd15a07bb2420d17d28 # main 2026-12-01, askalf/ci#280
+      - uses: askalf/ci/actions/fleet-status@5785869efd90099bb859e6db702defe002ffa4c4 # main 2026-12-02, askalf/ci#287
         with:
           all-open: 'true'
           per-commit: 'true'

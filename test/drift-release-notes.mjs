@@ -22,7 +22,7 @@ function runBot(script, args, stage) {
   const root = mkdtempSync(join(tmpdir(), 'dario-drift-notes-'));
   mkdirSync(join(root, 'scripts'));
   mkdirSync(join(root, 'src'));
-  for (const f of ['_drift-patch-helpers.mjs', 'drift-report.mjs', script]) copyFileSync(join(SCRIPTS, f), join(root, 'scripts', f));
+  for (const f of ['_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-report.mjs', script]) copyFileSync(join(SCRIPTS, f), join(root, 'scripts', f));
   // The rebake prep reads the variant families from the build, as it does in the workflow.
   if (script === 'rebake-release-prep.mjs') cpSync(join(SCRIPTS, '..', 'dist'), join(root, 'dist'), { recursive: true });
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@askalf/dario', version: '6.11.3' }, null, 2) + '\n');
@@ -34,6 +34,7 @@ function runBot(script, args, stage) {
     _captured: '2026-09-01T00:00:00.000Z',
     header_values: { 'user-agent': 'claude-cli/2.1.280 (external, sdk-cli)' },
     _supportedMaxTested: '2.1.280',
+    _capturedVersion: '2.1.279',
   }, null, 2) + '\n');
   writeFileSync(join(root, 'drift-report.json'), JSON.stringify({
     drift: true, ccVersion: '2.1.281', pinned: { maxTested: '2.1.280' },
@@ -65,12 +66,30 @@ for (const [script, args, expectVersions] of [
   const m = NARRATION.exec(bullet);
   check('no workflow or merge narration', m === null, m && m[0]);
   if (script === 'label-sync.mjs') {
-    // The note names the old label, the new label and the user-agent value, with no capture or comparison claim.
+    // The note names the old label, the new label, the user-agent value and the
+    // release the contents were captured on (the bundle's _capturedVersion,
+    // which the move keeps), and no other capture or comparison claim.
     check('names the label it moved to and the one it held', bullet.includes('labelled Claude Code 2.1.281') && bullet.includes('It was labelled 2.1.280.'), bullet);
     check('names the user-agent value', bullet.includes('`claude-cli/2.1.281 (external, sdk-cli)`'), bullet);
-    const claim = /captur|compar|matched|unchanged|no difference|identical|verified/i.exec(bullet);
-    check('makes no claim about a capture or comparison', claim === null, claim && claim[0]);
+    check('names the release the contents were captured on', bullet.includes('captured on Claude Code 2.1.279,'), bullet);
+    const claim = /captur|compar|matched|unchanged|no difference|identical|verified/i.exec(bullet.replace('captured on Claude Code 2.1.279,', ''));
+    check('makes no other claim about a capture or comparison', claim === null, claim && claim[0]);
   }
+}
+
+// A bundle with no user-agent value: label-sync moves the other labels and
+// neither its log nor its note claims a user-agent moved.
+header('label-sync.mjs on a bundle with no user-agent value');
+{
+  const { status, stderr, bullet } = runBot('label-sync.mjs', ['2.1.281'], (root) => {
+    writeFileSync(join(root, 'src', 'cc-template-data.json'), JSON.stringify({
+      _version: '2.1.280', _captured: '2026-09-01T00:00:00.000Z', header_values: {},
+      _supportedMaxTested: '2.1.280', _capturedVersion: '2.1.279',
+    }, null, 2) + '\n');
+  });
+  check('exits 0', status === 0, stderr);
+  check('the log says there was no user-agent value to move', stderr.includes('no user-agent value to move') && !stderr.includes(', user-agent)'), stderr);
+  check('the note names the label and the capture release, and no user-agent', bullet.includes('labelled Claude Code 2.1.281') && bullet.includes('captured on Claude Code 2.1.279,') && !bullet.includes('user-agent'), bullet);
 }
 
 // A rebake's release note and its PR summary are written from the diff between the

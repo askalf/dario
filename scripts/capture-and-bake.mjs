@@ -54,7 +54,9 @@ import { fileURLToPath } from 'node:url';
 import { captureLiveTemplateAsync, findInstalledCC, promptVariantsOf, TEMPLATE_BASE_MODEL, VARIANT_FAMILIES, unclassifiedToolDrops, variantShapeHash, classifyVariantShape, decideVariant } from '../dist/live-fingerprint.js';
 import { scrubTemplate, findUserPathHits } from '../dist/scrub-template.js';
 import { PLATFORM_ONLY_TOOLS, INTERACTIVE_ONLY_TOOLS, CONFIG_SCOPED_TOOLS, DEFERRED_TOOLS } from '../dist/cc-template.js';
-import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
+import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, labelSyncTarget, bakeReleaseCheck, replayLabelRefusal, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
+import { stampBundleProvenance } from './_drift-patch-helpers.mjs';
+import { isRelease } from './_cc-release.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -126,8 +128,18 @@ scrubbed.anthropic_beta = stripModelConditionalBetas(beforeBeta);
 if (scrubbed.anthropic_beta !== beforeBeta) {
   log(`stripped model-conditional beta(s) from baked base: ${beforeBeta} → ${scrubbed.anthropic_beta}`);
 }
-scrubbed._source = 'bundled';
-scrubbed._supportedMaxTested = captured._version;
+// The capture's release is the one the binary that made it reports, read by
+// the same probe as dario's installed-version check; a header token can carry
+// a prefix the probe does not. A binary that names no release leaves the
+// capture's release unknown, and no bundle is written from it.
+if (!isRelease(ccVersion)) {
+  log(`error: the claude binary reported no release (${ccVersion ?? 'none'}), so the release this capture ran on is unknown and no bundle is written.`);
+  process.exit(1);
+}
+if (captured._version !== ccVersion) {
+  log(`note: the capture's headers name ${captured._version}; the bundle records the binary's release, ${ccVersion}.`);
+}
+stampBundleProvenance(scrubbed, ccVersion);
 
 const residualHits = findUserPathHits(JSON.stringify(scrubbed));
 if (residualHits.length > 0) {
@@ -155,13 +167,18 @@ const prev = JSON.parse(readFileSync(OUT, 'utf-8'));
 // runner message instead of reaching the ship gate. A deliberate downgrade
 // bake (e.g. an upstream CC release gets pulled and the bundle must go
 // backward) bypasses with --allow-older-cc.
-if (isOlderCCVersion(captured._version, prev._version)) {
-  if (ALLOW_OLDER_CC) {
-    log(`warning: installed CC v${captured._version} is older than the bundle's capture (v${prev._version}) — proceeding because --allow-older-cc was passed.`);
+// Judged on the binary's own release (ccVersion), never the request's header
+// token, against both the bundle's version label and its capture release.
+const releaseCheck = bakeReleaseCheck({ binary: ccVersion, prevLabel: prev._version, prevCaptured: prev._capturedVersion, allowOlder: false });
+if (releaseCheck.refuse) {
+  if (releaseCheck.older && ALLOW_OLDER_CC) {
+    log(`warning: ${releaseCheck.refuse} Proceeding because --allow-older-cc was passed.`);
   } else {
-    log(`error: installed CC v${captured._version} is OLDER than the CC that baked the current bundle (v${prev._version}).`);
-    log('error: an older binary cannot observe forward drift; any "drift" it reports would re-bake the previous wire shape (a downgrade).');
-    log('error: update CC on this machine (npm i -g @anthropic-ai/claude-code@latest) and re-run, or pass --allow-older-cc for a deliberate downgrade bake.');
+    log(`error: ${releaseCheck.refuse}`);
+    if (releaseCheck.older) {
+      log('error: an older binary cannot observe forward drift; any "drift" it reports would re-bake the previous wire shape (a downgrade).');
+      log('error: update CC on this machine (npm i -g @anthropic-ai/claude-code@latest) and re-run, or pass --allow-older-cc for a deliberate downgrade bake.');
+    }
     process.exit(1);
   }
 }
@@ -521,10 +538,16 @@ if (CHECK_MODE) {
     // ship a deterministic label bump (scripts/label-sync.mjs). Safe to
     // auto-merge precisely because this empty diff PROVES the shape is
     // identical at the live version — only the label moves.
-    if (prev._version !== captured._version) {
-      log(`check: no wire-shape drift, but bundled _version (${prev._version}) lags live CC (${captured._version}) — label-only drift.`);
-      writeFileSync(join(repoRoot, 'label-target.txt'), captured._version + '\n');
+    // The target is the binary's release when it sorts after the label
+    // (labelSyncTarget), prereleases included; label-sync applies exactly those.
+    const labelTarget = labelSyncTarget(prev._version, ccVersion);
+    if (labelTarget) {
+      log(`check: no wire-shape drift, but bundled _version (${prev._version}) lags live CC (${labelTarget}); label-only drift.`);
+      writeFileSync(join(repoRoot, 'label-target.txt'), labelTarget + '\n');
       process.exit(3);
+    }
+    if (prev._version !== ccVersion) {
+      log(`check: no wire-shape drift; installed CC ${ccVersion} is no forward release label-sync can move the ${prev._version} label to, so the label stays.`);
     }
     log('check: no drift detected. Bundled template matches live capture.');
     process.exit(0);
@@ -562,6 +585,13 @@ if (CHECK_MODE) {
 }
 
 // ── Default mode: write the new template ─────────────────────────────
+// The header token becomes the replay label: it must be a release and must
+// not move the label backwards (unless --allow-older-cc).
+const labelRefusal = replayLabelRefusal({ header: scrubbed._version, userAgent: scrubbed.header_values?.['user-agent'], prevLabel: prev._version, allowOlder: ALLOW_OLDER_CC });
+if (labelRefusal) {
+  log(`error: ${labelRefusal}`);
+  process.exit(1);
+}
 writeFileSync(OUT, JSON.stringify(scrubbed, null, 2) + '\n');
 log(`wrote ${OUT}`);
 log(`summary: CC v${prev._version} → v${scrubbed._version}, tools ${prev.tools.length} → ${scrubbed.tools.length}, system_prompt ${prev.system_prompt.length} → ${scrubbed.system_prompt.length} chars`);

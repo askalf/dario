@@ -172,6 +172,17 @@ export interface TemplateData {
    */
   _supportedMaxTested?: string;
   /**
+   * The Claude Code version the snapshot was actually captured on. Present
+   * only on bundled snapshots: a supported-range bump moves `_version` (the
+   * version dario replays in `user-agent`, and the billing tag's version
+   * only when the installed Claude Code cannot be probed) to the new
+   * Claude Code release without capturing again, so `_version` alone cannot
+   * say which release the captured shape came from. Live captures leave it
+   * out because their `_version` is the capture version. Read it through
+   * capturedVersionOf().
+   */
+  _capturedVersion?: string;
+  /**
    * Per-model system-prompt variants, keyed by family token (`fable`,
    * `opus-5`, `sonnet-5`). CC ships several models a materially different
    * prompt than the shared base — measured on CC 2.1.220 (2026-07-25),
@@ -1422,17 +1433,40 @@ export function formatCaptureAge(capturedIso: string, now: number = Date.now()):
 export function describeTemplate(t: TemplateData): string {
   const source = t._source ?? 'bundled';
   const age = formatCaptureAge(t._captured);
+  const captured = capturedVersionOf(t);
+  const replayed = sameRelease(captured, t._version) ? '' : `, replayed as CC v${t._version}`;
   // Variant coverage is part of the template's identity: a template that
   // lost its per-model variants serves every family the base prompt, and
   // that degradation is otherwise invisible (dario#lock-step).
   const keys = Object.keys(promptVariantsOf(t)).sort();
   const variants = keys.length > 0 ? keys.join('+') : 'none';
-  return `${source} capture, CC v${t._version} (${age} old), variants: ${variants}`;
+  return `${source} capture, CC v${captured} (${age} old${replayed}), variants: ${variants}`;
+}
+
+/**
+ * The Claude Code version the template's shape was captured on: the bundled
+ * snapshot's `_capturedVersion` when it has one, else `_version`.
+ */
+export function capturedVersionOf(t: TemplateData): string {
+  return typeof t._capturedVersion === 'string' && t._capturedVersion !== '' ? t._capturedVersion : t._version;
+}
+
+/**
+ * Whether two version strings name the same release. A request's header token
+ * can carry a leading `v` (`v2.1.281-beta.1`) where the installed-version
+ * probe reads `2.1.281-beta.1`; that prefix and surrounding space are ignored,
+ * the rest must be equal.
+ */
+export function sameRelease(a: string | null, b: string | null): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bare = (v: string) => v.trim().replace(/^v(?=\d)/, '');
+  return bare(a) === bare(b);
 }
 
 export interface DriftResult {
   /** True when we can confirm the cache is from a different CC version than the one currently installed. */
   drifted: boolean;
+  /** The version the template was captured on (capturedVersionOf), not its replay label. */
   cachedVersion: string;
   /** null when the probe couldn't run (no CC on PATH, timeout, parse fail). */
   installedVersion: string | null;
@@ -1451,7 +1485,7 @@ export interface DriftResult {
  */
 export function detectDrift(t: TemplateData, installedOverride?: string | null): DriftResult {
   const installed = installedOverride !== undefined ? installedOverride : probeInstalledCCVersion();
-  const cachedVersion = t._version;
+  const cachedVersion = capturedVersionOf(t);
   if (installed === null) {
     return {
       drifted: false,
@@ -1460,7 +1494,7 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
       message: 'installed CC version not probed (binary not on PATH or probe failed)',
     };
   }
-  if (installed === cachedVersion) {
+  if (sameRelease(installed, cachedVersion)) {
     return {
       drifted: false,
       cachedVersion,
@@ -1472,7 +1506,7 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
     drifted: true,
     cachedVersion,
     installedVersion: installed,
-    message: `cache is from CC v${cachedVersion} but installed CC is v${installed} — background refresh will re-capture`,
+    message: `cache is from CC v${cachedVersion} but installed CC is v${installed}`,
   };
 }
 
@@ -1496,7 +1530,7 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
  */
 export const SUPPORTED_CC_RANGE = {
   min: '1.0.0',
-  maxTested: '2.1.333',
+  maxTested: '2.1.334',
 } as const;
 
 /**

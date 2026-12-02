@@ -11,6 +11,7 @@ import {
   formatCaptureAge,
   extractTemplate,
 } from '../dist/live-fingerprint.js';
+import { stampBundleProvenance } from '../scripts/_drift-patch-helpers.mjs';
 
 let pass = 0, fail = 0;
 function check(label, cond) {
@@ -61,7 +62,9 @@ header('detectDrift — cache lags installed CC');
   check('cachedVersion = captured', r.cachedVersion === '2.1.104');
   check('installedVersion = installed', r.installedVersion === '2.2.0');
   check('message identifies both versions', r.message.includes('2.1.104') && r.message.includes('2.2.0'));
-  check('message hints at refresh', r.message.includes('refresh'));
+  // The message is what startup, doctor and --strict-template print, under
+  // any flags, so it states the two versions and promises no refresh.
+  check('message promises no refresh', !r.message.includes('refresh'));
 }
 
 // ======================================================================
@@ -74,6 +77,35 @@ header('detectDrift — installed CC unavailable (probe returned null)');
   check('drifted=false when installed version unknown', r.drifted === false);
   check('installedVersion=null is propagated', r.installedVersion === null);
   check('message explains probe miss', r.message.toLowerCase().includes('not probed'));
+}
+
+// ======================================================================
+//  detectDrift: a bundle relabelled past its capture (dario#1972)
+// ======================================================================
+header('detectDrift: compares the capture version, not the replay label');
+{
+  // A supported-range bump moves _version to 2.1.334 without capturing;
+  // the shape is still the 2.1.332 capture.
+  const t = templateFixture({ _version: '2.1.334', _capturedVersion: '2.1.332', _source: 'bundled' });
+  const r = detectDrift(t, '2.1.334');
+  check('installed == label but != capture → drifted', r.drifted === true);
+  check('cachedVersion is the capture version', r.cachedVersion === '2.1.332');
+  check('never claims a match', !r.message.includes('matches'));
+  check('message names the capture and the installed version', r.message.includes('2.1.332') && r.message.includes('2.1.334'));
+
+  const same = detectDrift(t, '2.1.332');
+  check('installed == capture → no drift', same.drifted === false && same.message.includes('v2.1.332'));
+
+  const blank = detectDrift(templateFixture({ _version: '2.1.104', _capturedVersion: '' }), '2.1.104');
+  check('an empty _capturedVersion falls back to _version', blank.drifted === false && blank.cachedVersion === '2.1.104');
+
+  // A live capture whose header token carries a leading v names the same
+  // release the installed-version probe reads without one.
+  const prefixed = detectDrift(templateFixture({ _version: 'v2.1.281-beta.1', _source: 'live' }), '2.1.281-beta.1');
+  check('header token v2.1.281-beta.1 vs probed 2.1.281-beta.1: the same release, no drift', prefixed.drifted === false);
+  check('a different release still drifts', detectDrift(templateFixture({ _version: 'v2.1.281-beta.1' }), '2.1.281').drifted === true);
+  check('the template line adds no replay note for a v-prefixed copy of the capture release',
+    !describeTemplate(templateFixture({ _version: 'v2.1.334', _capturedVersion: '2.1.334' })).includes('replayed as'));
 }
 
 // ======================================================================
@@ -119,6 +151,13 @@ header('describeTemplate — one-line summary');
   check('variant keys are listed', describeTemplate(withVariants).includes('variants: fable+opus-5'));
   const legacyFable = templateFixture({ system_prompt_fable: 'F' });
   check('legacy system_prompt_fable folds into the listing', describeTemplate(legacyFable).includes('variants: fable'));
+
+  // A relabelled bundle: the summary leads with the capture version and
+  // names the replay label, so doctor never presents it as a 2.1.334 capture.
+  const relabelled = describeTemplate(templateFixture({ _version: '2.1.334', _capturedVersion: '2.1.332', _source: 'bundled' }));
+  check('relabelled: CC version is the capture version', relabelled.includes('CC v2.1.332 ('));
+  check('relabelled: names the replay label', relabelled.includes('replayed as CC v2.1.334'));
+  check('label == capture: no replay note', !describeTemplate(t).includes('replayed as'));
 }
 
 // ======================================================================
@@ -149,6 +188,13 @@ header('extractTemplate — fresh captures are stamped with the current schema v
   check('_source stamped "live"', t && t._source === 'live');
   check('_version pulled from billing header', t && t._version === '2.1.104');
   check('header_order populated from rawHeaders', Array.isArray(t && t.header_order) && t.header_order.length === 2);
+
+  // No header names a release: the extractor says 'unknown', which the bake
+  // stamp refuses, so it is never recorded as a capture release.
+  const nameless = extractTemplate({ ...captured, headers: {}, rawHeaders: [] });
+  let refused = false;
+  try { stampBundleProvenance({ ...nameless }, nameless && nameless._version); } catch { refused = true; }
+  check('a capture naming no release: extracted as "unknown", and the stamp refuses it', nameless && nameless._version === 'unknown' && refused);
 }
 
 // ======================================================================

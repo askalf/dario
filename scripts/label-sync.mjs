@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   bumpTemplateLabels,
+  labelNote,
   bumpPackageJsonPatch,
   promoteUnreleased,
   appendUnreleased,
@@ -60,7 +61,7 @@ try {
 writeFileSync(OUT, result.text, 'utf-8');
 console.error(
   `[label-sync] cc-template-data.json: _version ${result.before} → ${result.after} ` +
-  `(+ _supportedMaxTested, user-agent); wire shape untouched`,
+  `(+ _supportedMaxTested${result.agent === null ? '; no user-agent value to move' : ', user-agent'}); wire shape untouched`,
 );
 
 // 2) Release-prep: patch-bump package.json + promote the CHANGELOG, so the PR
@@ -74,10 +75,8 @@ writeFileSync(pkgPath, bumpedPkg, 'utf-8');
 writeFileSync(lockPath, syncLockfileVersion(readFileSync(lockPath, 'utf-8'), pkgAfter), 'utf-8');
 
 const today = new Date().toISOString().slice(0, 10);
-// The note states the label change and the user-agent value, and nothing else.
-const bullet =
-  `- **The bundled template is labelled Claude Code ${target}.** It was labelled ${result.before}. ` +
-  `Its \`user-agent\` value is \`claude-cli/${target} (external, sdk-cli)\`.`;
+// The note the drift bot writes for a label move too (labelNote), word for word.
+const bullet = labelNote(result);
 
 const promoted = promoteUnreleased(readFileSync(changelogPath, 'utf-8'), pkgAfter, today);
 const updated = appendUnreleased(

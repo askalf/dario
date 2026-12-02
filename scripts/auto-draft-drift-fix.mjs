@@ -54,8 +54,10 @@ import {
   buildPrBody,
   addPinnedVersion,
   bumpTemplateLabels,
+  labelNote,
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
+import { compareRelease } from './_cc-release.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -168,15 +170,22 @@ const templateRel = 'src/cc-template-data.json';
 const templatePath = join(repoRoot, templateRel);
 let labelBefore = null;
 let labelSkipped = '';
+let capturedOn = null;
+let labelMove = null;
 try {
   const templateText = readFileSync(templatePath, 'utf-8');
   const currentLabel = JSON.parse(templateText)._version;
   if (typeof currentLabel !== 'string') {
     labelSkipped = 'the template has no string _version field';
-  } else if (isOlderThan(currentLabel, ccVersion)) {
+  } else if (compareRelease(ccVersion, currentLabel) === null) {
+    labelSkipped = `the template label ${currentLabel} is no Claude Code release`;
+  } else if (compareRelease(ccVersion, currentLabel) === 1) {
+    // The writer's own rule (bumpTemplateLabels), so a move decided here applies.
     const labels = bumpTemplateLabels(templateText, ccVersion);
     writeFileSync(templatePath, labels.text, 'utf-8');
     labelBefore = labels.before;
+    capturedOn = labels.captured;
+    labelMove = labels;
   } else {
     labelSkipped = `the template is labelled ${currentLabel}, already at or past ${ccVersion}`;
   }
@@ -243,8 +252,7 @@ const driftBullet = rangeBullet(ccVersion, before);
 // The note scripts/label-sync.mjs writes, word for word, so the released changelog reads the same
 // whichever path moved the label.
 const labelBullet = labelBefore === null ? '' :
-  `\n- **The bundled template is labelled Claude Code ${ccVersion}.** It was labelled ${labelBefore}. ` +
-  `Its \`user-agent\` value is \`claude-cli/${ccVersion} (external, sdk-cli)\`.`;
+  `\n${labelNote(labelMove)}`;
 const changelogUpdated = appendUnreleased(
   promoted,
   driftBullet + labelBullet,
@@ -280,7 +288,7 @@ try {
 const branchName = `bot/cc-drift-v${ccVersion}`;
 // The title is also the commit subject (cc-drift-watch.yml commits with it): plain text, no dashes or arrows.
 const prTitle = `chore(cc-drift): v${newDarioVersion}: maxTested to v${ccVersion}`;
-const prBody = buildPrBody(ccVersion, before, newDarioVersion, versionPinned, changelogWritten, labelBefore, labelSkipped);
+const prBody = buildPrBody(ccVersion, before, newDarioVersion, versionPinned, changelogWritten, labelBefore, labelSkipped, capturedOn, labelMove?.agent !== null);
 
 emit({
   fixed: true,
