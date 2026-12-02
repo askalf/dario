@@ -34,6 +34,7 @@ function runBot(script, args, stage) {
     _captured: '2026-09-01T00:00:00.000Z',
     header_values: { 'user-agent': 'claude-cli/2.1.280 (external, sdk-cli)' },
     _supportedMaxTested: '2.1.280',
+    _capturedVersion: '2.1.279',
   }, null, 2) + '\n');
   writeFileSync(join(root, 'drift-report.json'), JSON.stringify({
     drift: true, ccVersion: '2.1.281', pinned: { maxTested: '2.1.280' },

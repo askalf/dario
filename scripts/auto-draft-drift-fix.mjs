@@ -168,6 +168,7 @@ const templateRel = 'src/cc-template-data.json';
 const templatePath = join(repoRoot, templateRel);
 let labelBefore = null;
 let labelSkipped = '';
+let capturedOn = null;
 try {
   const templateText = readFileSync(templatePath, 'utf-8');
   const currentLabel = JSON.parse(templateText)._version;
@@ -177,6 +178,7 @@ try {
     const labels = bumpTemplateLabels(templateText, ccVersion);
     writeFileSync(templatePath, labels.text, 'utf-8');
     labelBefore = labels.before;
+    capturedOn = labels.captured;
   } else {
     labelSkipped = `the template is labelled ${currentLabel}, already at or past ${ccVersion}`;
   }
@@ -280,7 +282,7 @@ try {
 const branchName = `bot/cc-drift-v${ccVersion}`;
 // The title is also the commit subject (cc-drift-watch.yml commits with it): plain text, no dashes or arrows.
 const prTitle = `chore(cc-drift): v${newDarioVersion}: maxTested to v${ccVersion}`;
-const prBody = buildPrBody(ccVersion, before, newDarioVersion, versionPinned, changelogWritten, labelBefore, labelSkipped);
+const prBody = buildPrBody(ccVersion, before, newDarioVersion, versionPinned, changelogWritten, labelBefore, labelSkipped, capturedOn);
 
 emit({
   fixed: true,

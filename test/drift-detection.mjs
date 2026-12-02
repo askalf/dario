@@ -77,6 +77,27 @@ header('detectDrift — installed CC unavailable (probe returned null)');
 }
 
 // ======================================================================
+//  detectDrift: a bundle relabelled past its capture (dario#1972)
+// ======================================================================
+header('detectDrift: compares the capture version, not the replay label');
+{
+  // A supported-range bump moves _version to 2.1.334 without capturing;
+  // the shape is still the 2.1.332 capture.
+  const t = templateFixture({ _version: '2.1.334', _capturedVersion: '2.1.332', _source: 'bundled' });
+  const r = detectDrift(t, '2.1.334');
+  check('installed == label but != capture → drifted', r.drifted === true);
+  check('cachedVersion is the capture version', r.cachedVersion === '2.1.332');
+  check('never claims a match', !r.message.includes('matches'));
+  check('message names the capture and the installed version', r.message.includes('2.1.332') && r.message.includes('2.1.334'));
+
+  const same = detectDrift(t, '2.1.332');
+  check('installed == capture → no drift', same.drifted === false && same.message.includes('v2.1.332'));
+
+  const blank = detectDrift(templateFixture({ _version: '2.1.104', _capturedVersion: '' }), '2.1.104');
+  check('an empty _capturedVersion falls back to _version', blank.drifted === false && blank.cachedVersion === '2.1.104');
+}
+
+// ======================================================================
 //  formatCaptureAge — time formatting
 // ======================================================================
 header('formatCaptureAge — seconds / minutes / hours / days');
@@ -119,6 +140,13 @@ header('describeTemplate — one-line summary');
   check('variant keys are listed', describeTemplate(withVariants).includes('variants: fable+opus-5'));
   const legacyFable = templateFixture({ system_prompt_fable: 'F' });
   check('legacy system_prompt_fable folds into the listing', describeTemplate(legacyFable).includes('variants: fable'));
+
+  // A relabelled bundle: the summary leads with the capture version and
+  // names the replay label, so doctor never presents it as a 2.1.334 capture.
+  const relabelled = describeTemplate(templateFixture({ _version: '2.1.334', _capturedVersion: '2.1.332', _source: 'bundled' }));
+  check('relabelled: CC version is the capture version', relabelled.includes('CC v2.1.332 ('));
+  check('relabelled: names the replay label', relabelled.includes('replayed as CC v2.1.334'));
+  check('label == capture: no replay note', !describeTemplate(t).includes('replayed as'));
 }
 
 // ======================================================================

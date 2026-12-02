@@ -696,15 +696,17 @@ export function formatIssue881Warning(detection) {
 
 /**
  * Fields a bake rewrites unconditionally, independent of wire shape. Only
- * `_captured` qualifies: it is a provenance stamp for WHEN the capture ran,
- * never a statement about what the capture found.
+ * the provenance stamps qualify: `_captured` (WHEN the capture ran) and
+ * `_capturedVersion` (which Claude Code release it ran on). Neither is a
+ * statement about what the capture found, and dario never sends either, so a
+ * capture that matches the bundle on a newer release ships nothing new.
  *
  * Deliberately narrow. `_version` / `_supportedMaxTested` / the user-agent
  * header are NOT here — when those move the bundle genuinely ships something
  * (that is the whole content of a label-sync PR), so a rebake carrying only a
  * version-label move is still worth opening.
  */
-export const TRANSIENT_TEMPLATE_FIELDS = new Set(['_captured']);
+export const TRANSIENT_TEMPLATE_FIELDS = new Set(['_captured', '_capturedVersion']);
 
 /**
  * Top-level keys whose value differs between two baked templates, ignoring

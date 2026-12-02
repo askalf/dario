@@ -632,6 +632,11 @@ header('42. meaningfulTemplateKeys — the content-empty rebake gate (dario#990)
   check('only _captured moved → no meaningful keys', meaningfulTemplateKeys(v5517, v5518).length === 0);
   check('identical objects → no meaningful keys', meaningfulTemplateKeys(v5517, v5517).length === 0);
   check('_captured is the transient set', TRANSIENT_TEMPLATE_FIELDS.has('_captured'));
+  // A capture on a newer Claude Code release that finds the bundle's shape
+  // under a label already moved there: only the provenance stamps differ.
+  check('only _captured and _capturedVersion moved → no meaningful keys',
+    TRANSIENT_TEMPLATE_FIELDS.has('_capturedVersion') &&
+    meaningfulTemplateKeys({ ...v5517, _capturedVersion: '2.1.232' }, { ...v5518, _capturedVersion: '2.1.233' }).length === 0);
 
   // A real prompt edit still surfaces — the gate must not swallow genuine drift.
   check(

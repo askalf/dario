@@ -128,6 +128,9 @@ if (scrubbed.anthropic_beta !== beforeBeta) {
 }
 scrubbed._source = 'bundled';
 scrubbed._supportedMaxTested = captured._version;
+// Range bumps move _version and _supportedMaxTested without a capture; this
+// one moves only here, so dario doctor can tell what the shape came from.
+scrubbed._capturedVersion = captured._version;
 
 const residualHits = findUserPathHits(JSON.stringify(scrubbed));
 if (residualHits.length > 0) {

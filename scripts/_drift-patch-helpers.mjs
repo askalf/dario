@@ -140,12 +140,16 @@ export function bumpPackageJsonPatch(pkgJsonString) {
  *                                     newer than tested" startup warning
  *   - `header_values['user-agent']` — only the `claude-cli/<v>` version token
  *
- * Deliberately does NOT touch `_captured` (honest "last real capture" stamp)
- * or `x-stainless-package-version` (not version-coupled; flagged on its own
- * if it ever drifts).
+ * Deliberately does NOT touch `_captured` (honest "last real capture" stamp),
+ * `_capturedVersion` (the Claude Code release the shape was captured on, which
+ * dario doctor compares with the installed one) or `x-stainless-package-version`
+ * (not version-coupled; flagged on its own if it ever drifts).
  *
- * Returns `{ text, before, after }`. Throws if `target` isn't dotted-numeric,
- * isn't strictly newer than the current `_version`, or if any of the three
+ * Returns `{ text, before, after, captured }`, `captured` being the unchanged
+ * `_capturedVersion`. Throws if `target` isn't dotted-numeric, isn't strictly
+ * newer than the current `_version`, if the template has no `_capturedVersion`
+ * (dario would then read the moved label as the capture version and report a
+ * match for a capture that never ran on `target`), or if any of the three
  * anchored fields fails to match — a no-op replace means the template shape
  * drifted out from under us, so fail loud rather than silently ship a
  * half-bumped label (the silent-no-op failure mode the hand path keeps hitting).
@@ -154,9 +158,14 @@ export function bumpTemplateLabels(jsonText, target) {
   if (typeof target !== 'string' || !/^\d+(?:\.\d+)+$/.test(target)) {
     throw new Error(`target version must be dotted-numeric, got: ${JSON.stringify(target)}`);
   }
-  const current = JSON.parse(jsonText)._version;
+  const parsed = JSON.parse(jsonText);
+  const current = parsed._version;
   if (typeof current !== 'string') {
     throw new Error('template JSON has no string _version field');
+  }
+  const captured = parsed._capturedVersion;
+  if (typeof captured !== 'string' || captured === '') {
+    throw new Error('template JSON has no string _capturedVersion field, so a moved label would read as a capture on the new version');
   }
   if (!isOlderThan(current, target)) {
     throw new Error(`refusing to bump _version ${current} → ${target} (not strictly newer)`);
@@ -178,7 +187,7 @@ export function bumpTemplateLabels(jsonText, target) {
     }
     text = text.replace(re, `$1${target}$2`);
   }
-  return { text, before: current, after: target };
+  return { text, before: current, after: target, captured };
 }
 
 /**
@@ -241,14 +250,18 @@ export function syncLockfileVersion(lockJsonString, version) {
  * test/compat-pinned.json lists ccVersion, and changelogEntry whether CHANGELOG.md was given an
  * entry for newDarioVersion; the body claims neither unless it is true. labelBefore, when given, is
  * the template label the PR moved from; labelSkipped, when given instead, is why the label was left
- * alone. Either one adds the one sentence about the template.
+ * alone. Either one adds the one sentence about the template. capturedOn, when given with
+ * labelBefore, is the template's `_capturedVersion`, which the sentence names.
  */
-export function buildPrBody(ccVersion, before, newDarioVersion, pinnedTest, changelogEntry, labelBefore = null, labelSkipped = '') {
+export function buildPrBody(ccVersion, before, newDarioVersion, pinnedTest, changelogEntry, labelBefore = null, labelSkipped = '', capturedOn = null) {
   const pkg = changelogEntry
     ? `The package version is ${newDarioVersion} and the changelog has an entry for it`
     : `The package version is ${newDarioVersion}, but the changelog could not be updated and has no entry for it`;
+  const contents = capturedOn
+    ? `its contents are still the capture made on Claude Code ${capturedOn}, the version \`dario doctor\` compares with the installed one`
+    : 'its captured contents are unchanged';
   const label = labelBefore !== null
-    ? `The bundled template is labelled Claude Code ${ccVersion} (it was ${labelBefore}): its \`user-agent\` value and \`_supportedMaxTested\` follow, and its captured contents are unchanged.`
+    ? `The bundled template is labelled Claude Code ${ccVersion} (it was ${labelBefore}): its \`user-agent\` value and \`_supportedMaxTested\` follow, and ${contents}.`
     : (labelSkipped ? `The bundled template label was left alone: ${labelSkipped}.` : '');
   return [
     `Claude Code ${ccVersion} is now in \`SUPPORTED_CC_RANGE\` (the ceiling was ${before}), so \`dario doctor\` and proxy startup no longer warn that it is untested.`,
