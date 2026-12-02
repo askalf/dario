@@ -46,7 +46,7 @@ import { BAKED_BASE_MODELS } from './model-catalog.js';
 import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
+import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexDeadlineSince, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { loadCodexAccount } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey } from './codex-identity.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
@@ -354,7 +354,13 @@ async function consumeHeld(
       const live = limitIdentity(r, at);
       return live.length === identity.length && live.every((s) => identity.some((i) => sameSlot(i, s)));
     };
-    if (!stillLive(firstAuthorizing) || !stillLive(authorizing)) {
+    // A newer read's deadline for an authorizing limit counts too, wherever it came from (a poll, a model
+    // answer, another login of the account): passed now, the window it reported has rolled.
+    const newerRolled = identity.some((s) => keys.some((k) => {
+      const d = codexDeadlineSince(k, codexLimitKey(s.slot, s.windowMinutes), firstTicket);
+      return d !== null && d <= at;
+    }));
+    if (newerRolled || !stillLive(firstAuthorizing) || !stillLive(authorizing)) {
       return { ok: false, status: 409, outcome: 'not_spent', error: 'the limit rolled over or changed just before the reset would have been used; nothing was used' };
     }
   }

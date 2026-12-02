@@ -60,6 +60,8 @@ function jsonNumber(raw: unknown): number | null | typeof INVALID {
 function headerWindow(h: HeaderReader, prefix: string): CodexUsageWindow | null {
   const used = finite(h.get(`${prefix}-used-percent`));
   if (used === null) return null;
+  // A percentage outside 0-100 is no window: it can neither authorize a reset nor show room.
+  if (used < 0 || used > 100) return null;
   const windowMinutes = finite(h.get(`${prefix}-window-minutes`));
   // A one-window plan sends the unused slot zeroed with an empty reset: no window, not 0%.
   if (windowMinutes !== null && windowMinutes <= 0) return null;
@@ -102,6 +104,8 @@ function endpointWindow(w: UsageEndpointWindow | null | undefined, now: number):
   const at = jsonNumber(w.reset_at);
   const after = jsonNumber(w.reset_after_seconds);
   if (used === INVALID || secs === INVALID || at === INVALID || after === INVALID) return INVALID;
+  // A percentage outside 0-100 makes the window, and the reading, invalid.
+  if (used !== null && (used < 0 || used > 100)) return INVALID;
   // Every time the window carries is checked, whether it is used or not: one no Date can hold makes the
   // window, and the reading, invalid.
   const atMs = at === null ? null : toMs(at);
@@ -364,9 +368,32 @@ export function noteCodexRoom(key: string, u: CodexUsage, ticket: number, arrive
     if (w && (w.usedPercent < 100 || (w.resetAt !== null && w.resetAt <= arrivedAt))) mark(codexLimitKey(slot, w.windowMinutes));
   }
   if ((usageHeadroom(u, arrivedAt) ?? 0) > 0) mark('any');
+  noteDeadlines(key, u, ticket);
   roomSeen.set(key, seen);
 }
 /** Whether a read that started after `epoch` (codexReadEpoch) showed room in `limit` (codexLimitKey) under `key`. */
+/**
+ * The newest reset time a read reported for a window, per identity key and limit (codexLimitKey), with
+ * that read's ticket: a newer read's deadline for a limit, even one that had not passed when its answer
+ * arrived, is checked again just before a reset is used (codexDeadlineSince).
+ */
+const deadlines = new Map<string, Map<string, { ticket: number; resetAt: number }>>();
+function noteDeadlines(key: string, u: CodexUsage, ticket: number): void {
+  const seen = deadlines.get(key) ?? new Map<string, { ticket: number; resetAt: number }>();
+  for (const slot of ['primary', 'secondary'] as const) {
+    const w = u[slot];
+    if (!w || w.resetAt === null) continue;
+    const limit = codexLimitKey(slot, w.windowMinutes);
+    const prev = seen.get(limit);
+    if (!prev || ticket >= prev.ticket) seen.set(limit, { ticket, resetAt: w.resetAt });
+  }
+  deadlines.set(key, seen);
+}
+/** The reset time the newest read started after `epoch` reported for `limit` under `key`, or null. */
+export function codexDeadlineSince(key: string, limit: string, epoch: number): number | null {
+  const d = deadlines.get(key)?.get(limit);
+  return d && d.ticket > epoch ? d.resetAt : null;
+}
 export function codexRoomSeenSince(key: string, limit: string, epoch: number): boolean {
   const at = roomSeen.get(key)?.get(limit);
   return at !== undefined && at > epoch;
@@ -397,6 +424,7 @@ export function _resetCodexUsageForTest(): void {
   countTickets.clear();
   readingTickets.clear();
   roomSeen.clear();
+  deadlines.clear();
 }
 
 /** A window whose reset time has passed has rolled over: it counts as empty until the next reading says otherwise. */

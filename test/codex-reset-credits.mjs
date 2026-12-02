@@ -767,6 +767,37 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   backend._setCodexBeforeDispatchForTest(null);
   check('...and so does a slow poll then whose answer lands after the week it reports has rolled', rolledInFlight.status === 409 && /shows the seat with room/.test(rolledInFlight.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(rolledInFlight.body));
 
+  // A newer poll's deadline that passes between its arrival and the POST refuses the consume.
+  reset();
+  const farSec = Math.floor(Date.now() / 1000) + 3600;
+  const nearSec = Math.floor(Date.now() / 1000) + 60;
+  state.usageSeq = [reading({ primary_window: week(100, { reset_at: farSec }) }), reading({ primary_window: week(100, { reset_at: farSec }) })];
+  backend._setCodexBeforeDispatchForTest(async () => {
+    state.usageRawJson = reading({ primary_window: week(100, { reset_at: nearSec }) });
+    await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
+    state.usageRawJson = null;
+    backend._setCodexResetClockForTest(() => nearSec * 1000 + 1);
+  });
+  const newerDeadline = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexBeforeDispatchForTest(null);
+  backend._setCodexResetClockForTest(null);
+  check('...and so does a newer poll whose deadline for the week passes before the POST', newerDeadline.status === 409 && upstreamCalls('/consume').length === 0, JSON.stringify(newerDeadline.body));
+
+  // Percentages outside 0-100 are no reading: they neither authorize a reset nor release a hold.
+  reset();
+  state.usageRawJson = { rate_limit: { limit_reached: false, primary_window: { used_percent: 101, limit_window_seconds: 604800 } } };
+  const over = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a used_percent of 101 is not a reading: 502, nothing used', over.status === 502 && upstreamCalls('/consume').length === 0, JSON.stringify(over.body));
+  reset();
+  state.usageLags = true;
+  const heldWeek = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  state.usageRawJson = reading({ primary_window: week(-5) });
+  await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
+  state.usageRawJson = null;
+  const afterNegative = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('...and a negative used_percent read between two calls does not release a held week', heldWeek.status === 200 && afterNegative.status === 409 && /already used on this limit/.test(afterNegative.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([heldWeek.status, afterNegative.status, afterNegative.body.error]));
+  check('...nor does one in a model answer', usage.parseCodexUsageHeaders({ get: (k) => ({ 'x-codex-primary-used-percent': '-5', 'x-codex-primary-window-minutes': '10080' })[k] ?? null }) === null);
+
   // A relative reset time is counted from when the read started, so a slow answer cannot extend a window.
   reset();
   const slowGate = (state.gates.usage = makeGate());
