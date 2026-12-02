@@ -7,12 +7,10 @@
 import {
   CURRENT_SCHEMA_VERSION,
   detectDrift,
-  backgroundRefreshNote,
   describeTemplate,
   formatCaptureAge,
   extractTemplate,
 } from '../dist/live-fingerprint.js';
-import { readFileSync } from 'node:fs';
 import { stampBundleProvenance } from '../scripts/_drift-patch-helpers.mjs';
 
 let pass = 0, fail = 0;
@@ -64,28 +62,9 @@ header('detectDrift — cache lags installed CC');
   check('cachedVersion = captured', r.cachedVersion === '2.1.104');
   check('installedVersion = installed', r.installedVersion === '2.2.0');
   check('message identifies both versions', r.message.includes('2.1.104') && r.message.includes('2.2.0'));
-  // The message is what doctor and --strict-template print too, so it states
-  // the two versions and promises nothing; startup adds the refresh note.
+  // The message is what startup, doctor and --strict-template print, under
+  // any flags, so it states the two versions and promises no refresh.
   check('message promises no refresh', !r.message.includes('refresh'));
-  check('refresh note with live capture: a capture attempt of the installed release',
-    backgroundRefreshNote(r, true) === 'template drift: trying a background capture of the installed CC v2.2.0');
-  check('no drift with live capture: no note', backgroundRefreshNote(detectDrift(t, '2.1.104'), true) === null);
-
-  // A fresh live cache from 2.1.332 with 2.1.333 installed, under
-  // --no-live-capture: startup keeps that live cache, so the note says only
-  // that the refresh is skipped and names no template.
-  const live = detectDrift(templateFixture({ _version: '2.1.332', _source: 'live' }), '2.1.333');
-  const off = backgroundRefreshNote(live, false);
-  check('--no-live-capture on a drifted live cache: says the refresh is skipped, names no template and promises no capture',
-    live.drifted === true && off === '--no-live-capture: background live fingerprint refresh skipped' && !/bundled|capture of/.test(off));
-
-  // The note is printed where the refresh is scheduled, after the
-  // --strict-template exits, so a strict refusal never promises a capture.
-  const proxySrc = readFileSync(new URL('../src/proxy.ts', import.meta.url), 'utf8');
-  const strictAt = proxySrc.indexOf('if (opts.strictTemplate) {');
-  const noteAt = proxySrc.indexOf('backgroundRefreshNote(drift, !opts.noLiveCapture)');
-  check('proxy startup prints the refresh note after the strict-template checks',
-    strictAt > 0 && noteAt > strictAt && !proxySrc.includes('background refresh will re-capture'));
 }
 
 // ======================================================================

@@ -6,7 +6,7 @@
 // the wire shape byte-identical, and fail loud rather than silently no-op.
 
 import { readFileSync } from 'node:fs';
-import { bumpTemplateLabels, stampBundleProvenance } from '../scripts/_drift-patch-helpers.mjs';
+import { bumpTemplateLabels, stampBundleProvenance, CC_RELEASE } from '../scripts/_drift-patch-helpers.mjs';
 
 let pass = 0, fail = 0;
 function check(name, cond) {
@@ -137,6 +137,19 @@ header('stampBundleProvenance: a bake records the release it captured on');
     try { stampBundleProvenance({}, bad); } catch { threw = true; }
     check(`refuses a capture version of ${JSON.stringify(bad)}`, threw);
   }
+
+  // A prerelease the probe and the extractor both read is a real release.
+  for (const good of ['2.1.281-beta.1', '2.1.104', '1.0.79']) {
+    let threw = false;
+    try { stampBundleProvenance({}, good); } catch { threw = true; }
+    check(`stamps a capture version of ${JSON.stringify(good)}`, !threw);
+  }
+
+  // One release contract: the stamp's pattern is the installed-version
+  // probe's, anchored, so a release one accepts the other accepts too.
+  const fp = readFileSync(new URL('../src/live-fingerprint.ts', import.meta.url), 'utf8');
+  const probe = /const m = \/\((.+?)\)\/\.exec\(out\);/.exec(fp)?.[1];
+  check('the stamp accepts exactly the probe\'s release pattern', typeof probe === 'string' && CC_RELEASE.source === `^(${probe})$`);
 
   // The bake writes the bundle through this stamp and sets the capture
   // version nowhere else, so dropping the call fails here.

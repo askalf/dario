@@ -1498,18 +1498,6 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
   };
 }
 
-/**
- * What startup says where it schedules or skips the background refresh, or null for nothing.
- * Under --no-live-capture it says only that the refresh is skipped: whichever template loaded
- * (a live cache or the bundle) stays. With live capture on, a drifted template gets a forced
- * refresh, which is a capture attempt of the installed release; an undrifted one says nothing.
- */
-export function backgroundRefreshNote(drift: DriftResult, liveCapture: boolean): string | null {
-  if (!liveCapture) return '--no-live-capture: background live fingerprint refresh skipped';
-  if (!drift.drifted) return null;
-  return `template drift: trying a background capture of the installed CC v${drift.installedVersion}`;
-}
-
 // ============================================================
 //  CC version compat matrix (v3.17)
 // ============================================================
