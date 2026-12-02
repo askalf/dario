@@ -174,7 +174,8 @@ export interface TemplateData {
   /**
    * The Claude Code version the snapshot was actually captured on. Present
    * only on bundled snapshots: a supported-range bump moves `_version` (the
-   * version dario replays in `user-agent` and the billing tag) to the new
+   * version dario replays in `user-agent`, and the billing tag's version
+   * only when the installed Claude Code cannot be probed) to the new
    * Claude Code release without capturing again, so `_version` alone cannot
    * say which release the captured shape came from. Live captures leave it
    * out because their `_version` is the capture version. Read it through

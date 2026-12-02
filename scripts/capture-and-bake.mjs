@@ -55,6 +55,7 @@ import { captureLiveTemplateAsync, findInstalledCC, promptVariantsOf, TEMPLATE_B
 import { scrubTemplate, findUserPathHits } from '../dist/scrub-template.js';
 import { PLATFORM_ONLY_TOOLS, INTERACTIVE_ONLY_TOOLS, CONFIG_SCOPED_TOOLS, DEFERRED_TOOLS } from '../dist/cc-template.js';
 import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
+import { stampBundleProvenance } from './_drift-patch-helpers.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -126,11 +127,7 @@ scrubbed.anthropic_beta = stripModelConditionalBetas(beforeBeta);
 if (scrubbed.anthropic_beta !== beforeBeta) {
   log(`stripped model-conditional beta(s) from baked base: ${beforeBeta} → ${scrubbed.anthropic_beta}`);
 }
-scrubbed._source = 'bundled';
-scrubbed._supportedMaxTested = captured._version;
-// Range bumps move _version and _supportedMaxTested without a capture; this
-// one moves only here, so dario doctor can tell what the shape came from.
-scrubbed._capturedVersion = captured._version;
+stampBundleProvenance(scrubbed, captured._version);
 
 const residualHits = findUserPathHits(JSON.stringify(scrubbed));
 if (residualHits.length > 0) {

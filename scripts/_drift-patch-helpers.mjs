@@ -124,6 +124,25 @@ export function bumpPackageJsonPatch(pkgJsonString) {
 }
 
 /**
+ * Stamp a freshly captured, scrubbed template as a bundle: `_source`, and the
+ * two versions a capture vouches for, both set to `capturedVersion`, the
+ * Claude Code release the capture ran on. `_capturedVersion` is written here
+ * and nowhere else (the label moves keep it), so it is what dario doctor and
+ * startup compare with the installed Claude Code. Mutates and returns
+ * `template`. Throws on a version that is not a non-empty string, so a bake
+ * never writes a bundle the label moves would refuse.
+ */
+export function stampBundleProvenance(template, capturedVersion) {
+  if (typeof capturedVersion !== 'string' || capturedVersion === '') {
+    throw new Error(`capture has no Claude Code version: ${JSON.stringify(capturedVersion)}`);
+  }
+  template._source = 'bundled';
+  template._supportedMaxTested = capturedVersion;
+  template._capturedVersion = capturedVersion;
+  return template;
+}
+
+/**
  * Bump the version-LABEL fields of a baked `cc-template-data.json` *text* to
  * a new CC version, leaving the wire shape (tools, system_prompt, headers,
  * anthropic_beta, field orders) byte-for-byte untouched.

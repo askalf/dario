@@ -5,7 +5,8 @@
 // The invariant under test: bump ONLY the three version-label fields, leave
 // the wire shape byte-identical, and fail loud rather than silently no-op.
 
-import { bumpTemplateLabels } from '../scripts/_drift-patch-helpers.mjs';
+import { readFileSync } from 'node:fs';
+import { bumpTemplateLabels, stampBundleProvenance } from '../scripts/_drift-patch-helpers.mjs';
 
 let pass = 0, fail = 0;
 function check(name, cond) {
@@ -110,6 +111,39 @@ header('bumpTemplateLabels — guards');
   const noCaptured = fixture('2.1.162').replace(/\n\s*"_capturedVersion": "2\.1\.150"/, '').replace(/,(\n\})/, '$1');
   try { bumpTemplateLabels(noCaptured, '2.1.168'); } catch (e) { threw = true; message = e.message; }
   check('throws when _capturedVersion is missing', JSON.parse(noCaptured)._capturedVersion === undefined && threw && message.includes('_capturedVersion'));
+}
+
+// ─────────────────────────────────────────────────────────────
+header('stampBundleProvenance: a bake records the release it captured on');
+{
+  // A capture on 2.1.335 replacing a bundle whose label had been moved to
+  // 2.1.334 over a 2.1.332 capture. The stamp must name the new capture.
+  const scrubbed = { _version: '2.1.335', _supportedMaxTested: '2.1.334', _capturedVersion: '2.1.332', tools: [] };
+  const out = stampBundleProvenance(scrubbed, '2.1.335');
+  check('returns the template it stamped', out === scrubbed);
+  check('_capturedVersion is the capture release', out._capturedVersion === '2.1.335');
+  check('_supportedMaxTested is the capture release', out._supportedMaxTested === '2.1.335');
+  check('_source is bundled', out._source === 'bundled');
+
+  // A freshly baked bundle is one the label move accepts, and the move keeps
+  // the stamp.
+  const baked = JSON.stringify({ ...out, _captured: '2026-12-02T00:00:00.000Z', header_values: { 'user-agent': 'claude-cli/2.1.335 (external, sdk-cli)' } }, null, 2) + '\n';
+  const moved = bumpTemplateLabels(baked, '2.1.336');
+  check('a baked bundle takes a label move, which keeps the capture release', moved.captured === '2.1.335' && JSON.parse(moved.text)._capturedVersion === '2.1.335');
+
+  for (const bad of ['', undefined, null]) {
+    let threw = false;
+    try { stampBundleProvenance({}, bad); } catch { threw = true; }
+    check(`refuses a capture version of ${JSON.stringify(bad)}`, threw);
+  }
+
+  // The bake writes the bundle through this stamp and sets the capture
+  // version nowhere else, so dropping the call fails here.
+  const bake = readFileSync(new URL('../scripts/capture-and-bake.mjs', import.meta.url), 'utf8');
+  check('capture-and-bake stamps the scrubbed capture with its own version, once',
+    (bake.match(/stampBundleProvenance\(scrubbed, captured\._version\);/g) ?? []).length === 1);
+  check('capture-and-bake sets no provenance field by hand',
+    !/scrubbed\._(capturedVersion|supportedMaxTested|source)\s*=/.test(bake));
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);
