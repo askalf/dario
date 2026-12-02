@@ -5,7 +5,7 @@
 
 import { unifiedDiff, computeDrift, meaningfulTemplateKeys, TRANSIENT_TEMPLATE_FIELDS, describeTool, formatDriftReport, interpretDrift, formatDriftSummary, MODEL_CONDITIONAL_BETAS, REMOTE_CONFIG_CONDITIONAL_BETAS, normalizeMemoryPath, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning, ISSUE_881_MARKER, ISSUE_881_BASELINE_LEN, ISSUE_881_ANOMALY_LEN } from '../scripts/drift-report.mjs';
 import { describeBundleChange, formatRebakeSummary, formatRebakeChangelog, formatVariantOnlySummary, familyLabel, rebakePrAction, labelSyncTarget, bakeReleaseCheck, replayLabelRefusal } from '../scripts/drift-report.mjs';
-import { bumpTemplateLabels, labelNote, codeSpan } from '../scripts/_drift-patch-helpers.mjs';
+import { bumpTemplateLabels, labelNote, codeSpan, rawEndOfDecodedPrefix } from '../scripts/_drift-patch-helpers.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -636,6 +636,17 @@ header('bakeReleaseCheck and replayLabelRefusal: the bake decisions');
   check('escapes around the token are kept byte for byte',
     rawMove?.text === rawIn.replace('"_version": "2.1.334"', '"_version": "2.1.335"').replace('"_supportedMaxTested": "2.1.334"', '"_supportedMaxTested": "2.1.335"').replace('claude-cli\\/2.1.334 (sdk\\/cli)', 'claude-cli\\/2.1.335 (sdk\\/cli)')
     && JSON.parse(rawMove.text).header_values['user-agent'] === 'claude-cli/2.1.335 (sdk/cli)');
+  // Any JSON spelling of the claude-cli/ prefix is read through: a /
+  // slash (and a c c) are kept exactly, and only the token moves.
+  const uIn = withAgent('2.1.334', 'claude-cli/2.1.334').replace('"claude-cli/2.1.334"', '"\\u0063laude-cli\\u002f2.1.334"');
+  let uMove = null;
+  try { uMove = bumpTemplateLabels(uIn, '2.1.335'); } catch { uMove = null; }
+  check('a \\u002f slash in the prefix: moved, its spelling kept exactly',
+    JSON.parse(uIn).header_values['user-agent'] === 'claude-cli/2.1.334'
+    && uMove?.text === uIn.replace('"_version": "2.1.334"', '"_version": "2.1.335"').replace('"_supportedMaxTested": "2.1.334"', '"_supportedMaxTested": "2.1.335"').replace('\\u002f2.1.334"', '\\u002f2.1.335"'));
+  check('rawEndOfDecodedPrefix: plain, \\/ and \\u002f spellings; a wrong prefix is -1',
+    rawEndOfDecodedPrefix('"claude-cli/2"', 'claude-cli/') === 12 && rawEndOfDecodedPrefix('"claude-cli\\/2"', 'claude-cli/') === 13
+    && rawEndOfDecodedPrefix('"claude-cli\\u002f2"', 'claude-cli/') === 17 && rawEndOfDecodedPrefix('"claude-cly/2"', 'claude-cli/') === -1);
   // A token spelled with an escape of its own is refused, never rewritten.
   const escapedToken = withAgent('2.1.334', 'claude-cli/2.1.334').replace('"claude-cli/2.1.334"', '"claude-cli/\\u0032.1.334"');
   let escapedTokenMoved = true;

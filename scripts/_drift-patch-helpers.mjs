@@ -247,14 +247,41 @@ export function bumpTemplateLabels(jsonText, targetVersion) {
     if (!line || JSON.parse(line[2]) !== agent) {
       throw new Error('label field not found (template shape drifted?): user-agent');
     }
-    const lead = /^"claude-cli(?:\/|\\\/)/.exec(line[2]);
-    if (!lead || !line[2].startsWith(token, lead[0].length)) {
+    const leadEnd = rawEndOfDecodedPrefix(line[2], 'claude-cli/');
+    if (leadEnd < 0 || !line[2].startsWith(token, leadEnd)) {
       throw new Error('the user-agent token is spelled with escapes in the template, so it is not moved');
     }
-    const tokenAt = block.index + block[0].indexOf(block[1]) + line.index + line[1].length + lead[0].length;
+    const tokenAt = block.index + block[0].indexOf(block[1]) + line.index + line[1].length + leadEnd;
     text = `${text.slice(0, tokenAt)}${target}${text.slice(tokenAt + token.length)}`;
   }
   return { text, before: current, after: target, captured, agent: agentAfter };
+}
+
+/**
+ * The raw offset, inside the JSON string `literal` (quotes included), at which
+ * its decoded text has spelled exactly `prefix`, or -1 when the literal does
+ * not decode to that prefix there. Each character is read as JSON spells it:
+ * a plain character, a two-character escape (`\/`, `\\`, `\"`, `\n`) or a
+ * six-character `\uXXXX` escape, so any spelling of the prefix is consumed.
+ */
+export function rawEndOfDecodedPrefix(literal, prefix) {
+  let i = 1;
+  let decoded = '';
+  while (decoded.length < prefix.length && i < literal.length - 1) {
+    if (literal[i] !== '\\') {
+      decoded += literal[i];
+      i += 1;
+    } else if (literal[i + 1] === 'u') {
+      const hex = literal.slice(i + 2, i + 6);
+      if (!/^[0-9A-Fa-f]{4}$/.test(hex)) return -1;
+      decoded += String.fromCharCode(parseInt(hex, 16));
+      i += 6;
+    } else {
+      decoded += JSON.parse(`"${literal.slice(i, i + 2)}"`);
+      i += 2;
+    }
+  }
+  return decoded === prefix ? i : -1;
 }
 
 /**

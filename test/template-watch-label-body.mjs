@@ -50,7 +50,13 @@ for (const [name, headers, expect] of [
     git(dir, 'commit', '-q', '-m', 'label');
     check(`${name}: the label commit exists`, git(dir, 'rev-list', '--count', 'HEAD').stdout.trim() === '2');
     const r = cond ? spawnSync('bash', ['-eo', 'pipefail', '-c', cond], { cwd: dir }) : { status: -1 };
-    check(`${name}: the body lists the user-agent move ${expect ? 'once it is committed' : 'never'}`, (r.status === 0) === expect, `status ${r.status}`);
+    check(`${name}: the body lists the user-agent move ${expect ? 'once it is committed' : 'never'}`, r.status === (expect ? 0 : 1), `status ${r.status}`);
+    // The pipeline's status alone cannot tell a clean no-match from git
+    // failing (grep then reads nothing and also exits 1), so the same
+    // condition is run once more to read each command's own status: git must
+    // succeed, and grep must answer 0 (matched) or 1 (read it all, no match).
+    const parts = cond ? spawnSync('bash', ['-o', 'pipefail', '-c', `${cond} ; echo "\${PIPESTATUS[0]} \${PIPESTATUS[1]}"`], { cwd: dir, encoding: 'utf8' }) : { stdout: '' };
+    check(`${name}: git produced the diff and grep answered ${expect ? 'match' : 'no match'}`, parts.stdout.trim() === `0 ${expect ? 0 : 1}`, `statuses ${parts.stdout.trim()}`);
   } catch (err) {
     check(`${name}: setup`, false, err.message);
   } finally {
