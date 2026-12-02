@@ -368,38 +368,36 @@ export function noteCodexRoom(key: string, u: CodexUsage, ticket: number, arrive
     if (w && (w.usedPercent < 100 || (w.resetAt !== null && w.resetAt <= arrivedAt))) mark(codexLimitKey(slot, w.windowMinutes));
   }
   if ((usageHeadroom(u, arrivedAt) ?? 0) > 0) mark('any');
-  noteDeadlines(key, u, ticket);
+  feedWatches(key, u, ticket);
   roomSeen.set(key, seen);
 }
 /** Whether a read that started after `epoch` (codexReadEpoch) showed room in `limit` (codexLimitKey) under `key`. */
 /**
- * The newest reset time a read reported for a window, per identity key and limit (codexLimitKey), with
- * that read's ticket: a newer read's deadline for a limit, even one that had not passed when its answer
- * arrived, is checked again just before a reset is used (codexDeadlineSince).
+ * A reset call in flight watches its account (codexWatchReadings): every reading of the account whose read
+ * started after the watch began is kept, the newest per limit (a window by slot and length, and 'any' for
+ * the seat as a whole), so the call can judge, just before its POST, whether the newest word on each of its
+ * limits still says it is live. The watch ends with the call (codexUnwatchReadings).
  */
-const deadlines = new Map<string, Map<string, { ticket: number; resetAt: number }>>();
-function noteDeadlines(key: string, u: CodexUsage, ticket: number): void {
-  const seen = deadlines.get(key) ?? new Map<string, { ticket: number; resetAt: number }>();
-  const put = (limit: string, resetAt: number): void => {
-    const prev = seen.get(limit);
-    if (!prev || ticket >= prev.ticket) seen.set(limit, { ticket, resetAt });
-  };
-  const windows = (['primary', 'secondary'] as const).map((slot) => ({ slot, w: u[slot] })).filter((x) => x.w !== null);
-  for (const { slot, w } of windows) if (w!.resetAt !== null) put(codexLimitKey(slot, w!.windowMinutes), w!.resetAt);
-  // A limit the flag stands for ('any') clears, by the headroom rule, once every window it could refer to
-  // has rolled: its deadline is the last of their reset times. A window with none never rolls, so none.
-  if (u.limitReached && windows.length > 0 && windows.every(({ w }) => w!.resetAt !== null)) {
-    put('any', Math.max(...windows.map(({ w }) => w!.resetAt as number)));
-  }
-  deadlines.delete(key);
-  deadlines.set(key, seen);
-  // Only a reset in flight reads deadlines newer than its first read: a bounded set of accounts is enough.
-  while (deadlines.size > 256) deadlines.delete(deadlines.keys().next().value as string);
+export interface CodexReadingWatch { key: string; since: number; byLimit: Map<string, { ticket: number; u: CodexUsage }> }
+const watches = new Set<CodexReadingWatch>();
+export function codexWatchReadings(key: string, since: number): CodexReadingWatch {
+  const w: CodexReadingWatch = { key, since, byLimit: new Map() };
+  watches.add(w);
+  return w;
 }
-/** The reset time the newest read started after `epoch` reported for `limit` under `key`, or null. */
-export function codexDeadlineSince(key: string, limit: string, epoch: number): number | null {
-  const d = deadlines.get(key)?.get(limit);
-  return d && d.ticket > epoch ? d.resetAt : null;
+export function codexUnwatchReadings(w: CodexReadingWatch): void { watches.delete(w); }
+/** Test seam: how many reset calls are watching. */
+export function _codexReadingWatchCountForTest(): number { return watches.size; }
+function feedWatches(key: string, u: CodexUsage, ticket: number): void {
+  for (const w of watches) {
+    if (w.key !== key || ticket <= w.since) continue;
+    const put = (limit: string): void => {
+      const prev = w.byLimit.get(limit);
+      if (!prev || ticket >= prev.ticket) w.byLimit.set(limit, { ticket, u });
+    };
+    for (const slot of ['primary', 'secondary'] as const) { const win = u[slot]; if (win) put(codexLimitKey(slot, win.windowMinutes)); }
+    put('any');
+  }
 }
 export function codexRoomSeenSince(key: string, limit: string, epoch: number): boolean {
   const at = roomSeen.get(key)?.get(limit);
@@ -431,7 +429,7 @@ export function _resetCodexUsageForTest(): void {
   countTickets.clear();
   readingTickets.clear();
   roomSeen.clear();
-  deadlines.clear();
+  watches.clear();
 }
 
 /** A window whose reset time has passed has rolled over: it counts as empty until the next reading says otherwise. */

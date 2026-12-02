@@ -799,6 +799,41 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   backend._setCodexResetClockForTest(null);
   check('...and a flag-only limit whose newer poll shows every window rolled by the POST', flagRolled.status === 409 && upstreamCalls('/consume').length === 0, JSON.stringify(flagRolled.body));
 
+  // A flag-only limit, and a newer poll with one full window, no flag and a deadline that passes by the POST.
+  reset();
+  const noFlagNear = Math.floor(Date.now() / 1000) + 60;
+  state.usageSeq = [{ rate_limit: { limit_reached: true } }, { rate_limit: { limit_reached: true } }];
+  backend._setCodexBeforeDispatchForTest(async () => {
+    state.usageRawJson = reading({ primary_window: week(100, { reset_at: noFlagNear }) });
+    await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
+    state.usageRawJson = null;
+    backend._setCodexResetClockForTest(() => noFlagNear * 1000 + 1);
+  });
+  const noFlagPoll = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexBeforeDispatchForTest(null);
+  backend._setCodexResetClockForTest(null);
+  check('...and a flag-only limit whose newer poll, with no flag, has room by the POST', noFlagPoll.status === 409 && upstreamCalls('/consume').length === 0, JSON.stringify(noFlagPoll.body));
+
+  // A nearer deadline superseded by a newer poll with the week still live does not refuse the reset.
+  reset();
+  const supFar = Math.floor(Date.now() / 1000) + 3600;
+  const supNear = Math.floor(Date.now() / 1000) + 60;
+  state.usageSeq = [reading({ primary_window: week(100, { reset_at: supFar }) }), reading({ primary_window: week(100, { reset_at: supFar }) })];
+  backend._setCodexBeforeDispatchForTest(async () => {
+    const poller = { alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') };
+    state.usageRawJson = reading({ primary_window: week(100, { reset_at: supNear }) });
+    await backend.seedCodexUsage(poller);
+    state.usageRawJson = reading({ primary_window: week(100, { reset_at: supFar }) });
+    await backend.seedCodexUsage(poller);
+    state.usageRawJson = null;
+    backend._setCodexResetClockForTest(() => supNear * 1000 + 1);
+  });
+  const superseded = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexBeforeDispatchForTest(null);
+  backend._setCodexResetClockForTest(null);
+  check('a nearer deadline superseded by a newer poll that still shows the week full and live: the reset is used', superseded.status === 200 && upstreamCalls('/consume').length === 1, JSON.stringify(superseded.body));
+  check('...and no call is left watching once the calls are done', usage._codexReadingWatchCountForTest() === 0);
+
   // Percentages outside 0-100 are no reading: they neither authorize a reset nor release a hold.
   reset();
   state.usageRawJson = { rate_limit: { limit_reached: false, primary_window: { used_percent: 101, limit_window_seconds: 604800 } } };

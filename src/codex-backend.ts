@@ -46,7 +46,7 @@ import { BAKED_BASE_MODELS } from './model-catalog.js';
 import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexDeadlineSince, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
+import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { loadCodexAccount } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey } from './codex-identity.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
@@ -236,6 +236,22 @@ async function consumeHeld(
   fetchImpl: typeof fetch,
   timeoutMs: number,
 ): Promise<CodexResetCreditOutcome> {
+  // The account's readings are watched for as long as this call runs, and no longer.
+  const watch = codexWatchReadings(keys[0], codexReadEpoch());
+  try {
+    return await consumeWatched(creds, keys, fetchImpl, timeoutMs, watch);
+  } finally {
+    codexUnwatchReadings(watch);
+  }
+}
+
+async function consumeWatched(
+  creds: CodexAccountCredentials,
+  keys: string[],
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  watch: ReturnType<typeof codexWatchReadings>,
+): Promise<CodexResetCreditOutcome> {
   const read = codexWhamHeaders(creds, false);
   const grant = codexGrantKey(creds);
   const sameLogin = async (): Promise<boolean> => {
@@ -354,13 +370,17 @@ async function consumeHeld(
       const live = limitIdentity(r, at);
       return live.length === identity.length && live.every((s) => identity.some((i) => sameSlot(i, s)));
     };
-    // A newer read's deadline for an authorizing limit counts too, wherever it came from (a poll, a model
-    // answer, another login of the account): passed now, the window it reported has rolled.
-    const newerRolled = identity.some((s) => keys.some((k) => {
-      const d = codexDeadlineSince(k, codexLimitKey(s.slot, s.windowMinutes), firstTicket);
-      return d !== null && d <= at;
-    }));
-    if (newerRolled || !stillLive(firstAuthorizing) || !stillLive(authorizing)) {
+    // The newest reading of the account on each authorizing limit (a poll, a model answer, another login,
+    // or this call's own read) must still say it is live now, by the rule routing applies: a window still
+    // full and not rolled, the seat as a whole ('any') still without headroom.
+    const newestSaysLive = (s: HeldSlot): boolean => {
+      const newest = watch.byLimit.get(codexLimitKey(s.slot, s.windowMinutes));
+      if (!newest) return true;
+      if (s.slot === 'any') return usageHeadroom(newest.u, at) === 0;
+      const w = newest.u[s.slot];
+      return w !== null && w.windowMinutes === s.windowMinutes && w.usedPercent >= 100 && (w.resetAt === null || w.resetAt > at);
+    };
+    if (!identity.every(newestSaysLive) || !stillLive(firstAuthorizing) || !stillLive(authorizing)) {
       return { ok: false, status: 409, outcome: 'not_spent', error: 'the limit rolled over or changed just before the reset would have been used; nothing was used' };
     }
   }
