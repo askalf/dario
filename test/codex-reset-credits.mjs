@@ -644,9 +644,10 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   check('a count string too long to be a finite number is not a count', usage.readCodexResetCredits({ rate_limit_reset_credits: { available_count: '9'.repeat(400) } }).ok === false);
   // A poll that starts and returns while the consume is pending is not evidence, though it shows room.
   reset();
-  state.usageLags = true; state.consumeDelayMs = 120;
+  state.usageLags = true; state.consumeDelayMs = 400;
   const pendingUse = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
-  await sleep(50);
+  // The poll starts once the consume has reached the stub and before the stub commits it.
+  for (let i = 0; i < 400 && !state.posted; i++) await sleep(5);
   check('...the consume is out when the poll starts', state.posted === true && state.consumed === false);
   state.weekly = 40;
   const midPoll = await backend.seedCodexUsage({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') });
@@ -677,6 +678,26 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const lateOldResult = await lateOldLogin;
   check('a read the forgotten login had out does not put its reading back, and the replacement\'s stands', lateOldResult === false && usage.codexUsageFor('alpha', forgottenGrant) === null && usage.codexUsageFor('alpha', nextGrant)?.primary?.usedPercent === 40,
     JSON.stringify({ lateOldResult, old: usage.codexUsageFor('alpha', forgottenGrant), next: usage.codexUsageFor('alpha', nextGrant) }));
+  // The limit that authorized the consume is checked against the clock once more, after the last await.
+  reset();
+  const soon = Math.floor(Date.now() / 1000) + 60;
+  state.usageSeq = [reading({ primary_window: week(100, { reset_at: soon }) }), reading({ primary_window: week(100, { reset_at: soon }) })];
+  backend._setCodexResetClockForTest(() => soon * 1000 + 1);
+  const rolledAtDispatch = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  backend._setCodexResetClockForTest(null);
+  check('a window whose reset time passes after the last usage check uses nothing: 409', rolledAtDispatch.status === 409 && /rolled over or changed just before/.test(rolledAtDispatch.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(rolledAtDispatch.body));
+
+  // A malformed id token is no token: it authorizes nothing, and the rest of the pool still lists and routes.
+  reset();
+  await writeFile(join(accountsDir, 'bravo.json'), JSON.stringify({ alias: 'bravo', accessToken: jwt('bravo'), refreshToken: 'rt-bravo', expiresAt: Date.now() + 3_600_000, idToken: 123 }));
+  const badId = await admin('POST', '/admin/codex/accounts/bravo/reset-credit');
+  const listed = await admin('GET', '/admin/codex/accounts');
+  let ordered = null;
+  try { ordered = accounts.orderCodexSeats(await accounts.loadAllCodexAccounts()).map((s) => s.alias); } catch (e) { ordered = String(e); }
+  check('a seat whose id token is not a string uses no reset', badId.status === 409 && /names no ChatGPT account/.test(badId.body.error) && upstreamCalls('/consume').length === 0, JSON.stringify(badId.body));
+  check('...and the pool still lists and orders every seat with it in', listed.status === 200 && listed.body.accounts.some((a) => a.alias === 'alpha') && Array.isArray(ordered) && ordered.includes('alpha') && ordered.includes('bravo'), JSON.stringify({ status: listed.status, ordered }));
+  check('the account id of a token that is not a string is none', backend.extractChatGPTAccountId(123) === null && backend.extractChatGPTAccountId({}) === null);
+  await seat('bravo');
   await seat('alpha');
   reset();
 }

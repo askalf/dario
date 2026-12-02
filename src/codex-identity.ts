@@ -13,7 +13,8 @@ import type { CodexAccountCredentials } from './codex-accounts.js';
  * header, which is what the CLI does for accounts without a workspace.
  */
 export function extractChatGPTAccountId(idToken: string | undefined): string | null {
-  if (!idToken) return null;
+  // The token and the stored file are read without a schema: anything but a non-empty string is no token.
+  if (typeof idToken !== 'string' || !idToken) return null;
   const parts = idToken.split('.');
   if (parts.length < 2) return null;
   try {
