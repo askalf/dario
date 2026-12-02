@@ -2267,7 +2267,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // Always named, the default included: a deployment that overrides the
   // default should be visible at a glance, and one that does not should say so.
   console.log(`  Pool strategy: ${describePoolStrategy(poolStrategy, pool.headroomFloor)}`);
-  // ChatGPT seats: same strategy and floor. Idle seats are read from
+  // ChatGPT seats: same strategy and floor. Each seat is read from
   // /wham/usage (no model call) at most once per DARIO_CODEX_USAGE_POLL_MS.
   setCodexRouting({ strategy: poolStrategy, floor: pool.headroomFloor });
   const codexUsagePollMs = resolveCodexUsagePollMs(process.env['DARIO_CODEX_USAGE_POLL_MS']);

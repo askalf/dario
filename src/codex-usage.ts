@@ -103,7 +103,7 @@ export function parseCodexUsageEndpoint(body: unknown, now: number = Date.now())
   return { primary, secondary, limitReached, observedAt: now, source: 'usage-endpoint' };
 }
 
-/** How often an IDLE seat is re-read from /wham/usage. A seat that is serving is read from every answer and never polled. */
+/** How often /wham/usage is re-read for a seat: an idle one for its windows, a serving one for its reset counts, which answers never carry. */
 export const DEFAULT_CODEX_USAGE_POLL_MS = 30 * 60 * 1000;
 
 /**
@@ -120,6 +120,33 @@ export function resolveCodexUsagePollMs(raw: string | undefined): number {
 }
 
 const readings = new Map<string, CodexUsage>();
+
+export interface CodexResetCredits {
+  availableCount: number | null;
+  applicableAvailableCount: number | null;
+  observedAt: number;
+}
+
+const resetCredits = new Map<string, CodexResetCredits>();
+
+export function parseCodexResetCredits(body: unknown, now: number = Date.now()): CodexResetCredits | null {
+  if (!body || typeof body !== 'object') return null;
+  const credits = (body as { rate_limit_reset_credits?: { available_count?: unknown; applicable_available_count?: unknown } }).rate_limit_reset_credits;
+  if (!credits || typeof credits !== 'object') return null;
+  const availableCount = finite(credits.available_count);
+  const applicableAvailableCount = finite(credits.applicable_available_count);
+  if (availableCount === null && applicableAvailableCount === null) return null;
+  return { availableCount, applicableAvailableCount, observedAt: now };
+}
+
+export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null): void {
+  if (credits) resetCredits.set(alias, credits);
+  else resetCredits.delete(alias);
+}
+
+export function codexResetCreditsFor(alias: string): CodexResetCredits | null {
+  return resetCredits.get(alias) ?? null;
+}
 
 /** Record a reading for a seat. A newer reading replaces an older one; an older one never replaces a newer one. */
 export function recordCodexUsage(alias: string, usage: CodexUsage): void {
@@ -141,6 +168,7 @@ export function codexUsageFor(alias: string): CodexUsage | null {
 /** Test seam. */
 export function _resetCodexUsageForTest(): void {
   readings.clear();
+  resetCredits.clear();
 }
 
 /** A window whose reset time has passed has rolled over: it counts as empty until the next reading says otherwise. */
@@ -185,6 +213,7 @@ export interface CodexUsageView {
   source: CodexUsage['source'];
   observedAt: string;
   windows: Array<{ slot: 'primary' | 'secondary'; usedPercent: number; windowMinutes: number | null; resetAt: string | null }>;
+  resetCredits: { availableCount: number | null; applicableAvailableCount: number | null; observedAt: string } | null;
 }
 
 export function codexUsageView(alias: string, now: number = Date.now()): CodexUsageView | null {
@@ -195,7 +224,11 @@ export function codexUsageView(alias: string, now: number = Date.now()): CodexUs
     const w = u[slot];
     if (w) windows.push({ slot, usedPercent: w.usedPercent, windowMinutes: w.windowMinutes, resetAt: w.resetAt === null ? null : new Date(w.resetAt).toISOString() });
   }
-  return { headroom: codexHeadroom(alias, now), limitReached: u.limitReached, source: u.source, observedAt: new Date(u.observedAt).toISOString(), windows };
+  const credits = resetCredits.get(alias);
+  return {
+    headroom: codexHeadroom(alias, now), limitReached: u.limitReached, source: u.source, observedAt: new Date(u.observedAt).toISOString(), windows,
+    resetCredits: credits ? { availableCount: credits.availableCount, applicableAvailableCount: credits.applicableAvailableCount, observedAt: new Date(credits.observedAt).toISOString() } : null,
+  };
 }
 
 /** "6% of 7d, resets in 6d 22h" — one window, human-sized. */
