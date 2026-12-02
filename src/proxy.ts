@@ -36,7 +36,7 @@ import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from 
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
 import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
-import type { ModelAllows } from './claude-model.js';
+import type { ModelAllows, FallbackPolicy } from './claude-model.js';
 import { formatCacheTraceLine } from './cache-trace.js';
 import { effortForCodex, requestNamesEffort, withResponsesEffort } from './effort.js';
 import { thinkingToReasoningEffort, type AnthropicThinkingConfig } from './anthropic-responses-translate.js';
@@ -66,7 +66,7 @@ import { seedStaleCodexUsage } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
 import { selectPoolFallbackModels } from './pool-fallback-tier.js';
 import { OncePerKey, describeThinkingDrops, historyCarriesThinking, seatMoveNote, thinkingDropLogFields, thinkingDropsFrom, thinkingDropsKey, type ThinkingDrops } from './thinking-binding.js';
-import { ACCOUNT_KEY_CREDITS, creditsBeforePlain, creditsEntries, creditsFallbackMarker, creditsHeaders, describeCreditsRung, pickCreditsTarget, withoutCreditsEntries } from './credits-rung.js';
+import { ACCOUNT_KEY_CREDITS, creditsBeforePlain, creditsEntries, creditsEntryModel, creditsFallbackMarker, creditsHeaders, describeCreditsRung, pickCreditsTarget, withoutCreditsEntries } from './credits-rung.js';
 import { DEFAULT_MAX_BODY_MB, resolveMaxBodyBytes } from './body-limit.js';
 import { parseFamilyFallback, familyFallbackModel, describeFamilyFallback, type FamilyFallbackMap } from './family-fallback.js';
 import { RequestQueue, QueueFullError, QueueTimeoutError, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_QUEUED, DEFAULT_QUEUE_TIMEOUT_MS, resolveMaxConcurrent } from './request-queue.js';
@@ -545,6 +545,40 @@ export const FABLE_FALLBACK_CREDIT_BETA = 'fallback-credit-2026-06-01';
  * hop. A client that sends it only turns that re-send off for its request.
  */
 export const FAMILY_FALLBACK_LEG_HEADER = 'x-dario-family-fallback-leg';
+
+/**
+ * The model allowlist of the named key a request came in on, carried by the requests dario sends
+ * back through its own front door (a mid-stream continuation, the family fallback's re-send), which
+ * authenticate with the root key. JSON: an array of allowlist entries. It only ever narrows: a
+ * request on a named key with an allowlist keeps its own, and a value that is not a list of strings
+ * allows no fallback at all. A client that sends it only limits its own fallbacks.
+ */
+export const KEY_MODELS_HEADER = 'x-dario-key-models';
+
+/**
+ * Whether the policy lets a chain entry's own rung send it: a credits entry through the credits
+ * rung's resolution and test, a plain entry as the openai-compat backend sends it.
+ */
+function meteredEligible(policy: FallbackPolicy, resolve: (m: string) => string): (entry: string) => boolean {
+  return (entry: string) => {
+    const model = creditsEntryModel(entry);
+    if (model === null) return policy.allows(entry);
+    return pickCreditsTarget([entry], getCachedBases(), resolve, policy.credits) !== null;
+  };
+}
+
+/**
+ * The allowlist a KEY_MODELS_HEADER value carries: null when the header is absent, [] when it is
+ * present but not a non-empty JSON array of strings (which allows nothing).
+ */
+export function parseKeyModelsHeader(v: string | string[] | undefined): string[] | null {
+  if (v === undefined) return null;
+  try {
+    const parsed = JSON.parse(Array.isArray(v) ? v[0] ?? '' : v) as unknown;
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.length <= 256 && parsed.every((e) => typeof e === 'string' && e.length > 0 && e.length <= 200)) return parsed as string[];
+  } catch { /* falls through: allows nothing */ }
+  return [];
+}
 export const CONTEXT_1M_BETA = 'context-1m-2025-08-07';
 export const MID_CONVERSATION_SYSTEM_BETA = 'mid-conversation-system-2026-04-07';
 export const EFFORT_BETA = 'effort-2025-11-24';
@@ -3226,11 +3260,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
      */
     onDone: (outcome: CodexForwardOutcome, reqNo: number) => void,
     /**
-     * The request's named-key allowlist (fallbackAllows in the handler): a chain entry it refuses is
-     * never served. Absent when the request's key names no models.
+     * The request's fallback policy (fallbackPolicy in the handler): a chain entry it refuses is never
+     * served, and a rung with no entry it allows is no next option. Absent when the key names no models.
      */
-    allows?: ModelAllows,
+    policy?: FallbackPolicy,
   ): Promise<boolean> => {
+    const allows = policy?.allows;
     if (fallbackModels.length === 0) return false;
     // Never a second codex attempt in the same request, and never one while it
     // is cooling from an earlier 429. This is the revisit the 20:13:40 log
@@ -3257,8 +3292,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // With NO next option and no peer, do not defer: the real upstream error is
     // more useful to the client than replacing it with a generic 503.
     // An armed credits rung is a next option on both wire shapes.
-    const hasNextOption = (openaiBackend !== null && shape === 'openai')
-      || (creditsApiKey.length > 0 && creditsEntries(fallbackModels).length > 0);
+    // Under a key's allowlist a rung counts only when it holds an entry the key allows: otherwise this
+    // seat would decline its own 429 for a rung that then sends nothing.
+    const hasNextOption = (openaiBackend !== null && shape === 'openai' && withoutCreditsEntries(fallbackModels).some((m) => !allows || allows(m)))
+      || (creditsApiKey.length > 0 && (policy
+        ? pickCreditsTarget(fallbackModels, getCachedBases(), (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m), policy.credits) !== null
+        : creditsEntries(fallbackModels).length > 0));
 
     // The next seat that could serve one of these fallback models, excluding
     // everything already tried. `peek` is the cached read, so the scan costs no
@@ -3268,12 +3307,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // across seats, the alphabetically-next peer may be the one that lists none
     // of the fallback models while a later one lists one. A model the request's
     // key does not allow counts as not listed, the same test the pick below uses.
+    // Under an allowlist a peer whose list is not cached yet is read now: an
+    // unknown list would make this seat decline its own 429 for a peer that may
+    // hold nothing the key allows.
     const nextFallbackPeer = async (tried: ReadonlySet<string>): Promise<CodexAccountCredentials | null> => {
       const skipped = new Set(tried);
       for (;;) {
         const candidate = await selectCodexAccountExcluding(skipped).catch(() => null);
         if (!candidate) return null;
-        const peerSlugs = peekCodexModelSlugs(candidate.alias);
+        let peerSlugs = peekCodexModelSlugs(candidate.alias);
+        if (!peerSlugs && allows) {
+          const fresh = await getFreshCodexAccount(candidate).catch(() => null);
+          peerSlugs = fresh ? await getCodexModelSlugs(fresh).catch(() => null) : null;
+          if (!peerSlugs || peerSlugs.length === 0) { skipped.add(candidate.alias); continue; }
+        }
         if (!peerSlugs || pickCodexFallback(fallbackModels, peerSlugs, allows)) return candidate;
         skipped.add(candidate.alias);
       }
@@ -3382,9 +3429,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
      * dispatch loop. Absent on a site that cannot re-dispatch.
      */
     armCredits?: () => boolean,
-    /** The request's named-key allowlist; see tryCodexPoolFallback. The credits rung takes it through armCredits. */
-    allows?: ModelAllows,
+    /** The request's fallback policy; see tryCodexPoolFallback. The credits rung takes it through armCredits. */
+    policy?: FallbackPolicy,
   ): Promise<'served' | 'credits' | 'none'> => {
+    const allows = policy?.allows;
     const chain = selectPoolFallbackForBody(body);
     if (await tryCodexPoolFallback(
       req, res, body, chain,
@@ -3393,7 +3441,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       attempted,
       timing,
       onDone,
-      allows,
+      policy,
     )) {
       return 'served';
     }
@@ -3401,7 +3449,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // asked twice in one request: a 429 from the key falls through to the
     // openai-compat backend or to the honest 429.
     const plainModel = withoutCreditsEntries(chain).find((m) => !allows || allows(m)) ?? null;
-    const creditsFirst = creditsBeforePlain(chain);
+    const creditsFirst = creditsBeforePlain(chain, policy && meteredEligible(policy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m)));
     const tryCredits = (): boolean => armCredits !== undefined && !attempted.has('credits') && armCredits();
     if (creditsFirst && tryCredits()) return 'credits';
     if (isOpenAI && plainModel && openaiBackend) {
@@ -3745,8 +3793,23 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // both directions, the credits rung, the openai-compat backend, a continuation and the family
     // fallback. With none allowed the request gets what it would get with no fallback configured.
     // Undefined for a request whose key names no models, so its fallbacks are exactly as before.
-    const fallbackAllows: ModelAllows | undefined = requestAuth.ok && requestAuth.key?.models?.length
-      ? (model: string) => keyAllowsModel(requestAuth.key!, model)
+    // A request dario sent back through its own front door (KEY_MODELS_HEADER) carries the allowlist
+    // of the key the client used; a request on a named key with an allowlist keeps its own.
+    const policyModels: readonly string[] | null = requestAuth.ok && requestAuth.key?.models?.length
+      ? requestAuth.key.models
+      : requestAuth.ok ? parseKeyModelsHeader(req.headers[KEY_MODELS_HEADER]) : null;
+    const fallbackAllows: ModelAllows | undefined = policyModels
+      ? (model: string) => policyModels.length > 0 && keyAllowsModel({ models: [...policyModels] }, model)
+      : undefined;
+    // Each rung judged as the model it would send: a Claude pool target after the server's
+    // --model / --fast-model override (as dispatch applies it), a credits target without the
+    // long-context label thinCreditsBody strips.
+    const fallbackPolicy: FallbackPolicy | undefined = fallbackAllows
+      ? {
+          allows: fallbackAllows,
+          claude: (m: string) => fallbackAllows(selectModelOverride(m, modelOverride, fastModelOverride) ?? m),
+          credits: (m: string) => fallbackAllows(stripContext1mTag(m)),
+        }
       : undefined;
     if (!requestAuth.ok) {
       // Silent auth rejects are hard to diagnose when a client's config does
@@ -4634,7 +4697,33 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         if (apiKey) h['x-api-key'] = apiKey;
         const c = req.headers[CONSUMER_HEADER];
         if (typeof c === 'string' && c.length > 0) h[CONSUMER_HEADER] = c;
+        // The hop authenticates with the root key; the client's key's allowlist goes with it.
+        if (policyModels) h[KEY_MODELS_HEADER] = JSON.stringify(policyModels);
         return h;
+      };
+      /**
+       * The last word on a fallback: the model this request is about to go upstream as, when a
+       * fallback chose it (a pool, family or credits fallback marked the response) or dario's own
+       * continuation hop named it (a provider-prefixed model on a continuation leg). The picks already
+       * judge each candidate as it would be sent; this catches any rewrite after them. True when it
+       * refused and answered the client.
+       */
+      const fallbackWireRefused = (wire: string): boolean => {
+        if (!fallbackAllows) return false;
+        const clientModel = parseClientBody()?.model;
+        const byFallback = res.getHeader('x-dario-pool-fallback') !== undefined
+          || res.getHeader('x-dario-family-fallback') !== undefined
+          || (requestDepth > 0 && typeof clientModel === 'string' && parseProviderPrefix(clientModel) !== null);
+        if (!byFallback || fallbackAllows(wire)) return false;
+        console.log(`[dario] #${requestCount} a fallback would go upstream as a model the key's allowlist leaves out; refused`);
+        res.removeHeader('x-dario-pool-fallback');
+        res.removeHeader('x-dario-family-fallback');
+        const message = 'No model this key allows can serve the request right now; dario does not fall back to a model the key leaves out.';
+        res.writeHead(429, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+        res.end(JSON.stringify(isOpenAI
+          ? { error: { message, type: 'rate_limit_error', param: null, code: 'fallback_not_allowed' } }
+          : { type: 'error', error: { type: 'rate_limit_error', message } }));
+        return true;
       };
       const parseClientBody = (): Record<string, unknown> | null => {
         try {
@@ -4672,7 +4761,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         const toModel = familyFallbackModel(familyFallback, fromModel, {
           parked: (f) => pool.familyRateLimited(f, now),
           servable: (f) => pool.canServe(f, now),
-          allows: fallbackAllows,
+          allows: fallbackPolicy?.claude,
         });
         if (!toModel) return false;
         void rejected.body?.cancel().catch(() => {});
@@ -5231,6 +5320,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           if (rawModel && codexCreds && decision.provider === 'codex') {
+            if (fallbackWireRefused(rawModel)) return;
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → codex account ${codexCreds.alias}`);
             }
@@ -5250,16 +5340,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             const claudeTarget = pickClaudeTarget(
               requestPoolFallbackModels, codexModels, getCachedBases(),
               (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m),
-              fallbackAllows,
+              fallbackPolicy?.claude,
             );
             const claudeTargetModel = claudeTarget?.model ?? null;
             // Said once per request when the key's allowlist is what left no Claude target, so a
             // GPT-only key's 429 while ChatGPT is limited reads as that and not as a missing chain.
-            if (fallbackAllows && claudeTarget === null && pickClaudeTarget(
+            if (fallbackPolicy && claudeTarget === null && pickClaudeTarget(
               requestPoolFallbackModels, codexModels, getCachedBases(),
               (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m),
             ) !== null) {
-              console.log(`[dario] #${requestCount} key "${requestAuth.key?.name ?? ''}" allows no model in the Claude half of the fallback chain, so ${rawModel} does not fail over to the Claude pool`);
+              console.log(`[dario] #${requestCount} the key's allowlist holds no model in the Claude half of the fallback chain, so this request does not fail over to the Claude pool`);
             }
             const canDefer = claudeTarget !== null && pool.size > 0 && !upstreamApiKey;
             // DEV-f66b131c: an account still inside its 429 cool-down is not
@@ -5549,7 +5639,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         const toModel = fromModel ? familyFallbackModel(familyFallback, fromModel, {
           parked: (f) => pool.familyRateLimited(f, now),
           servable: (f) => pool.canServe(f, now),
-          allows: fallbackAllows,
+          allows: fallbackPolicy?.claude,
         }) : null;
         const swapped = toModel ? buildPoolFallbackBody(body, toModel) : null;
         if (toModel && swapped) {
@@ -5573,7 +5663,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         const target = pickCreditsTarget(
           selectPoolFallbackForBody(body), getCachedBases(),
           (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m),
-          fallbackAllows,
+          fallbackPolicy?.credits,
         );
         if (!target) return false;
         attemptedProviders.add('credits');
@@ -5605,7 +5695,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         attemptedProviders,
         { queueMs, arrivedAt },
         reportFallbackCodex,
-        fallbackAllows,
+        fallbackPolicy,
       )) {
         return;
       }
@@ -5631,7 +5721,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         const chainForBody = selectPoolFallbackForBody(body);
         const plainModel = withoutCreditsEntries(chainForBody).find((m) => !fallbackAllows || fallbackAllows(m)) ?? null;
         const openaiCanServe = openaiBackend !== null && isOpenAI && plainModel !== null;
-        const creditsFirst = creditsBeforePlain(chainForBody);
+        const creditsFirst = creditsBeforePlain(chainForBody, fallbackPolicy && meteredEligible(fallbackPolicy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m)));
         if (creditsFirst && armCreditsRung('pool exhausted')) {
           // Served below, on the key.
         } else if (openaiCanServe) {
@@ -5761,6 +5851,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       };
       if (creditsRung) {
+        if (fallbackWireRefused(stripContext1mTag(creditsRung.model))) return;
         const thin = thinCreditsBody(creditsRung);
         if (!thin) {
           console.log(`[dario] #${requestCount} credits rung: the request body could not be re-pointed at ${creditsRung.model}`);
@@ -5788,6 +5879,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const result = isOpenAI ? openaiToAnthropic(parsed, effectiveOverride) : (effectiveOverride ? { ...parsed, model: effectiveOverride } : parsed);
           const r = result as Record<string, unknown>;
           requestModel = (r.model as string || '').toLowerCase();
+          if (fallbackWireRefused(requestModel)) return;
           // Suspended-model guard. Empty by default (Fable 5 returned globally
           // 2026-07-01, so nothing is suspended out of the box). Operators can
           // still suspend a family via DARIO_SUSPENDED_MODELS — e.g. a model
@@ -6732,7 +6824,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // A 429 from the credits key is the key's limit, not the pool's.
           if (!creditsRung) providerCooldowns.note('claude', parseRetryAfterMs(upstream.headers.get('retry-after')));
           if (!pinnedAccount) {
-            const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackAllows);
+            const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy);
             if (outcome === 'served') return;
             if (outcome === 'credits') {
               peekedBody = null;
@@ -6865,7 +6957,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // A 429 from the credits key is the key's limit, not the pool's.
         if (!creditsRung) providerCooldowns.note('claude', parseRetryAfterMs(upstream.headers.get('retry-after')));
         if (!pinnedAccount) {
-          const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackAllows);
+          const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy);
           if (outcome === 'served') return;
           if (outcome === 'credits') {
             // This site has not read the 429's body; release it before the retry.

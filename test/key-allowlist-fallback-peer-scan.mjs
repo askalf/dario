@@ -9,9 +9,11 @@
 // client gets the Claude seat's 429 in place of the ChatGPT seat's own, which names the seat.
 //
 // Two codex seats: alpha lists ALLOWED and answers 429; bravo lists only REFUSED. The chain is
-// ALLOWED,REFUSED. A key allowed claude-* and ALLOWED, whose Claude seat is limited, must see
-// alpha's own 429 and never reach bravo. A key with no allowlist must still be served by bravo as
-// REFUSED.
+// ALLOWED,REFUSED,credits:claude-opus-5-5, with a credits key set. A key allowed claude-sonnet-5 and
+// ALLOWED, whose Claude seat is limited, must see alpha's own 429 and never reach bravo, though
+// bravo's model list is not cached yet (the scan reads it), and though a credits rung is configured
+// (its only entry is one the key refuses, so it is no next option either). A key with no allowlist
+// must still be served by bravo as REFUSED.
 //
 // Hermetic: mkdtemp HOME with one Claude seat and two codex seats, a local stub ChatGPT backend
 // that answers /models per seat, Anthropic via fetchImpl. No network.
@@ -102,7 +104,7 @@ const runCli = (args) => new Promise((resolve) => {
   p.on('close', (code) => resolve({ code, out: o }));
 });
 const secretIn = (s) => (s.match(/dk_[0-9a-f]{48}/) ?? [null])[0];
-const narrow = secretIn((await runCli(['keys', 'create', 'narrow', `--models=claude-*,${ALLOWED}`])).out);
+const narrow = secretIn((await runCli(['keys', 'create', 'narrow', `--models=claude-sonnet-5,${ALLOWED}`])).out);
 const open = secretIn((await runCli(['keys', 'create', 'open'])).out);
 check('two named keys were created', Boolean(narrow && open));
 
@@ -131,7 +133,7 @@ const { startProxy } = await import('../dist/proxy.js');
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
   pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false,
-  poolFallbackModel: `${ALLOWED},${REFUSED}`, fetchImpl: anthropicFetch,
+  poolFallbackModel: `${ALLOWED},${REFUSED},credits:claude-opus-5-5`, creditsApiKey: 'sk-ant-test-not-a-key', fetchImpl: anthropicFetch,
 });
 for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); } }
 const ask = async (key, model = 'claude-sonnet-5') => {
@@ -143,16 +145,7 @@ const ask = async (key, model = 'claude-sonnet-5') => {
 };
 
 header('a peer that lists only a refused model is no retry target');
-{
-  // The scan reads each peer's CACHED model list, and a peer whose list is unknown is always worth a
-  // try, so bravo has to have served once for its list to be known. A pin routes one open-key
-  // request for REFUSED at it, as codex-pool-peer-model-scan.mjs does.
-  const before = state.seen.length;
-  process.env.DARIO_CODEX_ACCOUNT = 'bravo';
-  const r = await ask(open, REFUSED);
-  delete process.env.DARIO_CODEX_ACCOUNT;
-  check('warm-up: the pinned bravo served its own model', r.status === 200 && state.seen.slice(before).join() === 'bravo', `${r.status} ${state.seen.slice(before)}`);
-}
+// No warm-up: bravo's model list is not cached when the narrow key's request scans for a peer.
 {
   const before = state.seen.length;
   const r = await ask(narrow);
