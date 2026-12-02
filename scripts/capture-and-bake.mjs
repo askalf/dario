@@ -127,7 +127,18 @@ scrubbed.anthropic_beta = stripModelConditionalBetas(beforeBeta);
 if (scrubbed.anthropic_beta !== beforeBeta) {
   log(`stripped model-conditional beta(s) from baked base: ${beforeBeta} → ${scrubbed.anthropic_beta}`);
 }
-stampBundleProvenance(scrubbed, captured._version);
+// The capture's release is the one the binary that made it reports, read by
+// the same probe as dario's installed-version check; a header token can carry
+// a prefix the probe does not. A binary that names no release leaves the
+// capture's release unknown, and no bundle is written from it.
+if (!ccVersion) {
+  log('error: the claude binary did not report its version, so the release this capture ran on is unknown and no bundle is written.');
+  process.exit(1);
+}
+if (captured._version !== ccVersion) {
+  log(`note: the capture's headers name ${captured._version}; the bundle records the binary's release, ${ccVersion}.`);
+}
+stampBundleProvenance(scrubbed, ccVersion);
 
 const residualHits = findUserPathHits(JSON.stringify(scrubbed));
 if (residualHits.length > 0) {
@@ -157,9 +168,9 @@ const prev = JSON.parse(readFileSync(OUT, 'utf-8'));
 // backward) bypasses with --allow-older-cc.
 if (isOlderCCVersion(captured._version, prev._version)) {
   if (ALLOW_OLDER_CC) {
-    log(`warning: installed CC v${captured._version} is older than the bundle's capture (v${prev._version}) — proceeding because --allow-older-cc was passed.`);
+    log(`warning: installed CC v${captured._version} is older than the bundle's version label (v${prev._version}); proceeding because --allow-older-cc was passed.`);
   } else {
-    log(`error: installed CC v${captured._version} is OLDER than the CC that baked the current bundle (v${prev._version}).`);
+    log(`error: installed CC v${captured._version} is OLDER than the current bundle's version label (v${prev._version}).`);
     log('error: an older binary cannot observe forward drift; any "drift" it reports would re-bake the previous wire shape (a downgrade).');
     log('error: update CC on this machine (npm i -g @anthropic-ai/claude-code@latest) and re-run, or pass --allow-older-cc for a deliberate downgrade bake.');
     process.exit(1);

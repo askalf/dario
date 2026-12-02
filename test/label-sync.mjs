@@ -131,14 +131,25 @@ header('stampBundleProvenance: a bake records the release it captured on');
   const moved = bumpTemplateLabels(baked, '2.1.336');
   check('a baked bundle takes a label move, which keeps the capture release', moved.captured === '2.1.335' && JSON.parse(moved.text)._capturedVersion === '2.1.335');
 
-  // The token is recorded as the capture read it, prerelease or not.
-  check('a prerelease capture is stamped as read', stampBundleProvenance({}, '2.1.281-beta.1')._capturedVersion === '2.1.281-beta.1');
+  // A prerelease the binary reports is a release and is recorded as such.
+  check('a prerelease capture is stamped as reported', stampBundleProvenance({}, '2.1.281-beta.1')._capturedVersion === '2.1.281-beta.1');
+  // No release established: nothing is stamped, so no bundle is written.
+  for (const none of ['unknown', '', null, undefined]) {
+    let threw = false;
+    try { stampBundleProvenance({}, none); } catch { threw = true; }
+    check(`refuses to stamp ${JSON.stringify(none)}`, threw);
+  }
 
-  // The bake writes the bundle through this stamp and sets the capture
-  // version nowhere else, so dropping the call fails here.
+  // The bake stamps the release the capturing binary reported (the probe
+  // dario's installed-version check uses), exits before stamping when the
+  // binary names none, and sets the provenance fields nowhere else.
   const bake = readFileSync(new URL('../scripts/capture-and-bake.mjs', import.meta.url), 'utf8');
-  check('capture-and-bake stamps the scrubbed capture with its own version, once',
-    (bake.match(/stampBundleProvenance\(scrubbed, captured\._version\);/g) ?? []).length === 1);
+  const stampAt = bake.indexOf('stampBundleProvenance(scrubbed, ccVersion);');
+  const refuseAt = bake.indexOf('if (!ccVersion) {');
+  check('capture-and-bake stamps with the binary\'s reported release, once',
+    (bake.match(/stampBundleProvenance\(/g) ?? []).length === 1 && stampAt > 0 && !bake.includes('stampBundleProvenance(scrubbed, captured._version)'));
+  check('capture-and-bake exits before the stamp when the binary names no release',
+    refuseAt > 0 && refuseAt < stampAt && /if \(!ccVersion\) \{[^}]*process\.exit\(1\);/.test(bake));
   check('capture-and-bake sets no provenance field by hand',
     !/scrubbed\._(capturedVersion|supportedMaxTested|source)\s*=/.test(bake));
 }

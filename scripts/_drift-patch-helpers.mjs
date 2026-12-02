@@ -126,14 +126,17 @@ export function bumpPackageJsonPatch(pkgJsonString) {
 /**
  * Stamp a freshly captured, scrubbed template as a bundle: `_source`, and the
  * two versions a capture vouches for, both set to `capturedVersion`, the
- * capture's own `_version` as the extractor read it from the request headers.
- * `_capturedVersion` is written here and nowhere else (the label moves keep
- * it), so it is what dario doctor and startup compare with the installed
- * Claude Code. The token is recorded as read, as `_version` always was; an
- * unreadable one stays visible as such in doctor rather than becoming a match.
- * Mutates and returns `template`.
+ * release the capturing binary reported (capture-and-bake reads it with the
+ * same probe as dario's installed-version check). `_capturedVersion` is
+ * written here and nowhere else (the label moves keep it), so it is what dario
+ * doctor and startup compare with the installed Claude Code. Throws on a
+ * missing version or the extractor's `unknown`, so no bundle claims a capture
+ * release nobody established. Mutates and returns `template`.
  */
 export function stampBundleProvenance(template, capturedVersion) {
+  if (typeof capturedVersion !== 'string' || capturedVersion === '' || capturedVersion === 'unknown') {
+    throw new Error(`no capture release to record (got ${JSON.stringify(capturedVersion)})`);
+  }
   template._source = 'bundled';
   template._supportedMaxTested = capturedVersion;
   template._capturedVersion = capturedVersion;
