@@ -33,10 +33,15 @@ const bundle = (headers) => JSON.stringify({
   _version: '2.1.333', _supportedMaxTested: '2.1.333', _capturedVersion: '2.1.333', header_values: headers, system_prompt: big,
 }, null, 2) + '\n';
 
-for (const [name, headers, expect] of [
+// The repository cases run the workflow's Linux shell condition, so they need
+// a POSIX bash and git; elsewhere only the workflow text above is checked.
+const posix = process.platform !== 'win32' && spawnSync('bash', ['-c', 'git --version']).status === 0;
+if (!posix) console.log('  skip: the workflow condition needs a POSIX bash and git');
+
+for (const [name, headers, expect] of posix ? [
   ['a normal move', { 'user-agent': 'claude-cli/2.1.333 (external, sdk-cli)' }, true],
   ['a headerless move', {}, false],
-]) {
+] : []) {
   const dir = mkdtempSync(join(tmpdir(), 'dario-watch-body-'));
   try {
     mkdirSync(join(dir, 'src'));
