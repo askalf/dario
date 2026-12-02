@@ -46,8 +46,10 @@ import { BAKED_BASE_MODELS } from './model-catalog.js';
 import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, parseCodexResetCredits, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, type CodexUsage } from './codex-usage.js';
+import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, noteCodexRoom, codexLimitKey, type CodexUsage } from './codex-usage.js';
 import { loadCodexAccount } from './codex-accounts.js';
+import { extractChatGPTAccountId, codexGrantKey, codexAccountKey } from './codex-identity.js';
+export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
 
 export const CODEX_BACKEND_BASE_URL =
@@ -74,15 +76,21 @@ export async function seedCodexUsage(
   if (typeof creds.accessToken !== 'string' || creds.accessToken.split('.').length !== 3) return false;
   // Taken before the read: a reset or a removal that forgets the seat while this read is out makes it stale.
   const generation = codexUsageGeneration(creds.alias);
+  const startedAt = Date.now();
   try {
     const res = await fetchImpl(CODEX_USAGE_URL, { method: 'GET', headers: codexWhamHeaders(creds, false), signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) { await res.text().catch(() => ''); return false; }
     const body: unknown = await res.json();
+    // The whole answer is read before anything is recorded: one with a part that is not valid leaves what
+    // was known, windows and counts, as it was.
+    const read = readCodexUsageBody(body, Date.now());
+    if (!read) return false;
+    // Room is the account's, whichever login read it, from when the read began.
+    noteCodexRoom(codexAccountKey(creds), read.usage, startedAt);
     if (generation !== codexUsageGeneration(creds.alias)) return false;
-    recordCodexResetCredits(creds.alias, parseCodexResetCredits(body, Date.now()), codexGrantKey(creds), generation);
-    const usage = parseCodexUsageEndpoint(body, Date.now());
-    if (!usage) return false;
-    recordCodexUsage(creds.alias, usage, generation);
+    const grant = codexGrantKey(creds);
+    recordCodexResetCredits(creds.alias, read.credits, grant, generation);
+    recordCodexUsage(creds.alias, read.usage, generation, grant);
     return true;
   } catch {
     return false;
@@ -97,7 +105,7 @@ export async function seedStaleCodexUsage(
   fetchImpl: typeof fetch = fetch,
 ): Promise<string[]> {
   const stale = seats.filter((s) => {
-    const u = codexUsageFor(s.alias);
+    const u = codexUsageFor(s.alias, codexGrantKey(s));
     const credits = codexResetCreditsFor(s.alias, codexGrantKey(s));
     return !u || now - u.observedAt > maxAgeMs || !credits || now - credits.observedAt > maxAgeMs;
   });
@@ -112,13 +120,6 @@ export async function seedStaleCodexUsage(
 export const CODEX_RESET_CREDITS_URL =
   process.env.DARIO_CODEX_RESET_CREDITS_URL || `${CODEX_BACKEND_BASE_URL.replace(/\/+$/, '').replace(/\/codex$/, '')}/wham/rate-limit-reset-credits`;
 
-/**
- * Which login a seat's readings belong to: its ChatGPT account and when it was granted. A seat removed
- * and added again under the same alias, even for the same account, is another grant.
- */
-export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'idToken' | 'grantedAt'>): string {
-  return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
-}
 
 /**
  * Whether a /wham/usage body puts the seat at its limit now, by the rule codexHeadroom applies: a window
@@ -145,9 +146,10 @@ function limitIdentity(u: CodexUsage, now: number): HeldSlot[] {
 }
 const sameSlot = (a: HeldSlot, b: HeldSlot): boolean => a.slot === b.slot && a.windowMinutes === b.windowMinutes;
 /**
- * Per ChatGPT account (the lock's key, so every login of the account shares it): the limit a reset was
- * last spent on, when, and whether that spend was confirmed or is unresolved. Held until a reading
- * after the spend shows the held window with room (codexRoomSeenSince).
+ * Per ChatGPT account (codexAccountKey, the lock's key, so every login of the account shares it): the
+ * limit a reset was last spent on, when, and whether that spend was confirmed or is unresolved. Each
+ * held limit stays held until a read begun after the spend shows it with room (codexRoomSeenSince),
+ * through any login of the account; a reading that shows another window, or the flag alone, is not room.
  */
 const spentLimits = new Map<string, { slots: HeldSlot[]; spentAt: number; state: 'confirmed' | 'unresolved'; redeemRequestId: string }>();
 /** Test seam. */
@@ -196,7 +198,7 @@ export async function consumeCodexResetCredit(
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 15_000,
 ): Promise<CodexResetCreditOutcome> {
-  const account = extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`;
+  const account = codexAccountKey(creds);
   return withResetLock(account, () => consumeHeld(creds, account, fetchImpl, timeoutMs));
 }
 
@@ -225,6 +227,8 @@ async function consumeHeld(
   };
   const changed: CodexResetCreditOutcome = { ok: false, status: 409, outcome: 'not_spent', error: 'the seat was removed or replaced while this call waited; nothing was used' };
   if (!(await sameLogin())) return changed;
+  // Taken while the login is confirmed current, for every write this call makes before the consume.
+  const generation = codexUsageGeneration(creds.alias);
   /** A GET whose body is JSON; any failure, an unreadable body included, is a message. */
   const getJson = async (url: string): Promise<{ ok: true; body: unknown } | { ok: false; error: string }> => {
     let res: Response;
@@ -236,14 +240,16 @@ async function consumeHeld(
   };
   let identity: HeldSlot[] = [];
   const checkLimit = async (again: boolean): Promise<CodexResetCreditOutcome | null> => {
-    const generation = codexUsageGeneration(creds.alias);
+    const startedAt = Date.now();
     const u = await getJson(CODEX_USAGE_URL);
     if (!u.ok) return { ok: false, status: 502, outcome: 'not_spent', error: `reading usage failed (${u.error})` };
     const now = Date.now();
-    const reading = parseCodexUsageEndpoint(u.body, now);
-    if (reading === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'reading usage failed (the answer is not a usage reading)' };
-    recordCodexResetCredits(creds.alias, parseCodexResetCredits(u.body, now), grant, generation);
-    recordCodexUsage(creds.alias, reading, generation);
+    const read = readCodexUsageBody(u.body, now);
+    if (read === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'reading usage failed (the answer is not a usage reading)' };
+    const reading = read.usage;
+    noteCodexRoom(account, reading, startedAt);
+    recordCodexResetCredits(creds.alias, read.credits, grant, generation);
+    recordCodexUsage(creds.alias, reading, generation, grant);
     const spent = spentLimits.get(account);
     if (usageHeadroom(reading, now) !== 0) {
       spentLimits.delete(account);
@@ -259,8 +265,9 @@ async function consumeHeld(
       return { ok: false, status: 409, outcome: 'not_spent', error: 'the limit changed while this call ran (another window reached it, or one rolled over); nothing was used: call again to act on the limit as it is now' };
     }
     identity = seen;
-    // A held limit that a reading after the spend has shown with room is released.
-    const stillHeld = spent ? spent.slots.filter((h) => seen.some((s) => sameSlot(h, s)) && !codexRoomSeenSince(creds.alias, h.slot, spent.spentAt)) : [];
+    // Each held limit is released only by a read begun after the spend that showed it with room, whatever
+    // the reading now shows: a window in place of the flag, or the flag in place of a window, is not room.
+    const stillHeld = spent ? spent.slots.filter((h) => !codexRoomSeenSince(account, codexLimitKey(h.slot, h.windowMinutes), spent.spentAt)) : [];
     if (spent && stillHeld.length === 0) spentLimits.delete(account);
     if (spent && stillHeld.length > 0) {
       return {
@@ -646,27 +653,6 @@ export function pickClaudeTarget(
   return null;
 }
 
-/**
- * Pull `chatgpt_account_id` out of the id_token's `https://api.openai.com/auth`
- * claim. Payload only — this is reading our own token for a routing header, not
- * validating a token, so there's nothing to verify a signature against here.
- * Null when the token is absent/malformed/claimless; the caller then omits the
- * header, which is what the CLI does for accounts without a workspace.
- */
-export function extractChatGPTAccountId(idToken: string | undefined): string | null {
-  if (!idToken) return null;
-  const parts = idToken.split('.');
-  if (parts.length < 2) return null;
-  try {
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8')) as
-      Record<string, unknown>;
-    const auth = payload['https://api.openai.com/auth'] as Record<string, unknown> | undefined;
-    const id = auth?.chatgpt_account_id;
-    return typeof id === 'string' && id.length > 0 ? id : null;
-  } catch {
-    return null;
-  }
-}
 
 type ChatMessage = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string };
 
@@ -1441,12 +1427,17 @@ export async function forwardResponsesToCodex(
   let upstreamHeadersAt = 0;
   const timedFetch: typeof fetch = async (input, init) => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
-    // Taken as the request is sent: a reset or a removal that forgets the seat meanwhile makes the answer's reading stale.
+    // Taken as the request is sent: a reset or a removal that forgets the seat meanwhile makes the answer's
+    // reading stale, and room the answer shows counts from when the request went out.
     const usageGeneration = codexUsageGeneration(creds.alias);
+    const sentAt = Date.now();
     const r = await fetchImpl(input, init);
     upstreamHeadersAt = Date.now();
-    // Every answer, 429s included, carries the seat's utilisation.
-    try { noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt, usageGeneration); } catch { /* best-effort */ }
+    // Every answer, 429s included, carries the seat's utilisation, recorded for the login that asked.
+    try {
+      const u = noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt, usageGeneration, codexGrantKey(creds));
+      if (u) noteCodexRoom(codexAccountKey(creds), u, sentAt);
+    } catch { /* best-effort */ }
     return r;
   };
   const ttfbMs = (): number => (fetchStartedAt && upstreamHeadersAt ? Math.max(0, upstreamHeadersAt - fetchStartedAt) : 0);
@@ -1679,12 +1670,17 @@ export async function forwardToCodex(
   let upstreamHeadersAt = 0;
   const timedFetch: typeof fetch = async (input, init) => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
-    // Taken as the request is sent: a reset or a removal that forgets the seat meanwhile makes the answer's reading stale.
+    // Taken as the request is sent: a reset or a removal that forgets the seat meanwhile makes the answer's
+    // reading stale, and room the answer shows counts from when the request went out.
     const usageGeneration = codexUsageGeneration(creds.alias);
+    const sentAt = Date.now();
     const r = await fetchImpl(input, init);
     upstreamHeadersAt = Date.now();
-    // Every answer, 429s included, carries the seat's utilisation.
-    try { noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt, usageGeneration); } catch { /* best-effort */ }
+    // Every answer, 429s included, carries the seat's utilisation, recorded for the login that asked.
+    try {
+      const u = noteCodexUsageHeaders(creds.alias, r.headers, upstreamHeadersAt, usageGeneration, codexGrantKey(creds));
+      if (u) noteCodexRoom(codexAccountKey(creds), u, sentAt);
+    } catch { /* best-effort */ }
     return r;
   };
   const ttfbMs = (): number => (fetchStartedAt && upstreamHeadersAt ? Math.max(0, upstreamHeadersAt - fetchStartedAt) : 0);

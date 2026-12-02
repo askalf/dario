@@ -145,7 +145,24 @@ export function resolveCodexUsagePollMs(raw: string | undefined): number {
   return clampTimerMs(Math.max(60_000, Math.round(n)));
 }
 
-const readings = new Map<string, CodexUsage>();
+/**
+ * Readings per seat, per login (codexGrantKey; '' for a reading recorded with no login named, as tests
+ * do). A read made with a login since replaced under the alias is kept under that login, so it is never
+ * read as the new login's windows (readingFor).
+ */
+const readings = new Map<string, Map<string, CodexUsage>>();
+/**
+ * A seat's reading. With `grant`, the reading recorded for that login (or one recorded with no login
+ * named); with none, the newest reading of any login under the alias (the one recorded last, on a tie).
+ */
+function readingFor(alias: string, grant?: string | null): CodexUsage | null {
+  const m = readings.get(alias);
+  if (!m) return null;
+  if (grant !== undefined && grant !== null) return m.get(grant) ?? m.get('') ?? null;
+  let newest: CodexUsage | null = null;
+  for (const u of m.values()) if (!newest || u.observedAt >= newest.observedAt) newest = u;
+  return newest;
+}
 /**
  * A seat's read generation. forgetCodexUsage advances it; a read that started under an older generation
  * (a poll, a refresh, a reset's own read) is not recorded when it completes, so it cannot put back what
@@ -169,14 +186,46 @@ export interface CodexResetCredits {
 
 const resetCredits = new Map<string, CodexResetCredits>();
 
+/** A reset count: a JSON number or a string of digits (the endpoint has sent both); absent is null. */
+function countOf(raw: unknown): number | null | typeof INVALID {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : INVALID;
+  if (typeof raw === 'string' && /^\s*\d+\s*$/.test(raw)) return Number(raw.trim());
+  return INVALID;
+}
+
+/**
+ * The reset counts of a /wham/usage answer: `ok` with the counts (null when the answer carries none),
+ * or not ok when the field is there and is not counts (an array, an object or another type as a count).
+ */
+export function readCodexResetCredits(body: unknown, now: number = Date.now()): { ok: true; credits: CodexResetCredits | null } | { ok: false } {
+  if (!body || typeof body !== 'object') return { ok: true, credits: null };
+  const credits = (body as { rate_limit_reset_credits?: unknown }).rate_limit_reset_credits;
+  if (credits === undefined || credits === null) return { ok: true, credits: null };
+  if (typeof credits !== 'object' || Array.isArray(credits)) return { ok: false };
+  const c = credits as { available_count?: unknown; applicable_available_count?: unknown };
+  const availableCount = countOf(c.available_count);
+  const applicableAvailableCount = countOf(c.applicable_available_count);
+  if (availableCount === INVALID || applicableAvailableCount === INVALID) return { ok: false };
+  if (availableCount === null && applicableAvailableCount === null) return { ok: true, credits: null };
+  return { ok: true, credits: { availableCount, applicableAvailableCount, observedAt: now } };
+}
+
 export function parseCodexResetCredits(body: unknown, now: number = Date.now()): CodexResetCredits | null {
-  if (!body || typeof body !== 'object') return null;
-  const credits = (body as { rate_limit_reset_credits?: { available_count?: unknown; applicable_available_count?: unknown } }).rate_limit_reset_credits;
-  if (!credits || typeof credits !== 'object') return null;
-  const availableCount = finite(credits.available_count);
-  const applicableAvailableCount = finite(credits.applicable_available_count);
-  if (availableCount === null && applicableAvailableCount === null) return null;
-  return { availableCount, applicableAvailableCount, observedAt: now };
+  const r = readCodexResetCredits(body, now);
+  return r.ok ? r.credits : null;
+}
+
+/**
+ * A /wham/usage answer as one reading: its windows and its counts, both valid, or null. A caller records
+ * nothing from an answer this refuses, so a bad part cannot replace what was known.
+ */
+export function readCodexUsageBody(body: unknown, now: number = Date.now()): { usage: CodexUsage; credits: CodexResetCredits | null } | null {
+  const usage = parseCodexUsageEndpoint(body, now);
+  if (!usage) return null;
+  const c = readCodexResetCredits(body, now);
+  if (!c.ok) return null;
+  return { usage, credits: c.credits };
 }
 
 export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null, generation?: number): void {
@@ -209,51 +258,64 @@ export function forgetCodexUsage(alias: string): void {
 }
 
 /**
- * Record a reading for a seat. A newer reading replaces an older one; an older one never replaces a newer
- * one. With `generation`, a read that started before the seat's readings were last forgotten is dropped.
+ * Record a reading for a seat's login (`grant`). A newer reading replaces an older one of that login; an
+ * older one never replaces a newer one. With `generation`, a read that started before the seat's readings
+ * were last forgotten is dropped.
  */
-export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number): void {
+export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number, grant?: string | null): void {
   if (generation !== undefined && generation !== codexUsageGeneration(alias)) return;
-  noteRoom(alias, usage);
-  const prev = readings.get(alias);
+  const m = readings.get(alias) ?? new Map<string, CodexUsage>();
+  const key = grant ?? '';
+  const prev = m.get(key);
   if (prev && prev.observedAt > usage.observedAt) return;
-  readings.set(alias, usage);
+  m.delete(key);
+  m.set(key, usage);
+  // The readings of a seat's last few logins; older ones belong to logins long replaced.
+  while (m.size > 4) m.delete(m.keys().next().value as string);
+  readings.set(alias, m);
 }
 
 /**
- * When a seat was last seen with room, per window slot and for the seat as a whole: the newest
- * observedAt of a reading that showed that window below 100% (or rolled over), and of one with headroom.
- * A reset spent on a limit is held until a reading after the spend shows its window with room
- * (codexRoomSeenSince), whichever path read it: the reset's own read, a refresh, a model response.
+ * Room seen per ChatGPT account (codexAccountKey) and per limit: a window by its slot and length
+ * (`primary:10080`) seen below 100% or rolled over, and 'any' for headroom on the seat as a whole. Each
+ * holds the newest time a read that showed it BEGAN. A reset spent on a limit is held until a read begun
+ * after the spend shows that limit with room (codexRoomSeenSince): the reset's own read-back, a refresh,
+ * a model answer, through any login of the account. Missing detail (no such window) is not room.
  */
-const roomSeen = new Map<string, { primary?: number; secondary?: number; any?: number }>();
-function noteRoom(alias: string, u: CodexUsage): void {
-  const seen = roomSeen.get(alias) ?? {};
+const roomSeen = new Map<string, Map<string, number>>();
+export function codexLimitKey(slot: 'primary' | 'secondary' | 'any', windowMinutes: number | null): string {
+  return slot === 'any' ? 'any' : `${slot}:${windowMinutes ?? '?'}`;
+}
+export function noteCodexRoom(account: string, u: CodexUsage, startedAt: number): void {
+  const seen = roomSeen.get(account) ?? new Map<string, number>();
+  const mark = (key: string): void => { seen.set(key, Math.max(seen.get(key) ?? 0, startedAt)); };
   for (const slot of ['primary', 'secondary'] as const) {
     const w = u[slot];
-    if (w && (w.usedPercent < 100 || (w.resetAt !== null && w.resetAt <= u.observedAt))) seen[slot] = Math.max(seen[slot] ?? 0, u.observedAt);
+    if (w && (w.usedPercent < 100 || (w.resetAt !== null && w.resetAt <= u.observedAt))) mark(codexLimitKey(slot, w.windowMinutes));
   }
-  if ((usageHeadroom(u, u.observedAt) ?? 0) > 0) seen.any = Math.max(seen.any ?? 0, u.observedAt);
-  roomSeen.set(alias, seen);
+  if ((usageHeadroom(u, u.observedAt) ?? 0) > 0) mark('any');
+  roomSeen.set(account, seen);
 }
-/** Whether a reading observed after `since` showed room in `slot` ('any': headroom for the seat as a whole). */
-export function codexRoomSeenSince(alias: string, slot: 'primary' | 'secondary' | 'any', since: number): boolean {
-  const t = roomSeen.get(alias)?.[slot];
-  return t !== undefined && t > since;
+/** Whether a read begun after `since` showed room in `limit` (codexLimitKey) for the account. */
+export function codexRoomSeenSince(account: string, limit: string, since: number): boolean {
+  const at = roomSeen.get(account)?.get(limit);
+  return at !== undefined && at > since;
 }
 
 /**
- * The response hook: parse and record in one call; a header-less response changes nothing. With
- * `generation` (taken when the request was sent), a response to a request sent before the seat's
- * readings were forgotten records nothing.
+ * The response hook: parse and record in one call, for the login that asked (`grant`); a header-less
+ * response changes nothing. With `generation` (taken when the request was sent), a response to a request
+ * sent before the seat's readings were forgotten records nothing.
  */
-export function noteCodexUsageHeaders(alias: string, h: HeaderReader, now: number = Date.now(), generation?: number): void {
+export function noteCodexUsageHeaders(alias: string, h: HeaderReader, now: number = Date.now(), generation?: number, grant?: string | null): CodexUsage | null {
   const u = parseCodexUsageHeaders(h, now);
-  if (u) recordCodexUsage(alias, u, generation);
+  if (u) recordCodexUsage(alias, u, generation, grant);
+  // The reading, recorded or not, so the caller can note the room it shows for the account (noteCodexRoom).
+  return u;
 }
 
-export function codexUsageFor(alias: string): CodexUsage | null {
-  return readings.get(alias) ?? null;
+export function codexUsageFor(alias: string, grant?: string | null): CodexUsage | null {
+  return readingFor(alias, grant);
 }
 
 /** Test seam. */
@@ -276,8 +338,8 @@ function effectiveUsed(w: CodexUsageWindow | null, now: number): number | null {
  * has no reading. A reached-limit flag reads as 0 until every window it could
  * refer to has rolled.
  */
-export function codexHeadroom(alias: string, now: number = Date.now()): number | null {
-  const u = readings.get(alias);
+export function codexHeadroom(alias: string, now: number = Date.now(), grant?: string | null): number | null {
+  const u = readingFor(alias, grant);
   return u ? usageHeadroom(u, now) : null;
 }
 
@@ -300,8 +362,8 @@ export function usageHeadroom(u: CodexUsage, now: number = Date.now()): number |
  * When the seat's LONGEST window rolls over, epoch ms, if it is still ahead —
  * the codex mirror of the Claude pool's 7-day reset, for `expiring-first`.
  */
-export function codexLongWindowResetAt(alias: string, now: number = Date.now()): number | null {
-  const u = readings.get(alias);
+export function codexLongWindowResetAt(alias: string, now: number = Date.now(), grant?: string | null): number | null {
+  const u = readingFor(alias, grant);
   if (!u) return null;
   const windows = [u.primary, u.secondary].filter((w): w is CodexUsageWindow => w !== null);
   if (windows.length === 0) return null;
@@ -320,7 +382,7 @@ export interface CodexUsageView {
 }
 
 export function codexUsageView(alias: string, now: number = Date.now(), grant?: string | null): CodexUsageView | null {
-  const u = readings.get(alias);
+  const u = readingFor(alias, grant);
   if (!u) return null;
   const windows: CodexUsageView['windows'] = [];
   for (const slot of ['primary', 'secondary'] as const) {
@@ -329,7 +391,7 @@ export function codexUsageView(alias: string, now: number = Date.now(), grant?: 
   }
   const credits = codexResetCreditsFor(alias, grant);
   return {
-    headroom: codexHeadroom(alias, now), limitReached: u.limitReached, source: u.source, observedAt: new Date(u.observedAt).toISOString(), windows,
+    headroom: codexHeadroom(alias, now, grant), limitReached: u.limitReached, source: u.source, observedAt: new Date(u.observedAt).toISOString(), windows,
     resetCredits: credits ? { availableCount: credits.availableCount, applicableAvailableCount: credits.applicableAvailableCount, observedAt: new Date(credits.observedAt).toISOString() } : null,
   };
 }
