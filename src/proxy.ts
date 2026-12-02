@@ -591,7 +591,8 @@ export function parseKeyModelsHeader(v: string | string[] | undefined): string[]
     // Node's decoder skips characters outside the alphabet: only a value that is exactly the
     // canonical encoding of what it decodes to is read, anything else allows nothing.
     if (raw.length === 0 || bytes.toString('base64url') !== raw) return [];
-    const parsed = JSON.parse(bytes.toString('utf-8')) as unknown;
+    // Invalid UTF-8 is refused, not replaced: a fatal decoder throws, which allows nothing.
+    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
     if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((e) => typeof e === 'string' && e.length > 0)) return parsed as string[];
   } catch { /* falls through: allows nothing */ }
   return [];
@@ -3473,7 +3474,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     if (creditsFirst && tryCredits()) return 'credits';
     if (isOpenAI && plainModel && openaiBackend) {
       const fallbackBody = buildPoolFallbackBody(body, plainModel);
-      const sendable = fallbackBody !== null && (!allows || (wireModelOf(fallbackBody).length > 0 && allows(wireModelOf(fallbackBody))));
+      const fallbackWire = fallbackBody !== null && allows ? wireModelOf(fallbackBody) : '';
+      const sendable = fallbackBody !== null && (!allows || (fallbackWire.length > 0 && allows(fallbackWire)));
       if (fallbackBody && sendable) {
         console.log(`[dario] #${requestCount} pool exhausted mid-flight (429, no peer) → ${openaiBackend.name} as ${plainModel}`);
         requestCount++;
@@ -5758,8 +5760,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         } else if (openaiCanServe) {
           const fallbackBody = buildPoolFallbackBody(body, plainModel!);
           // The body as built, at the send: under a key's allowlist its model must be one the key allows.
+          const fallbackWire = fallbackBody !== null && fallbackAllows !== undefined ? wireModelOf(fallbackBody) : '';
           const refusedByKey = fallbackBody !== null && fallbackAllows !== undefined
-            && (wireModelOf(fallbackBody).length === 0 || !fallbackAllows(wireModelOf(fallbackBody)));
+            && (fallbackWire.length === 0 || !fallbackAllows(fallbackWire));
           if (!fallbackBody || refusedByKey) {
             writePoolUnavailable();
             return;

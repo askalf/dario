@@ -319,12 +319,17 @@ header('D: the chain names claude-sonnet-5[1m], which the template sends as the 
   before = claudeD.calls;
   r = await chat(PORT_D, gptTagged, GPT_SLUG); await r.text();
   check('a key that allows only the tagged name is refused: the base id is what would go up', r.status === 429 && claudeD.calls === before, `${r.status} ${claudeD.calls - before}`);
-  // A replay whose body has no readable model (not JSON, sent as is) is refused before any pattern is
-  // tried, a `*` list included.
+  // A replay whose body is not JSON never reaches a send: the front door turns it away. (The send
+  // check's refusal of an unreadable model is a guard no outside request can reach.)
   before = claudeD.calls;
   r = await fetch(`http://127.0.0.1:${PORT_D}/v1/messages`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': ROOT_KEY, 'x-dario-key-models': Buffer.from('["*"]').toString('base64url'), 'x-dario-continuation': '1' }, body: 'not json at all' });
   const eb = await r.text();
-  check('a replay whose model cannot be read is refused at the send, even under a `*` list', claudeD.calls === before && (r.status === 429 ? eb.includes('does not fall back') : r.status === 400), `${r.status} ${claudeD.calls - before} ${eb.slice(0, 200)}`);
+  check('a replay whose body is not JSON is turned away at the front door with 400, and nothing goes up', r.status === 400 && claudeD.calls === before, `${r.status} ${claudeD.calls - before} ${eb.slice(0, 200)}`);
+  // A list whose bytes are canonical base64url but not valid UTF-8 allows nothing.
+  const badUtf8 = Buffer.concat([Buffer.from('["gpt-*","'), Buffer.from([0xff, 0xfe]), Buffer.from('"]')]).toString('base64url');
+  const seenB = codex.responses;
+  r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { 'x-dario-key-models': badUtf8 }); await r.text();
+  check('a carried list that is not valid UTF-8 allows nothing', r.status === 429 && codex.responses === seenB, `${r.status} ${codex.responses - seenB}`);
 }
 
 header('E: the Claude seat 429s mid-flight, the chain names credits:claude-opus-5-5');
