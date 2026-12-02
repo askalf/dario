@@ -55,7 +55,7 @@ jobs:
       # repo (otherwise `gh issue list` exits with "fatal: not a git
       # repository"). actions/checkout supplies it; we don't actually
       # need any files from the checkout, just the .git directory.
-      - uses: askalf/ci/actions/checkout-with-retry@876960bbc7e3bd712c9e933a2612247f224e300e # main 2026-12-02, askalf/ci#284
+      - uses: askalf/ci/actions/checkout-with-retry@5785869efd90099bb859e6db702defe002ffa4c4 # main 2026-12-02, askalf/ci#287
         with:
           fetch-depth: 1
 
@@ -251,7 +251,7 @@ jobs:
       - name: Report
         if: steps.check.outputs.report == 'issue' || steps.check.outputs.report == 'close'
         continue-on-error: ${{ steps.check.outputs.report == 'close' }}
-        uses: askalf/ci/actions/drift-report@876960bbc7e3bd712c9e933a2612247f224e300e # main 2026-12-02, askalf/ci#284
+        uses: askalf/ci/actions/drift-report@5785869efd90099bb859e6db702defe002ffa4c4 # main 2026-12-02, askalf/ci#287
         with:
           label: cc-watcher-liveness
           label-color: B60205
