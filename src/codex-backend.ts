@@ -251,8 +251,8 @@ async function consumeHeld(
     recordCodexResetCredits(creds.alias, read.credits, grant, generation);
     recordCodexUsage(creds.alias, reading, generation, grant);
     const spent = spentLimits.get(account);
+    // Not at the limit: no reset now. A hold stands; only the per-limit room check below releases it.
     if (usageHeadroom(reading, now) !== 0) {
-      spentLimits.delete(account);
       return {
         ok: false, status: 409, outcome: 'not_spent',
         error: again

@@ -99,15 +99,14 @@ function endpointWindow(w: UsageEndpointWindow | null | undefined, now: number):
   const at = jsonNumber(w.reset_at);
   const after = jsonNumber(w.reset_after_seconds);
   if (used === INVALID || secs === INVALID || at === INVALID || after === INVALID) return INVALID;
+  // Every time the window carries is checked, whether it is used or not: one no Date can hold makes the
+  // window, and the reading, invalid.
+  const atMs = at === null ? null : toMs(at);
+  if (at !== null && atMs === null) return INVALID;
+  const afterMs = after === null ? null : now + after * 1000;
+  if (afterMs !== null && Math.abs(afterMs) > MAX_DATE_MS) return INVALID;
   if (used === null) return null;
-  let resetAt: number | null = null;
-  if (at !== null) {
-    resetAt = toMs(at);
-    if (resetAt === null) return INVALID;
-  } else if (after !== null) {
-    resetAt = now + after * 1000;
-    if (Math.abs(resetAt) > MAX_DATE_MS) return INVALID;
-  }
+  const resetAt: number | null = atMs ?? afterMs;
   return { usedPercent: used, windowMinutes: secs === null ? null : Math.round(secs / 60), resetAt };
 }
 
@@ -184,13 +183,17 @@ export interface CodexResetCredits {
   grant?: string | null;
 }
 
-const resetCredits = new Map<string, CodexResetCredits>();
+/** Reset counts per seat, per login (codexGrantKey; '' for none named), kept apart as readings are. */
+const resetCredits = new Map<string, Map<string, CodexResetCredits>>();
 
 /** A reset count: a JSON number or a string of digits (the endpoint has sent both); absent is null. */
 function countOf(raw: unknown): number | null | typeof INVALID {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : INVALID;
-  if (typeof raw === 'string' && /^\s*\d+\s*$/.test(raw)) return Number(raw.trim());
+  if (typeof raw === 'string' && /^\s*\d+\s*$/.test(raw)) {
+    const n = Number(raw.trim());
+    return Number.isFinite(n) ? n : INVALID;
+  }
   return INVALID;
 }
 
@@ -230,8 +233,12 @@ export function readCodexUsageBody(body: unknown, now: number = Date.now()): { u
 
 export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null, generation?: number): void {
   if (generation !== undefined && generation !== codexUsageGeneration(alias)) return;
-  if (credits) resetCredits.set(alias, { ...credits, grant });
-  else resetCredits.delete(alias);
+  // Only this login's counts are set or cleared: another login's under the alias are left as they are.
+  const m = resetCredits.get(alias) ?? new Map<string, CodexResetCredits>();
+  const key = grant ?? '';
+  if (credits) { m.delete(key); m.set(key, { ...credits, grant }); } else m.delete(key);
+  while (m.size > 4) m.delete(m.keys().next().value as string);
+  if (m.size) resetCredits.set(alias, m); else resetCredits.delete(alias);
 }
 
 /**
@@ -240,10 +247,12 @@ export function recordCodexResetCredits(alias: string, credits: CodexResetCredit
  * completes after the replacement.
  */
 export function codexResetCreditsFor(alias: string, grant?: string | null): CodexResetCredits | null {
-  const c = resetCredits.get(alias) ?? null;
-  if (!c) return null;
-  if (grant !== undefined && (c.grant ?? null) !== grant) return null;
-  return c;
+  const m = resetCredits.get(alias);
+  if (!m) return null;
+  if (grant !== undefined) return m.get(grant ?? '') ?? null;
+  let newest: CodexResetCredits | null = null;
+  for (const c of m.values()) if (!newest || c.observedAt >= newest.observedAt) newest = c;
+  return newest;
 }
 
 /**

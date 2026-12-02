@@ -295,7 +295,9 @@ export async function refreshCodexAccount(creds: CodexAccountCredentials): Promi
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
     expiresAt: tokens.expiresAt,
-    idToken: tokens.idToken,
+    // A refresh may answer without an id token (it is optional there). The login is the same, so it keeps
+    // the one it had: the account its readings, reset holds and lock are kept under does not move.
+    idToken: tokens.idToken ?? creds.idToken,
   };
   return commitCodexRefresh(creds, updated);
 }

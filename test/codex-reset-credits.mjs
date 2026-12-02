@@ -15,6 +15,7 @@ delete process.env.DARIO_CODEX_USAGE_URL;
 delete process.env.DARIO_CODEX_RESET_CREDITS_URL;
 const STUB_PORT = await freePort();
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${STUB_PORT}/backend-api/codex`;
+process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${STUB_PORT}/oauth/token`;
 const accountsDir = join(sandbox, '.dario', 'codex-accounts');
 await mkdir(accountsDir, { recursive: true });
 
@@ -76,6 +77,8 @@ const stub = createServer((req, res) => {
     const json = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
     // Matched on the path: a reset endpoint override may carry a query or a trailing slash.
     const path = req.url.split('?')[0].replace(/\/+$/, '');
+    // A token refresh that answers without an id token (it is optional on a refresh).
+    if (path === '/oauth/token' && req.method === 'POST') { json(200, { access_token: jwt('alpha-refreshed'), refresh_token: 'rt-alpha-refreshed', expires_in: 3600 }); return; }
     if (path === '/backend-api/wham/usage' && req.method === 'GET') {
       if (state.usageSeq && state.usageSeq.length) { json(200, state.usageSeq.shift()); return; }
       if (state.usageStatus !== 200 || (state.failUsageAfterConsume && state.consumed)) { json(state.usageStatus !== 200 ? state.usageStatus : 500, { error: 'nope' }); return; }
@@ -399,7 +402,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, grantedAt: 5 }));
   const [r1, r2] = await Promise.all([p1, p2]);
   check('a call queued behind another, whose seat was replaced meanwhile, is 409 and spends nothing', r1.status === 200 && r2.status === 409 && /removed or replaced/.test(r2.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([r1.status, r2.body.error]));
-  // Round 3: the hold is the limit, by what stays the same while it lasts, for the whole account.
+  // the hold is the limit, by what stays the same while it lasts, for the whole account.
   const week = (pct, extra = {}) => ({ used_percent: pct, limit_window_seconds: 604800, reset_at: state.resetAtSec, ...extra });
   const reading = (rl) => ({ rate_limit: { limit_reached: false, ...rl } });
   reset();
@@ -447,7 +450,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const sameLimit = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('...but a flag added between them is the same limit: the reset is used', sameLimit.status === 200 && upstreamCalls('/consume').length === 1, JSON.stringify(sameLimit.body));
 
-  // Round 3: usage writes are fenced by the login and the generation.
+  // usage writes are fenced by the login and the generation.
   reset();
   const gen = usage.codexUsageGeneration('alpha');
   usage.forgetCodexUsage('alpha');
@@ -467,7 +470,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
     JSON.stringify({ status: replacedMeanwhile.status, view: usage.codexUsageView('alpha'), reads: upstreamCalls('/wham/usage').length - usageReadsBefore }));
   await seat('alpha');
 
-  // Round 3: usage fields are JSON numbers, and times a Date can hold.
+  // usage fields are JSON numbers, and times a Date can hold.
   for (const [name, bad] of [['a used_percent of [100]', { used_percent: [100] }], ['a used_percent object', { used_percent: { toString: 1 } }], ['a reset_at no Date can hold', { reset_at: 1e300 }]]) {
     reset();
     state.usageRawJson = reading({ primary_window: week(100, bad) });
@@ -480,7 +483,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const badReadback = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('a reading no Date can hold after a reset used: 200 with usageFresh false, not a 400', badReadback.status === 200 && badReadback.body.usageFresh === false, JSON.stringify(badReadback.body));
 
-  // Round 3: a list names each reset once, with an id and a status; the consume's status stands alone.
+  // a list names each reset once, with an id and a status; the consume's status stands alone.
   reset();
   state.credits = [credit('RateLimitResetCredit_a'), { ...credit('RateLimitResetCredit_a'), status: 'redeemed' }];
   const dup = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
@@ -494,7 +497,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const refusedDrop = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('a 400 whose body breaks off, the reset still available: not_spent, with the status', refusedDrop.status === 502 && refusedDrop.body.outcome === 'not_spent' && /upstream HTTP 400/.test(refusedDrop.body.error), JSON.stringify(refusedDrop.body));
 
-  // Round 4: refresh statuses belong to the login that was read.
+  // refresh statuses belong to the login that was read.
   reset();
   state.usageDelayMs = 80;
   const refreshing = (async () => { const res = mockRes(); await handleAdminRequest(mockReq('GET', '/admin/codex/accounts?refresh=1'), res, '/admin/codex/accounts', deps); return JSON.parse(res.body); })();
@@ -507,7 +510,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   await rm(join(accountsDir, 'charlie.json'));
   await seat('alpha');
 
-  // Round 3: the consume endpoint is built on the configured list URL's path, its query kept.
+  // the consume endpoint is built on the configured list URL's path, its query kept.
   check('consume URL: /consume on the path, the query kept', backend.consumeUrlOf('https://gateway.example/resets?route=codex') === 'https://gateway.example/resets/consume?route=codex');
   check('...a trailing slash makes no double slash', backend.consumeUrlOf('https://gateway.example/resets/') === 'https://gateway.example/resets/consume');
   check('...and a setting that is no URL is none', backend.consumeUrlOf('not a url') === null);
@@ -520,7 +523,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   check('through an override with a query and a trailing slash, the list and the consume reach their paths, the query kept',
     /"ok":true/.test(viaOverride) && hits.some((h) => h.method === 'POST' && h.url === '/backend-api/wham/rate-limit-reset-credits/consume?route=codex')
       && hits.some((h) => h.method === 'GET' && h.url === '/backend-api/wham/rate-limit-reset-credits/?route=codex'), JSON.stringify({ viaOverride, hits: hits.map((h) => `${h.method} ${h.url}`) }));
-  // Round 5: a held limit is released only by a read begun after the spend that showed it with room.
+  // a held limit is released only by a read begun after the spend that showed it with room.
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   reset();
   state.usageLags = true; state.noWindows = true; state.limitReached = true;
@@ -559,7 +562,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const afterEarly = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
   check('room shown by a read that began before the spend does not release it, though it ended after', spentWhileOut.status === 200 && afterEarly.status === 409 && /already used on this limit/.test(afterEarly.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([spentWhileOut.status, afterEarly.body.error]));
 
-  // Round 5: readings belong to the login that read them.
+  // readings belong to the login that read them.
   reset();
   state.listDelayMs = 80;
   const duringList = admin('POST', '/admin/codex/accounts/alpha/reset-credit');
@@ -573,7 +576,7 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
     JSON.stringify({ status: listReplaced.status, error: listReplaced.body.error, view: usage.codexUsageView('alpha', Date.now(), newGrant) }));
   await seat('alpha');
 
-  // Round 5: the counts in an answer are read as strictly as its windows, and a bad answer changes nothing.
+  // the counts in an answer are read as strictly as its windows, and a bad answer changes nothing.
   for (const [name, counts] of [['an available_count object', { available_count: { toString: 1 } }], ['an available_count of [2]', { available_count: [2] }], ['counts that are a list', [1, 2]]]) {
     reset();
     state.usageRawJson = { ...reading({ primary_window: week(100) }), rate_limit_reset_credits: counts };
@@ -591,6 +594,52 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   const kept = usage.codexUsageView('alpha', Date.now(), backend.codexGrantKey(alphaSeat));
   check('a refresh whose answer is not a reading, or whose counts are not counts, keeps both the windows and the counts it had', firstRead === true && badRead === false && badCounts === false && kept?.windows?.[0]?.usedPercent === 30 && kept?.resetCredits?.availableCount === 3, JSON.stringify(kept));
   check('counts as strings of digits are still read', usage.readCodexResetCredits({ rate_limit_reset_credits: { available_count: ' 2 ' } }).credits?.availableCount === 2);
+  // A reading that does not allow a reset is a 409, and leaves the hold as it was.
+  for (const [name, notAtLimit] of [['a shorter window at 40%', reading({ primary_window: { used_percent: 40, limit_window_seconds: 18000, reset_at: state.resetAtSec - 3600 } })], ['the flag false with no window', { rate_limit: { limit_reached: false } }]]) {
+    reset();
+    state.usageLags = true;
+    const spent = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+    state.usageRawJson = notAtLimit;
+    const between = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+    state.usageRawJson = null;
+    const weekBack = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+    check(`a held week survives ${name} in between: 200, 409, 409, one reset used`, spent.status === 200 && between.status === 409 && weekBack.status === 409 && /already used on this limit/.test(weekBack.body.error) && upstreamCalls('/consume').length === 1,
+      JSON.stringify([spent.status, between.status, between.body.error, weekBack.status, weekBack.body.error]));
+  }
+
+  // Counts belong to the login that read them: an old login's late read leaves the new one's.
+  reset();
+  state.usageDelayMs = 80;
+  const oldLogin = { alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000 };
+  const lateOld = backend.seedCodexUsage(oldLogin);
+  await sleep(20);
+  const newLogin = { ...oldLogin, grantedAt: 13 };
+  await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify(newLogin));
+  state.weekly = 20; state.held = 3; state.usable = 1;
+  const newRead = await backend.seedCodexUsage(newLogin);
+  await lateOld;
+  const newView = usage.codexUsageView('alpha', Date.now(), backend.codexGrantKey(newLogin));
+  check('a replacement\'s counts and windows survive the old login\'s read that ends after them', newRead === true && newView?.resetCredits?.availableCount === 3 && newView?.windows?.[0]?.usedPercent === 20, JSON.stringify(newView));
+  await seat('alpha');
+
+  // A token refresh that returns no id token keeps the login's identity, and so its hold.
+  reset();
+  await writeFile(join(accountsDir, 'alpha.json'), JSON.stringify({ alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-refresh') }));
+  state.usageLags = true;
+  const beforeRefresh = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  const loaded = (await accounts.loadAllCodexAccounts()).find((a) => a.alias === 'alpha');
+  const tokenRefreshed = await accounts.refreshCodexAccount(loaded);
+  const afterRefresh = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a refresh with no id token keeps the one the login had', tokenRefreshed.idToken === loaded.idToken && tokenRefreshed.accessToken === jwt('alpha-refreshed') && backend.codexAccountKey(tokenRefreshed) === 'acct-refresh', JSON.stringify({ id: tokenRefreshed.idToken === loaded.idToken, key: backend.codexAccountKey(tokenRefreshed) }));
+  check('...so a limit held before it is still held after it: one reset used', beforeRefresh.status === 200 && afterRefresh.status === 409 && /already used on this limit/.test(afterRefresh.body.error) && upstreamCalls('/consume').length === 1, JSON.stringify([beforeRefresh.status, afterRefresh.status, afterRefresh.body.error]));
+  await seat('alpha');
+
+  // Every time a window carries is checked, and a count that is not finite is no count.
+  reset();
+  state.usageRawJson = reading({ primary_window: week(100), secondary_window: { reset_at: 1e300 } });
+  const farTime = await admin('POST', '/admin/codex/accounts/alpha/reset-credit');
+  check('a window with only a reset time no Date can hold makes the answer no reading: 502, nothing used', farTime.status === 502 && upstreamCalls('/consume').length === 0, JSON.stringify(farTime.body));
+  check('a count string too long to be a finite number is not a count', usage.readCodexResetCredits({ rate_limit_reset_credits: { available_count: '9'.repeat(400) } }).ok === false);
   await seat('alpha');
   reset();
 }
