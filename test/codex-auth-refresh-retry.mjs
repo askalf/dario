@@ -338,6 +338,31 @@ header('translated path: a refresh on the same login still retries');
   check('not refused', res.statusCode !== 400, String(res.statusCode));
 }
 
+header('a refresh that omits id_token keeps the login it refreshed');
+{
+  tokenCalls = 0;
+  mint = () => ({ access_token: 'tok-no-id', refresh_token: 'ref-no-id', expires_in: 3600 });
+  const seen = [];
+  const res = fakeRes();
+  const stored = await seat('seat-l4', { idToken: idTokenFor('acct-mine'), grantedAt: 1 });
+  await forwardToCodex({}, res, BODY, stored, '*', {}, 5000, false, 'anthropic',
+    upstreamSeq([401, 200], seen), false, undefined, () => {}, undefined, undefined, undefined, codexLoginOf(stored));
+  check('the retry carried the refreshed token', seen.length === 2 && seen[1] === 'Bearer tok-no-id', JSON.stringify(seen));
+  check('not refused', res.statusCode !== 400, String(res.statusCode));
+}
+
+header('a seat with no verifiable login never serves a stateful turn');
+{
+  tokenCalls = 0;
+  const seen = [];
+  const res = fakeRes();
+  const stored = await seat('seat-l5', {});
+  const served = await forwardToCodex({}, res, BODY, stored, '*', {}, 5000, false, 'anthropic',
+    upstreamSeq([200], seen), true, undefined, () => {}, undefined, undefined, undefined, codexLoginOf(stored));
+  check('the upstream was never asked', seen.length === 0, `calls=${seen.length}`);
+  check('answered 400 naming the unverifiable login', served === true && res.statusCode === 400 && res.body.includes('no ChatGPT login dario can verify'), `${res.statusCode} ${res.body}`);
+}
+
 tokenServer.close();
 await rm(tmpHome, { recursive: true, force: true }).catch(() => {});
 console.log(`\n${pass} passed, ${fail} failed`);

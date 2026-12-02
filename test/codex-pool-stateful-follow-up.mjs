@@ -21,6 +21,8 @@ const PROXY_PORT = await freePort();
 const SLUG = 'gpt-target';
 const SEATS = ['alpha', 'bravo', 'charlie'];
 const DELTA_ONLY = 'gpt-delta-only';
+const SUFFIXED = 'gpt-suffix';
+const CATALOG_SLUG = { delta: DELTA_ONLY, echo: SUFFIXED, foxtrot: `${SUFFIXED}:high` };
 
 const state = { rateLimit: new Set(), unauthorized: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0, duringRefresh: null };
 const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
@@ -46,7 +48,7 @@ const codexStub = createServer((req, res) => {
   }
   if (req.url.startsWith('/models')) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ models: [{ slug: alias === 'delta' ? DELTA_ONLY : SLUG, visibility: 'list' }] }));
+    res.end(JSON.stringify({ models: [{ slug: CATALOG_SLUG[alias] ?? SLUG, visibility: 'list' }] }));
     return;
   }
   if (req.url.startsWith('/responses')) {
@@ -54,7 +56,7 @@ const codexStub = createServer((req, res) => {
     req.on('data', (c) => { raw += c; });
     req.on('end', async () => {
       const body = JSON.parse(raw || '{}');
-      state.seen.push({ alias, previous: body.previous_response_id ?? null });
+      state.seen.push({ alias, previous: body.previous_response_id ?? null, model: body.model ?? null });
       if (state.unauthorized.has(alias)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'token rejected' } }));
@@ -104,7 +106,10 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
 }));
 const codexDir = join(tmpHome, '.dario', 'codex-accounts');
 await mkdir(codexDir, { recursive: true });
-const seat = (alias) => ({ alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: SIX_HOURS });
+const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+const GRANTED_AT = Date.now() - 86_400_000;
+const seat = (alias) => ({ alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: SIX_HOURS, idToken: idTokenFor(`acct-${alias}`), grantedAt: GRANTED_AT });
+const legacySeat = (alias) => ({ alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: SIX_HOURS });
 for (const alias of SEATS) await writeFile(join(codexDir, `${alias}.json`), JSON.stringify(seat(alias)));
 await mkdir(join(tmpHome, '.dario', 'backends'), { recursive: true });
 await writeFile(join(tmpHome, '.dario', 'backends', 'openai.json'), JSON.stringify({
@@ -210,10 +215,9 @@ header('a follow-up naming a response this proxy does not know is refused');
 
 header('a follow-up whose issuer alias now holds a different login is refused');
 {
-  const fakeIdToken = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
   const replacements = [
     ['a new login on this instance', { grantedAt: Date.now() }],
-    ['a login synced from another instance', { idToken: fakeIdToken('acct-elsewhere'), grantedAt: Date.now() - 1_000 }],
+    ['a login synced from another instance', { idToken: idTokenFor('acct-elsewhere'), grantedAt: Date.now() - 1_000 }],
   ];
   for (const [label, login] of replacements) {
     state.seen.length = 0;
@@ -301,9 +305,50 @@ header('a known follow-up that names another provider goes to that provider');
   accounts._resetCodexPoolForTest();
 }
 
+header('a follow-up whose issuer has no verifiable login is refused, even when the replacement looks the same');
+{
+  for (const alias of SEATS) await writeFile(join(codexDir, `${alias}.json`), JSON.stringify(legacySeat(alias)));
+  accounts._resetCodexPoolForTest();
+  state.seen.length = 0;
+  const opened = await ask({ text: 'a thread on a seat stored before login records' });
+  const issuer = servedBy();
+  check('the opening turn is served', opened.status === 200 && opened.id !== null, `${opened.status} ${opened.id}`);
+  await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({ ...legacySeat(issuer), accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped' }));
+  state.seen.length = 0;
+  const claudeBefore = claude.messages;
+  const followUp = await ask({ text: 'another record without a login', previous: opened.id });
+  check('refused with previous_response_not_found', followUp.status === 400 && followUp.body.includes('previous_response_not_found') && followUp.body.includes('no ChatGPT login dario can verify'),
+    `${followUp.status} ${followUp.body.slice(0, 200)}`);
+  check('the replacement record was never asked', state.seen.length === 0 && claude.messages === claudeBefore, state.seen.map((s) => s.alias).join(','));
+  for (const alias of SEATS) await writeFile(join(codexDir, `${alias}.json`), JSON.stringify(seat(alias)));
+  accounts._resetCodexPoolForTest();
+}
+
+header('an unknown follow-up reads an effort suffix against the pinned seat, not every seat');
+{
+  await writeFile(join(codexDir, 'echo.json'), JSON.stringify(seat('echo')));
+  await writeFile(join(codexDir, 'foxtrot.json'), JSON.stringify(seat('foxtrot')));
+  accounts.resetCodexPresenceCache();
+  process.env.DARIO_CODEX_ACCOUNT = 'foxtrot';
+  state.seen.length = 0;
+  const warm = await ask({ text: 'foxtrot lists the suffixed name literally', model: `${SUFFIXED}:high` });
+  check('foxtrot serves its literal slug', warm.status === 200 && servedBy() === 'foxtrot' && state.seen.at(-1)?.model === `${SUFFIXED}:high`,
+    `${warm.status} ${servedBy()} ${state.seen.at(-1)?.model}`);
+  process.env.DARIO_CODEX_ACCOUNT = 'echo';
+  state.seen.length = 0;
+  const followUp = await ask({ text: 'pinned to echo', previous: 'resp_unknown_suffix', model: `${SUFFIXED}:high` });
+  check('echo gets the follow-up', followUp.status === 200 && servedBy() === 'echo', `${followUp.status} ${servedBy()} ${followUp.body.slice(0, 160)}`);
+  check('with the slug echo lists, the suffix read off', state.seen.at(-1)?.model === SUFFIXED, String(state.seen.at(-1)?.model));
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  await unlink(join(codexDir, 'echo.json'));
+  await unlink(join(codexDir, 'foxtrot.json'));
+  accounts.resetCodexPresenceCache();
+  accounts._resetCodexPoolForTest();
+}
+
 header('a login replaced while the issuer refreshes never receives the follow-up');
 {
-  const replacement = (alias) => ({ alias, accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped', expiresAt: SIX_HOURS, grantedAt: Date.now() });
+  const replacement = (alias) => ({ alias, accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped', expiresAt: SIX_HOURS, idToken: idTokenFor('acct-swapped'), grantedAt: Date.now() });
   const cases = [
     ['a refresh before dispatch', (issuer) => writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({ ...seat(issuer), expiresAt: Date.now() + 60_000 }))],
     ['a refresh after the backend rejects the token', async (issuer) => { state.unauthorized.add(issuer); }],
@@ -334,7 +379,7 @@ header('a response served after a refresh changed the login is owned by the logi
   process.env.DARIO_CODEX_ACCOUNT = 'bravo';
   state.unauthorized.add('bravo');
   state.duringRefresh = () => writeFile(join(codexDir, 'bravo.json'), JSON.stringify({
-    alias: 'bravo', accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped', expiresAt: SIX_HOURS, grantedAt: Date.now(),
+    alias: 'bravo', accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped', expiresAt: SIX_HOURS, idToken: idTokenFor('acct-swapped'), grantedAt: Date.now(),
   }));
   state.seen.length = 0;
   const opened = await ask({ text: 'a thread whose token is rejected' });

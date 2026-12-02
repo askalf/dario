@@ -294,7 +294,7 @@ export async function refreshCodexAccount(creds: CodexAccountCredentials): Promi
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
     expiresAt: tokens.expiresAt,
-    idToken: tokens.idToken,
+    idToken: tokens.idToken ?? creds.idToken,
   };
   return commitCodexRefresh(creds, updated);
 }
@@ -729,7 +729,7 @@ function leastBusyCodexSeat<T extends { alias: string }>(seats: readonly T[]): T
 
 export interface CodexResponseOwner {
   alias: string;
-  login: string;
+  login: string | null;
 }
 
 const codexResponseOwners = new Map<string, CodexResponseOwner>();
@@ -826,7 +826,8 @@ export function bindCodexStickyIfUnchanged(key: string | null | undefined, expec
  *   2. the seat this conversation is already bound to, unless it is cooling,
  *      cannot serve the model, or already has DARIO_CODEX_MAX_INFLIGHT_PER_SEAT
  *      requests in flight or picked and not yet forwarded. At that cap the
- *      turn goes elsewhere and the binding stays put.
+ *      turn goes to the least busy other seat that can take it, or stays when
+ *      there is none, and the binding stays put.
  *   3. among seats that are not cooling and can serve the model (an exact
  *      slug match beats one that needs an effort suffix read off, and a seat
  *      whose catalog is unread stays a candidate; a model no seat is known to
@@ -875,21 +876,23 @@ async function pickCodexAccount(
   const eligible = seatsThatFitModel(askableCodexSeats(all, opts?.exclude), opts?.modelFit);
 
   const key = opts?.stickyKey ?? null;
-  let boundSeatAtCap = false;
+  let boundAtCap: CodexAccountCredentials | null = null;
   if (key) {
     const bound = codexSticky.get(key);
     if (bound && !all.some((c) => c.alias === bound)) codexSticky.delete(key);
     const hit = eligible.find((c) => c.alias === bound);
     if (hit) {
-      if (byLoad && codexInFlightFor(hit.alias) >= codexMaxInFlightPerSeat()) boundSeatAtCap = true;
+      if (byLoad && codexInFlightFor(hit.alias) >= codexMaxInFlightPerSeat()) boundAtCap = hit;
       else return claim(hit);
     }
   }
 
-  const roomy = roomiestCodexSeats(eligible);
+  const overflow = boundAtCap ? eligible.filter((c) => c.alias !== boundAtCap.alias) : eligible;
+  const roomy = roomiestCodexSeats(overflow);
   const free = byLoad ? leastBusyCodexSeat(roomy) : roomy[0] ?? null;
+  if (boundAtCap) return claim(free ?? boundAtCap);
   if (!free) return null;
-  if (!key || boundSeatAtCap) return claim(free);
+  if (!key) return claim(free);
   if (opts?.deferBind) return { ...claim(free), bindsSticky: true, stickyBefore: codexSticky.get(key) ?? null };
   bindCodexSticky(key, free.alias);
   return claim(free);

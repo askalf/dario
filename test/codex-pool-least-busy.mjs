@@ -106,6 +106,23 @@ header('a conversation leaves its seat only while that seat is at the cap');
 }
 
 // ----------------------------------------------------------------------
+header('at the cap a tie still overflows to another seat');
+// ----------------------------------------------------------------------
+{
+  _resetCodexPoolForTest();
+  const convo = { stickyKey: 'conversation-tie' };
+  check('binds to alpha', aliasOf(serve(await claimCodexAccount(undefined, convo))) === 'alpha');
+  for (const alias of ['alpha', 'bravo', 'charlie']) for (let i = 0; i < 4; i++) codexInFlightStart(alias);
+  const overflow = await claimCodexAccount(undefined, convo);
+  check('every seat at 4: the turn goes to another seat', claimedAlias(overflow) !== null && claimedAlias(overflow) !== 'alpha', claimedAlias(overflow));
+  serve(overflow);
+  const alone = await claimCodexAccount(undefined, { ...convo, exclude: new Set(['bravo', 'charlie', 'drained']) });
+  check('with no other seat it can use, the turn stays on alpha', claimedAlias(alone) === 'alpha', claimedAlias(alone));
+  serve(alone);
+  for (const alias of ['alpha', 'bravo', 'charlie']) for (let i = 0; i < 4; i++) codexInFlightEnd(alias);
+}
+
+// ----------------------------------------------------------------------
 header('DARIO_CODEX_MAX_INFLIGHT_PER_SEAT sets the cap');
 // ----------------------------------------------------------------------
 {

@@ -35,7 +35,7 @@ import { loadAllAccounts, loadAccount, saveAccount, refreshAccountToken, adoptSh
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
-import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel, codexLoginOf, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
+import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel, codexLoginMismatch, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import { formatCacheTraceLine } from './cache-trace.js';
 import { effortForCodex, requestNamesEffort, withResponsesEffort } from './effort.js';
 import { thinkingToReasoningEffort, type AnthropicThinkingConfig } from './anthropic-responses-translate.js';
@@ -5254,16 +5254,18 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           };
           let codexSeatToLoad: CodexAccountCredentials | null = null;
           let codexFollowUpCatalog: readonly string[] | null = null;
+          let codexDestinationModels: readonly string[] | null = null;
           const codexFollowUpId = forcedProvider === null || forcedProvider === 'codex' ? previousResponseId : null;
           const codexIssuer = codexFollowUpId ? codexResponseOwner(codexFollowUpId) : null;
           if (codexIssuer && codexFollowUpId) {
             forcedProvider = 'codex';
             const issuerSeat = await loadCodexAccount(codexIssuer.alias);
-            if (issuerSeat && codexLoginOf(issuerSeat) === codexIssuer.login) {
+            const mismatch = issuerSeat ? codexLoginMismatch(issuerSeat, codexIssuer.login) : 'is no longer configured';
+            if (issuerSeat && mismatch === null) {
               codexClaim = claimCodexSeat(issuerSeat);
               codexSeatToLoad = issuerSeat;
             } else {
-              const why = issuerSeat ? 'now holds a different ChatGPT login' : 'is no longer configured';
+              const why = mismatch;
               codexStatefulMiss = `previous_response_id ${previousResponseId} was issued by ChatGPT account "${codexIssuer.alias}", which ${why}; no other account can look it up. Send the full input instead.`;
             }
           } else if (codexFollowUpId && await hasAnyCodexAccount()) {
@@ -5303,6 +5305,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               throw err;
             });
             codexCreds = load.creds;
+            codexDestinationModels = load.models;
             codexModels = codexFollowUpCatalog ? [...new Set([...codexFollowUpCatalog, ...load.models])] : load.models;
             codexUnavailable = load.unavailable;
           }
@@ -5322,9 +5325,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // Placed HERE rather than beside its siblings because `codexModels` is
           // THIS request's account's list, resolved just above; the suffix cannot
           // be told apart from a real id without it.
-          if (rawModel && codexModels.length > 0 && !isCodexModel(rawModel, codexModels)) {
+          const suffixCatalog = codexDestinationModels && codexDestinationModels.length > 0 ? codexDestinationModels : codexModels;
+          if (rawModel && suffixCatalog.length > 0 && !isCodexModel(rawModel, suffixCatalog)) {
             const eff = parseEffortSuffix(rawModel);
-            if (eff.effort && isCodexModel(eff.model, codexModels)) {
+            if (eff.effort && isCodexModel(eff.model, suffixCatalog)) {
               if (verbose) console.log(`[dario] effort suffix: ${rawModel} → model ${eff.model} (codex, effort: ${eff.effort})`);
               requestEffort = eff.effort;
               rawModel = eff.model;

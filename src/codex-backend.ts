@@ -474,8 +474,16 @@ export function extractChatGPTAccountId(idToken: string | undefined): string | n
   }
 }
 
-export function codexLoginOf(creds: CodexAccountCredentials): string {
-  return `${creds.grantedAt ?? '-'}:${extractChatGPTAccountId(creds.idToken) ?? '-'}`;
+export function codexLoginOf(creds: CodexAccountCredentials): string | null {
+  const accountId = extractChatGPTAccountId(creds.idToken);
+  if (creds.grantedAt === undefined || accountId === null) return null;
+  return `${creds.grantedAt}:${accountId}`;
+}
+
+export function codexLoginMismatch(candidate: CodexAccountCredentials, requiredLogin: string | null): string | null {
+  const login = codexLoginOf(candidate);
+  if (login === null || requiredLogin === null) return 'has no ChatGPT login dario can verify';
+  return login === requiredLogin ? null : 'now holds a different ChatGPT login';
 }
 
 type ChatMessage = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string };
@@ -1242,7 +1250,7 @@ async function forwardResponsesToCodexUntracked(
   deferOnUnavailable = false,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
-  requiredLogin?: string,
+  requiredLogin?: string | null,
 ): Promise<boolean> {
   const startedAt = Date.now();
   // Timing split (src/timing.ts): the first outbound fetch and the headers of
@@ -1320,10 +1328,11 @@ async function forwardResponsesToCodexUntracked(
     // it sends in the body.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
     const refuseOtherLogin = (candidate: CodexAccountCredentials): boolean => {
-      if (requiredLogin === undefined || codexLoginOf(candidate) === requiredLogin) return false;
+      const mismatch = requiredLogin === undefined ? null : codexLoginMismatch(candidate, requiredLogin);
+      if (mismatch === null) return false;
       if (!clientGone) {
         res.writeHead(400, { 'Content-Type': 'application/json', ...securityHeaders });
-        res.end(JSON.stringify({ error: { message: `previous_response_id ${String(body.previous_response_id)} was issued by ChatGPT account "${candidate.alias}", which now holds a different ChatGPT login; no other account can look it up. Send the full input instead.`, type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' } }));
+        res.end(JSON.stringify({ error: { message: `previous_response_id ${String(body.previous_response_id)} was issued by ChatGPT account "${candidate.alias}", which ${mismatch}; no other account can look it up. Send the full input instead.`, type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' } }));
       }
       report(clientGone ? 499 : 400, null);
       return true;
@@ -1489,7 +1498,7 @@ async function forwardToCodexUntracked(
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
   /** Same guard as forwardResponsesToCodexUntracked. No previous_response_id reaches this path today (only /v1/responses carries one), but a stateful turn sent here must still go only to the login that issued it, so both forwarders refuse a swapped login the same way. */
-  requiredLogin?: string,
+  requiredLogin?: string | null,
 ): Promise<boolean> {
   void req;
   const isAnthropic = shape === 'anthropic';
@@ -1625,10 +1634,11 @@ async function forwardToCodexUntracked(
     // session the backend routes the conversation by.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: String(scrubbed.prompt_cache_key ?? ''), model: String(scrubbed.model ?? model) };
     const refuseOtherLogin = (candidate: CodexAccountCredentials): boolean => {
-      if (requiredLogin === undefined || codexLoginOf(candidate) === requiredLogin) return false;
+      const mismatch = requiredLogin === undefined ? null : codexLoginMismatch(candidate, requiredLogin);
+      if (mismatch === null) return false;
       if (!clientGone) {
         res.writeHead(400, { 'Content-Type': 'application/json', ...securityHeaders });
-        res.end(errBody(`ChatGPT account "${candidate.alias}" now holds a different ChatGPT login than the one this request must reach; no other account can serve it.`));
+        res.end(errBody(`ChatGPT account "${candidate.alias}" ${mismatch}, and only the login that issued this request's previous response can serve it.`));
       }
       report(clientGone ? 499 : 400, null, clientWantsStream, model);
       return true;

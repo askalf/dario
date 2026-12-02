@@ -85,7 +85,8 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
   expiresAt: SIX_HOURS, scopes: ['user:inference'], deviceId: 'dev-1', accountUuid: 'uuid-1',
 }));
 await mkdir(join(tmpHome, '.dario', 'codex-accounts'), { recursive: true });
-const seat = (alias) => ({ alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: SIX_HOURS });
+const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+const seat = (alias) => ({ alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: SIX_HOURS, idToken: idTokenFor(`acct-${alias}`), grantedAt: Date.now() - 86_400_000 });
 for (const alias of Object.keys(CATALOGS)) {
   await writeFile(join(tmpHome, '.dario', 'codex-accounts', `${alias}.json`), JSON.stringify(seat(alias)));
 }
