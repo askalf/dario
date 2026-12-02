@@ -194,6 +194,8 @@ export interface CodexResetCredits {
 
 /** Reset counts per seat, per login (codexGrantKey; '' for none named), kept apart as readings are. */
 const resetCredits = new Map<string, Map<string, CodexResetCredits>>();
+/** The ticket of the last read whose counts were recorded, per `${alias}\n${grant}`, counts or none. */
+const countTickets = new Map<string, number>();
 
 /** A reset count: a JSON number or a string of digits (the endpoint has sent both); absent is null. */
 function countOf(raw: unknown): number | null | typeof INVALID {
@@ -240,14 +242,18 @@ export function readCodexUsageBody(body: unknown, now: number = Date.now()): { u
   return { usage, credits: c.credits };
 }
 
-export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null, generation?: number): void {
+export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null, generation?: number, ticket?: number): void {
   if (generation !== undefined && generation !== codexUsageGeneration(alias, grant)) return;
+  // With `ticket` (codexReadTicket, taken as the read started), counts follow read order per login, setting
+  // or clearing alike: a read that started before the last one recorded changes nothing.
+  if (ticket !== undefined) {
+    const order = `${alias}\n${grant ?? ''}`;
+    if (ticket < (countTickets.get(order) ?? 0)) return;
+    countTickets.set(order, ticket);
+  }
   // Only this login's counts are set or cleared: another login's under the alias are left as they are.
   const m = resetCredits.get(alias) ?? new Map<string, CodexResetCredits>();
   const key = grant ?? '';
-  // An older read that answers after a newer one changes nothing, as with windows.
-  const prev = m.get(key);
-  if (prev && credits && prev.observedAt > credits.observedAt) return;
   if (credits) { m.delete(key); m.set(key, { ...credits, grant }); } else m.delete(key);
   while (m.size > 4) m.delete(m.keys().next().value as string);
   if (m.size) resetCredits.set(alias, m); else resetCredits.delete(alias);
@@ -369,6 +375,7 @@ export function _resetCodexUsageForTest(): void {
   resetCredits.clear();
   generations.clear();
   loginGenerations.clear();
+  countTickets.clear();
   roomSeen.clear();
 }
 

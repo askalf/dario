@@ -93,7 +93,7 @@ export async function seedCodexUsage(
     const roomKey = codexAccountKey(creds);
     if (roomKey) noteCodexRoom(roomKey, read.usage, ticket, Date.now());
     if (generation !== codexUsageGeneration(creds.alias, grant)) return false;
-    recordCodexResetCredits(creds.alias, read.credits, grant, generation);
+    recordCodexResetCredits(creds.alias, read.credits, grant, generation, ticket);
     recordCodexUsage(creds.alias, read.usage, generation, grant);
     return true;
   } catch {
@@ -276,7 +276,7 @@ async function consumeHeld(
     if (read === null) return { ok: false, status: 502, outcome: 'not_spent', error: 'reading usage failed (the answer is not a usage reading)' };
     const reading = read.usage;
     for (const key of keys) noteCodexRoom(key, reading, ticket, now);
-    recordCodexResetCredits(creds.alias, read.credits, grant, generation);
+    recordCodexResetCredits(creds.alias, read.credits, grant, generation, ticket);
     recordCodexUsage(creds.alias, reading, generation, grant);
     // Not at the limit: no reset now. A hold stands; only the per-limit room check below releases it.
     if (usageHeadroom(reading, now) !== 0) {

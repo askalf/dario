@@ -788,10 +788,30 @@ header('reset-credit hardening: one reset per limit, an acknowledged use, honest
   await slowSeed;
   check('...and a poll counts it from when it started too: the window is already rolled when the answer lands', usage.codexHeadroom('alpha') === 1, JSON.stringify(usage.codexUsageView('alpha')));
 
+  // Counts follow read order per login, setting or clearing alike, whatever order the answers land in.
   reset();
-  usage.recordCodexResetCredits('alpha', { availableCount: 2, applicableAvailableCount: 1, observedAt: 2000 }, 'g');
-  usage.recordCodexResetCredits('alpha', { availableCount: 5, applicableAvailableCount: 5, observedAt: 1000 }, 'g');
+  const c = (n) => ({ availableCount: n, applicableAvailableCount: n, observedAt: Date.now() });
+  usage.recordCodexResetCredits('alpha', c(2), 'g', undefined, 20);
+  usage.recordCodexResetCredits('alpha', c(5), 'g', undefined, 10);
   check('an older count read that answers after a newer one changes nothing', usage.codexResetCreditsFor('alpha', 'g')?.availableCount === 2);
+  usage.recordCodexResetCredits('alpha', c(3), 'h', undefined, 20);
+  usage.recordCodexResetCredits('alpha', null, 'h', undefined, 10);
+  check('...an older read without counts does not erase newer counts', usage.codexResetCreditsFor('alpha', 'h')?.availableCount === 3);
+  usage.recordCodexResetCredits('alpha', null, 'k', undefined, 20);
+  usage.recordCodexResetCredits('alpha', c(7), 'k', undefined, 10);
+  check('...and a newer read without counts is not undone by an older one with them', usage.codexResetCreditsFor('alpha', 'k') === null);
+  reset();
+  const countLogin = { alias: 'alpha', accessToken: jwt('alpha'), refreshToken: 'rt-alpha', expiresAt: Date.now() + 3_600_000, idToken: idOf('acct-alpha') };
+  const olderGate = (state.gates.usage = makeGate());
+  state.withCounts = false;
+  const olderRead = backend.seedCodexUsage(countLogin);
+  await olderGate.reached;
+  state.withCounts = true; state.held = 4;
+  await backend.seedCodexUsage(countLogin);
+  state.withCounts = false;
+  olderGate.open();
+  await olderRead;
+  check('...end to end: a poll without counts that lands after a newer refresh with them leaves them', usage.codexResetCreditsFor('alpha', backend.codexGrantKey(countLogin))?.availableCount === 4, JSON.stringify(usage.codexResetCreditsFor('alpha', backend.codexGrantKey(countLogin))));
 
   // A model answer that carries only the limit flag is a reading; one with neither windows nor the flag is not.
   reset();
