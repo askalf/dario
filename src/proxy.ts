@@ -586,7 +586,12 @@ export function encodeKeyModelsHeader(models: readonly string[]): string {
 export function parseKeyModelsHeader(v: string | string[] | undefined): string[] | null {
   if (v === undefined) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(Array.isArray(v) ? v[0] ?? '' : v, 'base64url').toString('utf-8')) as unknown;
+    const raw = Array.isArray(v) ? v[0] ?? '' : v;
+    const bytes = Buffer.from(raw, 'base64url');
+    // Node's decoder skips characters outside the alphabet: only a value that is exactly the
+    // canonical encoding of what it decodes to is read, anything else allows nothing.
+    if (raw.length === 0 || bytes.toString('base64url') !== raw) return [];
+    const parsed = JSON.parse(bytes.toString('utf-8')) as unknown;
     if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((e) => typeof e === 'string' && e.length > 0)) return parsed as string[];
   } catch { /* falls through: allows nothing */ }
   return [];

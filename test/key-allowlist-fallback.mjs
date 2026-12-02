@@ -269,6 +269,10 @@ header('B: the Claude pool limited, the chain names a GPT model');
   r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: enc(['claude-*']) }); await r.text();
   check('a root request carrying a claude-only allowlist gets no GPT fallback', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
   r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: 'not json' }); await r.text();
+  check('a value that is not base64url of a list allows no fallback', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
+  r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: enc(['gpt-*']) + '*' }); await r.text();
+  check('a damaged encoding of a valid list allows nothing either', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
+  r = await messages(PORT_B, ROOT_KEY, 'claude-sonnet-5', { [HOP]: 'not json' }); await r.text();
   check('a malformed allowlist allows no fallback at all', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
   r = await messages(PORT_B, claudeOnly, 'claude-sonnet-5', { [HOP]: enc(['gpt-*']) }); await r.text();
   check('a named key cannot widen its own list with the header', r.status === 429 && codex.responses === seen, `${r.status} ${codex.responses - seen}`);
@@ -319,12 +323,13 @@ header('D: the chain names claude-sonnet-5[1m], which the template sends as the 
 
 header('E: the Claude seat 429s mid-flight, the chain names credits:claude-opus-5-5');
 {
+  // The allowed request goes first: the seat answers it 429, and the switch to the key is mid-flight.
   let before = credits.calls;
-  let r = await messages(PORT_E, sonnetOnly, 'claude-sonnet-5'); await r.text();
-  check('a key that allows only Sonnet gets no credits call', r.status === 429 && credits.calls === before, `${r.status} ${credits.calls - before}`);
+  let r = await chat(PORT_E, sonnetOpus, 'claude-sonnet-5'); const b = await r.text();
+  check('mid-flight: a key that allows Opus is served on the credits key, as exactly claude-opus-5-5', r.status === 200 && credits.calls === before + 1 && credits.models.at(-1) === 'claude-opus-5-5' && b.includes('hi from credits'), `${r.status} ${credits.calls - before} ${credits.models.at(-1)} ${b.slice(0, 160)}`);
   before = credits.calls;
-  r = await chat(PORT_E, sonnetOpus, 'claude-sonnet-5'); const b = await r.text();
-  check('a key that allows Opus is served on the key, as exactly claude-opus-5-5', r.status === 200 && credits.calls === before + 1 && credits.models.at(-1) === 'claude-opus-5-5' && b.includes('hi from credits'), `${r.status} ${credits.calls - before} ${credits.models.at(-1)} ${b.slice(0, 160)}`);
+  r = await messages(PORT_E, sonnetOnly, 'claude-sonnet-5'); await r.text();
+  check('a key that allows only Sonnet gets no credits call', r.status === 429 && credits.calls === before, `${r.status} ${credits.calls - before}`);
 }
 
 header('the carried allowlist stays inside dario');
