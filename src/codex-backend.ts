@@ -48,8 +48,8 @@ import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { loadCodexAccount } from './codex-accounts.js';
-import { extractChatGPTAccountId, codexGrantKey, codexLoginKey, codexIdentityKeys } from './codex-identity.js';
-export { extractChatGPTAccountId, codexGrantKey, codexLoginKey, codexIdentityKeys };
+import { extractChatGPTAccountId, codexGrantKey, codexAccountKey } from './codex-identity.js';
+export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
 
 export const CODEX_BACKEND_BASE_URL =
@@ -74,8 +74,10 @@ export async function seedCodexUsage(
 ): Promise<boolean> {
   // A real access token is a JWT; anything else would 401 (and keeps test placeholders off the network).
   if (typeof creds.accessToken !== 'string' || creds.accessToken.split('.').length !== 3) return false;
-  // Taken before the read: a reset or a removal that forgets the seat while this read is out makes it stale.
-  const generation = codexUsageGeneration(creds.alias);
+  // Taken before the read, for this login: a reset or a removal that forgets the seat, or this login, while
+  // this read is out makes it stale.
+  const grant = codexGrantKey(creds);
+  const generation = codexUsageGeneration(creds.alias, grant);
   const ticket = codexReadTicket();
   try {
     const res = await fetchImpl(CODEX_USAGE_URL, { method: 'GET', headers: codexWhamHeaders(creds, false), signal: AbortSignal.timeout(timeoutMs) });
@@ -85,10 +87,10 @@ export async function seedCodexUsage(
     // was known, windows and counts, as it was.
     const read = readCodexUsageBody(body, Date.now());
     if (!read) return false;
-    // Room is noted under every key of the login that read it, with the ticket this read took as it began.
-    for (const key of codexIdentityKeys(creds)) noteCodexRoom(key, read.usage, ticket);
-    if (generation !== codexUsageGeneration(creds.alias)) return false;
-    const grant = codexGrantKey(creds);
+    // Room is noted for the account the login names, with the ticket this read took as it began.
+    const roomKey = codexAccountKey(creds);
+    if (roomKey) noteCodexRoom(roomKey, read.usage, ticket);
+    if (generation !== codexUsageGeneration(creds.alias, grant)) return false;
     recordCodexResetCredits(creds.alias, read.credits, grant, generation);
     recordCodexUsage(creds.alias, read.usage, generation, grant);
     return true;
@@ -146,11 +148,11 @@ function limitIdentity(u: CodexUsage, now: number): HeldSlot[] {
 }
 const sameSlot = (a: HeldSlot, b: HeldSlot): boolean => a.slot === b.slot && a.windowMinutes === b.windowMinutes;
 /**
- * Per identity key (codexIdentityKeys: the login's own, and its ChatGPT account's, the lock's keys): the
+ * Per ChatGPT account (codexAccountKey, the lock's key, so every login of the account shares it): the
  * limit a reset was last spent on, the read sequence's value when the spend was classified (its epoch),
- * and whether that spend was confirmed or is unresolved. Set under every key of the login. Each held limit
- * stays held until a read that started after the epoch shows it with room (codexRoomSeenSince), under any
- * key of the login asking; a reading that shows another window, or the flag alone, is not room.
+ * and whether that spend was confirmed or is unresolved. Each held limit stays held until a read that
+ * started after the epoch shows it with room (codexRoomSeenSince), through any login of the account; a
+ * reading that shows another window, or the flag alone, is not room.
  */
 type ResetHold = { slots: HeldSlot[]; epoch: number; state: 'confirmed' | 'unresolved'; redeemRequestId: string };
 const spentLimits = new Map<string, ResetHold>();
@@ -200,14 +202,13 @@ export async function consumeCodexResetCredit(
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 15_000,
 ): Promise<CodexResetCreditOutcome> {
-  // Every key of the login is locked, in one order everywhere, so a call by another login of the account,
-  // or by this login once it has an id token, waits for this one.
-  const keys = codexIdentityKeys(creds);
-  const locked = [...keys].sort().reduceRight<() => Promise<CodexResetCreditOutcome>>(
-    (inner, key) => () => withResetLock(key, inner),
-    () => consumeHeld(creds, keys, fetchImpl, timeoutMs),
-  );
-  return locked();
+  // A reset is locked, held and released per ChatGPT account, the one the login's id token names. A login
+  // whose token names none could not share a hold with the account's other logins, so it uses no reset.
+  const key = codexAccountKey(creds);
+  if (key === null) {
+    return { ok: false, status: 409, outcome: 'not_spent', error: "this seat's token names no ChatGPT account, so no reset is used on it: a hold on its limit could not be shared with the account's other logins (logging in again gives one)" };
+  }
+  return withResetLock(key, () => consumeHeld(creds, [key], fetchImpl, timeoutMs));
 }
 
 /** The consume endpoint beside a reset list URL: `/consume` on its path, its query kept. Null for a URL that is none. */
@@ -236,7 +237,7 @@ async function consumeHeld(
   const changed: CodexResetCreditOutcome = { ok: false, status: 409, outcome: 'not_spent', error: 'the seat was removed or replaced while this call waited; nothing was used' };
   if (!(await sameLogin())) return changed;
   // Taken while the login is confirmed current, for every write this call makes before the consume.
-  const generation = codexUsageGeneration(creds.alias);
+  const generation = codexUsageGeneration(creds.alias, grant);
   /** A GET whose body is JSON; any failure, an unreadable body included, is a message. */
   const getJson = async (url: string): Promise<{ ok: true; body: unknown } | { ok: false; error: string }> => {
     let res: Response;
@@ -1448,16 +1449,16 @@ export async function forwardResponsesToCodex(
     if (!fetchStartedAt) fetchStartedAt = Date.now();
     // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
     // meanwhile makes the answer's reading stale, and room it shows counts from this read's ticket.
-    const usageGeneration = codexUsageGeneration(who.alias);
     const grant = codexGrantKey(who);
-    const keys = codexIdentityKeys(who);
+    const usageGeneration = codexUsageGeneration(who.alias, grant);
+    const roomKey = codexAccountKey(who);
     const ticket = codexReadTicket();
     const r = await fetchImpl(input, init);
     upstreamHeadersAt = Date.now();
     // Every answer, 429s included, carries the seat's utilisation, recorded for the login that asked.
     try {
       const u = noteCodexUsageHeaders(who.alias, r.headers, upstreamHeadersAt, usageGeneration, grant);
-      if (u) for (const key of keys) noteCodexRoom(key, u, ticket);
+      if (u && roomKey) noteCodexRoom(roomKey, u, ticket);
     } catch { /* best-effort */ }
     return r;
   };
@@ -1695,16 +1696,16 @@ export async function forwardToCodex(
     if (!fetchStartedAt) fetchStartedAt = Date.now();
     // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
     // meanwhile makes the answer's reading stale, and room it shows counts from this read's ticket.
-    const usageGeneration = codexUsageGeneration(who.alias);
     const grant = codexGrantKey(who);
-    const keys = codexIdentityKeys(who);
+    const usageGeneration = codexUsageGeneration(who.alias, grant);
+    const roomKey = codexAccountKey(who);
     const ticket = codexReadTicket();
     const r = await fetchImpl(input, init);
     upstreamHeadersAt = Date.now();
     // Every answer, 429s included, carries the seat's utilisation, recorded for the login that asked.
     try {
       const u = noteCodexUsageHeaders(who.alias, r.headers, upstreamHeadersAt, usageGeneration, grant);
-      if (u) for (const key of keys) noteCodexRoom(key, u, ticket);
+      if (u && roomKey) noteCodexRoom(roomKey, u, ticket);
     } catch { /* best-effort */ }
     return r;
   };

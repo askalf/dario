@@ -168,8 +168,14 @@ function readingFor(alias: string, grant?: string | null): CodexUsage | null {
  * a reset or a removal made stale.
  */
 const generations = new Map<string, number>();
-export function codexUsageGeneration(alias: string): number {
-  return generations.get(alias) ?? 0;
+/** A login's own generation under an alias (forgetCodexLogin advances it), by `${alias}\n${grant}`. */
+const loginGenerations = new Map<string, number>();
+/**
+ * The generation a read takes as it starts. With `grant`, the alias's plus that login's: both only grow, so
+ * the sum changes whenever either is advanced, and a read of a login forgotten meanwhile records nothing.
+ */
+export function codexUsageGeneration(alias: string, grant?: string | null): number {
+  return (generations.get(alias) ?? 0) + (grant ? loginGenerations.get(`${alias}\n${grant}`) ?? 0 : 0);
 }
 
 export interface CodexResetCredits {
@@ -232,7 +238,7 @@ export function readCodexUsageBody(body: unknown, now: number = Date.now()): { u
 }
 
 export function recordCodexResetCredits(alias: string, credits: CodexResetCredits | null, grant: string | null = null, generation?: number): void {
-  if (generation !== undefined && generation !== codexUsageGeneration(alias)) return;
+  if (generation !== undefined && generation !== codexUsageGeneration(alias, grant)) return;
   // Only this login's counts are set or cleared: another login's under the alias are left as they are.
   const m = resetCredits.get(alias) ?? new Map<string, CodexResetCredits>();
   const key = grant ?? '';
@@ -267,6 +273,9 @@ export function codexResetCreditsFor(alias: string, grant?: string | null): Code
 export function forgetCodexLogin(alias: string, grant: string): void {
   readings.get(alias)?.delete(grant);
   resetCredits.get(alias)?.delete(grant);
+  // Reads this login has out (a poll, a model request) took the old generation and now record nothing.
+  const key = `${alias}\n${grant}`;
+  loginGenerations.set(key, (loginGenerations.get(key) ?? 0) + 1);
 }
 
 export function forgetCodexUsage(alias: string): void {
@@ -281,7 +290,7 @@ export function forgetCodexUsage(alias: string): void {
  * were last forgotten is dropped.
  */
 export function recordCodexUsage(alias: string, usage: CodexUsage, generation?: number, grant?: string | null): void {
-  if (generation !== undefined && generation !== codexUsageGeneration(alias)) return;
+  if (generation !== undefined && generation !== codexUsageGeneration(alias, grant)) return;
   const m = readings.get(alias) ?? new Map<string, CodexUsage>();
   const key = grant ?? '';
   const prev = m.get(key);
@@ -351,6 +360,7 @@ export function _resetCodexUsageForTest(): void {
   readings.clear();
   resetCredits.clear();
   generations.clear();
+  loginGenerations.clear();
   roomSeen.clear();
 }
 

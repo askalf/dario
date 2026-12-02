@@ -61,7 +61,7 @@ const tokenServer = createServer((req, res) => {
 await new Promise((r) => tokenServer.listen(0, '127.0.0.1', r));
 process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${tokenServer.address().port}/token`;
 
-const { forwardToCodex, forwardResponsesToCodex, isCodexAuthFailure, codexGrantKey, codexIdentityKeys } = await import('../dist/codex-backend.js');
+const { forwardToCodex, forwardResponsesToCodex, isCodexAuthFailure, codexGrantKey, codexAccountKey } = await import('../dist/codex-backend.js');
 const usage = await import('../dist/codex-usage.js');
 const { saveCodexAccount } = await import('../dist/codex-accounts.js');
 
@@ -322,7 +322,7 @@ header('a 401, the seat replaced during the refresh: the retry\'s reading and ro
   check('the retry went out as the replacement', seen.length === 2 && seen[1] === 'Bearer tok-repl', JSON.stringify(seen));
   check('its reading is recorded for the replacement, not for the first login', usage.codexUsageFor('seat-swap', newGrant)?.primary?.usedPercent === 30 && usage.codexUsageFor('seat-swap', oldGrant) === null,
     JSON.stringify({ repl: usage.codexUsageFor('seat-swap', newGrant), old: usage.codexUsageFor('seat-swap', oldGrant) }));
-  check('its room is the replacement\'s account\'s, not the first login\'s', codexIdentityKeys(replacement).every((k) => usage.codexRoomSeenSince(k, 'primary:10080', 0)) && codexIdentityKeys(old).every((k) => !usage.codexRoomSeenSince(k, 'primary:10080', 0)));
+  check('its room is the replacement\'s account\'s, not the first login\'s', usage.codexRoomSeenSince(codexAccountKey(replacement), 'primary:10080', 0) && !usage.codexRoomSeenSince(codexAccountKey(old), 'primary:10080', 0));
 }
 
 tokenServer.close();
