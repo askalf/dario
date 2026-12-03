@@ -29,6 +29,7 @@
  */
 import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -60,7 +61,8 @@ const tokenServer = createServer((req, res) => {
 await new Promise((r) => tokenServer.listen(0, '127.0.0.1', r));
 process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${tokenServer.address().port}/token`;
 
-const { forwardToCodex, forwardResponsesToCodex, isCodexAuthFailure, codexLoginOf } = await import('../dist/codex-backend.js');
+const { forwardToCodex, forwardResponsesToCodex, isCodexAuthFailure, codexLoginOf, codexGrantKey, codexAccountKey } = await import('../dist/codex-backend.js');
+const usage = await import('../dist/codex-usage.js');
 const { saveCodexAccount } = await import('../dist/codex-accounts.js');
 
 function fakeRes() {
@@ -361,6 +363,32 @@ header('a seat with no verifiable login never serves a stateful turn');
     upstreamSeq([200], seen), true, undefined, () => {}, undefined, undefined, undefined, codexLoginOf(stored));
   check('the upstream was never asked', seen.length === 0, `calls=${seen.length}`);
   check('answered 400 naming the unverifiable login', served === true && res.statusCode === 400 && res.body.includes('no ChatGPT login dario can verify'), `${res.statusCode} ${res.body}`);
+}
+
+header('a 401, the seat replaced during the refresh: the retry\'s reading and room are the replacement\'s');
+{
+  const idOf = (acct) => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: acct } })).toString('base64url')}.sig`;
+  const old = await seat('seat-swap', { idToken: idOf('acct-old') });
+  const replacement = { alias: 'seat-swap', accessToken: 'tok-repl', refreshToken: 'ref-repl', expiresAt: Date.now() + 3600_000, grantedAt: 77, idToken: idOf('acct-repl') };
+  // The refresh answers, and by then another process has replaced the seat: the refresh hands back the replacement.
+  mint = () => {
+    writeFileSync(join(tmpHome, '.dario', 'codex-accounts', 'seat-swap.json'), JSON.stringify(replacement));
+    return { access_token: 'tok-fresh-old', refresh_token: 'ref-fresh-old', expires_in: 3600 };
+  };
+  const seen = [];
+  let call = 0;
+  const upstream = async (_url, init) => {
+    seen.push(init.headers.Authorization ?? init.headers.authorization ?? null);
+    if (call++ === 0) return { ok: false, status: 401, headers: { get: () => null }, text: async () => 'refused 401' };
+    const h = { 'x-codex-primary-used-percent': '30', 'x-codex-primary-window-minutes': '10080' };
+    return { ok: true, status: 200, headers: { get: (k) => h[k] ?? null }, body: null, text: async () => '' };
+  };
+  await forwardToCodex({}, fakeRes(), BODY, old, '*', {}, 5000, false, 'anthropic', upstream, false, undefined, () => {});
+  const oldGrant = codexGrantKey(old), newGrant = codexGrantKey(replacement);
+  check('the retry went out as the replacement', seen.length === 2 && seen[1] === 'Bearer tok-repl', JSON.stringify(seen));
+  check('its reading is recorded for the replacement, not for the first login', usage.codexUsageFor('seat-swap', newGrant)?.primary?.usedPercent === 30 && usage.codexUsageFor('seat-swap', oldGrant) === null,
+    JSON.stringify({ repl: usage.codexUsageFor('seat-swap', newGrant), old: usage.codexUsageFor('seat-swap', oldGrant) }));
+  check('its room is the replacement\'s account\'s, not the first login\'s', usage.codexRoomSeenSince(codexAccountKey(replacement), 'primary:10080', 0) && !usage.codexRoomSeenSince(codexAccountKey(old), 'primary:10080', 0));
 }
 
 tokenServer.close();
