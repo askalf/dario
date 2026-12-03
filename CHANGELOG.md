@@ -13,6 +13,11 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.25.5] - 2026-12-03
+
+- **Claude Code 2.1.335 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.334.
+- **The bundled template is labelled Claude Code 2.1.335.** It was labelled 2.1.334. Its `user-agent` value is `claude-cli/2.1.335 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.334, the release `dario doctor` and proxy startup name when they use the bundle.
+
 ## [6.25.4] - 2026-12-02
 
 - **The bundled Fable system prompt is the one captured from Claude Code 2.1.334.** It is 10496 characters; the bundle held a 10135-character one. Requests for Fable models built from the bundled template carry it.
