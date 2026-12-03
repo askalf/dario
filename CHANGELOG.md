@@ -13,6 +13,11 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.25.6] - 2026-12-03
+
+- **Claude Code 2.1.336 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.335.
+- **The bundled template is labelled Claude Code 2.1.336.** It was labelled 2.1.335. Its `user-agent` value is `claude-cli/2.1.336 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.334, the release `dario doctor` and proxy startup name when they use the bundle.
+
 ## [6.25.5] - 2026-12-03
 
 - **Claude Code 2.1.335 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.334.
