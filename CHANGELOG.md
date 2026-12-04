@@ -13,6 +13,8 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+- **gpt-5.6-sol is priced at OpenAI's current published rate.** OpenAI raised it to $5 per million input tokens and $30 per million output (cache reads $0.50, 30-minute cache writes $6.25), from the $4/$20 dario still used, so `dario usage`, `/analytics`, the ledger and `dario doctor` under-stated its API-equivalent cost by a fifth on input and a third on output. OpenAI's rows carry one rate each, so earlier gpt-5.6-sol usage in the ledger and `/analytics` now reads at the new rate too. Found by the pricing drift watch (#1978).
+
 ## [6.25.6] - 2026-12-03
 
 - **Claude Code 2.1.336 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.335.
