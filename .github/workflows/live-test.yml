@@ -91,7 +91,7 @@ jobs:
           echo "author=$author" >> "$GITHUB_OUTPUT"
           echo "testing $REPO#$PR @$sha by $author"
 
-      - uses: askalf/ci/actions/checkout-with-retry@5785869efd90099bb859e6db702defe002ffa4c4 # main 2026-12-02, askalf/ci#287
+      - uses: askalf/ci/actions/checkout-with-retry@cd7af9920bfecf4e5d2e6016f6af6b9a336d97a6 # main 2026-12-04, askalf/ci#289
         with:
           ref: ${{ steps.pr.outputs.sha }}
 
