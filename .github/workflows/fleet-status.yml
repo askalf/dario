@@ -92,7 +92,7 @@ jobs:
       checks: read
       statuses: write
     steps:
-      - uses: askalf/ci/actions/fleet-status@5785869efd90099bb859e6db702defe002ffa4c4 # main 2026-12-02, askalf/ci#287
+      - uses: askalf/ci/actions/fleet-status@cd7af9920bfecf4e5d2e6016f6af6b9a336d97a6 # main 2026-12-04, askalf/ci#289
         with:
           pr: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number }}
           head-repo: ${{ github.event.workflow_run.head_repository.full_name }}
