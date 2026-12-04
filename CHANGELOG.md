@@ -13,6 +13,11 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.25.7] - 2026-12-04
+
+- **Claude Code 2.1.337 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.336.
+- **The bundled template is labelled Claude Code 2.1.337.** It was labelled 2.1.336. Its `user-agent` value is `claude-cli/2.1.337 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.334, the release `dario doctor` and proxy startup name when they use the bundle.
+
 - **gpt-5.6-sol is priced at OpenAI's current published rate.** OpenAI raised it to $5 per million input tokens and $30 per million output (cache reads $0.50, 30-minute cache writes $6.25), from the $4/$20 dario still used, so `dario usage`, `/analytics`, the ledger and `dario doctor` under-stated its API-equivalent cost by a fifth on input and a third on output. OpenAI's rows carry one rate each, so earlier gpt-5.6-sol usage in the ledger and `/analytics` now reads at the new rate too. Found by the pricing drift watch (#1978).
 
 ## [6.25.6] - 2026-12-03
