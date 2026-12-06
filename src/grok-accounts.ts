@@ -33,17 +33,14 @@ export function parseGrokModel(name: string): { model: string; prefixed: boolean
 }
 
 /**
- * `body`, a JSON object, with the value of its top-level "model" member
- * replaced by `model` and every other byte as it came. The body is not written
- * back from parsed values, so a number JavaScript cannot hold exactly is not
- * rounded. JSON's structural characters are ASCII, which no multi-byte UTF-8
- * sequence contains, so the scan is over bytes.
- *
- * Null when the object does not have exactly one such member: with two, which
- * one a reader takes is the reader's choice, and replacing each could grow the
- * body by the name's length times their count.
+ * Where the value of the top-level "model" member sits in `body`, a JSON
+ * object: null when the object does not have exactly one such member. With
+ * two, which one a reader takes is the reader's choice, so the model dario
+ * checked and routed on (the last, as JSON.parse reads it) need not be the one
+ * xAI serves. JSON's structural characters are ASCII, which no multi-byte
+ * UTF-8 sequence contains, so the scan is over bytes.
  */
-export function withModelName(body: Buffer, model: string): Buffer | null {
+export function modelValueSpan(body: Buffer): { start: number; end: number } | null {
   const QUOTE = 0x22;
   const space = (b: number | undefined): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
   const opens = (b: number | undefined): boolean => b === 0x7b || b === 0x5b;
@@ -99,8 +96,19 @@ export function withModelName(body: Buffer, model: string): Buffer | null {
     }
     i = end;
   }
-  if (!found) return null;
-  return Buffer.concat([body.subarray(0, found.start), Buffer.from(JSON.stringify(model)), body.subarray(found.end)]);
+  return found;
+}
+
+/**
+ * `body` with the value of its one top-level "model" member replaced by
+ * `model` and every other byte as it came: null when modelValueSpan finds no
+ * single member. The body is not written back from parsed values, so a number
+ * JavaScript cannot hold exactly is not rounded.
+ */
+export function withModelName(body: Buffer, model: string): Buffer | null {
+  const span = modelValueSpan(body);
+  if (!span) return null;
+  return Buffer.concat([body.subarray(0, span.start), Buffer.from(JSON.stringify(model)), body.subarray(span.end)]);
 }
 
 export interface GrokAccountCredentials {

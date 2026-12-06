@@ -112,6 +112,7 @@ const createKey = (...args) => new Promise((resolve) => {
 });
 const budgeted = await createKey('capped', '--budget=$5/day');
 const claudeOnly = await createKey('claude-only', '--models=claude-sonnet-5');
+const grokFourOnly = await createKey('grok-four-only', '--models=grok-4');
 
 const claude = { calls: 0 };
 const anthropicFetch = async (url) => {
@@ -244,6 +245,15 @@ header('requests that are not the subscription\'s');
   check('a request pinned to a Claude seat is refused', pinned.status === 409 && pinned.body.includes('routes to grok') && chats.length === before, `${pinned.status} ${pinned.body.slice(0, 300)}`);
   check('neither refusal refreshed the expired sign-in', tokenCalls.length === 0, tokenCalls.length);
   await storeGrok('grok-at-1', 'grok-rt-1', Date.now() + 6 * HOUR);
+  // Two different model members under a key that allows only the last: the key check and the
+  // route read the last one, and xAI could read the first, so the body is not sent at all.
+  const twoNames = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${grokFourOnly}` },
+    body: '{"model":"grok-4-heavy","messages":[{"role":"user","content":"hi"}],"model":"grok-4"}',
+  });
+  check('a bare-name body with two different model members is refused, and neither model is sent, whatever the key allows',
+    Boolean(grokFourOnly) && twoNames.status === 400 && (await twoNames.text()).includes('more than once') && chats.length === before && tokenCalls.length === 0,
+    `${twoNames.status} ${chats.length - before} ${tokenCalls.length}`);
   const narrow = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, claudeOnly);
   check('a key whose allowlist leaves the model out is refused before the route', Boolean(claudeOnly) && narrow.status === 403 && chats.length === before, `${narrow.status} ${narrow.body.slice(0, 300)}`);
   const empty = await chat('grok:');

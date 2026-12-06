@@ -5,7 +5,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -106,7 +106,7 @@ header('dario proxy --model');
 
 header('the store');
 {
-  const { getFreshGrokAccount, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias, parseGrokModel, withModelName, GrokCredentialsUnavailableError } = await import('../dist/grok-accounts.js');
+  const { getFreshGrokAccount, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias, parseGrokModel, withModelName, modelValueSpan, GrokCredentialsUnavailableError } = await import('../dist/grok-accounts.js');
   const { AccountLockedError } = await import('../dist/account-lock.js');
   const one = await getFreshGrokAccount();
   check('the serving account is the first by name', one?.alias === 'work' && one.accessToken === 'grok-at-1', one?.alias);
@@ -128,6 +128,9 @@ header('the store');
   check('it replaces a member that ends the body, and one whose value is not a string',
     renamed('{"a":{"model":"n"},"b":[1,2],"model":"grok:x"}') === '{"a":{"model":"n"},"b":[1,2],"model":"grok-4"}'
     && renamed('{"model":{"x":["}"]},"b":1}') === '{"model":"grok-4","b":1}');
+  check('modelValueSpan finds the one member\'s value, and nothing when there are two members or none',
+    JSON.stringify(modelValueSpan(Buffer.from('{"a":1,"model":"grok-4"}'))) === '{"start":15,"end":23}'
+    && modelValueSpan(Buffer.from('{"model":"grok-3","model":"grok-4"}')) === null && modelValueSpan(Buffer.from('{"a":1}')) === null);
   check('a body with two top-level model members, or none, is not rewritten',
     renamed('{"model":"grok:x","a":1,"model":"grok:x"}') === null && renamed('{"model":"grok:x","\\u006dodel":1}') === null
     && renamed('{"a":{"model":"grok:x"}}') === null);
@@ -138,6 +141,7 @@ header('the store');
   const { publishAccountFile } = await import('../dist/account-lock.js');
   const live = fileOf('published');
   await writeFile(live, 'the old record');
+  const ofPublished = async () => (await readdir(dirname(live))).filter((n) => n.startsWith('published')).sort().join(',');
   let seenDuring = null;
   const failed = await publishAccountFile(live, 'the new record', async () => {
     seenDuring = await readFile(live, 'utf-8');
@@ -145,20 +149,29 @@ header('the store');
   }).then(() => null, (e) => e);
   check('a publish whose rename fails throws, leaves the old file whole for a reader and afterwards, and removes its temporary file',
     failed?.code === 'EPERM' && seenDuring === 'the old record' && (await readFile(live, 'utf-8')) === 'the old record'
-    && (await stat(`${live}.tmp`).then(() => true, () => false)) === false, `${failed?.code} ${seenDuring}`);
-  await publishAccountFile(live, 'the new record');
-  check('and one that succeeds replaces it whole', (await readFile(live, 'utf-8')) === 'the new record' && (await stat(`${live}.tmp`).then(() => true, () => false)) === false);
+    && (await ofPublished()) === 'published.json', `${failed?.code} ${seenDuring} ${await ofPublished()}`);
+  // An entry already at a temporary-looking name is not this call's: it is neither written nor removed.
+  await writeFile(`${live}.tmp`, 'someone else\'s');
+  let tmpUsed = null;
+  await publishAccountFile(live, 'the new record', async (from, to) => { tmpUsed = from; await rename(from, to); });
+  check('one that succeeds replaces it whole, from a new file of its own (mode 0600 where modes exist), and touches no other entry',
+    (await readFile(live, 'utf-8')) === 'the new record' && (await readFile(`${live}.tmp`, 'utf-8')) === 'someone else\'s'
+    && tmpUsed !== `${live}.tmp` && (await ofPublished()) === 'published.json,published.json.tmp'
+    && (process.platform === 'win32' || ((await stat(live)).mode & 0o777) === 0o600), `${tmpUsed} ${await ofPublished()}`);
   await unlink(live);
+  await unlink(`${live}.tmp`);
 
   const pair = (n, expiresAt = Date.now() + 6 * 3_600_000) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, expiresAt });
   const taken = await addGrokAccount('work', pair('other')).then(() => null, (e) => e.message);
   check('an add never replaces a stored account, whoever asks', /already exists/.test(taken ?? '') && (await loadGrokAccount('work')).accessToken === 'grok-at-1', taken);
 
   // A link whose target is gone is still an entry of that name: an add must not replace it.
-  const linked = await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => true, () => false);
-  const overLink = linked ? await addGrokAccount('linked', pair('linked')).then(() => null, (e) => e.message) : 'already exists (links cannot be made here)';
-  check('an add does not replace a link whose target is gone', /already exists/.test(overLink ?? ''), overLink);
-  if (linked) await unlink(fileOf('linked'));
+  // Where the platform lets this test make a link (not on Windows without the privilege).
+  if (await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => true, () => false)) {
+    const overLink = await addGrokAccount('linked', pair('linked')).then(() => null, (e) => e.message);
+    check('an add does not replace a link whose target is gone', /already exists/.test(overLink ?? ''), overLink);
+    await unlink(fileOf('linked'));
+  }
 
   // A refresh held open at xAI while the account changes underneath it. `gate` is the barrier:
   // the token request does not answer until the test has made its change.
