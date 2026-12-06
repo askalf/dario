@@ -242,18 +242,21 @@ export class GrokCredentialsUnavailableError extends Error {
    * `status` is the token endpoint's answer, 0 when there was none that could
    * be used; it is kept beside `lockPath` when a lock could not be removed
    * after a rejection. `release` is set when the lock named by `lockPath` was
-   * this refresh's own and could not be removed: 'stored' when the refresh had
-   * finished, 'not stored' when it had failed. Without it, `lockPath` names a
+   * this refresh's own and could not be removed: 'stored' when new tokens had
+   * been written, 'no refresh' when the lock was had and nothing was left to
+   * refresh, 'not stored' when the refresh had failed. Without it, `lockPath` names a
    * lock that was never had. `cause` is 'store' when xAI answered and the new record could not
    * be written, 'lock' when the lock file could not be made and so nothing was
    * asked. The message is the one the client is given, so it names the failure
    * that happened and no other.
    */
-  constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' | 'lock' = 'token', release?: 'stored' | 'not stored') {
+  constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' | 'lock' = 'token', release?: 'stored' | 'not stored' | 'no refresh') {
     const head = `Grok account "${alias}" cannot refresh its sign-in`;
     const lockName = `${alias}.json.lock under ~/.dario/grok-accounts`;
     super(lockPath && release === 'stored'
       ? `Grok account "${alias}" refreshed its sign-in and stored it, but its lock file (${lockName}) could not be removed afterwards. Requests are served from the stored sign-in until one needs a refresh, and that one waits on the lock: delete that file.`
+      : lockPath && release === 'no refresh'
+        ? `Grok account "${alias}": no refresh was made (the account was gone, or another process had already refreshed it, when the lock was had), but its lock file (${lockName}) could not be removed afterwards. The next refresh waits on the lock: delete that file.`
       : lockPath && release === 'not stored'
         ? `${head}: the refresh failed, nothing new was stored, and its lock file (${lockName}) could not be removed afterwards. Delete that file.${status === 400 || status === 401 ? ` xAI also rejected the stored sign-in (${status}), so sign in again after that: \`dario grok remove ${alias}\`, then \`dario add grok ${alias}\`.` : ''}`
       : lockPath
@@ -305,6 +308,8 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
 async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number): Promise<GrokAccountCredentials | null> {
   const path = safeAliasPath(alias);
   if (!path) return null;
+  // Whether this call stored new tokens: the lock's callback also ends well when it found nothing to refresh.
+  let published = false;
   try {
     return await withAccountLock(path, lockWaitMs, async () => {
       const creds = await loadGrokAccount(alias);
@@ -321,6 +326,7 @@ async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number
       await publishAccountFile(path, JSON.stringify(updated, null, 2)).catch(() => {
         throw new GrokCredentialsUnavailableError(alias, 0, undefined, 'store');
       });
+      published = true;
       return updated;
     });
   } catch (err) {
@@ -329,7 +335,7 @@ async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number
     if (err instanceof AccountLockReleaseError) {
       // A rejection that came before the lock could not be removed is reported with it: deleting the lock does not bring the sign-in back.
       const refused = err.operation instanceof GrokCredentialsUnavailableError ? err.operation.status : 0;
-      throw new GrokCredentialsUnavailableError(alias, refused, err.lockPath, 'token', err.completed ? 'stored' : 'not stored');
+      throw new GrokCredentialsUnavailableError(alias, refused, err.lockPath, 'token', err.completed ? (published ? 'stored' : 'no refresh') : 'not stored');
     }
     // What is left is a lock that could not be made: nothing was asked of xAI.
     throw new GrokCredentialsUnavailableError(alias, 0, undefined, 'lock');
