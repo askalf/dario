@@ -182,11 +182,14 @@ header('the store');
   check('an add never replaces a stored account, whoever asks', /already exists/.test(taken ?? '') && (await loadGrokAccount('work')).accessToken === 'grok-at-1', taken);
 
   // A link whose target is gone is still an entry of that name: an add must not replace it.
-  // Where the platform lets this test make a link (not on Windows without the privilege).
-  if (await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => true, () => false)) {
+  // Skipped only where Windows refuses this user a link (EPERM); any other failure to make one fails the test.
+  const linkError = await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => null, (e) => e);
+  if (linkError === null) {
     const overLink = await addGrokAccount('linked', pair('linked')).then(() => null, (e) => e.message);
     check('an add does not replace a link whose target is gone', /already exists/.test(overLink ?? ''), overLink);
     await unlink(fileOf('linked'));
+  } else if (!(process.platform === 'win32' && linkError.code === 'EPERM')) {
+    check('the dangling-link fixture could be made', false, linkError.code ?? String(linkError));
   }
 
   // A refresh held open at xAI while the account changes underneath it. `gate` is the barrier:
@@ -306,6 +309,39 @@ header('the store');
     refused instanceof GrokCredentialsUnavailableError && refused.status === 400 && refused.lockPath === undefined
     && (await readdir(dirname(fileOf('race')))).join(',') === 'race.json', `${refused?.status} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
   await removeGrokAccount('race');
+
+  // xAI rejects the refresh and the lock then cannot be removed (the stub swaps it for a
+  // directory that is not empty): the request reports the lock, and the rejection is kept.
+  await addGrokAccount('race', pair('dead', Date.now() - 1000));
+  let rejectedAsks = 0;
+  globalThis.fetch = async () => {
+    rejectedAsks++;
+    await unlink(lockOf('race')); await mkdir(lockOf('race')); await writeFile(join(lockOf('race'), 'x'), '');
+    return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } });
+  };
+  const stuck = await getFreshGrokAccount().then(() => null, (e) => e);
+  await rm(lockOf('race'), { recursive: true });
+  const afterCleared = await getFreshGrokAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  check('a rejected refresh whose lock cannot be removed reports the lock, and once it is cleared the rejected token is not offered again',
+    stuck instanceof GrokCredentialsUnavailableError && stuck.lockPath === lockOf('race') && afterCleared instanceof GrokCredentialsUnavailableError
+    && afterCleared.status === 400 && afterCleared.lockPath === undefined && rejectedAsks === 1, `${stuck?.lockPath} ${afterCleared?.status} ${afterCleared?.lockPath} ${rejectedAsks}`);
+  await removeGrokAccount('race');
+
+  // xAI answers with new tokens and the record cannot be written (the stub puts a directory that
+  // is not empty where the account file was, so the rename fails).
+  await addGrokAccount('race', pair('full', Date.now() - 1000));
+  globalThis.fetch = async () => {
+    await unlink(fileOf('race')); await mkdir(fileOf('race')); await writeFile(join(fileOf('race'), 'x'), '');
+    return new Response(JSON.stringify({ access_token: 'at-new', refresh_token: 'rt-new', expires_in: 21600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const unwritten = await getFreshGrokAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  await rm(fileOf('race'), { recursive: true });
+  check('a refresh whose new tokens cannot be written says that, not that xAI gave no answer, and leaves no lock or temporary file',
+    unwritten instanceof GrokCredentialsUnavailableError && unwritten.status === 0 && unwritten.lockPath === undefined
+    && unwritten.message.includes('could not be written') && !unwritten.message.includes('token endpoint') && (await readdir(dirname(fileOf('race')))).join(',') === '',
+    `${unwritten?.message} | ${(await readdir(dirname(fileOf('race')))).join(',')}`);
 
   // A write of the account that was stopped before its rename left the tokens in a temporary file.
   const leftover = (alias, hex) => `${fileOf(alias)}.${hex}.tmp`;
