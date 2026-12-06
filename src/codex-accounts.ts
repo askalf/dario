@@ -920,6 +920,10 @@ export async function soonestCodexSeat(): Promise<CodexAccountCredentials | null
     codexCooldowns.remainingMs(a.alias) - codexCooldowns.remainingMs(b.alias) || a.alias.localeCompare(b.alias))[0];
 }
 
+interface CodexPeerOptions extends Pick<CodexPickOptions, 'modelFit'> {
+  accepts?: (alias: string) => boolean;
+}
+
 /**
  * The next askable seat that this request has NOT already tried.
  *
@@ -944,27 +948,28 @@ export async function soonestCodexSeat(): Promise<CodexAccountCredentials | null
  */
 export async function selectCodexAccountExcluding(
   tried: ReadonlySet<string>,
-  opts?: { accepts?: (alias: string) => boolean },
+  opts?: CodexPeerOptions,
 ): Promise<CodexAccountCredentials | null> {
   return (await pickCodexAccountExcluding(tried, opts, false))?.account ?? null;
 }
 
 export async function claimCodexAccountExcluding(
   tried: ReadonlySet<string>,
-  opts?: { accepts?: (alias: string) => boolean },
+  opts?: CodexPeerOptions,
 ): Promise<CodexSeatClaim | null> {
   return pickCodexAccountExcluding(tried, opts, true);
 }
 
 async function pickCodexAccountExcluding(
   tried: ReadonlySet<string>,
-  opts: { accepts?: (alias: string) => boolean } | undefined,
+  opts: CodexPeerOptions | undefined,
   hold: boolean,
 ): Promise<CodexSeatClaim | null> {
   const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
   const accepts = opts?.accepts ?? (() => true);
-  const free = leastBusyCodexSeat(roomiestCodexSeats(askableCodexSeats(all, tried).filter((c) => accepts(c.alias))));
+  const eligible = askableCodexSeats(all, tried).filter((c) => accepts(c.alias));
+  const free = leastBusyCodexSeat(roomiestCodexSeats(seatsThatFitModel(eligible, opts?.modelFit)));
   if (!free) return null;
   return hold ? claimCodexSeat(free) : unheldCodexSeat(free);
 }

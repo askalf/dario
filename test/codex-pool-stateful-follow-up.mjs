@@ -139,6 +139,7 @@ await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false,
   passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
   poolFallbackModel: `${SLUG},claude-sonnet-5`,
+  modelAliases: { 'gpt-native-alias': `codex:${SUFFIXED}` },
 });
 // a second proxy whose server-wide default sends every unprefixed request to the API-key backend
 await startProxy({
@@ -353,6 +354,54 @@ header('an unknown follow-up reads an effort suffix against the pinned seat, not
   delete process.env.DARIO_CODEX_ACCOUNT;
   await unlink(join(codexDir, 'echo.json'));
   await unlink(join(codexDir, 'foxtrot.json'));
+  accounts.resetCodexPresenceCache();
+  accounts._resetCodexPoolForTest();
+}
+
+header('native model selection and retries resolve effort against the destination');
+{
+  const peers = ['echo', 'foxtrot'];
+  for (const alias of peers) await writeFile(join(codexDir, `${alias}.json`), JSON.stringify(seat(alias)));
+  accounts.resetCodexPresenceCache();
+  process.env.DARIO_CODEX_ACCOUNT = 'echo';
+  await ask({ model: SUFFIXED });
+  delete process.env.DARIO_CODEX_ACCOUNT;
+
+  for (const model of [SUFFIXED, 'gpt-native-alias']) {
+    state.seen.length = 0;
+    const r = await ask({ model, effort: 'high' });
+    check(`${model}: serves the requested base on echo with separate effort`,
+      r.status === 200 && state.seen.length === 1 && servedBy() === 'echo' &&
+      state.seen[0].model === SUFFIXED && state.seen[0].effort === 'high', JSON.stringify(state.seen));
+  }
+
+  state.rateLimit.add('foxtrot');
+  state.seen.length = 0;
+  const r = await ask({ model: `${SUFFIXED}:high`, effort: 'low' });
+  check('the literal name is sent first, and the base uses the separate effort on retry',
+    r.status === 200 && JSON.stringify(state.seen.map(({ alias, model, effort }) => [alias, model, effort])) ===
+      JSON.stringify([['foxtrot', `${SUFFIXED}:high`, 'low'], ['echo', SUFFIXED, 'low']]), JSON.stringify(state.seen));
+
+  accounts._resetCodexPoolForTest();
+  state.seen.length = 0;
+  const r2 = await ask({ model: `${SUFFIXED}:high` });
+  check('the literal-name retry fills in effort from the suffix when the client omitted it',
+    r2.status === 200 && state.seen.length === 2 && servedBy() === 'echo' &&
+    state.seen[0].effort === null && state.seen[1].effort === 'high', JSON.stringify(state.seen));
+  accounts._resetCodexPoolForTest();
+  state.seen.length = 0;
+  const chat = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: `${SUFFIXED}:high`, reasoning_effort: 'low', messages: [{ role: 'user', content: 'translated retry' }] }),
+  });
+  await chat.text();
+  check('chat completions retry with the destination-local base model and keep explicit effort',
+    chat.status === 200 && state.seen.length === 2 && state.seen[0].model === `${SUFFIXED}:high` &&
+    servedBy() === 'echo' && state.seen[1].model === SUFFIXED && state.seen.every((call) => call.effort === 'low'), JSON.stringify(state.seen));
+  check('no seat is left held or in flight', [...SEATS, ...peers].every((alias) => accounts.codexInFlightFor(alias) === 0));
+  state.rateLimit.clear();
+  for (const alias of peers) await unlink(join(codexDir, `${alias}.json`));
   accounts.resetCodexPresenceCache();
   accounts._resetCodexPoolForTest();
 }

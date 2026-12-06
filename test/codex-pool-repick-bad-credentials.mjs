@@ -169,6 +169,53 @@ header('a model only a seat with bad credentials lists gets that seat\'s error, 
   check('no seat is left held or in flight', idleEverywhere(), loads());
 }
 
+const askChat = async (model) => {
+  const res = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(10_000),
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'check subscription ownership' }] }),
+  });
+  return { status: res.status, body: await res.text(), retryAfter: res.headers.get('retry-after') };
+};
+
+header('a remembered refresh failure keeps ownership even with no askable seats');
+{
+  accounts._resetCodexPoolForTest();
+  const dir = join(tmpHome, '.dario', 'codex-accounts');
+  const expired = Date.now() - 60_000;
+  for (const alias of ['alpha', 'charlie']) {
+    const credentials = seat(alias, expired);
+    await writeFile(join(dir, `${alias}.json`), JSON.stringify(credentials));
+    await accounts.getFreshCodexAccount(credentials).catch(() => {});
+  }
+  const refreshesBefore = state.refreshes;
+  const backendBefore = state.apiKeyBackendHits;
+  state.seen.length = 0;
+  const r = await askChat(BRAVO_ONLY);
+  check('the response names the fitting seat', r.status === 503 && r.body.includes('bravo'), `${r.status} ${r.body}`);
+  check('no refresh or provider call is made', state.refreshes === refreshesBefore && state.apiKeyBackendHits === backendBefore && state.seen.length === 0);
+  check('no seat is left held or in flight', idleEverywhere(), loads());
+  for (const alias of ['alpha', 'charlie']) await writeFile(join(dir, `${alias}.json`), JSON.stringify(seat(alias, SIX_HOURS)));
+}
+
+header('a cooled seat keeps ownership when only non-fitting peers are askable');
+{
+  accounts._resetCodexPoolForTest();
+  accounts._resetCodexRefreshFailuresForTest();
+  const file = join(tmpHome, '.dario', 'codex-accounts', 'bravo.json');
+  await writeFile(file, JSON.stringify(seat('bravo', SIX_HOURS)));
+  accounts.noteCodexDecline('bravo', 120_000);
+  const backendBefore = state.apiKeyBackendHits;
+  state.seen.length = 0;
+  const r = await askChat(BRAVO_ONLY);
+  check('the response reports the fitting seat cooldown', r.status === 429 && Number(r.retryAfter) > 0 && r.body.includes('bravo'), `${r.status} ${r.body}`);
+  check('neither the metered backend nor a subscription seat was asked', state.apiKeyBackendHits === backendBefore && state.seen.length === 0);
+  check('no seat is left held or in flight', idleEverywhere(), loads());
+  accounts._resetCodexPoolForTest();
+  await writeFile(file, JSON.stringify(seat('bravo', Date.now() - 60_000)));
+}
+
 header('a pinned seat is resolved once, whatever it can load');
 {
   process.env.DARIO_CODEX_ACCOUNT = 'bravo';

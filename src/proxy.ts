@@ -258,30 +258,38 @@ async function loadCodexSeatOnce(seat: CodexAccountCredentials): Promise<CodexSe
   }
 }
 
-/** A seat not asked this time because its refresh failure is still remembered, and whose cached list fits the model. */
-async function rememberedFittingCodexFailure(
-  modelFit: (alias: string) => CodexModelFit | undefined,
-  tried: ReadonlySet<string>,
-): Promise<CodexSeatLoad | null> {
-  for (const seat of await loadAllCodexAccounts()) {
-    if (tried.has(seat.alias) || codexFitRank(modelFit(seat.alias)) === 0) continue;
-    const failure = codexAccountNeedsRefresh(seat) ? getCodexRefreshFailure(seat.alias) : null;
-    if (failure) return { creds: null, models: peekCodexModelSlugs(seat.alias) ?? [], unavailable: new CodexCredentialsUnavailableError(seat.alias, failure) };
-  }
-  return null;
+interface CoolingCodexSeat {
+  alias: string;
+  retryAfterMs: number;
+}
+
+interface BlockedCodexModel {
+  models: readonly string[];
+  cooling: CoolingCodexSeat | null;
+}
+
+type CodexSeatResolution =
+  | { loaded: LoadedCodexSeat }
+  | { unavailable: CodexSeatLoad }
+  | { blocked: BlockedCodexModel };
+
+function codexWireModel(model: string, slugs: readonly string[]): { model: string; effort?: EffortValue } {
+  const base = parseEffortSuffix(model);
+  return base.effort && !isCodexModel(model, slugs) && isCodexModel(base.model, slugs) ? base : { model };
 }
 
 async function resolveUnpinnedCodexSeat(
   pick: { stickyKey: string | null; modelFit: (alias: string) => CodexModelFit | undefined },
   requestedModel: string | null | undefined,
-): Promise<{ loaded: LoadedCodexSeat | null; unavailable: CodexSeatLoad | null } | null> {
+): Promise<CodexSeatResolution | null> {
   const tried = new Set<string>();
   let best: (LoadedCodexSeat & { rank: number }) | null = null;
   let firstFailure: CodexSeatLoad | null = null;
   let fittingFailure: CodexSeatLoad | null = null;
   let stickyBefore: string | null | undefined;
   let candidate = await claimCodexAccount(undefined, { ...pick, deferBind: true });
-  if (!candidate) return null;
+  let cooling: CoolingCodexSeat | null = null;
+  let listedModels: readonly string[] | null = null;
   try {
     while (candidate && !tried.has(candidate.account.alias)) {
       tried.add(candidate.account.alias);
@@ -312,25 +320,35 @@ async function resolveUnpinnedCodexSeat(
     }
     candidate?.release();
     candidate = null;
-    // A seat whose refresh failure is still remembered is never a candidate above, so it is looked for here.
-    if (requestedModel && (!best || best.rank === 0)) fittingFailure ??= await rememberedFittingCodexFailure(pick.modelFit, tried);
+    if (requestedModel && (!best || best.rank === 0)) {
+      for (const seat of await loadAllCodexAccounts()) {
+        const models = peekCodexModelSlugs(seat.alias) ?? [];
+        if (codexFitRank(codexModelFit(requestedModel, models)) === 0) continue;
+        listedModels ??= models;
+        const retryAfterMs = codexCooldownRemainingMs(seat.alias);
+        const failure = codexAccountNeedsRefresh(seat) ? getCodexRefreshFailure(seat.alias) : null;
+        if (failure) {
+          fittingFailure ??= { creds: null, models, unavailable: new CodexCredentialsUnavailableError(seat.alias, failure) };
+        } else if (retryAfterMs > 0 && (!cooling || retryAfterMs < cooling.retryAfterMs)) {
+          cooling = { alias: seat.alias, retryAfterMs };
+        }
+      }
+    }
   } catch (err) {
     candidate?.release();
     best?.claim.release();
     throw err;
   }
-  // The best usable seat is not the answer when it does not list the model and a seat that does is
-  // out with bad credentials: the request is the subscription's and gets that seat's credentials
-  // error. Routed on the usable seat's list it would match no slug and leave the subscription.
-  if (fittingFailure && (!best || best.rank === 0)) {
+  if ((listedModels || fittingFailure) && (!best || best.rank === 0)) {
     best?.claim.release();
-    return { loaded: null, unavailable: fittingFailure };
+    if (fittingFailure && !cooling) return { unavailable: fittingFailure };
+    if (listedModels) return { blocked: { models: listedModels, cooling } };
   }
   if (best) {
     if (stickyBefore !== undefined) bindCodexStickyIfUnchanged(pick.stickyKey, stickyBefore, best.claim.account.alias);
-    return { loaded: { claim: best.claim, creds: best.creds, models: best.models }, unavailable: null };
+    return { loaded: best };
   }
-  return { loaded: null, unavailable: firstFailure };
+  return firstFailure ? { unavailable: firstFailure } : null;
 }
 
 interface UnownedCodexFollowUp {
@@ -339,9 +357,13 @@ interface UnownedCodexFollowUp {
   catalog: readonly string[];
 }
 
+function configuredCodexCatalog(aliases: readonly string[]): readonly string[] {
+  return [...new Set(aliases.flatMap((alias) => peekCodexModelSlugs(alias) ?? []))];
+}
+
 async function resolveUnownedCodexFollowUp(previousResponseId: string): Promise<UnownedCodexFollowUp> {
   const aliases = await listCodexAccountAliases().catch(() => [] as string[]);
-  let catalog: readonly string[] = [...new Set(aliases.flatMap((a) => peekCodexModelSlugs(a) ?? []))];
+  let catalog = configuredCodexCatalog(aliases);
   const pinned = process.env.DARIO_CODEX_ACCOUNT || (aliases.length === 1 ? aliases[0] : null);
   const seat = pinned ? await loadCodexAccount(pinned) : null;
   if (catalog.length === 0 && !seat) {
@@ -5232,10 +5254,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // built-in `claude-*` name collision (Cursor reroutes any name it
       // recognizes through its own Anthropic gateway, bypassing localhost).
       let forcedProvider: 'openai' | 'claude' | 'codex' | null = cliProviderOverride;
-      // The provider the request itself names with a prefix, apart from the server-wide default
-      // above, and the client's model when --model=openai:<name> replaced it.
       let requestProvider: 'openai' | 'claude' | 'codex' | null = null;
-      let modelBeforeServerDefault: string | null = null;
+      let responsesModel: string | null = null;
       let requestEffort: EffortValue | undefined; // dario#419 — per-request effort parsed from a model-name suffix (model:high / model-high)
       // `parsedBody` was parsed by the invalid-body guard above and is shared
       // with the template-build block further down so the same bytes are not
@@ -5248,24 +5268,24 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // User-defined aliases first — before provider-prefix parsing, so
           // an alias target carrying a prefix (`my-fast` → `openai:gpt-4o`)
           // retargets the backend through the existing machinery below.
-          {
-            const clientModel = (parsed.model as string | undefined) ?? '';
-            const aliasTarget = applyModelAlias(clientModel, modelAliases);
-            if (aliasTarget !== null) {
-              parsed.model = aliasTarget;
-              body = Buffer.from(JSON.stringify(parsed));
-              if (verbose) console.log(`[dario] model alias: ${clientModel} → ${aliasTarget}`);
-            }
+          const clientModel = typeof responsesBodyRaw?.model === 'string'
+            ? responsesBodyRaw.model.trim()
+            : (parsed.model as string | undefined) ?? '';
+          const aliasTarget = applyModelAlias(clientModel, modelAliases);
+          const aliasedModel = aliasTarget ?? clientModel;
+          const translationSuffix = responsesEffortSuffix ?? '';
+          if (aliasTarget !== null) {
+            parsed.model = aliasedModel + translationSuffix;
+            body = Buffer.from(JSON.stringify(parsed));
+            if (verbose) console.log(`[dario] model alias: ${clientModel} → ${aliasTarget}`);
           }
           const rawModel = (parsed.model as string | undefined) ?? '';
-          const prefix = parseProviderPrefix(miniMaxShorthand(rawModel, compatBackendKind(openaiBackend)));
+          const prefix = parseProviderPrefix(miniMaxShorthand(aliasedModel, compatBackendKind(openaiBackend)));
+          if (responsesBodyRaw) responsesModel = prefix?.model ?? aliasedModel;
           if (prefix) {
             forcedProvider = prefix.provider;
             requestProvider = prefix.provider;
-            // dario#419 — optional effort suffix (model:high / model-high). Claude
-            // path ONLY: OpenAI backends keep their own -high/-low suffixes, so we
-            // strip it before the alias lookup only when routing to the subscription.
-            let providerModel = prefix.model;
+            let providerModel = prefix.model + translationSuffix;
             if (prefix.provider === 'claude') {
               const eff = parseEffortSuffix(providerModel);
               if (eff.effort) { requestEffort = eff.effort; providerModel = eff.model; }
@@ -5284,7 +5304,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // --model=openai:<name> forces the openai backend and replaces
             // the model name server-wide. Body gets rewritten so the openai
             // route below sees the CLI-chosen model.
-            modelBeforeServerDefault = rawModel;
             parsed.model = cliModelRaw;
             body = Buffer.from(JSON.stringify(parsed));
           } else if (isOpenAI && forcedProvider === null && isMiniMaxBackend(openaiBackend) && /^MiniMax-M/i.test(rawModel)) {
@@ -5409,10 +5428,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // reaches the subscription even when an API-key backend is configured too.
       if (body.length > 0) {
         try {
-          const peek = (parsedBody ?? {}) as { model?: string }; // parsed once by the invalid-body guard; `body` is re-serialized from it
-          // Reassignable: the codex effort-suffix strip below rewrites it, and
-          // every routing decision after that point must see the stripped name.
-          let rawModel = (peek.model || '').toString();
+          const rawModel = String(parsedBody?.model ?? '');
           requestFamily = modelFamily(rawModel);
           // Credentials are re-read per request (not cached at startup) because
           // a refresh rotates them on disk; getFreshCodexAccount refreshes when
@@ -5447,14 +5463,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           let codexStatefulMiss: string | null = null;
           let codexClaim: CodexSeatClaim | null = null;
           const releaseHeldCodexSeat = (): void => codexClaim?.release();
-          const requestedModel = rawModel;
+          const requestedModel = responsesModel ?? rawModel;
           const codexPick = {
             stickyKey: codexStickyKey,
             modelFit: (alias: string) => codexModelFit(requestedModel, peekCodexModelSlugs(alias)),
           };
           let codexSeatToLoad: CodexAccountCredentials | null = null;
-          let codexFollowUpCatalog: readonly string[] | null = null;
-          let codexDestinationModels: readonly string[] | null = null;
+          let codexRoutingCatalog: readonly string[] | null = null;
+          let codexDestinationModels: readonly string[] = [];
+          let codexBlocked: BlockedCodexModel | null = null;
           // A follow-up to a response a ChatGPT account issued goes to that account unless the
           // request itself names another provider. A server-wide default is not the request naming
           // one: under --model=openai:<name> an unprefixed follow-up still belongs to its issuer.
@@ -5464,14 +5481,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const codexFollowUpId = codexIssuer || forcedProvider === null || forcedProvider === 'codex' ? previousResponseId : null;
           if (codexIssuer && codexFollowUpId) {
             forcedProvider = 'codex';
-            if (modelBeforeServerDefault !== null) {
-              // The server default replaced the model for the API-key route. This turn does not go
-              // there, so it carries the model the client sent.
-              rawModel = modelBeforeServerDefault;
-              peek.model = rawModel;
-              body = Buffer.from(JSON.stringify(parsedBody));
-              requestFamily = modelFamily(rawModel);
-            }
             const issuerSeat = await loadCodexAccount(codexIssuer.alias);
             const mismatch = issuerSeat ? codexLoginMismatch(issuerSeat, codexIssuer.login) : 'is no longer configured';
             if (issuerSeat && mismatch === null) {
@@ -5483,7 +5492,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           } else if (codexFollowUpId && await hasAnyCodexAccount()) {
             const unowned = await resolveUnownedCodexFollowUp(codexFollowUpId);
-            codexFollowUpCatalog = unowned.catalog;
+            codexRoutingCatalog = unowned.catalog;
             codexModels = unowned.catalog;
             if (unowned.seat) {
               codexClaim = claimCodexSeat(unowned.seat);
@@ -5493,17 +5502,21 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           } else if (await hasAnyCodexAccount()) {
             if (process.env.DARIO_CODEX_ACCOUNT) {
+              codexRoutingCatalog = configuredCodexCatalog(await listCodexAccountAliases());
               codexClaim = await claimCodexAccount(process.env.DARIO_CODEX_ACCOUNT);
               codexSeatToLoad = codexClaim?.account ?? null;
             } else {
               const resolved = await resolveUnpinnedCodexSeat(codexPick, requestedModel);
-              if (resolved?.loaded) {
+              if (resolved && 'loaded' in resolved) {
                 codexClaim = resolved.loaded.claim;
                 codexCreds = resolved.loaded.creds;
-                codexModels = resolved.loaded.models;
-              } else if (resolved?.unavailable) {
+                codexDestinationModels = codexModels = resolved.loaded.models;
+              } else if (resolved && 'unavailable' in resolved) {
                 codexUnavailable = resolved.unavailable.unavailable;
                 codexModels = resolved.unavailable.models;
+              } else if (resolved && 'blocked' in resolved) {
+                codexBlocked = resolved.blocked;
+                codexModels = codexBlocked.models;
               } else {
                 // With every seat cooling there is no free seat, but the request is
                 // still the subscription's: routed on the seat that recovers first,
@@ -5519,75 +5532,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             });
             codexCreds = load.creds;
             codexDestinationModels = load.models;
-            codexModels = codexFollowUpCatalog ? [...new Set([...codexFollowUpCatalog, ...load.models])] : load.models;
+            codexModels = codexRoutingCatalog ? [...new Set([...codexRoutingCatalog, ...load.models])] : load.models;
             codexUnavailable = load.unavailable;
           }
-          // dario#1260 — an effort suffix on a CODEX model (`gpt-5.6-terra:high`).
-          // The two strip sites further up deliberately leave OpenAI-shaped names
-          // alone: an openai-compat backend may serve a model whose real id ends
-          // in `-high`/`-low`, and stripping there would rewrite a legitimate
-          // name against a catalog this proxy cannot see. Codex is the one
-          // provider that publishes its routable set, so here — and only here —
-          // the ambiguity is decidable: strip when the name as written matches no
-          // slug and the stripped name matches one.
-          //
-          // That guard is what makes this strictly additive. The only requests
-          // whose routing changes are the ones that answer 400 `model_unroutable`
-          // today, because a name that already routes is never re-read.
-          //
-          // Placed HERE rather than beside its siblings because `codexModels` is
-          // THIS request's account's list, resolved just above; the suffix cannot
-          // be told apart from a real id without it.
-          //
-          // Two questions, each asked of its own catalog. What the name means on
-          // the wire is asked of the seat the request is sent to and of no other:
-          // a peer's list says nothing about what this seat's backend accepts, so
-          // a seat that lists neither spelling, or lists nothing, gets the name as
-          // written. Which provider serves the request is asked of the routing
-          // catalog, below. The two differ only for a follow-up whose issuer is
-          // unknown, which routes on every seat's list and is sent to one seat.
-          const wireCatalog = codexDestinationModels ?? codexModels;
-          let codexRouteModel = rawModel;
-          if (rawModel && !isCodexModel(rawModel, wireCatalog)) {
-            const eff = parseEffortSuffix(rawModel);
-            // A suffixed name whose base only a peer lists is still the
-            // subscription's request. Routed as written it matches no slug and
-            // leaves the subscription: to the API-key backend when that claims
-            // the name, to a 400 when nothing does.
-            const baseRoutes = eff.effort !== undefined && !isCodexModel(rawModel, codexModels) && isCodexModel(eff.model, codexModels);
-            if (baseRoutes) codexRouteModel = eff.model;
-            // "As written" means as the client wrote it. A Responses client's separate
-            // `reasoning.effort` arrives here as a suffix the translation added; on its way to
-            // the subscription it comes off whatever the seat lists, and the effort stays where
-            // the client put it, in the body the passthrough forwards.
-            const addedByTranslation = eff.effort !== undefined && responsesEffortSuffix !== null
-              && rawModel === eff.model + responsesEffortSuffix
-              && (forcedProvider === 'codex' || (forcedProvider === null && baseRoutes));
-            if (eff.effort && (isCodexModel(eff.model, wireCatalog) || addedByTranslation)) {
-              if (verbose) console.log(`[dario] effort suffix: ${rawModel} → model ${eff.model} (codex, effort: ${eff.effort})`);
-              requestEffort = eff.effort;
-              rawModel = eff.model;
-              // The suffix must not survive into the outbound body: the backend
-              // 400s on a slug it does not list, which is the very failure this
-              // fixes. `body` is re-serialized from `parsedBody` exactly as the
-              // alias and provider-prefix blocks above do.
-              peek.model = eff.model;
-              body = Buffer.from(JSON.stringify(parsedBody));
-              codexRouteModel = rawModel;
-            }
-          }
-          // Chosen AFTER the strip above, not before it: a per-model fallback
-          // spec is keyed on the model being routed, and keying it on a name
-          // still carrying a dario-side effort suffix would miss the operator's
-          // own entry for that model and fall back to the unscoped chain.
-          const requestPoolFallbackModels = selectPoolFallbackModels(poolFallbackSpec, rawModel);
+          const codexRouteModel = codexWireModel(requestedModel, codexModels).model;
+          const initialWire = codexWireModel(requestedModel, codexDestinationModels);
+          const requestPoolFallbackModels = selectPoolFallbackModels(poolFallbackSpec,
+            isCodexModel(codexRouteModel, codexModels) || forcedProvider === 'codex' ? initialWire.model : rawModel);
           const requestPoolFallbackModel = requestPoolFallbackModels[0] ?? null;
           const decision = routeProvider({
             isOpenAIPath: isOpenAI,
             model: codexRouteModel,
             forcedProvider,
             hasOpenAIBackend: openaiBackend !== null,
-            hasCodexAccount: codexCreds !== null || codexUnavailable !== null || codexStatefulMiss !== null,
+            hasCodexAccount: codexCreds !== null || codexUnavailable !== null || codexBlocked !== null || codexStatefulMiss !== null,
             codexModels,
             poolFallbackModel: requestPoolFallbackModel,
             poolSize: pool.size,
@@ -5618,15 +5576,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             writeCodexCredentialsUnavailable(codexUnavailable, isOpenAI ? 'openai' : 'anthropic');
             return;
           }
-          if (rawModel && codexCreds && decision.provider === 'codex') {
-            // The seat was claimed for a send that is refused here: without the
-            // release it counts as busy until the hold times out.
-            if (fallbackWireRefused(() => wireModelOf(body))) {
+          if (decision.provider === 'codex' && codexBlocked && !codexBlocked.cooling) {
+            requestCount++;
+            res.writeHead(503, JSON_HEADERS);
+            res.end(JSON.stringify({ error: { type: 'upstream_unavailable', message: 'No ChatGPT account can take this model right now; retry shortly.' } }));
+            return;
+          }
+          const codexCooling = codexBlocked?.cooling ?? null;
+          if (requestedModel && (codexCreds || codexCooling) && decision.provider === 'codex') {
+            if (fallbackWireRefused(() => initialWire.model)) {
               releaseHeldCodexSeat();
               return;
             }
             if (verbose) {
-              console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → codex account ${codexCreds.alias}`);
+              console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${initialWire.model}) → codex account ${codexCreds?.alias ?? codexCooling?.alias}`);
             }
             requestCount++;
             // Symmetric failover (v6.0.0). When the chain nominates a model the
@@ -5660,12 +5623,18 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // asked again. Skipping straight to the Claude half of the chain is
             // the whole saving — the doomed attempt was spending quota on BOTH
             // accounts to rediscover a limit the previous request already found.
-            const codexAvailable = canAttempt('codex', attemptedProviders, providerCooldowns);
+            const codexAvailable = !codexCooling && canAttempt('codex', attemptedProviders, providerCooldowns);
             if (!codexAvailable && !canDefer) {
               // Nothing else in the chain can pick this up, so an attempt could
               // only rediscover the limit. One verdict, no upstream request.
               releaseHeldCodexSeat();
-              writeAllProvidersRateLimited(['codex']);
+              if (codexCooling && !providerCooldowns.isCooled('codex')) {
+                const retryAfterSec = Math.max(1, Math.ceil(codexCooling.retryAfterMs / 1000));
+                res.writeHead(429, { ...JSON_HEADERS, 'retry-after': String(retryAfterSec) });
+                res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: `ChatGPT account ${codexCooling.alias} is rate-limited; retry in ${retryAfterSec}s.` } }));
+              } else {
+                writeAllProvidersRateLimited(['codex']);
+              }
               return;
             }
             const codexReq = requestCount;
@@ -5704,7 +5673,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // zero of it. A decline (the request handed to the Claude pool) reports
             // nothing here; the Claude path records what it then serves.
             const codexOnDone = (o: CodexForwardOutcome): void => reportCodexOutcome(o, {
-              consumer, codexReq, method: req.method ?? '', urlPath, model: rawModel, isOpenAI,
+              consumer, codexReq, method: req.method ?? '', urlPath, model: o.model ?? initialWire.model, isOpenAI,
               queueMs, arrivedAt, requestDepth, codexGuard, continuationLeg,
             });
 
@@ -5733,19 +5702,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             if (codexAvailable) {
               const codexTried = new Set<string>();
               let codexSeat: CodexAccountCredentials | null = codexCreds;
-              // A peer that demonstrably does not list this model cannot serve it;
-              // trying it would trade a 429 for a 400. peek is the cached read, so
-              // this never costs an upstream call; an unknown list still gets a try.
-              const peerListsModel = (alias: string): boolean => {
-                const peerSlugs = rawModel ? peekCodexModelSlugs(alias) : null;
-                return !peerSlugs || isCodexModel(rawModel!, peerSlugs);
+              let wire = initialWire;
+              const peerOptions = {
+                modelFit: codexPick.modelFit,
+                accepts: (alias: string) => codexPick.modelFit(alias) !== 'none',
               };
               while (codexSeat) {
                 codexTried.add(codexSeat.alias);
-                const standbyPeer = previousResponseId
-                  ? null
-                  : await selectCodexAccountExcluding(codexTried, { accepts: peerListsModel }).catch(() => null);
+                const standbyPeer = !previousResponseId
+                  && await selectCodexAccountExcluding(codexTried, peerOptions).catch(() => null);
                 releaseHeldCodexSeat();
+                if (wire.model !== initialWire.model && fallbackWireRefused(() => wire.model)) return;
                 // A Responses client on a ChatGPT-subscription model: the backend speaks
                 // that shape natively, so the body goes through as written (model
                 // resolved) and the SSE comes back untouched — no round trip through the
@@ -5763,43 +5730,53 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   served = await forwardResponsesToCodex(
                     // The body as written, plus `reasoning.effort` from the model-name
                     // suffix or the named key's default when the client set none.
-                    rawRes, withResponsesEffort({ ...responsesBodyRaw, model: rawModel }, effortForCodex(requestEffort ?? keyDefaultEffort)),
+                    rawRes, withResponsesEffort({ ...responsesBodyRaw, model: wire.model }, effortForCodex(wire.effort ?? keyDefaultEffort)),
                     codexSeat, corsOrigin, SECURITY_HEADERS,
                     upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
-                    codexOnDecline, canDefer || standbyPeer !== null,
+                    codexOnDecline, canDefer || Boolean(standbyPeer),
                     { queueMs, arrivedAt }, codexIssuer?.login,
                   );
                 } else {
+                  const wireBody = wire.model === rawModel ? body : Buffer.from(JSON.stringify({ ...parsedBody, model: wire.model }));
                   served = await forwardToCodex(
-                    req, res, body, codexSeat, corsOrigin, SECURITY_HEADERS,
+                    req, res, wireBody, codexSeat, corsOrigin, SECURITY_HEADERS,
                     upstreamTimeoutMs, verbose, isOpenAI ? 'openai' : 'anthropic',
-                    codexFetch, canDefer || standbyPeer !== null,
+                    codexFetch, canDefer || Boolean(standbyPeer),
                     codexOnDone,
                     codexOnDecline,
                     // dario#1260 — the effort named by the model-name suffix stripped
                     // above, else the named key's default unless the client's thinking
                     // budget already picks one. Undefined for every request that has
                     // neither, which leaves the outbound body exactly as it was.
-                    effortForCodex(requestEffort ?? codexKeyEffort),
+                    effortForCodex(wire.effort ?? requestEffort ?? codexKeyEffort),
                     codexGuard,
                     { queueMs, arrivedAt },
                     codexIssuer?.login,
                   );
                 }
                 if (served || !standbyPeer) break;
-                const peerClaim = await claimCodexAccountExcluding(codexTried, { accepts: peerListsModel }).catch(() => null);
-                if (!peerClaim) {
-                  codexSeatLeftDeclined = codexSeat.alias;
-                  break;
+                const declined = codexSeat.alias;
+                codexSeat = null;
+                while (!codexSeat) {
+                  const peerClaim = await claimCodexAccountExcluding(codexTried, peerOptions).catch(() => null);
+                  if (!peerClaim) break;
+                  codexClaim = peerClaim;
+                  const peer = peerClaim.account;
+                  codexTried.add(peer.alias);
+                  const loaded = await loadCodexSeatOnce(peer).catch((err: unknown) => {
+                    peerClaim.release();
+                    throw err;
+                  });
+                  if (!loaded.creds || codexModelFit(requestedModel, loaded.models) === 'none') {
+                    peerClaim.release();
+                    continue;
+                  }
+                  codexSeat = loaded.creds;
+                  wire = codexWireModel(requestedModel, loaded.models);
+                  console.log(`[dario] codex seat ${declined} declined — retrying this request on ${peer.alias}`);
+                  rebindCodexSticky(codexStickyKey, declined, peer.alias);
                 }
-                codexClaim = peerClaim;
-                const codexPeer = peerClaim.account;
-                console.log(`[dario] codex seat ${codexSeat.alias} declined — retrying this request on ${codexPeer.alias}`);
-                // The conversation follows the request when it was bound to the
-                // seat that declined. A turn that overflowed onto that seat
-                // leaves the binding on the seat it overflowed from.
-                rebindCodexSticky(codexStickyKey, codexSeat.alias, codexPeer.alias);
-                codexSeat = await getFreshCodexAccount(codexPeer).catch(() => codexPeer);
+                if (!codexSeat) codexSeatLeftDeclined = declined;
               }
             }
             releaseHeldCodexSeat();
