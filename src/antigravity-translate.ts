@@ -18,7 +18,10 @@ function decimalOf(token: string): string {
   const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
   if (!m) return token;
   const digits = (m[2]! + (m[3] ?? '')).replace(/^0+/, '');
-  const significant = digits.replace(/0+$/, '');
+  // By index from the end: a search for a run of zeros that ends the text retries from every zero of a run that does not.
+  let end = digits.length;
+  while (end > 0 && digits.charCodeAt(end - 1) === 48) end--;
+  const significant = digits.slice(0, end);
   if (significant === '') return '0';
   return `${m[1]}${significant}e${Number(m[4] ?? 0) - (m[3]?.length ?? 0) + digits.length - significant.length}`;
 }
@@ -308,7 +311,7 @@ export class AntigravityAnswer {
   private readonly toolCalls: ChatToolCall[] = [];
   private upstreamFinish: string | null = null;
   // Set when Antigravity ends with an outcome that is not a usable answer (an unusable function call),
-  // or sends a function call that cannot be handed on as it was sent.
+  // sends a function call that cannot be handed on as it was sent, or sends content after its finish.
   private unusable = false;
   private usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
   private started = false;
@@ -330,7 +333,11 @@ export class AntigravityAnswer {
     const out: Json[] = [];
     const candidate: unknown = Array.isArray(response.candidates) ? response.candidates[0] : undefined;
     const parts: unknown[] = isObject(candidate) && isObject(candidate.content) && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
-    for (const part of parts) {
+    // Content that comes after the event that finished the turn was not finished by it: it is not taken,
+    // and the turn is unusable. Usage that trails the finish is still read below.
+    const late = this.upstreamFinish !== null && parts.length > 0;
+    if (late) this.unusable = true;
+    for (const part of late ? [] : parts) {
       if (!isObject(part) || part.thought === true) continue;
       const call = part.functionCall;
       if (typeof part.text === 'string' && part.text !== '') {

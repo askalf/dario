@@ -315,6 +315,22 @@ header('a stored account serves /v1/chat/completions under the prefix');
   const cutStream = await chat('antigravity:agy-cut', { stream: true });
   check('and a stream that is cut short ends without [DONE]', cutStream.status === 200 && cutStream.body.includes('half an ans') && !cutStream.body.includes('[DONE]') && !cutStream.body.includes('finish_reason":"stop'), cutStream.body.slice(0, 300));
 
+  {
+    // The request as text: the number is never a JavaScript number on its way to the proxy.
+    const history = (id) => `{"model":"antigravity:gemini-3-flash","messages":[{"role":"user","content":"x"},{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":{"id":${id}}}}]},{"role":"tool","tool_call_id":"c1","content":"r"}]}`;
+    const sendText = async (body) => {
+      const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` }, body });
+      return { status: r.status, body: await r.text() };
+    };
+    const before = calls.length;
+    const rounded = await sendText(history('9007199254740993'));
+    check('a request with an integer past 2^53 in a tool call whose arguments are an object is refused, and Antigravity is not asked',
+      rounded.status === 400 && rounded.body.includes('cannot be kept exactly') && calls.length === before, `${rounded.status} ${rounded.body.slice(0, 200)}`);
+    const asString = await sendText(history('"9007199254740993"'));
+    check('while the same digits as a string go through as they were sent',
+      asString.status === 200 && calls.length === before + 1 && JSON.stringify(calls.at(-1).sent.request.contents).includes('"id":"9007199254740993"'), `${asString.status} ${asString.body.slice(0, 200)}`);
+  }
+
   const quota = await chat('antigravity:agy-quota');
   const quotaError = JSON.parse(quota.body).error;
   check('Antigravity\'s own refusal reaches the client restated: its status, its message in the chat error shape, and Retry-After',

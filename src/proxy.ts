@@ -14,7 +14,7 @@ import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
 import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
 import { getFreshAntigravityAccount, listAntigravityAccountAliases, parseAntigravityModel, AntigravityCredentialsUnavailableError, type AntigravityAccountCredentials } from './antigravity-accounts.js';
-import { chatToAntigravityRequest, AntigravityRequestError } from './antigravity-translate.js';
+import { chatToAntigravityRequest, hasInexactNumber, AntigravityRequestError } from './antigravity-translate.js';
 import { forwardToAntigravity } from './antigravity-backend.js';
 import { CC_TOOL_DEFINITIONS_UNADVERTISABLE, CC_TEMPLATE_PROMPT_BYTES, resolveMaxTokens, buildCCRequest, applyCcPromptCaching, isGenuineCCClient, isDesktopGatewayRequest, parseEffortSuffix, reverseMapResponse, createStreamingReverseMapper, orderHeadersForOutbound, overlayTemplateHeaderValues, forwardClientCCIdentityHeaders, isMcpToolName, UnsupportedClientToolError, CLIENT_TOOL_MCP_PREFIX, CC_TEMPLATE, CC_CACHE_CONTROL, effectiveCacheControl, withForced1hBeta, type ToolMapping, type RequestContext, type EffortValue } from './cc-template.js';
 import { stampCch, hasCchSeed } from './cch.js';
@@ -5288,6 +5288,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // route takes no failover, so a replay is refused here whatever it carries.
         if (requestDepth > 0 || req.headers[FAMILY_FALLBACK_LEG_HEADER] !== undefined) {
           refuse(429, 'dario does not replay a request onto the Antigravity account.', 'rate_limit_error', 'fallback_not_allowed');
+          return;
+        }
+        // The request is parsed and written out again for Antigravity, so a number in it that JavaScript
+        // does not keep exactly (in a tool call's arguments sent as an object, in a tool's schema) would
+        // arrive changed, and the parsed body no longer shows it. The body's own text does.
+        if (hasInexactNumber(body.toString('utf8'))) {
+          refuse(400, 'the request holds a number that cannot be kept exactly on the Antigravity route (an integer past 2^53, or more digits than a double carries); send it as a string', 'invalid_request_error', 'unsupported_on_route');
           return;
         }
         let antigravityRequest: Record<string, unknown>;

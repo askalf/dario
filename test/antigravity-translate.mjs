@@ -243,6 +243,27 @@ header('an answer');
     check('which numbers are kept exactly',
       ['9007199254740993', '-9007199254740993', '0.12345678901234567890', '1e999', '1e-999', '[1,{"a":123456789012345678}]'].every((j) => hasInexactNumber(j) === true)
       && ['0', '-0', '1.0', '0.1', '1e5', '1.5E-7', '9007199254740992', '123456789012345680', '"9007199254740993"', '{"a\\"1":"\\\\","b":2}', '1e21', '0e999'].every((j) => hasInexactNumber(j) === false));
+    const zeros = `0.${'0'.repeat(200000)}1`;
+    const started = Date.now();
+    const zerosInexact = hasInexactNumber(`{"a":${zeros}}`) && hasInexactNumber(`{"a":1${'0'.repeat(200000)}1}`) && !hasInexactNumber(`{"a":1.5${'0'.repeat(200000)}}`);
+    check('a number with a long run of zeros is judged in time that grows with its length, not its square',
+      zerosInexact && Date.now() - started < 2000, `${zerosInexact} ${Date.now() - started} ms`);
+    const stop = { candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }] };
+    const lateCall = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: {} } }] } }] };
+    const after = new AntigravityAnswer('i', 'm', 1);
+    after.push(stop);
+    after.push(lateCall);
+    const afterStream = new AntigravityAnswer('i', 'm', 1, false);
+    afterStream.push(stop);
+    const lateChunks = afterStream.push(lateCall);
+    check('a function call that arrives after the event that finished the turn is released in neither shape: the turn is incomplete',
+      after.finished === false && after.completion().choices[0].message.tool_calls === undefined
+      && afterStream.finished === false && lateChunks.length === 0 && !JSON.stringify(afterStream.close(false)).includes('tool_calls'), JSON.stringify(after.completion()));
+    const trailing = new AntigravityAnswer('i', 'm', 1);
+    trailing.push(stop);
+    trailing.push({ usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 4 } });
+    check('while usage that trails the finish is read and the turn stays whole',
+      trailing.finished === true && trailing.completion().usage?.total_tokens === 4 && trailing.completion().choices[0].message.content === 'done', JSON.stringify(trailing.completion()));
     const nameless = new AntigravityAnswer('i', 'm', 1);
     nameless.push({ candidates: [{ content: { parts: [{ functionCall: { args: { a: 1 } } }, { functionCall: { name: 'f', args: {} } }] }, finishReason: 'STOP' }] });
     check('a call with no name beside a whole one makes the turn unusable: the whole one is not passed off as all of it',
