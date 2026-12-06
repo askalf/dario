@@ -9,15 +9,15 @@
  * with (a refresh needs them again, and the proxy's environment may differ).
  * An add, a removal and a refresh each run holding the account's lock file
  * (account-lock.ts), so they never overlap, in this process or in another one
- * that shares ~/.dario. A record is published whole, by rename, so a reader
- * (which takes no lock) sees the old record or the new one.
+ * that shares ~/.dario. A record is published whole, by rename
+ * (publishAccountFile), so a reader, which takes no lock, sees the old record
+ * or the new one.
  */
-import { readFile, mkdir, unlink, readdir, stat } from 'node:fs/promises';
+import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { AntigravityRefreshError, refreshAntigravityAccessToken, type AntigravityTokens } from './antigravity-oauth.js';
-import { AccountLockedError, withAccountLock } from './account-lock.js';
-import { durableWriteFile } from './durable-write.js';
+import { AccountLockedError, withAccountLock, publishAccountFile } from './account-lock.js';
 
 const ANTIGRAVITY_ACCOUNTS_DIR = join(homedir(), '.dario', 'antigravity-accounts');
 
@@ -110,12 +110,13 @@ export async function addAntigravityAccount(alias: string, tokens: AntigravityTo
   const creds: AntigravityAccountCredentials = { alias, ...tokens, projectId, clientId, clientSecret };
   await mkdir(ANTIGRAVITY_ACCOUNTS_DIR, { recursive: true, mode: 0o700 });
   return withAccountLock(path, lockWaitMs, async () => {
-    const exists = await stat(path).then(() => true, (err: NodeJS.ErrnoException) => {
+    // lstat, so a link whose target is gone still counts as an entry of that name.
+    const exists = await lstat(path).then(() => true, (err: NodeJS.ErrnoException) => {
       if (err.code === 'ENOENT') return false;
       throw err;
     });
     if (exists) throw new Error(`Antigravity account "${alias}" already exists`);
-    await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
+    await publishAccountFile(path, JSON.stringify(creds, null, 2));
     return creds;
   });
 }
@@ -176,7 +177,10 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
 
 /**
  * Refresh the account and store the result, holding its lock from the read
- * through the token request to the write. The file is read again under the
+ * through the token request to the write. When the write fails after Google
+ * has answered, the new access token is lost with it and the next request
+ * refreshes again with the stored refresh token (Google's answer to a refresh
+ * usually carries no new one). The file is read again under the
  * lock: while this process waited, another may have refreshed the sign-in
  * (its record is the answer, and Google is not asked again), removed it (null)
  * or replaced it (the new one is refreshed if it needs it). An add and a
@@ -200,7 +204,7 @@ async function refreshAntigravityAccount(alias: string, now: number, lockWaitMs:
       offered = creds.refreshToken;
       const tokens = await refreshAntigravityAccessToken(creds.refreshToken, creds.clientSecret, creds.clientId);
       const updated: AntigravityAccountCredentials = { alias, ...tokens, projectId: creds.projectId, clientId: creds.clientId, clientSecret: creds.clientSecret };
-      await durableWriteFile(path, JSON.stringify(updated, null, 2), 0o600);
+      await publishAccountFile(path, JSON.stringify(updated, null, 2));
       return updated;
     });
   } catch (err) {

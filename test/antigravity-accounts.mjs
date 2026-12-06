@@ -6,7 +6,7 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, stat, unlink, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -258,6 +258,12 @@ header('the store');
   await new Promise((r) => setTimeout(r, 20));
   check('a request that arrives while a refresh is out waits for its result and does not read the file', waited && second === first, `${waited} ${JSON.stringify(second)} ${JSON.stringify(first)}`);
   await removeAntigravityAccount('race');
+
+  // A link whose target is gone is still an entry of that name: an add must not replace it.
+  const linked = await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => true, () => false);
+  const overLink = linked ? await addAntigravityAccount('linked', pair('linked'), 'proj-linked', CLIENT, SECRET).then(() => null, (e) => e.message) : 'already exists (links cannot be made here)';
+  check('an add does not replace a link whose target is gone', /already exists/.test(overLink ?? ''), overLink);
+  if (linked) await unlink(fileOf('linked'));
 
   // A removal, and a removal followed by a new sign-in, made while a refresh is out. Both take
   // the account's lock, which the refresh holds until it has stored its result.
