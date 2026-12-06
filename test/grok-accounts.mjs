@@ -5,7 +5,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, stat, unlink, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -60,7 +60,7 @@ header('dario add grok');
   check('with nothing stored, the list says so', empty.code === 0 && empty.out.includes('No Grok accounts yet'), empty.out);
 
   const added = await runCli(['add', 'grok']);
-  check('prints the URL and the code to approve', added.out.includes('https://example.test/device') && added.out.includes('ABCD-EFGH'), added.out);
+  check('prints the URL and the code to approve', /^\s*https:\/\/example\.test\/device\s*$/m.test(added.out) && added.out.includes('ABCD-EFGH'), added.out);
   check('waits through authorization_pending and stores the account under the default name',
     added.code === 0 && polls === 3 && added.out.includes('Added Grok account "grok"'), `${added.code} ${polls} ${added.out}`);
   const stored = JSON.parse(await readFile(fileOf('grok'), 'utf-8'));
@@ -118,22 +118,47 @@ header('the store');
     && same(parseGrokModel('grok:'), '', true)
     && [parseGrokModel('grok'), parseGrokModel('gpt-4o'), parseGrokModel('xgrok-4'), parseGrokModel('openai:grok-4')].every((v) => v === null));
 
-  const renamed = (text) => withModelName(Buffer.from(text), 'grok-4').toString('utf-8');
+  const renamed = (text) => withModelName(Buffer.from(text), 'grok-4')?.toString('utf-8') ?? null;
   check('withModelName replaces the model value and leaves every other byte, a number past 2^53 and a "model" inside a string included',
     renamed('{"model":"grok:grok-4","seed":9007199254740993,"messages":[{"role":"user","content":"say \\"model\\":\\"x\\" {["}]}')
       === '{"model":"grok-4","seed":9007199254740993,"messages":[{"role":"user","content":"say \\"model\\":\\"x\\" {["}]}');
   check('it reads an escaped member name and keeps the spacing around the value, and leaves a nested model alone',
     renamed('{ "tools":[{"model":"inner","n":1.0e400}] ,\n "\\u006dodel" :\t"xai:g" , "top_p":0.10 }')
       === '{ "tools":[{"model":"inner","n":1.0e400}] ,\n "\\u006dodel" :\t"grok-4" , "top_p":0.10 }');
-  check('it replaces every top-level model member, whatever value each held, and one that ends the body',
-    renamed('{"model":12,"a":{"model":"n"},"model":{"x":["}"]},"b":[1,2],"model":"grok:x"}')
-      === '{"model":"grok-4","a":{"model":"n"},"model":"grok-4","b":[1,2],"model":"grok-4"}');
+  check('it replaces a member that ends the body, and one whose value is not a string',
+    renamed('{"a":{"model":"n"},"b":[1,2],"model":"grok:x"}') === '{"a":{"model":"n"},"b":[1,2],"model":"grok-4"}'
+    && renamed('{"model":{"x":["}"]},"b":1}') === '{"model":"grok-4","b":1}');
+  check('a body with two top-level model members, or none, is not rewritten',
+    renamed('{"model":"grok:x","a":1,"model":"grok:x"}') === null && renamed('{"model":"grok:x","\\u006dodel":1}') === null
+    && renamed('{"a":{"model":"grok:x"}}') === null);
   check('it keeps text outside ASCII byte for byte',
     withModelName(Buffer.from('{"content":"h\u00e9llo \u2603 \ud83d\ude00","model":"grok:x"}'), 'grok-4').equals(Buffer.from('{"content":"h\u00e9llo \u2603 \ud83d\ude00","model":"grok-4"}')));
+
+  // The write the store makes under the lock, with a rename that fails while a reader looks.
+  const { publishAccountFile } = await import('../dist/account-lock.js');
+  const live = fileOf('published');
+  await writeFile(live, 'the old record');
+  let seenDuring = null;
+  const failed = await publishAccountFile(live, 'the new record', async () => {
+    seenDuring = await readFile(live, 'utf-8');
+    throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+  }).then(() => null, (e) => e);
+  check('a publish whose rename fails throws, leaves the old file whole for a reader and afterwards, and removes its temporary file',
+    failed?.code === 'EPERM' && seenDuring === 'the old record' && (await readFile(live, 'utf-8')) === 'the old record'
+    && (await stat(`${live}.tmp`).then(() => true, () => false)) === false, `${failed?.code} ${seenDuring}`);
+  await publishAccountFile(live, 'the new record');
+  check('and one that succeeds replaces it whole', (await readFile(live, 'utf-8')) === 'the new record' && (await stat(`${live}.tmp`).then(() => true, () => false)) === false);
+  await unlink(live);
 
   const pair = (n, expiresAt = Date.now() + 6 * 3_600_000) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, expiresAt });
   const taken = await addGrokAccount('work', pair('other')).then(() => null, (e) => e.message);
   check('an add never replaces a stored account, whoever asks', /already exists/.test(taken ?? '') && (await loadGrokAccount('work')).accessToken === 'grok-at-1', taken);
+
+  // A link whose target is gone is still an entry of that name: an add must not replace it.
+  const linked = await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => true, () => false);
+  const overLink = linked ? await addGrokAccount('linked', pair('linked')).then(() => null, (e) => e.message) : 'already exists (links cannot be made here)';
+  check('an add does not replace a link whose target is gone', /already exists/.test(overLink ?? ''), overLink);
+  if (linked) await unlink(fileOf('linked'));
 
   // A refresh held open at xAI while the account changes underneath it. `gate` is the barrier:
   // the token request does not answer until the test has made its change.
