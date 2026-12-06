@@ -14,7 +14,7 @@
  * or the new one.
  */
 import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
-import { join, basename } from 'node:path';
+import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { AntigravityRefreshError, refreshAntigravityAccessToken, type AntigravityTokens } from './antigravity-oauth.js';
 import { AccountLockedError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
@@ -123,7 +123,10 @@ export async function addAntigravityAccount(alias: string, tokens: AntigravityTo
 
 /**
  * Delete the account's file, and any temporary file an interrupted write of it
- * left: false when there was no account file. A refresh that is out holds the
+ * left: false when there was no account file under that spelling of the name
+ * (the directory's own listing decides, so a volume that ignores case does not
+ * delete `Work.json` for `work` and miss the temporary files beside it, which
+ * are matched by spelling). A refresh that is out holds the
  * lock, so the removal waits for it and then deletes what it stored. Throws
  * AccountLockedError when the lock stays held, and any file system error other
  * than the file (or the store's directory) not being there.
@@ -137,9 +140,10 @@ export async function removeAntigravityAccount(alias: string, lockWaitMs: number
   };
   // ENOENT from the lock itself: there is no store directory, so no account.
   return withAccountLock(path, lockWaitMs, async () => {
-    const removed = await unlink(path).then(() => true, missing);
+    const stored = (await readdir(dirname(path))).includes(basename(path));
+    if (stored) await unlink(path);
     await removeLeftoverPublishes(path);
-    return removed;
+    return stored;
   }).catch(missing);
 }
 

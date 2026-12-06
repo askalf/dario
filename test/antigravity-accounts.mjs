@@ -282,6 +282,15 @@ header('the store');
   check('a removal that fails for a reason other than a missing file throws, and lets go of the lock',
     blocked instanceof Error && blocked.code !== 'ENOENT' && (await inStore()) === 'blocked.json', `${blocked?.code ?? blocked} ${await inStore()}`);
   await rmdir(fileOf('blocked'));
+  // The name is matched as stored. The expectations are the same on a volume that ignores case,
+  // where `work.json` opens `Work.json`, and on one that does not.
+  await addAntigravityAccount('Work', pair('caps'), 'proj-caps', CLIENT, SECRET);
+  await writeFile(leftover('Work', '0123456789abcdef'), 'tokens');
+  const otherSpelling = await removeAntigravityAccount('work');
+  check('a removal under another spelling of the name answers false and deletes nothing',
+    otherSpelling === false && (await inStore()) === 'Work.json,Work.json.0123456789abcdef.tmp', `${otherSpelling} ${await inStore()}`);
+  const storedSpelling = await removeAntigravityAccount('Work');
+  check('and under the stored spelling deletes the account and its leftover', storedSpelling === true && (await inStore()) === '', `${storedSpelling} ${await inStore()}`);
 
   // A link whose target is gone is still an entry of that name: an add must not replace it.
   // Where the platform lets this test make a link (not on Windows without the privilege).
