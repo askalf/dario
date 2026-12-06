@@ -25,6 +25,7 @@ import {
   rateLimitWindowPassed,
   reportedAccountStatus,
   rateLimitWindow,
+  weeklyWindow,
   describeRateLimitSnapshot,
 } from '../dist/pool.js';
 
@@ -214,6 +215,22 @@ header('rateLimitWindow — the reset, surfaced (dario#1244)');
   check('and floors resetInMs at 0', passed.resetInMs === 0);
   const none = rateLimitWindow(EMPTY_SNAPSHOT, NOW);
   check('no reset stated → both null, not epoch 0', none.resetAt === null && none.resetInMs === null);
+}
+
+// ----------------------------------------------------------------------
+header('weeklyWindow: the 7-day reset, apart from the representative one (dario#2000)');
+// ----------------------------------------------------------------------
+{
+  const WEEK = 4 * 86_400;
+  // the representative reset is the five-hour one, 37 minutes out
+  const ahead = { ...EMPTY_SNAPSHOT, reset: SECS + 2220, reset7d: SECS + WEEK };
+  check('reset7dAt is the 7d-reset header, in ms', weeklyWindow(ahead, NOW).reset7dAt === (SECS + WEEK) * 1000);
+  check('reset7dInMs counts down to it', weeklyWindow(ahead, NOW).reset7dInMs === WEEK * 1000);
+  check('and it is not the representative reset', rateLimitWindow(ahead, NOW).resetAt === (SECS + 2220) * 1000);
+  const passed = weeklyWindow({ ...EMPTY_SNAPSHOT, reset7d: SECS - 60 }, NOW);
+  check('a passed weekly reset keeps reset7dAt and floors reset7dInMs at 0', passed.reset7dAt === (SECS - 60) * 1000 && passed.reset7dInMs === 0);
+  const none = weeklyWindow({ ...EMPTY_SNAPSHOT, reset: SECS + 2220 }, NOW);
+  check('no weekly reset in the snapshot gives both null', none.reset7dAt === null && none.reset7dInMs === null);
 }
 
 // ----------------------------------------------------------------------

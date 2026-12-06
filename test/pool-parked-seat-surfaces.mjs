@@ -50,6 +50,9 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'spare.json'), seat('spare',
 const RESET_IN_S = 37 * 60;
 const busyResetS = Math.floor(Date.now() / 1000) + RESET_IN_S;
 const spareResetS = Math.floor(Date.now() / 1000) + 4 * 3600;
+// Only spare's 200s state a weekly reset; busy's 429 does not.
+const WEEK_IN_S = 3 * 86_400;
+const spareWeekResetS = Math.floor(Date.now() / 1000) + WEEK_IN_S;
 const unified = (status, util5h, util7d, resetS) => ({
   'content-type': 'application/json',
   'anthropic-ratelimit-unified-status': status,
@@ -66,7 +69,7 @@ const ok = (resetS) => new Response(JSON.stringify({
   id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-sonnet-5',
   content: [{ type: 'text', text: 'PONG' }], stop_reason: 'end_turn', stop_sequence: null,
   usage: { input_tokens: 1, output_tokens: 1 },
-}), { status: 200, headers: unified('allowed', 0.05, 0, resetS) });
+}), { status: 200, headers: { ...unified('allowed', 0.05, 0, resetS), 'anthropic-ratelimit-unified-7d-reset': String(spareWeekResetS) } });
 
 // Flipped later: spare starts answering 429 on a window that has ALREADY
 // rolled, the state a seat is in once its rejection has expired.
@@ -137,6 +140,10 @@ header('GET /accounts — the parked seat says since when, until when, and that 
   const spare = (await accounts()).find((a) => a.alias === 'spare');
   check('the serving seat is allowed with its own window', spare?.status === 'allowed' && spare?.resetAt === spareResetS * 1000);
   check('and has no rejections', spare?.rejectedCount === 0 && spare?.lastRejectedAt === null);
+  check('the serving seat says when its week resets, apart from its five-hour reset',
+    spare?.reset7dAt === spareWeekResetS * 1000 && near(spare?.reset7dInMs, WEEK_IN_S * 1000, 15_000) && spare?.reset7dAt !== spare?.resetAt,
+    JSON.stringify([spare?.reset7dAt, spare?.reset7dInMs, spare?.resetAt]));
+  check('a seat no response gave a weekly reset for reports null', busy?.reset7dAt === null && busy?.reset7dInMs === null, JSON.stringify([busy?.reset7dAt, busy?.reset7dInMs]));
 }
 
 header('GET /admin/accounts — same facts, snake_case (the surface in the report)');
@@ -149,6 +156,11 @@ header('GET /admin/accounts — same facts, snake_case (the surface in the repor
     JSON.stringify([busy?.last_observed_at, busy?.util_age_ms]));
   check('request_count 0, rejected_count 1', busy?.request_count === 0 && busy?.rejected_count === 1);
   check('last_rejected_at present', typeof busy?.last_rejected_at === 'number');
+  const spare = (await adminAccounts()).find((a) => a.alias === 'spare');
+  check('reset_7d_at / reset_7d_in_ms present on the serving seat',
+    spare?.reset_7d_at === spareWeekResetS * 1000 && near(spare?.reset_7d_in_ms, WEEK_IN_S * 1000, 15_000),
+    JSON.stringify([spare?.reset_7d_at, spare?.reset_7d_in_ms]));
+  check('and null on the seat that has none', busy?.reset_7d_at === null && busy?.reset_7d_in_ms === null, JSON.stringify([busy?.reset_7d_at, busy?.reset_7d_in_ms]));
 }
 
 header('the proxy log names the seat, the reading and the reset — without -v');
