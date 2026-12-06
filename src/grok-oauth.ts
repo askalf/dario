@@ -70,14 +70,19 @@ function postForm(url: string, form: Record<string, string>, timeoutMs: number =
   });
 }
 
+// The longest delay a Node timer waits, in milliseconds (about 24.8 days): a longer one fires after 1 ms.
+const MAX_TIMER_MS = 2_147_483_647;
+
 /**
- * A count of seconds from xAI, or `fallback` when it is missing, not a number, not positive, or so large
- * that its milliseconds are not a finite number: a time worked out from `1e308` seconds is Infinity, which
- * a stored record cannot hold.
+ * A count of seconds from xAI (a poll interval, a device code's lifetime, an access token's lifetime), or
+ * `fallback` when it is missing or is not one dario takes. Only a JSON number is one: text, `true`, an
+ * array and an object are not converted. A number that is not positive is not one, and neither is one
+ * whose milliseconds are more than a timer can wait. That one bound keeps a wait from firing at once, and
+ * keeps an expiry a finite time: a time worked out from `1e308` seconds is Infinity, which a stored
+ * record cannot hold.
  */
 function positiveSeconds(value: unknown, fallback: number): number {
-  const n = Number(value);
-  return n > 0 && Number.isFinite(n * 1000) ? n : fallback;
+  return typeof value === 'number' && value > 0 && value * 1000 <= MAX_TIMER_MS ? value : fallback;
 }
 
 interface TokenResponse {
