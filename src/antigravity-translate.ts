@@ -200,8 +200,9 @@ export function chatToAntigravityRequest(body: Json): Json {
  * Reads an event stream into one JSON payload per event. An event ends at a
  * blank line, and its `data:` fields are joined with a line break first, so a
  * payload that spans several `data:` lines is read whole. `corrupt` is set
- * when an answer event's data is not JSON, so the caller does not let a later
- * finish certify an answer a dropped event left incomplete. `inexact` tells
+ * when an answer event's data is not JSON, or the stream ends inside an event,
+ * so the caller does not let a finish certify an answer a dropped event left
+ * incomplete, or take a finish from an event that was never closed. `inexact` tells
  * of an event whose text held a number its parsed form does not keep exactly.
  */
 export class SseData {
@@ -277,17 +278,21 @@ export class SseData {
     return out;
   }
 
-  /** Flush a last event that arrived without its terminating blank line. */
-  end(): unknown[] {
-    const out: unknown[] = [];
+  /**
+   * The end of the stream. An event is one a blank line closed: data the stream
+   * ended inside (a last line with no line break, data lines with no blank line
+   * after them) is not given as an event, and sets `corrupt`.
+   */
+  end(): void {
     if (this.buffer.length > 0) {
-      const ev = this.take(this.buffer);
+      this.take(this.buffer);
       this.buffer = '';
-      if (ev !== undefined) out.push(ev);
     }
-    const pending = this.dispatch();
-    if (pending !== undefined) out.push(pending);
-    return out;
+    if (this.sawData) {
+      this.dataLines = [];
+      this.sawData = false;
+      this.corrupt = true;
+    }
   }
 }
 
@@ -368,11 +373,13 @@ export class AntigravityAnswer {
     }
     // The first finish is the turn's outcome. A different one after it does not replace it (a STOP
     // after MAX_TOKENS would release a call that was cut short): the turn is unusable.
-    const finish = isObject(candidate) && typeof candidate.finishReason === 'string' && candidate.finishReason
-      ? candidate.finishReason
-      // A prompt Google blocks is answered with no candidate at all.
-      : isObject(response.promptFeedback) && typeof response.promptFeedback.blockReason === 'string' ? 'SAFETY' : null;
-    if (finish !== null) {
+    // The candidate's finish and a prompt block are each an outcome, read one beside the other: an event
+    // that carries a STOP and a block has two that differ.
+    const finishes: string[] = [];
+    if (isObject(candidate) && typeof candidate.finishReason === 'string' && candidate.finishReason) finishes.push(candidate.finishReason);
+    // A prompt Google blocks is answered with no candidate at all.
+    if (isObject(response.promptFeedback) && typeof response.promptFeedback.blockReason === 'string') finishes.push('SAFETY');
+    for (const finish of finishes) {
       if (this.upstreamFinish === null) this.upstreamFinish = finish;
       else if (finish !== this.upstreamFinish) this.unusable = true;
       if (UNUSABLE.has(finish)) this.unusable = true;

@@ -128,11 +128,25 @@ header('reading an event stream');
   const a = sse.push('data: {"a":1}\r\n\r\nevent: x\ndata: {"b"');
   const b = sse.push(':2}\n\ndata: not json\n\ndata: {"c":3}');
   check('data lines are parsed across chunk boundaries, and other lines skipped', same(a, [{ a: 1 }]) && same(b, [{ b: 2 }]), JSON.stringify([a, b]));
-  check('a last line with no line break is still read at the end', same(sse.end(), [{ c: 3 }]));
+  {
+    const cutEvent = new SseData();
+    const closed = cutEvent.push('data: {"a":1}\n\ndata: {"finish":true}\n');
+    const marked = cutEvent.corrupt;
+    cutEvent.end();
+    const lastLine = new SseData();
+    lastLine.push('data: {"a":1}\n\ndata: {"c":3}');
+    lastLine.end();
+    const comment = new SseData();
+    comment.push('data: {"a":1}\n\n: keepalive');
+    comment.end();
+    check('an event the stream ends inside (no blank line after its data, or no line break at all) is not given, and marks the stream; a trailing comment does not',
+      same(closed, [{ a: 1 }]) && marked === false && cutEvent.corrupt === true && lastLine.corrupt === true && comment.corrupt === false && cutEvent.end() === undefined);
+  }
 
   for (const [nl, label] of [['\n', 'LF'], ['\r\n', 'CRLF'], ['\r', 'CR']]) {
     const s = new SseData();
-    const got = [...s.push(`data: {"x":1}${nl}${nl}data: {"y":2}${nl}`), ...s.end()];
+    const got = s.push(`data: {"x":1}${nl}${nl}data: {"y":2}${nl}${nl}`);
+    s.end();
     check(`events delimited by ${label} are read the same`, same(got, [{ x: 1 }, { y: 2 }]) && s.corrupt === false, `${label}: ${JSON.stringify(got)}`);
   }
   const split = new SseData();
@@ -141,7 +155,7 @@ header('reading an event stream');
   check('a blank line whose CR ends a read ends its event at once, and the LF that follows in the next read is not another line',
     same(half, [{ z: 3 }]) && same(rest, [{ w: 4 }]) && split.corrupt === false, `${JSON.stringify(half)} ${JSON.stringify(rest)}`);
   const twoCr = new SseData();
-  check('an event that ends in two CRs is out with the read that brought them', same(twoCr.push('data: {"v":5}\r\r'), [{ v: 5 }]) && same(twoCr.end(), []));
+  check('an event that ends in two CRs is out with the read that brought them', same(twoCr.push('data: {"v":5}\r\r'), [{ v: 5 }]) && twoCr.end() === undefined && twoCr.corrupt === false);
 
   const multi = new SseData();
   const joined = multi.push('data: {"a":1,\ndata: "b":2}\n\n');
@@ -232,6 +246,17 @@ header('an answer');
     same.push(thenStop);
     check('while the same finish said twice leaves the turn whole',
       same.finished === true && same.completion().choices[0].message.tool_calls?.[0]?.function.arguments === '{"a":1}', JSON.stringify(same.completion()));
+    const blockedToo = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: { a: 1 } } }] }, finishReason: 'STOP' }], promptFeedback: { blockReason: 'SAFETY' } };
+    const both = new AntigravityAnswer('i', 'm', 1);
+    both.push(blockedToo);
+    const bothStream = new AntigravityAnswer('i', 'm', 1, false);
+    bothStream.push(blockedToo);
+    check('one event with a call, a STOP and a prompt block has two outcomes: the call is released in neither shape',
+      both.finished === false && both.completion().choices[0].message.tool_calls === undefined
+      && bothStream.finished === false && !JSON.stringify(bothStream.close(false)).includes('tool_calls'), JSON.stringify(both.completion()));
+    const blockedOnly = new AntigravityAnswer('i', 'm', 1);
+    blockedOnly.push({ promptFeedback: { blockReason: 'SAFETY' } });
+    check('while a prompt block alone is still a filtered answer', blockedOnly.finished === true && blockedOnly.completion().choices[0].finish_reason === 'content_filter', JSON.stringify(blockedOnly.completion()));
     const pieces = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', partialArgs: [{ jsonPath: '$.path', stringValue: 'a' }], willContinue: true } }] }, finishReason: 'STOP' }] };
     const partial = new AntigravityAnswer('i', 'm', 1);
     partial.push(pieces);
