@@ -11,6 +11,7 @@
  * the machine the browser runs on, and dario usually runs somewhere else.
  */
 import { darioVersion } from './version.js';
+import { oauthErrorCode } from './redact.js';
 
 const ISSUER = (process.env.DARIO_GROK_ISSUER || 'https://auth.x.ai').replace(/\/+$/, '');
 export const GROK_CLIENT_ID = process.env.DARIO_GROK_CLIENT_ID || 'b1a00492-073a-47ea-816f-4c329264a828';
@@ -43,8 +44,8 @@ export interface GrokDeviceCode {
  */
 export class GrokRefreshError extends Error {
   readonly status: number;
-  constructor(status: number, bodySnippet: string) {
-    super(`Grok token refresh failed (${status}): ${bodySnippet}`);
+  constructor(status: number, detail: string) {
+    super(`Grok token refresh failed (${status})${detail && `: ${detail}`}`);
     this.name = 'GrokRefreshError';
     this.status = status;
   }
@@ -100,7 +101,7 @@ export async function requestGrokDeviceCode(): Promise<GrokDeviceCode> {
   const res = await postForm(GROK_DEVICE_CODE_URL, { client_id: GROK_CLIENT_ID, scope: GROK_SCOPE, referrer: 'dario' });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(`Grok device code request failed (${res.status}): ${body.slice(0, 200)}`);
+    throw new Error(`Grok device code request failed (${res.status}${oauthErrorCode(body) && `, ${oauthErrorCode(body)}`})`);
   }
   const json = await res.json() as Record<string, unknown>;
   const deviceCode = typeof json.device_code === 'string' ? json.device_code : '';
@@ -151,7 +152,7 @@ export async function pollGrokDeviceToken(
     if (error === 'slow_down') { intervalMs += 5000; continue; }
     if (error === 'access_denied' || error === 'authorization_denied') throw new Error('The Grok sign-in was refused in the browser.');
     if (error === 'expired_token') break;
-    throw new Error(`Grok device token exchange failed (${res.status}): ${text.slice(0, 200)}`);
+    throw new Error(`Grok device token exchange failed (${res.status}${oauthErrorCode(text) && `, ${oauthErrorCode(text)}`})`);
   }
   throw new Error('The Grok sign-in code expired before it was approved. Run the command again.');
 }
@@ -166,7 +167,7 @@ export async function refreshGrokAccessToken(refreshToken: string): Promise<Grok
   }
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new GrokRefreshError(res.status, body.slice(0, 200));
+    throw new GrokRefreshError(res.status, oauthErrorCode(body));
   }
   return parseTokens(await res.json() as TokenResponse, refreshToken);
 }

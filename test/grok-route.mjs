@@ -266,7 +266,8 @@ header('requests that are not the subscription\'s');
   check('an alias whose target carries the prefix is served by the subscription as the bare model', aliased.status === 200 && chats.at(-1).model === 'grok-4', `${aliased.status} ${chats.at(-1)?.model}`);
   const afterAliases = chats.length;
   const overridden = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
-  check('under a server-wide --model a bare grok-* name is not taken by the subscription', chats.length === afterAliases, `${overridden.status} ${chats.length - afterAliases}`);
+  check('under a server-wide --model a bare grok-* name is not taken by the subscription: the override\'s provider answers it',
+    chats.length === afterAliases && overridden.status === 200, `${overridden.status} ${overridden.body.slice(0, 300)} ${chats.length - afterAliases}`);
   const forcedUnder = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
   check('while a prefix is still binding there', forcedUnder.status === 200 && chats.length === afterAliases + 1 && chats.at(-1).model === 'grok-4', `${forcedUnder.status} ${chats.length - afterAliases}`);
   // dario's own replays come in under the root key, which has no budget for the route to refuse.
@@ -326,13 +327,14 @@ header('a refresh xAI cannot answer');
   const down = await chat('grok-4');
   const downMessage = JSON.parse(down.body).error?.message ?? '';
   check('the client gets a 503 whose error.message says the next request tries again, not to sign in again',
-    down.status === 503 && downMessage.includes('The next request tries again') && !downMessage.includes('dario add grok') && down.headers.get('x-dario-upstream-rejection') === null,
+    down.status === 503 && downMessage.includes('(502 from the xAI token endpoint)') && downMessage.includes('The next request tries again') && !downMessage.includes('dario add grok') && down.headers.get('x-dario-upstream-rejection') === null,
     `${down.status} ${down.body.slice(0, 300)}`);
   const before = chats.length;
   const calls = claude.calls;
   tokenAnswer = () => ({ status: 200, body: { unexpected: true } });
   const odd = await chat('grok-4');
-  check('a 200 that is not a token pair is a 503 too, and the request goes nowhere else', odd.status === 503 && chats.length === before && claude.calls === calls,
+  check('a 200 that is not a token pair is a 503 too, saying xAI gave no usable answer, and the request goes nowhere else',
+    odd.status === 503 && JSON.parse(odd.body).error.message.includes('no usable answer from the xAI token endpoint') && chats.length === before && claude.calls === calls,
     `${odd.status} ${chats.length - before} ${claude.calls - calls} ${odd.body.slice(0, 200)}`);
   tokenAnswer = () => ({ status: 307, body: {}, location: `http://127.0.0.1:${XAI_PORT}/elsewhere` });
   const redirected = await chat('grok-4');
@@ -368,7 +370,8 @@ header('a model name in the log');
 {
   check('control characters and bytes outside ASCII are shown as ?, so a name cannot forge a line or drive the terminal',
     modelForLog('grok-4\n[dario] forged\x1b[2J\u009b\u2028é') === 'grok-4?[dario] forged?[2J???');
-  check('a long name is cut at 120 characters', modelForLog('g'.repeat(500)) === `${'g'.repeat(120)}...` && modelForLog('grok-4') === 'grok-4');
+  check('a long name comes out 120 characters in all, a name of 120 whole',
+    modelForLog('g'.repeat(500)) === `${'g'.repeat(117)}...` && modelForLog('g'.repeat(500)).length === 120 && modelForLog('g'.repeat(120)) === 'g'.repeat(120) && modelForLog('grok-4') === 'grok-4');
 }
 
 console.log = origLog;

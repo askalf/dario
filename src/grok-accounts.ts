@@ -238,8 +238,21 @@ export class GrokCredentialsUnavailableError extends Error {
   readonly alias: string;
   readonly status: number;
   readonly lockPath?: string;
-  constructor(alias: string, status: number, lockPath?: string) {
-    super(`Grok account "${alias}" could not refresh its sign-in (${lockPath ? 'its lock is held' : status || 'no response'})`);
+  /**
+   * `status` is the token endpoint's answer, 0 when there was none that could
+   * be used. `cause` is 'store' when xAI answered and the new record could not
+   * be written. The message is the one the client is given, so it names the
+   * failure that happened and no other.
+   */
+  constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' = 'token') {
+    const head = `Grok account "${alias}" cannot refresh its sign-in`;
+    super(lockPath
+      ? `${head}: its lock file (${alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.`
+      : cause === 'store'
+        ? `${head}: the refreshed sign-in could not be written to ~/.dario/grok-accounts. The next request tries again.`
+        : status === 400 || status === 401
+          ? `${head} (${status} from the xAI token endpoint). Sign in again: \`dario grok remove ${alias}\`, then \`dario add grok ${alias}\`.`
+          : `${head} (${status ? `${status} from` : 'no usable answer from'} the xAI token endpoint). The next request tries again.`);
     this.name = 'GrokCredentialsUnavailableError';
     this.alias = alias;
     this.status = status;
@@ -280,24 +293,27 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
 async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number): Promise<GrokAccountCredentials | null> {
   const path = safeAliasPath(alias);
   if (!path) return null;
-  let offered: string | null = null;
   try {
     return await withAccountLock(path, lockWaitMs, async () => {
       const creds = await loadGrokAccount(alias);
       if (!creds || now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
       const rejected = rejectedRefresh.get(alias);
       if (rejected?.refreshToken === creds.refreshToken) throw new GrokCredentialsUnavailableError(alias, rejected.status);
-      offered = creds.refreshToken;
-      const updated: GrokAccountCredentials = { alias, ...await refreshGrokAccessToken(creds.refreshToken) };
+      const tokens = await refreshGrokAccessToken(creds.refreshToken).catch((err: unknown) => {
+        // Recorded here, under the lock: a lock that then cannot be removed must not lose it.
+        const status = err instanceof GrokRefreshError ? err.status : 0;
+        if (status === 400 || status === 401) rejectedRefresh.set(alias, { refreshToken: creds.refreshToken, status });
+        throw new GrokCredentialsUnavailableError(alias, status);
+      });
+      const updated: GrokAccountCredentials = { alias, ...tokens };
       await publishAccountFile(path, JSON.stringify(updated, null, 2));
       return updated;
     });
   } catch (err) {
     if (err instanceof GrokCredentialsUnavailableError) throw err;
     if (err instanceof AccountLockedError || err instanceof AccountLockReleaseError) throw new GrokCredentialsUnavailableError(alias, 0, err.lockPath);
-    const status = err instanceof GrokRefreshError ? err.status : 0;
-    if (offered !== null && (status === 400 || status === 401)) rejectedRefresh.set(alias, { refreshToken: offered, status });
-    throw new GrokCredentialsUnavailableError(alias, status);
+    // What is left is a write that failed.
+    throw new GrokCredentialsUnavailableError(alias, 0, undefined, 'store');
   }
 }
 

@@ -1687,12 +1687,13 @@ export function writeLogLine(stream: WriteStream | null, entry: ProxyLogEntry): 
 
 /**
  * A name the client chose, as a log line can carry it: printable ASCII only
- * and at most 120 characters, so a line break or a terminal control sequence
- * in a model name cannot forge a line or drive the operator's terminal.
+ * and at most 120 characters (a longer one is cut to 117 and three dots), so a
+ * line break or a terminal control sequence in a model name cannot forge a
+ * line or drive the operator's terminal.
  */
 export function modelForLog(name: string): string {
-  const shown = name.slice(0, 120).replace(/[^\x20-\x7e]/g, '?');
-  return name.length > 120 ? `${shown}...` : shown;
+  const shown = (name.length > 120 ? `${name.slice(0, 117)}...` : name);
+  return shown.replace(/[^\x20-\x7e]/g, '?');
 }
 
 export function sanitizeError(err: unknown): string {
@@ -5180,16 +5181,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             console.log(`[dario] #${requestCount} grok account ${err.alias} credentials unavailable: 503`);
             // 400 and 401 mean xAI refused the stored sign-in; anything else may clear, and the next request asks again.
             const rejected = err.status === 400 || err.status === 401;
-            grokUnavailable(
-              err.lockPath
-                ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.`
-                : `Grok account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the xAI token endpoint). `
-                  + (rejected
-                    ? `Sign in again: \`dario grok remove ${err.alias}\`, then \`dario add grok ${err.alias}\`.`
-                    : 'The next request tries again.'),
-              rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {},
-              err.alias,
-            );
+            grokUnavailable(err.message, rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}, err.alias);
             return;
           }
           if (!grokCreds) {
