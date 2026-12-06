@@ -70,10 +70,14 @@ function postForm(url: string, form: Record<string, string>, timeoutMs: number =
   });
 }
 
-/** A count of seconds from xAI, or `fallback` when it is missing, not a number, or not positive. */
+/**
+ * A count of seconds from xAI, or `fallback` when it is missing, not a number, not positive, or so large
+ * that its milliseconds are not a finite number: a time worked out from `1e308` seconds is Infinity, which
+ * a stored record cannot hold.
+ */
 function positiveSeconds(value: unknown, fallback: number): number {
   const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+  return n > 0 && Number.isFinite(n * 1000) ? n : fallback;
 }
 
 interface TokenResponse {
@@ -83,9 +87,11 @@ interface TokenResponse {
 }
 
 /**
- * Whether `value` is an access token that can be sent: printable ASCII with no space in it. `fetch`
- * refuses other text as a header value, and its error can quote the value, which the forwarder prints
- * under `--verbose`. So other text is not taken as a token, from the token endpoint or from a stored record.
+ * Whether `value` is an access token dario takes: printable ASCII with no space in it. The rule is
+ * dario's own, and it refuses more than `fetch` does (`fetch` sends a header value with a space in it).
+ * What it is for: a value with a line break in it makes `fetch` throw, and that error can quote the value,
+ * which the forwarder prints under `--verbose`. Text the rule refuses is not taken as a token, from the
+ * token endpoint or from a stored record.
  */
 export function isAccessToken(value: unknown): value is string {
   return typeof value === 'string' && /^[\x21-\x7e]+$/.test(value);
@@ -134,8 +140,9 @@ export async function requestGrokDeviceCode(): Promise<GrokDeviceCode> {
 /**
  * Poll the token endpoint until the person approves the device code, refuses
  * it, or it lapses: no poll starts at or after the code's lifetime, and none
- * waits for an answer past it. `sleep` and `now` are injectable so a test does
- * not wait.
+ * waits for an answer past it. The lifetime is counted from this call, which
+ * the CLI makes as soon as it has printed the code, not from when xAI issued
+ * the code. `sleep` and `now` are injectable so a test does not wait.
  */
 export async function pollGrokDeviceToken(
   device: GrokDeviceCode,
