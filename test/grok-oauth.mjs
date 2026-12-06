@@ -142,23 +142,36 @@ header('refreshGrokAccessToken');
   const before = Date.now();
   check('an answer with no refresh token keeps the one that was sent', kept.accessToken === 'at-3' && kept.refreshToken === 'rt-1');
   check('an answer with no expires_in is taken to last an hour', Math.abs(kept.expiresAt - before - 3_600_000) < 5000, kept.expiresAt - before);
-  // A lifetime that is not a JSON number, is not positive, or is longer than a timer can wait: none is
-  // converted or taken, and the token pair that came with it is. `{"toString":1}` is one `Number()` throws on.
+  // A lifetime that is not a JSON number, is not positive, or whose milliseconds are not a finite number:
+  // none is converted or taken, and the token pair that came with it is. `{"toString":1}` is one `Number()`
+  // throws on.
   const lifetimes = [];
-  for (const expires_in of [1e308, 2_147_484, true, [1], { toString: 1 }, '60', -5, 0, null]) {
+  for (const expires_in of [1e308, true, [1], { toString: 1 }, '60', -5, 0, null]) {
     script([json(200, { access_token: 'at-4', expires_in })]);
     const got = await refreshGrokAccessToken('rt-1').then((t) => t, (e) => e);
     lifetimes.push(got?.accessToken === 'at-4' && got.refreshToken === 'rt-1' ? Math.round((got.expiresAt - Date.now()) / 1000) : String(got?.message ?? got));
   }
-  check('an expires_in that is not a JSON number, is not positive, or is more than a timer can wait is taken as an hour, and the tokens with it are kept',
+  check('an expires_in that is not a JSON number, is not positive, or is too large to give a finite time is taken as an hour, and the tokens with it are kept',
     lifetimes.every((s) => typeof s === 'number' && Math.abs(s - 3600) <= 5), JSON.stringify(lifetimes));
-  script([json(200, { access_token: 'at-5', expires_in: 2_147_483 })]);
-  const longest = await refreshGrokAccessToken('rt-1');
-  check('the longest lifetime a timer can wait is taken as sent', Math.abs(longest.expiresAt - Date.now() - 2_147_483_000) < 5000, String(longest.expiresAt));
-  script([json(200, { device_code: 'dev-3', user_code: 'WXYZ', verification_uri: 'https://example.test/device', interval: 3_000_000, expires_in: [900] })]);
+  script([json(200, { access_token: 'at-5', expires_in: 2_592_000 })]);
+  const month = await refreshGrokAccessToken('rt-1');
+  check('a 30-day lifetime, longer than one timer keeps, is taken as sent: an expiry is compared, not waited on', Math.abs(month.expiresAt - Date.now() - 2_592_000_000) < 5000, String(month.expiresAt));
+  script([json(200, { device_code: 'dev-3', user_code: 'WXYZ', verification_uri: 'https://example.test/device', interval: true, expires_in: [900] })]);
   const odd = await requestGrokDeviceCode();
-  check('a poll interval longer than a timer can wait, and a device code lifetime that is not a number, fall back to 5 s and 300 s',
+  check('a poll interval and a device code lifetime that are not JSON numbers fall back to 5 s and 300 s',
     odd.intervalSeconds === 5 && odd.expiresInSeconds === 300, JSON.stringify(odd));
+
+  // Through the poll, with the real AbortSignal.timeout, which throws on a delay that is not a whole number.
+  const frac = clock();
+  const fracCalls = script([json(400, { error: 'authorization_pending' }), json(400, { error: 'authorization_pending' }), json(200, { access_token: 'late', refresh_token: 'late' })]);
+  const fracEnd = await pollGrokDeviceToken({ ...device, intervalSeconds: 4.0005, expiresInSeconds: 10.0005 }, frac).then(() => 'taken', (e) => e.message);
+  check('a fractional interval and lifetime reach the timers as whole milliseconds: the interval rounded up, the lifetime down, and the poll made',
+    /expired/.test(fracEnd) && fracCalls.length === 2 && JSON.stringify(frac.slept) === '[4001,4001,1998]', `${fracEnd} ${fracCalls.length} ${JSON.stringify(frac.slept)}`);
+  const long = clock();
+  const longCalls = script([json(200, { access_token: 'at-6', refresh_token: 'rt-6' })]);
+  const longEnd = await pollGrokDeviceToken({ ...device, intervalSeconds: 3_000_000, expiresInSeconds: 4_000_000 }, long).then((t) => t.accessToken, (e) => e.message);
+  check('an interval longer than one timer keeps is slept in several waits, none longer than a timer keeps, and the poll comes after all of it',
+    longEnd === 'at-6' && longCalls.length === 1 && JSON.stringify(long.slept) === '[2147483647,852516353]', `${longEnd} ${JSON.stringify(long.slept)}`);
 
   script([json(400, { error: 'invalid_grant' })]);
   check('a rejected refresh throws GrokRefreshError with the status',

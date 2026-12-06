@@ -77,12 +77,12 @@ const MAX_TIMER_MS = 2_147_483_647;
  * A count of seconds from xAI (a poll interval, a device code's lifetime, an access token's lifetime), or
  * `fallback` when it is missing or is not one dario takes. Only a JSON number is one: text, `true`, an
  * array and an object are not converted. A number that is not positive is not one, and neither is one
- * whose milliseconds are more than a timer can wait. That one bound keeps a wait from firing at once, and
- * keeps an expiry a finite time: a time worked out from `1e308` seconds is Infinity, which a stored
- * record cannot hold.
+ * whose milliseconds are not a finite number: a time worked out from `1e308` seconds is Infinity, which
+ * a stored record cannot hold. A long lifetime is kept as sent: an expiry is a time that is compared, not
+ * a timer. What a timer can take is seen to where one is set, in the poll.
  */
 function positiveSeconds(value: unknown, fallback: number): number {
-  return typeof value === 'number' && value > 0 && value * 1000 <= MAX_TIMER_MS ? value : fallback;
+  return typeof value === 'number' && value > 0 && Number.isFinite(value * 1000) ? value : fallback;
 }
 
 interface TokenResponse {
@@ -147,7 +147,10 @@ export async function requestGrokDeviceCode(): Promise<GrokDeviceCode> {
  * it, or it lapses: no poll starts at or after the code's lifetime, and none
  * waits for an answer past it. The lifetime is counted from this call, which
  * the CLI makes as soon as it has printed the code, not from when xAI issued
- * the code. `sleep` and `now` are injectable so a test does not wait.
+ * the code. The interval and the lifetime are made whole milliseconds first
+ * (the interval rounded up, the lifetime down), since a timer takes no
+ * fraction, and a wait longer than one timer keeps is slept in several.
+ * `sleep` and `now` are injectable so a test does not wait.
  */
 export async function pollGrokDeviceToken(
   device: GrokDeviceCode,
@@ -155,10 +158,13 @@ export async function pollGrokDeviceToken(
 ): Promise<GrokTokens> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = deps.now ?? (() => Date.now());
-  const deadline = now() + device.expiresInSeconds * 1000;
-  let intervalMs = device.intervalSeconds * 1000;
+  const deadline = now() + Math.floor(device.expiresInSeconds * 1000);
+  let intervalMs = Math.ceil(device.intervalSeconds * 1000);
   for (;;) {
-    await sleep(Math.min(intervalMs, Math.max(0, deadline - now())));
+    for (let wait = Math.min(intervalMs, Math.max(0, deadline - now())); ; wait -= MAX_TIMER_MS) {
+      await sleep(Math.min(wait, MAX_TIMER_MS));
+      if (wait <= MAX_TIMER_MS) break;
+    }
     const left = deadline - now();
     if (left <= 0) break;
     const res = await postForm(
