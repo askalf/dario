@@ -15,8 +15,8 @@ and CI fails a bump that strands one.
 
 ## [6.25.8] - 2026-12-06
 
-- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.337.** It is 6525 characters; the bundle held a 6202-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
-- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.337.** The stored capture is 6525 characters; the bundle held a 6202-character one. In the default system-prompt mode, requests for Sonnet 5.5 models built from the bundled template carry it with the sentence that starts "When a message is nothing but pasted text" removed, as dario does for every bundled prompt, so the prompt sent upstream is shorter than the stored capture. The aggressive mode removes further paragraphs, and a custom prompt replaces it.
+- **The bundle now records the hash of the new Sonnet 5.5 prompt in `_variantShapeHashes`,** beside the two Sonnet 5.5 hashes it already held. The drift watcher treats a capture whose prompt matches a recorded hash as a known shape rather than drift, so Claude Code serving either the new prompt or an earlier one does not open another rebake.
 
 - **`GET /accounts` and `GET /admin/accounts` say when each seat's weekly window resets (#2000).** Each seat now carries `reset7dAt` / `reset7dInMs` (`reset_7d_at` / `reset_7d_in_ms` on the admin API), from the `anthropic-ratelimit-unified-7d-reset` header of its responses. The only reset reported until now was the representative window's, on most responses the five-hour one. The new fields are the weekly reset held in the seat's current reading, and both are `null` when it holds none. The reset and the `util7d` beside it are not always from the same response.
 
