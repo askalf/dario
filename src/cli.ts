@@ -1990,7 +1990,11 @@ async function grok() {
   const sub = args[1];
 
   if (!sub || sub === 'list') {
-    const aliases = await listGrokAccountAliases();
+    // Only a missing store is an empty one; any other error reading it is reported.
+    const aliases = await listGrokAccountAliases().catch((err: unknown) => {
+      console.error(`[dario] Could not read the Grok account store: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    });
     console.log('');
     console.log('  dario — Grok accounts');
     console.log('  ─────────────────────');
@@ -2020,7 +2024,11 @@ async function grok() {
       console.error('');
       process.exit(1);
     }
-    if ((await listGrokAccountAliases()).includes(alias)) {
+    const existing = await listGrokAccountAliases().catch((err: unknown) => {
+      console.error(`[dario] Could not read the Grok account store: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    });
+    if (existing.includes(alias)) {
       console.error(`[dario] Grok account "${alias}" already exists. Remove it first with \`dario grok remove ${alias}\`.`);
       process.exit(1);
     }

@@ -12,7 +12,7 @@ import { buildHealthResponse, derivePoolStatus, probeRequested, shouldDiscloseHe
 import { allowedHosts, isBrowserRequest, isCrossOriginAllowed, isHostAllowed, trustedOriginSet } from './browser-guard.js';
 import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
-import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
+import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, displayModelName, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
 import { CC_TOOL_DEFINITIONS_UNADVERTISABLE, CC_TEMPLATE_PROMPT_BYTES, resolveMaxTokens, buildCCRequest, applyCcPromptCaching, isGenuineCCClient, isDesktopGatewayRequest, parseEffortSuffix, reverseMapResponse, createStreamingReverseMapper, orderHeadersForOutbound, overlayTemplateHeaderValues, forwardClientCCIdentityHeaders, isMcpToolName, UnsupportedClientToolError, CLIENT_TOOL_MCP_PREFIX, CC_TEMPLATE, CC_CACHE_CONTROL, effectiveCacheControl, withForced1hBeta, type ToolMapping, type RequestContext, type EffortValue } from './cc-template.js';
 import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity } from './body-identity.js';
@@ -5090,7 +5090,23 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         ? grokNamed
         : parseGrokModel(applyModelAlias(grokClientModel, modelAliases) ?? grokClientModel);
       if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
-        const grokStored = isOpenAI && (await listGrokAccountAliases()).length > 0;
+        // A store that cannot be read is answered here with a 503, never taken for an empty one:
+        // the request is not passed on to another provider.
+        const grokUnavailable = (message: string, code: string, extraHeaders: Record<string, string> = {}, extraBody: Record<string, unknown> = {}): void => {
+          res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extraHeaders });
+          res.end(JSON.stringify({ error: { message, type: 'server_error', param: null, code }, ...extraBody }));
+        };
+        let grokStored: boolean;
+        try {
+          grokStored = isOpenAI && (await listGrokAccountAliases()).length > 0;
+        } catch (err) {
+          requestCount++;
+          const why = err instanceof Error ? err.message : String(err);
+          // The file system error names the server's paths: it stays in this log.
+          console.log(`[dario] #${requestCount} grok account store unreadable (${why}) — 503`);
+          grokUnavailable('The Grok account store (~/.dario/grok-accounts) could not be read; see `dario grok list`.', 'grok_store_unreadable');
+          return;
+        }
         if (grokTarget.prefixed && (!grokStored || grokTarget.model === '')) {
           requestCount++;
           const message = !isOpenAI
@@ -5132,8 +5148,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // checked and routed on here (the last) need not be the one xAI reads. A name that was
           // prefixed or aliased goes out as the bare model, with the bytes of that value replaced and
           // the rest of the body as it came in; a body whose name needs no change goes out whole.
-          const grokBody = modelValueSpan(body) === null ? null
-            : grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model);
+          const grokSpan = modelValueSpan(body);
+          const grokBody = grokSpan === null ? null
+            : grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model, grokSpan);
           if (grokBody === null) {
             res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
             res.end(JSON.stringify({ error: { message: 'the request body names `model` more than once', type: 'invalid_request_error', param: 'model', code: null } }));
@@ -5143,29 +5160,34 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           try {
             grokCreds = await getFreshGrokAccount();
           } catch (err) {
-            if (!(err instanceof GrokCredentialsUnavailableError)) throw err;
+            if (!(err instanceof GrokCredentialsUnavailableError)) {
+              // The store's directory could not be listed: answered here, never passed to another provider.
+              const why = err instanceof Error ? err.message : String(err);
+              console.log(`[dario] #${requestCount} grok account store unreadable (${why}) — 503`);
+              grokUnavailable('The Grok account store (~/.dario/grok-accounts) could not be read; see `dario grok list`.', 'grok_store_unreadable');
+              return;
+            }
             console.log(`[dario] #${requestCount} grok account ${err.alias} credentials unavailable — 503`);
             // 400 and 401 mean xAI refused the stored sign-in; anything else may clear, and the next request asks again.
             const rejected = err.status === 400 || err.status === 401;
-            res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...(rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}) });
-            res.end(JSON.stringify({
-              error: err.lockPath
+            const retry = rejected
+              ? `Sign in again: \`dario grok remove ${err.alias}\`, then \`dario add grok ${err.alias}\`.`
+              : 'The next request tries again.';
+            const message = err.lockRelease
+              ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) could not be removed after a refresh. Every refresh of this account waits on it until it is deleted.`
+              : err.lockPath
                 ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one stopped during a refresh. If no other dario is running, delete that file.`
-                : `Grok account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the xAI token endpoint). `
-                  + (rejected
-                    ? `Sign in again: \`dario grok remove ${err.alias}\`, then \`dario add grok ${err.alias}\`.`
-                    : 'The next request tries again.'),
-              account: err.alias,
-            }));
+                : `Grok account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the xAI token endpoint). ${retry}`;
+            grokUnavailable(message, rejected ? 'credential_rejected' : err.lockPath ? 'account_locked' : 'credential_unavailable',
+              rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}, { account: err.alias });
             return;
           }
           if (!grokCreds) {
             // Stored a moment ago and gone now, or the first file by name is not an account record.
-            res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-            res.end(JSON.stringify({ error: 'The stored Grok account could not be read; see `dario grok list`.' }));
+            grokUnavailable('The stored Grok account could not be read; see `dario grok list`.', 'grok_account_unreadable');
             return;
           }
-          if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${grokTarget.model}) → grok subscription (${grokCreds.alias})`);
+          if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${displayModelName(grokTarget.model)}) → grok subscription (${grokCreds.alias})`);
           await forwardToOpenAI(
             req, res, grokBody,
             { provider: 'grok', name: `grok:${grokCreds.alias}`, apiKey: grokCreds.accessToken, baseUrl: GROK_API_BASE_URL },

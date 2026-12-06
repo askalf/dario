@@ -7,7 +7,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -155,6 +155,7 @@ const post = async (path, body, key = ROOT_KEY, extraHeaders = {}, port = PROXY_
   });
   return { status: r.status, headers: r.headers, body: await r.text().catch(() => '') };
 };
+const errorOf = (r) => { try { return JSON.parse(r.body); } catch { return null; } };
 const chat = (model, extra = {}) => post('/v1/chat/completions', { model, messages: [{ role: 'user', content: `probe ${Math.random()}` }], ...extra });
 
 header('with no Grok account stored');
@@ -305,8 +306,10 @@ header('a refresh xAI rejects');
   const before = chats.length;
   const tokensBefore = tokenCalls.length;
   const r = await chat('grok-4');
-  check('the client gets a 503 that names the account and the way back in',
-    r.status === 503 && r.body.includes('"account":"solo"') && r.body.includes('dario add grok solo') && r.headers.get('x-dario-upstream-rejection') === 'credential_rejected',
+  const rj = errorOf(r);
+  check('the client gets a 503 whose error.message names the account and the way back in',
+    r.status === 503 && rj?.account === 'solo' && typeof rj?.error?.message === 'string' && rj.error.message.includes('dario add grok solo')
+    && rj.error.code === 'credential_rejected' && r.headers.get('x-dario-upstream-rejection') === 'credential_rejected',
     `${r.status} ${r.body.slice(0, 300)}`);
   check('xAI is not asked with the expired token', chats.length === before, chats.length - before);
   const again = await chat('grok-4');
@@ -322,8 +325,10 @@ header('a refresh xAI cannot answer');
   await storeGrok('grok-at-old', 'grok-rt-3', Date.now() - 1000);
   tokenAnswer = () => ({ status: 502, body: { error: 'bad gateway' } });
   const down = await chat('grok-4');
-  check('the client gets a 503 that says the next request tries again, not to sign in again',
-    down.status === 503 && down.body.includes('The next request tries again') && !down.body.includes('dario add grok') && down.headers.get('x-dario-upstream-rejection') === null,
+  const dj = errorOf(down);
+  check('the client gets a 503 whose error.message says the next request tries again, not to sign in again',
+    down.status === 503 && typeof dj?.error?.message === 'string' && dj.error.message.includes('The next request tries again') && !dj.error.message.includes('dario add grok')
+    && down.headers.get('x-dario-upstream-rejection') === null,
     `${down.status} ${down.body.slice(0, 300)}`);
   const before = chats.length;
   const calls = claude.calls;
@@ -340,6 +345,34 @@ header('a refresh xAI cannot answer');
   check('and the next request refreshes again, once xAI answers', back.status === 200 && chats.at(-1).auth === 'Bearer grok-at-4', `${back.status} ${chats.at(-1)?.auth}`);
   const stored = JSON.parse(await readFile(grokFile, 'utf-8'));
   check('an answer with no new refresh token keeps the stored one', stored.refreshToken === 'grok-rt-3', stored.refreshToken);
+}
+
+header('a store or record that cannot be read');
+{
+  const before = chats.length;
+  const calls = claude.calls;
+  await writeFile(grokFile, 'not an account record');
+  const bad = await chat('grok-4');
+  const bj = errorOf(bad);
+  check('an unreadable record is a 503 whose error.message points at `dario grok list`, and nothing is sent',
+    bad.status === 503 && typeof bj?.error?.message === 'string' && bj.error.message.includes('dario grok list') && chats.length === before && claude.calls === calls,
+    `${bad.status} ${bad.body.slice(0, 300)}`);
+  await storeGrok('grok-at-5', 'grok-rt-5', Date.now() + 6 * HOUR);
+  const store = dirname(grokFile);
+  // Where permissions bind (not on Windows, not as root), a store that cannot be listed.
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    await chmod(store, 0o000);
+    try {
+      const shut = await chat('grok-4');
+      const sj = errorOf(shut);
+      check('a store that cannot be read is a 503 with error.message, not an empty store: the request reaches no other provider',
+        shut.status === 503 && sj?.error?.code === 'grok_store_unreadable' && typeof sj.error.message === 'string' && chats.length === before && claude.calls === calls
+        && !shut.body.includes(tmpHome),
+        `${shut.status} ${shut.body.slice(0, 300)}`);
+    } finally {
+      await chmod(store, 0o700);
+    }
+  }
 }
 
 console.log = origLog;

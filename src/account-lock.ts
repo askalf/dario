@@ -24,10 +24,40 @@ export class AccountLockedError extends Error {
   }
 }
 
+/**
+ * The lock could not be removed after the operation it guarded: it stays on
+ * disk, and later adds, removals and refreshes of the account wait on it until
+ * it is deleted (reads take no lock and do not). `completed` tells whether the
+ * operation itself completed or failed (`operationError`) before the release
+ * failed too.
+ */
+export class AccountLockReleaseError extends Error {
+  readonly lockPath: string;
+  readonly completed: boolean;
+  readonly releaseError: unknown;
+  readonly operationError: unknown;
+  constructor(lockPath: string, completed: boolean, releaseError: unknown, operationError?: unknown) {
+    const why = releaseError instanceof Error ? releaseError.message : String(releaseError);
+    const what = completed
+      ? 'The operation completed'
+      : `The operation failed (${operationError instanceof Error ? operationError.message : String(operationError)})`;
+    super(`${what}, but its lock file ${lockPath} could not be removed (${why}). Until that file is deleted, every refresh, add and removal of this account waits on it.`);
+    this.name = 'AccountLockReleaseError';
+    this.lockPath = lockPath;
+    this.completed = completed;
+    this.releaseError = releaseError;
+    this.operationError = operationError;
+  }
+}
+
 const RETRY_MS = 50;
 
-/** Run `fn` holding the lock of the account file at `path`. The file's directory must exist. */
-export async function withAccountLock<T>(path: string, waitMs: number, fn: () => Promise<T>): Promise<T> {
+/**
+ * Run `fn` holding the lock of the account file at `path`. The file's directory
+ * must exist. A lock that cannot be removed afterwards, for any reason but its
+ * being gone already, is an AccountLockReleaseError.
+ */
+export async function withAccountLock<T>(path: string, waitMs: number, fn: () => Promise<T>, unlinkFile: typeof unlink = unlink): Promise<T> {
   const lock = `${path}.lock`;
   const deadline = Date.now() + waitMs;
   for (;;) {
@@ -40,10 +70,23 @@ export async function withAccountLock<T>(path: string, waitMs: number, fn: () =>
       await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
     }
   }
+  let result: T;
   try {
-    return await fn();
-  } finally {
-    await unlink(lock).catch(() => { /* already gone */ });
+    result = await fn();
+  } catch (operationError) {
+    await release(lock, unlinkFile, false, operationError);
+    throw operationError;
+  }
+  await release(lock, unlinkFile, true);
+  return result;
+}
+
+async function release(lock: string, unlinkFile: typeof unlink, completed: boolean, operationError?: unknown): Promise<void> {
+  try {
+    await unlinkFile(lock);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw new AccountLockReleaseError(lock, completed, err, operationError);
   }
 }
 

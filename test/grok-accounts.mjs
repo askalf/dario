@@ -323,6 +323,39 @@ header('the store');
   const storedSpelling = await removeGrokAccount('Work');
   check('and under the stored spelling deletes the account and its leftover', storedSpelling === true && (await inStore()) === '', `${storedSpelling} ${await inStore()}`);
 
+  // A lock that cannot be removed afterwards is reported with its path, and whether the operation finished.
+  const { withAccountLock, AccountLockReleaseError } = await import('../dist/account-lock.js');
+  const eio = async () => { throw Object.assign(new Error('EIO: i/o error, unlink'), { code: 'EIO' }); };
+  const relPath = fileOf('release');
+  const afterWrite = await withAccountLock(relPath, 200, async () => 'written', eio).then(() => null, (e) => e);
+  check('a lock release that fails after the operation completed throws, naming the lock and saying the operation completed',
+    afterWrite instanceof AccountLockReleaseError && afterWrite.completed === true && afterWrite.lockPath === `${relPath}.lock` && afterWrite.message.includes('operation completed'),
+    `${afterWrite?.name} ${afterWrite?.message}`);
+  await unlink(`${relPath}.lock`);
+  const afterFailure = await withAccountLock(relPath, 200, async () => { throw new Error('the write broke'); }, eio).then(() => null, (e) => e);
+  check('and after the operation failed, naming both',
+    afterFailure instanceof AccountLockReleaseError && afterFailure.completed === false && afterFailure.message.includes('the write broke') && afterFailure.lockPath === `${relPath}.lock`,
+    `${afterFailure?.name} ${afterFailure?.message}`);
+  await unlink(`${relPath}.lock`);
+  const lockGone = async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); };
+  check('a lock already gone at release is not an error', (await withAccountLock(relPath, 200, async () => 'ok', lockGone)) === 'ok');
+  await unlink(`${relPath}.lock`);
+
+  const { displayModelName, listGrokAccountAliases } = await import('../dist/grok-accounts.js');
+  check('displayModelName escapes control characters and bounds the length',
+    displayModelName('grok-4\n[dario] forged\u001b[2J\u2028') === 'grok-4\\u000a[dario] forged\\u001b[2J\\u2028'
+    && displayModelName('x'.repeat(500)).length === 123 && displayModelName('grok-4') === 'grok-4');
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const { chmod } = await import('node:fs/promises');
+    await chmod(dirname(fileOf('x')), 0o000);
+    const listErr = await listGrokAccountAliases().then(() => null, (e) => e);
+    const cliList = await runCli(['grok', 'list']);
+    await chmod(dirname(fileOf('x')), 0o700);
+    check('a store that cannot be read is an error, not an empty store, in the module and in `dario grok list`',
+      listErr?.code === 'EACCES' && cliList.code === 1 && cliList.out.includes('Could not read the Grok account store') && !cliList.out.includes('No Grok accounts yet'),
+      `${listErr?.code} ${cliList.code} ${cliList.out}`);
+  }
+
   await writeFile(fileOf('aaa'), JSON.stringify({ alias: 'aaa', accessToken: 'x' }));
   check('a file that is not an account record loads as null', (await loadGrokAccount('aaa')) === null);
   await addGrokAccount('zzz', pair('z'));
