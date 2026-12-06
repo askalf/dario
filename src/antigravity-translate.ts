@@ -196,7 +196,7 @@ export function chatToAntigravityRequest(body: Json): Json {
   return request;
 }
 
-// The most held of one event that has not ended. A whole function call comes in one event, so this is far above any real one.
+// The most read of one event. A whole function call comes in one event, so this is far above any real one.
 const MAX_EVENT_CHARS = 16 * 1024 * 1024;
 
 /**
@@ -205,8 +205,9 @@ const MAX_EVENT_CHARS = 16 * 1024 * 1024;
  * payload that spans several `data:` lines is read whole. `corrupt` is set
  * when an answer event's data is not JSON, or the stream ends inside an event,
  * so the caller does not let a finish certify an answer a dropped event left
- * incomplete, or take a finish from an event that was never closed. One event
- * that passes `maxEvent` before it ends sets `overflow` and `corrupt`. `inexact` tells
+ * incomplete, or take a finish from an event that was never closed. An event named
+ * `error` sets it too, whatever its data. One event that passes `maxEvent`,
+ * counting every line of it, sets `overflow` and `corrupt`. `inexact` tells
  * of an event whose text held a number its parsed form does not keep exactly.
  */
 export class SseData {
@@ -214,15 +215,28 @@ export class SseData {
   // Set when the last read ended on a CR, which was taken as a line end: an LF that opens the next read is the rest of that CRLF.
   private afterCr = false;
   private dataLines: string[] = [];
-  private dataChars = 0;
+  // What has been read of the event in progress: every line since the last blank one, each with its line break.
+  private eventChars = 0;
+  private eventType = '';
   private sawData = false;
   corrupt = false;
-  /** Set when one event that had not ended passed `maxEvent`: nothing more is read, and the caller stops the upstream. */
+  /** Set when one event passed `maxEvent`: nothing more is read, and the caller stops the upstream. */
   overflow = false;
   private readonly rounded = new WeakSet<object>();
 
-  /** `maxEvent` bounds what is held of one event that has not ended yet: its data lines and the line being read. */
+  /** `maxEvent` bounds one event: every line of it, and the line being read. */
   constructor(private readonly maxEvent: number = MAX_EVENT_CHARS) {}
+
+  // The event in progress passed the bound: what is held of it is let go, and nothing more is read.
+  private drop(): void {
+    this.overflow = true;
+    this.corrupt = true;
+    this.buffer = '';
+    this.dataLines = [];
+    this.eventChars = 0;
+    this.eventType = '';
+    this.sawData = false;
+  }
 
   /** Whether `event`, one this reader gave, was parsed from text with a number JavaScript does not keep exactly. */
   inexact(event: unknown): boolean {
@@ -230,10 +244,20 @@ export class SseData {
   }
 
   private dispatch(): unknown {
+    const type = this.eventType;
+    this.eventType = '';
+    this.eventChars = 0;
+    // An event named `error` is an error whatever its data holds, or with none: it is not given as an
+    // answer event, and the stream certifies nothing.
+    if (type === 'error') {
+      this.dataLines = [];
+      this.sawData = false;
+      this.corrupt = true;
+      return undefined;
+    }
     if (!this.sawData) return undefined;
     const raw = this.dataLines.join('\n');
     this.dataLines = [];
-    this.dataChars = 0;
     this.sawData = false;
     let event: unknown;
     try { event = JSON.parse(raw); } catch { this.corrupt = true; return undefined; }
@@ -243,12 +267,17 @@ export class SseData {
 
   private take(line: string): unknown {
     if (line === '') return this.dispatch();   // a blank line ends the event
+    // Every line of an event is charged with its line break before any of it is kept, whatever its field:
+    // a data field with no value counts, and an event past the bound is dropped before it is joined or parsed.
+    this.eventChars += line.length + 1;
+    if (this.eventChars > this.maxEvent) { this.drop(); return undefined; }
     if (line.startsWith(':')) return undefined; // a comment line
     const colon = line.indexOf(':');
     const field = colon === -1 ? line : line.slice(0, colon);
     let value = colon === -1 ? '' : line.slice(colon + 1);
     if (value.startsWith(' ')) value = value.slice(1);
-    if (field === 'data') { this.dataLines.push(value); this.dataChars += value.length; this.sawData = true; }
+    if (field === 'data') { this.dataLines.push(value); this.sawData = true; }
+    else if (field === 'event') this.eventType = value;
     return undefined;
   }
 
@@ -283,19 +312,14 @@ export class SseData {
         next = lf + 1;
       }
       const ev = this.take(this.buffer.slice(i, end));
+      if (this.overflow) return out;
       i = next;
       if (ev !== undefined) out.push(ev);
     }
     this.buffer = this.buffer.slice(i);
-    // An event that keeps coming with no end is not held without limit: what is held of it is dropped.
-    if (this.buffer.length + this.dataChars > this.maxEvent) {
-      this.overflow = true;
-      this.corrupt = true;
-      this.buffer = '';
-      this.dataLines = [];
-      this.dataChars = 0;
-      this.sawData = false;
-    }
+    // A line that has not ended is charged as it will be once it has, so the bound falls at the same
+    // place however the bytes were split into reads.
+    if (this.buffer.length > 0 && this.eventChars + this.buffer.length + 1 > this.maxEvent) this.drop();
     return out;
   }
 
@@ -309,9 +333,10 @@ export class SseData {
       this.take(this.buffer);
       this.buffer = '';
     }
-    if (this.sawData) {
+    if (this.sawData || this.eventType === 'error') {
       this.dataLines = [];
-      this.dataChars = 0;
+      this.eventChars = 0;
+      this.eventType = '';
       this.sawData = false;
       this.corrupt = true;
     }
@@ -327,6 +352,9 @@ interface ChatToolCall {
 const FILTERED = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
 // Terminal outcomes that are not a usable answer: the model's tool turn was rejected.
 const UNUSABLE = new Set(['MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL']);
+// The most kept of one turn: the calls held until the finish, and the text of an answer that is not streamed.
+const MAX_TURN_CHARS = 32 * 1024 * 1024;
+const MAX_TURN_CALLS = 1024;
 
 /**
  * One Antigravity answer, read event by event: the chat.completion chunks
@@ -339,13 +367,30 @@ export class AntigravityAnswer {
   private upstreamFinish: string | null = null;
   // Set when Antigravity ends with an outcome that is not a usable answer (an unusable function call),
   // sends a function call that cannot be handed on as it was sent, sends content after its finish, finishes
-  // twice with different outcomes, sends a candidate other than the one asked for, or sends an error event.
+  // twice with different outcomes, sends a candidate other than the one asked for, sends an error event,
+  // or sends more than is kept of one turn (see keep).
   private unusable = false;
   private usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
   private started = false;
+  private kept = 0;
+  /** Set when the turn passed what is kept of one: nothing more is taken, and the caller stops the upstream. */
+  overflow = false;
 
   // `keepText` is false for a stream: its text has gone out in chunks, and `completion()` is not asked for.
-  constructor(private readonly id: string, private readonly model: string, private readonly created: number, private readonly keepText = true) {}
+  // `limits` bounds what is kept of the turn: `chars` of held calls and kept text, and `calls` held.
+  constructor(private readonly id: string, private readonly model: string, private readonly created: number, private readonly keepText = true,
+    private readonly limits: { chars: number; calls: number } = { chars: MAX_TURN_CHARS, calls: MAX_TURN_CALLS }) {}
+
+  // Whether `chars` more, and `calls` more held calls, may be kept. When not, what was kept is let go and the turn is unusable.
+  private keep(chars: number, calls = 0): boolean {
+    this.kept += chars;
+    if (this.kept <= this.limits.chars && this.toolCalls.length + calls <= this.limits.calls) return true;
+    this.overflow = true;
+    this.unusable = true;
+    this.text = '';
+    this.toolCalls.length = 0;
+    return false;
+  }
 
   private chunk(delta: Json, finishReason: string | null): Json {
     return { id: this.id, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: finishReason }] };
@@ -356,6 +401,7 @@ export class AntigravityAnswer {
    * text held a number its parsed form does not keep exactly (SseData.inexact).
    */
   push(event: unknown, inexact = false): Json[] {
+    if (this.overflow) return [];
     const response = isObject(event) && isObject(event.response) ? event.response : event;
     if (!isObject(response)) return [];
     const out: Json[] = [];
@@ -379,7 +425,10 @@ export class AntigravityAnswer {
       if (!isObject(part) || part.thought === true) continue;
       const call = part.functionCall;
       if (typeof part.text === 'string' && part.text !== '') {
-        if (this.keepText) this.text += part.text;
+        if (this.keepText) {
+          if (!this.keep(part.text.length)) return out;
+          this.text += part.text;
+        }
         out.push(this.chunk(this.started ? { content: part.text } : { role: 'assistant', content: part.text }, null));
         this.started = true;
       } else if (call !== undefined && call !== null) {
@@ -397,11 +446,11 @@ export class AntigravityAnswer {
         }
         // A call comes whole, so its arguments are kept in one piece. Gemini models send no id; the client needs one to answer the call.
         // The call is held, not streamed: an executable call is released only when the turn finishes cleanly (see close and completion).
-        this.toolCalls.push({
-          id: typeof call.id === 'string' && call.id ? call.id : `call_${randomUUID().replace(/-/g, '')}`,
-          type: 'function',
-          function: { name: call.name, arguments: JSON.stringify(isObject(call.args) ? call.args : {}) },
-        });
+        const id = typeof call.id === 'string' && call.id ? call.id : `call_${randomUUID().replace(/-/g, '')}`;
+        const args = JSON.stringify(isObject(call.args) ? call.args : {});
+        // Calls with no finish after them are not held without limit.
+        if (!this.keep(id.length + call.name.length + args.length, 1)) return out;
+        this.toolCalls.push({ id, type: 'function', function: { name: call.name, arguments: args } });
       }
     }
     // The first finish is the turn's outcome. A different one after it does not replace it (a STOP

@@ -155,6 +155,34 @@ header('reading an event stream');
       same(before, [{ a: 1 }]) && endless.overflow === true && endless.corrupt === true && same(endless.push('\n\ndata: {"b":2}\n\n'), [])
       && lines.overflow === true && lines.corrupt === true && within.overflow === false && big.length === 1 && within.corrupt === false);
   }
+  {
+    const empties = new SseData(1000);
+    let reads = 0;
+    while (reads < 1000 && !empties.overflow) { empties.push('data:\n'); reads++; }
+    const split = new SseData(1000);
+    split.push(`data: {"t":"${'z'.repeat(600)}`);
+    const closing = split.push(`${'z'.repeat(600)}"}\n\n`);
+    const oneRead = new SseData(1000);
+    const whole = oneRead.push(`data: {"t":"${'z'.repeat(1200)}"}\n\n`);
+    const manyLines = new SseData(1000);
+    const joined = manyLines.push(`${'data: 1\n'.repeat(200)}\n`);
+    check('every line of an event is charged with its line break before it is kept: data fields with no value reach the bound, and an event past it is dropped whether its end comes in the read that crosses the bound or in the same read as its start',
+      empties.overflow === true && reads < 200 && same(closing, []) && split.overflow === true && split.corrupt === true
+      && same(whole, []) && oneRead.overflow === true && same(joined, []) && manyLines.overflow === true, `${reads}`);
+    const named = new SseData();
+    const got = named.push('data: {"a":1}\n\nevent: error\ndata: {"code":503,"message":"overloaded"}\n\n');
+    const after = named.push('data: {"d":4}\n\n');
+    const bare = new SseData();
+    bare.push('event: error\n\n');
+    const cutName = new SseData();
+    cutName.push('event: error\n');
+    cutName.end();
+    const message = new SseData();
+    const plain = message.push('event: message\ndata: {"b":2}\n\ndata: {"c":3}\n\n');
+    check('an event named error is not given as an answer event and marks the stream, with data of any shape or none; the name does not carry to the next event, and another name does not mark it',
+      same(got, [{ a: 1 }]) && named.corrupt === true && named.overflow === false && same(after, [{ d: 4 }]) && bare.corrupt === true && cutName.corrupt === true
+      && same(plain, [{ b: 2 }, { c: 3 }]) && message.corrupt === false);
+  }
   for (const [nl, label] of [['\n', 'LF'], ['\r\n', 'CRLF'], ['\r', 'CR']]) {
     const s = new SseData();
     const got = s.push(`data: {"x":1}${nl}${nl}data: {"y":2}${nl}${nl}`);
@@ -286,6 +314,29 @@ header('an answer');
     const indexed = new AntigravityAnswer('i', 'm', 1);
     indexed.push({ candidates: [{ index: 0, ...wholeCall.candidates[0] }] });
     check('while the one candidate, with its index 0 written out, is served', indexed.finished === true && indexed.completion().choices[0].message.tool_calls?.length === 1, JSON.stringify(indexed.completion()));
+    const small = { chars: 200, calls: 3 };
+    const callOf = (n) => ({ candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: { n } } }] } }] });
+    const stopOnly = { candidates: [{ finishReason: 'STOP' }] };
+    const textOf = { candidates: [{ content: { parts: [{ text: 'y'.repeat(90) }] } }] };
+    const manyCalls = new AntigravityAnswer('i', 'm', 1, false, small);
+    for (let n = 0; n < 3; n++) manyCalls.push(callOf(n));
+    const atBound = manyCalls.overflow;
+    manyCalls.push(callOf(3));
+    manyCalls.push(stopOnly);
+    const bigArgs = new AntigravityAnswer('i', 'm', 1, false, small);
+    bigArgs.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: { a: 'x'.repeat(300) } } }] }, finishReason: 'STOP' }] });
+    const longText = new AntigravityAnswer('i', 'm', 1, true, small);
+    for (let n = 0; n < 3; n++) longText.push(textOf);
+    longText.push(stopOnly);
+    const streamedText = new AntigravityAnswer('i', 'm', 1, false, small);
+    for (let n = 0; n < 3; n++) streamedText.push(textOf);
+    streamedText.push(stopOnly);
+    check('a turn that keeps more than its bound (held calls by count or by size, or the text of an answer that is not streamed) overflows, lets go of what it kept and releases nothing; text that is streamed on is not kept, so it does not',
+      atBound === false && manyCalls.overflow === true && manyCalls.finished === false && !JSON.stringify(manyCalls.close(false)).includes('tool_calls')
+      && bigArgs.overflow === true && bigArgs.finished === false && !JSON.stringify(bigArgs.close(false)).includes('tool_calls')
+      && longText.overflow === true && longText.finished === false && longText.completion().choices[0].message.content === ''
+      && streamedText.overflow === false && streamedText.finished === true,
+      `${atBound} ${manyCalls.overflow} ${bigArgs.overflow} ${longText.overflow} ${streamedText.overflow}`);
     const pieces = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', partialArgs: [{ jsonPath: '$.path', stringValue: 'a' }], willContinue: true } }] }, finishReason: 'STOP' }] };
     const partial = new AntigravityAnswer('i', 'm', 1);
     partial.push(pieces);

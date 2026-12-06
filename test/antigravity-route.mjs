@@ -37,6 +37,7 @@ let tokenDelayMs = 50;
 let tokenAnswer = () => ({ status: 200, body: { access_token: 'agy-at-2', expires_in: 3600 } });
 const event = (response) => `data: ${JSON.stringify({ response })}\n\n`;
 let endlessChunks = 0;
+let manyCallsSent = 0;
 const text = (t, more = {}) => ({ candidates: [{ content: { role: 'model', parts: [{ text: t }] }, ...more }] });
 const google = createServer((req, res) => {
   let raw = '';
@@ -121,6 +122,23 @@ const google = createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       if (sent.model === 'agy-cut') {
         res.end(event(text('half an ans')));
+        return;
+      }
+      if (sent.model === 'agy-sseerror') {
+        // A call and its STOP, then an SSE event named error whose data has no `error` property.
+        res.end(event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'a' } } }] }, finishReason: 'STOP' }] })
+          + 'event: error\ndata: {"code":503,"message":"overloaded"}\n\n');
+        return;
+      }
+      if (sent.model === 'agy-manycalls') {
+        // Whole calls with no finish after them, for as long as the proxy keeps reading.
+        const one = event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'p'.repeat(1024) } } }] } }] });
+        manyCallsSent = 0;
+        while (manyCallsSent < 20000 && !res.destroyed) {
+          await new Promise((resolve) => res.write(one, () => resolve()));
+          manyCallsSent++;
+        }
+        if (!res.destroyed) res.end();
         return;
       }
       if (sent.model === 'agy-endless') {
@@ -327,6 +345,21 @@ header('a stored account serves /v1/chat/completions under the prefix');
     bigInt.status === 502 && bigInt.body.includes('upstream_incomplete') && !bigInt.body.includes('900719925474099')
     && bigIntStream.status === 200 && !bigIntStream.body.includes('tool_calls') && !bigIntStream.body.includes('900719925474099') && !bigIntStream.body.includes('[DONE]'),
     `${bigInt.status} ${bigInt.body.slice(0, 200)} | ${bigIntStream.status} ${bigIntStream.body.slice(0, 200)}`);
+  const sseError = await chat('antigravity:agy-sseerror', readTool);
+  const sseErrorStream = await chat('antigravity:agy-sseerror', { ...readTool, stream: true });
+  check('a call and its STOP followed by an SSE event named error are released in neither shape',
+    sseError.status === 502 && sseError.body.includes('upstream_incomplete') && !sseError.body.includes('tool_calls')
+    && sseErrorStream.status === 200 && !sseErrorStream.body.includes('tool_calls') && !sseErrorStream.body.includes('[DONE]'),
+    `${sseError.status} ${sseError.body.slice(0, 200)} | ${sseErrorStream.status} ${sseErrorStream.body.slice(0, 200)}`);
+  const many = await chat('antigravity:agy-manycalls', readTool);
+  await sleep(200);
+  const manyWhole = manyCallsSent;
+  const manyStream = await chat('antigravity:agy-manycalls', { ...readTool, stream: true });
+  await sleep(200);
+  check('calls with no finish after them are cut off at the turn\'s bound in both shapes, and the upstream is let go before it has sent them all',
+    many.status === 502 && many.body.includes('upstream_incomplete') && manyWhole >= 1024 && manyWhole < 20000
+    && manyStream.status === 200 && !manyStream.body.includes('tool_calls') && !manyStream.body.includes('[DONE]') && manyCallsSent >= 1024 && manyCallsSent < 20000,
+    `${many.status} ${many.body.slice(0, 200)} ${manyWhole} | ${manyStream.status} ${manyCallsSent}`);
   const endless = await chat('antigravity:agy-endless');
   await sleep(200);
   check('an event that never ends is cut off: the answer is a 502, and the upstream is let go before it has sent it all',
