@@ -5302,16 +5302,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           console.log(`[dario] #${requestCount} antigravity account ${err.alias} credentials unavailable: 503`);
           // 400 and 401 mean Google refused the stored sign-in; anything else may clear, and the next request asks again.
           const rejected = err.status === 400 || err.status === 401;
-          antigravityUnavailable(
-            err.lockPath
-              ? `Antigravity account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/antigravity-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.`
-              : `Antigravity account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the Google token endpoint). `
-                + (rejected
-                  ? `Sign in again: \`dario antigravity remove ${err.alias}\`, then \`dario add antigravity ${err.alias} --accept-risk\`.`
-                  : 'The next request tries again.'),
-            rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {},
-            err.alias,
-          );
+          antigravityUnavailable(err.message, rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}, err.alias);
           return;
         }
         if (!antigravityCreds) {

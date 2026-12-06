@@ -11,6 +11,7 @@
  * pastes its address back, as with `dario codex add`.
  */
 import { randomBytes, createHash } from 'node:crypto';
+import { oauthErrorCode } from './redact.js';
 
 // The public id of the client the Antigravity app signs in with. Google's
 // token endpoint also wants that client's secret; dario does not ship it. The
@@ -34,15 +35,13 @@ export interface AntigravityTokens {
   expiresAt: number;
 }
 
-/** A refresh the token endpoint answered with an error: its status and the start of its body. */
+/** A refresh the token endpoint answered with an error: its status and, when it is one OAuth names, its error code. */
 export class AntigravityRefreshError extends Error {
   readonly status: number;
-  readonly bodySnippet: string;
-  constructor(status: number, bodySnippet: string) {
-    super(`Antigravity token refresh failed (${status}): ${bodySnippet}`);
+  constructor(status: number, detail: string) {
+    super(`Antigravity token refresh failed (${status})${detail && `: ${detail}`}`);
     this.name = 'AntigravityRefreshError';
     this.status = status;
-    this.bodySnippet = bodySnippet;
   }
 }
 
@@ -98,7 +97,8 @@ export async function exchangeAntigravityCode(code: string, codeVerifier: string
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(`Google refused the sign-in code (${res.status}): ${body.slice(0, 200)}`);
+    // The body is not quoted: one that repeats the form would show the code and the client secret.
+    throw new Error(`Google refused the sign-in code (${res.status}${oauthErrorCode(body) && `, ${oauthErrorCode(body)}`})`);
   }
   return parseTokens(res, null);
 }
@@ -113,7 +113,7 @@ export async function refreshAntigravityAccessToken(refreshToken: string, client
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new AntigravityRefreshError(res.status, body.slice(0, 200));
+    throw new AntigravityRefreshError(res.status, oauthErrorCode(body));
   }
   return parseTokens(res, refreshToken);
 }

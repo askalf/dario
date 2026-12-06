@@ -57,7 +57,7 @@ The name after the prefix is sent to Antigravity as it is. Which names it accept
 - **A server-wide `--model`.** `dario proxy --model=antigravity:...` is refused at startup; name the model in the request.
 - **Shadow compare.** `x-dario-compare` is not applied to a request the Antigravity account serves.
 - **The startup login check and `/health`.** An Antigravity account does not count for either.
-- **A lock left behind.** An add, a removal and a refresh hold a lock file beside the account (`NAME.json.lock`), so two proxies that share `~/.dario` do not refresh the same sign-in at once. dario never takes a lock from its holder, so one stopped in the middle of a refresh leaves the file: requests then answer `503` naming it, `dario antigravity remove NAME` fails naming it too, and deleting the file clears it.
+- **A lock left behind.** An add, a removal and a refresh hold a lock file beside the account (`NAME.json.lock`), so two proxies that share `~/.dario` do not refresh the same sign-in at once. dario never takes a lock from its holder, so one stopped in the middle of a refresh leaves the file: each request that needs a refresh then answers `503` naming it, `dario antigravity remove NAME` fails naming it too, and deleting the file clears it. A dario that cannot remove its own lock fails that one operation, naming the file. If that operation was a refresh that had already stored its new token, it still answers `503`, and later requests are served from that token until one needs a refresh. If nothing new was stored (Google rejected the refresh, say), the next request needs the refresh as well. Either way, a request that needs a refresh answers `503` naming the file until it is deleted.
 
 ## Keeping it working
 

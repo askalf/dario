@@ -6,6 +6,7 @@
 // and for Google's token endpoint; Anthropic via fetchImpl. No network.
 
 import { createServer } from 'node:http';
+import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -68,6 +69,12 @@ const google = createServer((req, res) => {
         res.write(event(text('start')));
         held++;
         res.on('close', () => { abortedUpstream++; });
+        return;
+      }
+      if (sent.model === 'agy-echo') {
+        // An error that repeats the credential it was sent.
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 401, message: `invalid credentials: ${req.headers.authorization}`, status: 'UNAUTHENTICATED' } }));
         return;
       }
       if (sent.model === 'agy-quota') {
@@ -145,6 +152,7 @@ console.log = (...a) => { const s = a.map(String).join(' '); if (/^\s*(OK|FAIL) 
 const stderr = [];
 console.error = (...a) => { stderr.push(a.map(String).join(' ')); };
 const { startProxy } = await import('../dist/proxy.js');
+const { forwardToAntigravity } = await import('../dist/antigravity-backend.js');
 const ready = async (port) => { for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } } };
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
@@ -243,6 +251,11 @@ header('a stored account serves /v1/chat/completions under the prefix');
   const quota = await chat('antigravity:agy-quota');
   check('Antigravity\'s own refusal reaches the client with its status, body and Retry-After',
     quota.status === 429 && quota.body.includes('quota exhausted for this account') && quota.headers.get('retry-after') === '30', `${quota.status} ${quota.body.slice(0, 200)}`);
+  const echoedAuth = await chat('antigravity:agy-echo');
+  const sentToken = (calls.at(-1)?.auth ?? '').slice('Bearer '.length);
+  check('an Antigravity error that repeats the account\'s access token reaches the client without it',
+    echoedAuth.status === 401 && sentToken !== '' && echoedAuth.body.includes('invalid credentials: Bearer [REDACTED]') && !echoedAuth.body.includes(sentToken),
+    `${echoedAuth.status} ${echoedAuth.body.includes(sentToken)}`);
   const redirected = await chat('antigravity:agy-redirect');
   check('a redirect from Antigravity is not followed: the conversation goes nowhere else', redirected.status === 502 && elsewhere === 0, `${redirected.status} ${elsewhere}`);
 
@@ -381,13 +394,14 @@ header('a refresh Google answers with an error or a non-token');
   const down = await chat('antigravity:gemini-3-flash');
   const downMessage = JSON.parse(down.body).error?.message ?? '';
   check('the client gets a 503 whose error.message says the next request tries again, not to sign in again',
-    down.status === 503 && downMessage.includes('The next request tries again') && !downMessage.includes('dario add antigravity') && down.headers.get('x-dario-upstream-rejection') === null,
+    down.status === 503 && downMessage.includes('(502 from the Google token endpoint)') && downMessage.includes('The next request tries again') && !downMessage.includes('dario add antigravity') && down.headers.get('x-dario-upstream-rejection') === null,
     `${down.status} ${down.body.slice(0, 300)}`);
   const before = calls.length;
   const claudeCalls = claude.calls;
   tokenAnswer = () => ({ status: 200, body: { unexpected: true } });
   const odd = await chat('antigravity:gemini-3-flash');
-  check('a 200 that is not a token is a 503 too, and the request goes nowhere else', odd.status === 503 && calls.length === before && claude.calls === claudeCalls,
+  check('a 200 that is not a token is a 503 too, saying Google gave no usable answer, and the request goes nowhere else',
+    odd.status === 503 && JSON.parse(odd.body).error.message.includes('no usable answer from the Google token endpoint') && calls.length === before && claude.calls === claudeCalls,
     `${odd.status} ${calls.length - before} ${claude.calls - claudeCalls} ${odd.body.slice(0, 200)}`);
   tokenAnswer = () => ({ status: 307, body: {}, location: `http://127.0.0.1:${GOOGLE_PORT}/elsewhere` });
   const redirected = await chat('antigravity:gemini-3-flash');
@@ -407,14 +421,45 @@ header('a store that cannot be listed');
   const before = calls.length;
   const claudeCalls = claude.calls;
   const prefixed = await chat('antigravity:gemini-3-flash');
+  // A proxy started now: the listing at startup fails too.
+  const PROXY_PORT_3 = await freePort();
+  const linesBefore = stderr.length;
+  await startProxy({
+    port: PROXY_PORT_3, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
+    pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch,
+  });
+  await ready(PROXY_PORT_3);
+  const startedHealth = await fetch(`http://127.0.0.1:${PROXY_PORT_3}/health`).then((r) => r.status, () => 0);
+  const startedPrefixed = await post('/v1/chat/completions', { model: 'antigravity:gemini-3-flash', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_3);
+  const startedWarned = stderr.slice(linesBefore).some((l) => l.includes('WARNING: the Antigravity account store') && l.includes('could not be read'));
   await unlink(storeDir);
   await rename(`${storeDir}.aside`, storeDir);
   const prefixedError = JSON.parse(prefixed.body).error;
   check('a prefixed request is answered 503 with the reason in error.message, not "no account stored", and goes to no provider',
     prefixed.status === 503 && prefixedError?.type === 'server_error' && prefixedError.message.includes('could not be read') && calls.length === before && claude.calls === claudeCalls,
     `${prefixed.status} ${prefixed.body.slice(0, 300)} ${calls.length - before} ${claude.calls - claudeCalls}`);
+  check('a proxy started while the store cannot be listed starts, warns on stderr that it could not be read, and answers a prefixed request 503',
+    startedHealth === 200 && startedWarned && startedPrefixed.status === 503 && (JSON.parse(startedPrefixed.body).error?.message ?? '').includes('could not be read'),
+    `${startedHealth} ${startedWarned} ${startedPrefixed.status} ${startedPrefixed.body.slice(0, 200)}`);
   const back = await chat('antigravity:gemini-3-flash');
   check('and the route serves again once the store can be listed', back.status === 200, back.status);
+}
+
+header('a client that stays connected and never drains');
+{
+  // A response whose write always says "full" and never drains or closes; the upstream sends one event and holds.
+  const stuck = Object.assign(new EventEmitter(), {
+    destroyed: false, headersSent: false, writes: 0, ended: false,
+    writeHead() { this.headersSent = true; }, write() { this.writes++; return false; }, end() { this.ended = true; },
+  });
+  const forwarded = forwardToAntigravity(
+    stuck, { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }, 'agy-hold', { on: true, includeUsage: false },
+    { alias: 'drain', accessToken: 'agy-at-drain', refreshToken: 'agy-rt-drain', expiresAt: Date.now() + 3_600_000, projectId: 'proj-drain', clientId: 'client-drain', clientSecret: 'secret-drain' },
+    '*', {}, 400, false,
+  ).then(() => 'returned');
+  const outcome = await Promise.race([forwarded, sleep(8000).then(() => 'still waiting')]);
+  check('the wait for it to drain ends at the upstream deadline, and the request is let go',
+    outcome === 'returned' && stuck.writes === 1 && stuck.ended === true, `${outcome} ${stuck.writes} ${stuck.ended}`);
 }
 
 console.log = origLog;

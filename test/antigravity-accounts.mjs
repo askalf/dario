@@ -6,10 +6,11 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, mkdir, rmdir, rename } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, mkdir, rmdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { freePort } from './helpers/free-port.mjs';
 
 let pass = 0, fail = 0;
@@ -35,6 +36,7 @@ const stub = createServer((req, res) => {
       const form = Object.fromEntries(new URLSearchParams(raw));
       tokenCalls.push(form);
       if (form.grant_type === 'authorization_code' && form.code === 'good-code') { lastExchange = form; return send(200, { access_token: 'agy-at-1', refresh_token: 'agy-rt-1', expires_in: 3600 }); }
+      if (form.grant_type === 'authorization_code' && form.code === 'echo-code') return send(400, { error: 'invalid_grant', error_description: `client_secret=${form.client_secret}&code=${form.code}` });
       if (form.grant_type === 'authorization_code' && form.code === 'no-refresh') return send(200, { access_token: 'agy-at-1', expires_in: 3600 });
       return send(400, { error: 'invalid_grant' });
     }
@@ -138,7 +140,11 @@ header('dario add antigravity --accept-risk');
   check('a blank line at the prompt is refused', empty.code === 1 && empty.out.includes('No code found'), empty.out);
 
   const refusedCode = await runCli(['antigravity', 'add', 'refused', '--accept-risk'], 'bad-code');
-  check('a code Google refuses stores nothing', refusedCode.code === 1 && refusedCode.out.includes('Google refused the sign-in code (400)') && (await stored('refused')) === null, refusedCode.out);
+  check('a code Google refuses stores nothing', refusedCode.code === 1 && refusedCode.out.includes('Google refused the sign-in code (400, invalid_grant)') && (await stored('refused')) === null, refusedCode.out);
+  const echoedCode = await runCli(['antigravity', 'add', 'echoed', '--accept-risk'], 'echo-code');
+  check('a refusal that repeats the submitted form shows the status and the error code, and none of the form',
+    echoedCode.code === 1 && echoedCode.out.includes('Google refused the sign-in code (400, invalid_grant)') && !echoedCode.out.includes('agy-client-secret-test')
+    && !echoedCode.out.includes('client_secret=') && (await stored('echoed')) === null, echoedCode.out);
   const half = await runCli(['antigravity', 'add', 'half', '--accept-risk'], 'no-refresh');
   check('an answer with no refresh token stores nothing', half.code === 1 && half.out.includes('without an access token and a refresh token') && (await stored('half')) === null, half.out);
 
@@ -150,6 +156,11 @@ header('dario add antigravity --accept-risk');
   const banned = await runCli(['antigravity', 'add', 'banned', '--accept-risk'], 'good-code');
   check('an account Antigravity refuses stores nothing and shows the refusal',
     banned.code === 1 && banned.out.includes('Antigravity refused the account (403)') && banned.out.includes('account disabled') && (await stored('banned')) === null, banned.out);
+  projectAnswer = () => ({ status: 403, body: { error: { message: 'no access for Bearer agy-at-1' } } });
+  const echoedToken = await runCli(['antigravity', 'add', 'echoedtoken', '--accept-risk'], 'good-code');
+  check('a refusal that repeats the access token is shown without it',
+    echoedToken.code === 1 && echoedToken.out.includes('Antigravity refused the account (403)') && echoedToken.out.includes('no access for Bearer [REDACTED]')
+    && !echoedToken.out.includes('agy-at-1') && (await stored('echoedtoken')) === null, echoedToken.out);
   projectAnswer = () => ({ status: 200, body: { cloudaicompanionProject: 'proj-abc' } });
 
   const bad = await runCli(['antigravity', 'add', '../escape', '--accept-risk']);
@@ -294,11 +305,14 @@ header('the store');
   check('and under the stored spelling deletes the account and its leftover', storedSpelling === true && (await inStore()) === '', `${storedSpelling} ${await inStore()}`);
 
   // A link whose target is gone is still an entry of that name: an add must not replace it.
-  // Where the platform lets this test make a link (not on Windows without the privilege).
-  if (await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => true, () => false)) {
+  // Skipped only where Windows refuses this user a link (EPERM); any other failure to make one fails the test.
+  const linkError = await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => null, (e) => e);
+  if (linkError === null) {
     const overLink = await addAntigravityAccount('linked', pair('linked'), 'proj-linked', CLIENT, SECRET).then(() => null, (e) => e.message);
     check('an add does not replace a link whose target is gone', /already exists/.test(overLink ?? ''), overLink);
     await unlink(fileOf('linked'));
+  } else if (!(process.platform === 'win32' && linkError.code === 'EPERM')) {
+    check('the dangling-link fixture could be made', false, linkError.code ?? String(linkError));
   }
 
   // A removal, and a removal followed by a new sign-in, made while a refresh is out. Both take
@@ -365,6 +379,59 @@ header('the store');
   check('a refresh Google refuses lets go of the lock, and leaves no temporary file',
     refused instanceof AntigravityCredentialsUnavailableError && refused.status === 400 && refused.lockPath === undefined
     && (await readdir(dirname(fileOf('race')))).join(',') === 'race.json', `${refused?.status} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
+  await removeAntigravityAccount('race');
+
+  // Google rejects the refresh and the lock then cannot be removed (the stub swaps it for a
+  // directory that is not empty): the request reports the lock, and the rejection is kept.
+  await addAntigravityAccount('race', pair('dead', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  let rejectedAsks = 0;
+  globalThis.fetch = async () => {
+    rejectedAsks++;
+    await unlink(lockOf('race')); await mkdir(lockOf('race')); await writeFile(join(lockOf('race'), 'x'), '');
+    return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } });
+  };
+  const stuck = await getFreshAntigravityAccount().then(() => null, (e) => e);
+  await rm(lockOf('race'), { recursive: true });
+  const afterCleared = await getFreshAntigravityAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  check('a rejected refresh whose lock cannot be removed reports the lock, and once it is cleared the rejected token is not offered again',
+    stuck instanceof AntigravityCredentialsUnavailableError && stuck.lockPath === lockOf('race') && afterCleared instanceof AntigravityCredentialsUnavailableError
+    && afterCleared.status === 400 && afterCleared.lockPath === undefined && rejectedAsks === 1, `${stuck?.lockPath} ${afterCleared?.status} ${afterCleared?.lockPath} ${rejectedAsks}`);
+  await removeAntigravityAccount('race');
+
+  // Google answers with a new token and the record cannot be written (the stub puts a directory
+  // that is not empty where the account file was, so the rename fails).
+  await addAntigravityAccount('race', pair('full', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  globalThis.fetch = async () => {
+    await unlink(fileOf('race')); await mkdir(fileOf('race')); await writeFile(join(fileOf('race'), 'x'), '');
+    return new Response(JSON.stringify({ access_token: 'at-new', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const unwritten = await getFreshAntigravityAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  await rm(fileOf('race'), { recursive: true });
+  check('a refresh whose new token cannot be written says that, not that Google gave no answer, and leaves no lock or temporary file',
+    unwritten instanceof AntigravityCredentialsUnavailableError && unwritten.status === 0 && unwritten.lockPath === undefined
+    && unwritten.message.includes('could not be written') && !unwritten.message.includes('token endpoint') && (await readdir(dirname(fileOf('race')))).join(',') === '',
+    `${unwritten?.message} | ${(await readdir(dirname(fileOf('race')))).join(',')}`);
+
+  // The lock cannot be made (as in a store that is read-only): open() fails for the lock alone,
+  // through the built-in module the store imports it from.
+  await addAntigravityAccount('race', pair('ro', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  const fsPromises = createRequire(import.meta.url)('node:fs/promises');
+  const realOpen = fsPromises.open;
+  fsPromises.open = (path, ...rest) => (String(path).endsWith('.lock')
+    ? Promise.reject(Object.assign(new Error('EROFS: read-only file system'), { code: 'EROFS' }))
+    : realOpen(path, ...rest));
+  syncBuiltinESMExports();
+  let lockAsks = 0;
+  globalThis.fetch = async () => { lockAsks++; return new Response('{}', { status: 500 }); };
+  const noLock = await getFreshAntigravityAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  fsPromises.open = realOpen;
+  syncBuiltinESMExports();
+  check('a lock that cannot be made says that, asks Google nothing, and does not say a refreshed sign-in was lost',
+    noLock instanceof AntigravityCredentialsUnavailableError && noLock.lockPath === undefined && noLock.message.includes('lock file could not be made')
+    && !noLock.message.includes('could not be written') && lockAsks === 0, `${noLock?.message} ${lockAsks}`);
   await removeAntigravityAccount('race');
 
   await addAntigravityAccount('soon', pair('soon', Date.now() + 10 * 60_000), 'proj-soon', CLIENT, SECRET);

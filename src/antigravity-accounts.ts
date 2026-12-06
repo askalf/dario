@@ -163,8 +163,24 @@ export class AntigravityCredentialsUnavailableError extends Error {
   readonly alias: string;
   readonly status: number;
   readonly lockPath?: string;
-  constructor(alias: string, status: number, lockPath?: string) {
-    super(`Antigravity account "${alias}" could not refresh its sign-in (${lockPath ? 'its lock is held' : status || 'no response'})`);
+  /**
+   * `status` is the token endpoint's answer, 0 when there was none that could
+   * be used. `cause` is 'store' when Google answered and the new record could
+   * not be written, 'lock' when the lock file could not be made and so nothing
+   * was asked. The message is the one the client is given, so it names the
+   * failure that happened and no other.
+   */
+  constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' | 'lock' = 'token') {
+    const head = `Antigravity account "${alias}" cannot refresh its sign-in`;
+    super(lockPath
+      ? `${head}: its lock file (${alias}.json.lock under ~/.dario/antigravity-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.`
+      : cause === 'store'
+        ? `${head}: the refreshed sign-in could not be written to ~/.dario/antigravity-accounts. The next request tries again.`
+        : cause === 'lock'
+          ? `${head}: its lock file could not be made in ~/.dario/antigravity-accounts, so no refresh was tried. The next request tries again.`
+        : status === 400 || status === 401
+          ? `${head} (${status} from the Google token endpoint). Sign in again: \`dario antigravity remove ${alias}\`, then \`dario add antigravity ${alias} --accept-risk\`.`
+          : `${head} (${status ? `${status} from` : 'no usable answer from'} the Google token endpoint). The next request tries again.`);
     this.name = 'AntigravityCredentialsUnavailableError';
     this.alias = alias;
     this.status = status;
@@ -207,25 +223,29 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
 async function refreshAntigravityAccount(alias: string, now: number, lockWaitMs: number): Promise<AntigravityAccountCredentials | null> {
   const path = safeAliasPath(alias);
   if (!path) return null;
-  let offered: string | null = null;
   try {
     return await withAccountLock(path, lockWaitMs, async () => {
       const creds = await loadAntigravityAccount(alias);
       if (!creds || now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
       const rejected = rejectedRefresh.get(alias);
       if (rejected?.refreshToken === creds.refreshToken) throw new AntigravityCredentialsUnavailableError(alias, rejected.status);
-      offered = creds.refreshToken;
-      const tokens = await refreshAntigravityAccessToken(creds.refreshToken, creds.clientSecret, creds.clientId);
+      const tokens = await refreshAntigravityAccessToken(creds.refreshToken, creds.clientSecret, creds.clientId).catch((err: unknown) => {
+        // Recorded here, under the lock: a lock that then cannot be removed must not lose it.
+        const status = err instanceof AntigravityRefreshError ? err.status : 0;
+        if (status === 400 || status === 401) rejectedRefresh.set(alias, { refreshToken: creds.refreshToken, status });
+        throw new AntigravityCredentialsUnavailableError(alias, status);
+      });
       const updated: AntigravityAccountCredentials = { alias, ...tokens, projectId: creds.projectId, clientId: creds.clientId, clientSecret: creds.clientSecret };
-      await publishAccountFile(path, JSON.stringify(updated, null, 2));
+      await publishAccountFile(path, JSON.stringify(updated, null, 2)).catch(() => {
+        throw new AntigravityCredentialsUnavailableError(alias, 0, undefined, 'store');
+      });
       return updated;
     });
   } catch (err) {
     if (err instanceof AntigravityCredentialsUnavailableError) throw err;
     if (err instanceof AccountLockedError || err instanceof AccountLockReleaseError) throw new AntigravityCredentialsUnavailableError(alias, 0, err.lockPath);
-    const status = err instanceof AntigravityRefreshError ? err.status : 0;
-    if (offered !== null && (status === 400 || status === 401)) rejectedRefresh.set(alias, { refreshToken: offered, status });
-    throw new AntigravityCredentialsUnavailableError(alias, status);
+    // What is left is a lock that could not be made: nothing was asked of Google.
+    throw new AntigravityCredentialsUnavailableError(alias, 0, undefined, 'lock');
   }
 }
 

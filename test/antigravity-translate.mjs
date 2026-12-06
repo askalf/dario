@@ -131,8 +131,11 @@ header('reading an event stream');
   }
   const split = new SseData();
   const half = split.push('data: {"z":3}\r\n\r');   // the data line, then the blank line's CR; its LF has not arrived
-  const rest = split.push('\n');                      // the blank line completes across the read boundary
-  check('a CRLF blank line split across two reads still ends one event', same(half, []) && same(rest, [{ z: 3 }]), `${JSON.stringify(half)} ${JSON.stringify(rest)}`);
+  const rest = split.push('\ndata: {"w":4}\n\n');   // that LF is the rest of the CRLF, not a second blank line
+  check('a blank line whose CR ends a read ends its event at once, and the LF that follows in the next read is not another line',
+    same(half, [{ z: 3 }]) && same(rest, [{ w: 4 }]) && split.corrupt === false, `${JSON.stringify(half)} ${JSON.stringify(rest)}`);
+  const twoCr = new SseData();
+  check('an event that ends in two CRs is out with the read that brought them', same(twoCr.push('data: {"v":5}\r\r'), [{ v: 5 }]) && same(twoCr.end(), []));
 
   const multi = new SseData();
   const joined = multi.push('data: {"a":1,\ndata: "b":2}\n\n');
@@ -206,6 +209,10 @@ header('an answer');
   check('a blocked prompt is a finished, filtered, empty answer',
     blocked.finished && same(blocked.completion().choices[0], { index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' })
     && same(blocked.close(false)[0].choices[0].delta, { role: 'assistant', content: '' }), JSON.stringify(blocked.completion()));
+  const noCopy = new AntigravityAnswer('i', 'm', 1, false);
+  const noCopyChunks = noCopy.push({ candidates: [{ content: { parts: [{ text: 'sent on' }] }, finishReason: 'STOP' }] });
+  check('an answer made for a stream sends the text in its chunk and keeps no copy of it',
+    noCopyChunks[0].choices[0].delta.content === 'sent on' && noCopy.finished && noCopy.completion().choices[0].message.content === '', JSON.stringify(noCopy.completion()));
   check('an event that is not an object adds nothing', new AntigravityAnswer('i', 'm', 1).push('junk').length === 0 && new AntigravityAnswer('i', 'm', 1).push(null).length === 0);
 }
 

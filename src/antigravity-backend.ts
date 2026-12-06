@@ -9,6 +9,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
+import { withoutSecrets } from './redact.js';
 import { AntigravityAnswer, SseData } from './antigravity-translate.js';
 import type { AntigravityAccountCredentials } from './antigravity-accounts.js';
 
@@ -46,7 +47,7 @@ export async function loadAntigravityProject(accessToken: string): Promise<strin
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new Error(`Antigravity refused the account (${res.status}): ${body.slice(0, 200)}`);
+    throw new Error(`Antigravity refused the account (${res.status}): ${withoutSecrets(body, [accessToken]).slice(0, 200)}`);
   }
   const json = await res.json().catch(() => null) as { cloudaicompanionProject?: unknown } | null;
   const project = json?.cloudaicompanionProject;
@@ -74,7 +75,8 @@ function sessionId(account: string, request: Record<string, unknown>): string {
  * end. An answer Antigravity cuts short (the stream ends before it gives a
  * finish reason) is not passed off as complete: a stream ends without
  * `[DONE]`, a non-stream request gets 502. An error status from Antigravity
- * reaches the client with its body.
+ * reaches the client with its body, less any credential of the account's
+ * that the body repeats.
  */
 export async function forwardToAntigravity(
   res: ServerResponse,
@@ -124,12 +126,12 @@ export async function forwardToAntigravity(
         ...(retryAfter ? { 'Retry-After': retryAfter } : {}),
         ...baseHeaders,
       });
-      res.end(Buffer.from(await upstream.arrayBuffer()));
+      res.end(withoutSecrets(await upstream.text(), [account.accessToken, account.refreshToken, account.clientSecret]));
       return;
     }
 
     timeout.streaming();
-    const answer = new AntigravityAnswer(`chatcmpl-${randomUUID().replace(/-/g, '')}`, model, Math.floor(Date.now() / 1000));
+    const answer = new AntigravityAnswer(`chatcmpl-${randomUUID().replace(/-/g, '')}`, model, Math.floor(Date.now() / 1000), !stream.on);
     const events = new SseData();
     const decoder = new TextDecoder();
     // When res.write says its buffer is full, wait for it to drain (or for the client to leave)

@@ -168,6 +168,8 @@ export function chatToAntigravityRequest(body: Json): Json {
  */
 export class SseData {
   private buffer = '';
+  // Set when the last read ended on a CR, which was taken as a line end: an LF that opens the next read is the rest of that CRLF.
+  private afterCr = false;
   private dataLines: string[] = [];
   private sawData = false;
   corrupt = false;
@@ -192,6 +194,10 @@ export class SseData {
   }
 
   push(text: string): unknown[] {
+    if (this.afterCr && text !== '') {
+      if (text.startsWith('\n')) text = text.slice(1);
+      this.afterCr = false;
+    }
     this.buffer += text;
     const out: unknown[] = [];
     let i = 0;
@@ -202,8 +208,8 @@ export class SseData {
       let end: number;
       let next: number;
       if (cr !== -1 && (lf === -1 || cr < lf)) {
-        // A lone CR at the very end may be the first half of a CRLF split across reads: wait for more.
-        if (cr === this.buffer.length - 1) break;
+        // A CR at the very end is a line end now, so an event it completes is not held for the next read.
+        if (cr === this.buffer.length - 1) this.afterCr = true;
         end = cr;
         next = this.buffer[cr + 1] === '\n' ? cr + 2 : cr + 1;
       } else {
@@ -222,7 +228,7 @@ export class SseData {
   end(): unknown[] {
     const out: unknown[] = [];
     if (this.buffer.length > 0) {
-      const ev = this.take(this.buffer.replace(/\r$/, ''));
+      const ev = this.take(this.buffer);
       this.buffer = '';
       if (ev !== undefined) out.push(ev);
     }
@@ -256,7 +262,8 @@ export class AntigravityAnswer {
   private usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
   private started = false;
 
-  constructor(private readonly id: string, private readonly model: string, private readonly created: number) {}
+  // `keepText` is false for a stream: its text has gone out in chunks, and `completion()` is not asked for.
+  constructor(private readonly id: string, private readonly model: string, private readonly created: number, private readonly keepText = true) {}
 
   private chunk(delta: Json, finishReason: string | null): Json {
     return { id: this.id, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: finishReason }] };
@@ -273,7 +280,7 @@ export class AntigravityAnswer {
       if (!isObject(part) || part.thought === true) continue;
       const call = part.functionCall;
       if (typeof part.text === 'string' && part.text !== '') {
-        this.text += part.text;
+        if (this.keepText) this.text += part.text;
         out.push(this.chunk(this.started ? { content: part.text } : { role: 'assistant', content: part.text }, null));
         this.started = true;
       } else if (isObject(call) && typeof call.name === 'string' && call.name) {
