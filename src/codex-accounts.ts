@@ -29,6 +29,7 @@ import { credentialsAreNewer, grantedAfter } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
+import { codexGrantKey } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -294,7 +295,9 @@ export async function refreshCodexAccount(creds: CodexAccountCredentials): Promi
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
     expiresAt: tokens.expiresAt,
-    idToken: tokens.idToken,
+    // A refresh may answer without an id token (it is optional there). The login is the same, so it keeps
+    // the one it had: the account its readings, reset holds and lock are kept under does not move.
+    idToken: tokens.idToken ?? creds.idToken,
   };
   return commitCodexRefresh(creds, updated);
 }
@@ -596,25 +599,27 @@ function currentCodexRouting(): CodexRouting {
 }
 
 /** Seat order for new conversations and failover: above-floor seats in strategy order, then the rest by headroom. */
-export function orderCodexSeats<T extends { alias: string }>(
+export function orderCodexSeats<T extends { alias: string; idToken?: string; grantedAt?: number }>(
   seats: readonly T[],
   now: number = Date.now(),
   routing: CodexRouting = currentCodexRouting(),
 ): T[] {
   const byAlias = (a: T, b: T): number => a.alias.localeCompare(b.alias);
-  const head = (s: T): number => codexHeadroom(s.alias, now) ?? 1;
+  // Each seat's headroom is its own login's reading: a read made with a login since replaced is not it.
+  const grants = new Map(seats.map((s) => [s, codexGrantKey(s)] as const));
+  const head = (s: T): number => codexHeadroom(s.alias, now, grants.get(s)) ?? 1;
   const byHeadroom = (a: T, b: T): number => head(b) - head(a) || byAlias(a, b);
   const alpha = [...seats].sort(byAlias);
   const over: T[] = [];
   const under: T[] = [];
   for (const seat of alpha) {
-    const group = codexAboveHeadroomFloor(seat.alias, now, routing.floor, routing.overrides) ? over : under;
+    const group = codexAboveHeadroomFloor(seat.alias, now, routing.floor, routing.overrides, grants.get(seat)) ? over : under;
     group.push(seat);
   }
   under.sort(byHeadroom);
   if (routing.strategy === 'fill-first') return [...over, ...under];
   if (routing.strategy === 'expiring-first') {
-    const soon = (s: T): number => codexLongWindowResetAt(s.alias, now) ?? Number.POSITIVE_INFINITY;
+    const soon = (s: T): number => codexLongWindowResetAt(s.alias, now, grants.get(s)) ?? Number.POSITIVE_INFINITY;
     return [...over.sort((a, b) => soon(a) - soon(b) || byAlias(a, b)), ...under];
   }
   return [...over.sort(byHeadroom), ...under];

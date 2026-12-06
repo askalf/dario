@@ -252,7 +252,8 @@ await new Promise((r) => stub.listen(STUB_PORT, '127.0.0.1', r));
   check('a seat that answered recently is still read when it has no reset counts', uncounted.join(',') === 'alpha,bravo' && hits.length === n + 2, `${uncounted.join(',')} / ${hits.length - n} calls`);
   usage._resetCodexUsageForTest();
   usage.recordCodexUsage('bravo', { primary: { usedPercent: 1, windowMinutes: 10080, resetAt: null }, secondary: null, limitReached: null, observedAt: Date.now(), source: 'headers' });
-  usage.recordCodexResetCredits('bravo', { availableCount: 1, applicableAvailableCount: 0, observedAt: Date.now() });
+  // Counts are kept for the login they were read with; bravo's are its current login's.
+  usage.recordCodexResetCredits('bravo', { availableCount: 1, applicableAvailableCount: 0, observedAt: Date.now() }, backend.codexGrantKey(all.find((s) => s.alias === 'bravo')));
   n = hits.length;
   const read = await backend.seedStaleCodexUsage(all, 30 * 60_000);
   check('only seats without a fresh reading and fresh counts are read (bravo has both; plain is not a JWT)', read.join(',') === 'alpha' && hits.length === n + 1, `${read.join(',')} / ${hits.length - n} calls`);

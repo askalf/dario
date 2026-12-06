@@ -1,6 +1,6 @@
 # Contributing to dario
 
-PRs welcome. The codebase is ~46k lines across 92 TypeScript files and stays dependency-free at runtime.
+PRs welcome. The codebase is ~47k lines across 94 TypeScript files and stays dependency-free at runtime.
 
 ## Setup
 

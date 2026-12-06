@@ -1434,7 +1434,7 @@ export function describeTemplate(t: TemplateData): string {
   const source = t._source ?? 'bundled';
   const age = formatCaptureAge(t._captured);
   const captured = capturedVersionOf(t);
-  const replayed = captured === t._version ? '' : `, replayed as CC v${t._version}`;
+  const replayed = sameRelease(captured, t._version) ? '' : `, replayed as CC v${t._version}`;
   // Variant coverage is part of the template's identity: a template that
   // lost its per-model variants serves every family the base prompt, and
   // that degradation is otherwise invisible (dario#lock-step).
@@ -1449,6 +1449,18 @@ export function describeTemplate(t: TemplateData): string {
  */
 export function capturedVersionOf(t: TemplateData): string {
   return typeof t._capturedVersion === 'string' && t._capturedVersion !== '' ? t._capturedVersion : t._version;
+}
+
+/**
+ * Whether two version strings name the same release. A request's header token
+ * can carry a leading `v` (`v2.1.281-beta.1`) where the installed-version
+ * probe reads `2.1.281-beta.1`; that prefix and surrounding space are ignored,
+ * the rest must be equal.
+ */
+export function sameRelease(a: string | null, b: string | null): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bare = (v: string) => v.trim().replace(/^v(?=\d)/, '');
+  return bare(a) === bare(b);
 }
 
 export interface DriftResult {
@@ -1482,7 +1494,7 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
       message: 'installed CC version not probed (binary not on PATH or probe failed)',
     };
   }
-  if (installed === cachedVersion) {
+  if (sameRelease(installed, cachedVersion)) {
     return {
       drifted: false,
       cachedVersion,
@@ -1518,7 +1530,7 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
  */
 export const SUPPORTED_CC_RANGE = {
   min: '1.0.0',
-  maxTested: '2.1.334',
+  maxTested: '2.1.337',
 } as const;
 
 /**

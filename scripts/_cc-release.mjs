@@ -73,3 +73,20 @@ export function compareRelease(a, b) {
   }
   return 0;
 }
+
+/**
+ * The release token of a decoded, replayed user-agent value, or null for any
+ * other shape. The one accepted shape: `claude-cli/` at the very start, then
+ * a release as the domain spells it (CC_RELEASE_SOURCE, an optional leading
+ * `v`), then the end of the value or whitespace (a space, a tab) and anything
+ * after it. A token run into another character (`2.1.334"x`, `2.1.334;x`) is
+ * no token. The bake (replayLabelRefusal) and the label writer
+ * (bumpTemplateLabels) both read the token here, so a user-agent one accepts
+ * the other can move. A bundle may have no user-agent value at all; both
+ * allow that, and the writer then has none to move.
+ */
+const REPLAY = new RegExp(`^claude-cli/(v?${CC_RELEASE_SOURCE})(?=$|\\s)`);
+export function replayToken(userAgent) {
+  if (typeof userAgent !== 'string') return null;
+  return REPLAY.exec(userAgent)?.[1] ?? null;
+}

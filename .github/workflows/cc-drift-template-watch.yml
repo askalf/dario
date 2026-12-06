@@ -90,7 +90,7 @@ jobs:
     runs-on: [self-hosted, dario-build]
     timeout-minutes: 15
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@5785869efd90099bb859e6db702defe002ffa4c4 # main 2026-12-02, askalf/ci#287
+      - uses: askalf/ci/actions/checkout-with-retry@6d0c908fbf4f75202ac0c19f0efd7dc8442e3aa8 # main 2026-12-04, askalf/ci#291
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -783,6 +783,27 @@ jobs:
           # (would sweep in drift-output.txt / label-target.txt CI artifacts).
           git add src/cc-template-data.json package.json package-lock.json CHANGELOG.md
           git commit -m "chore(template): label refresh _version -> v$target (clears sdk-drift) (v$new_version)"
+
+          # Did the label commit move the user-agent token? A bundle with no
+          # user-agent value has none to move (bumpTemplateLabels). Read the
+          # commit once, before anything is pushed, so no branch or PR goes
+          # out whose body silently drops the bullet. The diff goes to a file
+          # in a standalone command: under set -e a failed mktemp, git show or
+          # write (a full temp filesystem) ends the step here. grep then reads
+          # that file by name and answers 0 (moved) or 1 (read it all, not
+          # moved); any other status, an unreadable file included, ends the
+          # step too.
+          label_diff_file=$(mktemp)
+          trap 'rm -f "$label_diff_file"' EXIT
+          git show --format= HEAD -- src/cc-template-data.json > "$label_diff_file"
+          if grep '^+ *"user-agent"' "$label_diff_file" >/dev/null; then
+            ua_moved=true
+          else
+            grep_status=$?
+            [ "$grep_status" -eq 1 ] || exit "$grep_status"
+            ua_moved=false
+          fi
+
           git push origin "$branch"
 
           pr_body_file=$(mktemp)
@@ -791,7 +812,9 @@ jobs:
             echo "## Template labels follow Claude Code $target"
             echo ""
             echo "- \`_version\` and \`_supportedMaxTested\` -> \`$target\`"
-            echo "- the \`claude-cli/<version>\` token in the \`user-agent\` header -> \`$target\`"
+            if [ "$ua_moved" = true ]; then
+              echo "- the \`claude-cli/<version>\` token in the \`user-agent\` header -> \`$target\`"
+            fi
             echo ""
             echo "\`_captured\` and \`x-stainless-package-version\` are unchanged. The package version moves to \`v$new_version\`, with the release note in the CHANGELOG."
           } > "$pr_body_file"

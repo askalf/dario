@@ -401,12 +401,23 @@ header('auto-draft-drift-fix.mjs end to end: the body matches whether the versio
   const moved = JSON.parse(ok.template);
   check('the template label: moved to the new version in all three fields and staged', ok.out.changedFiles.includes(TEMPLATE) && moved._version === next && moved._supportedMaxTested === next && moved.header_values['user-agent'] === `claude-cli/${next} (external, sdk-cli)` && moved._captured === '2026-10-01T00:00:00Z' && moved._capturedVersion === '2.1.100');
   check('the template label: the changelog carries the label note under the range note', ok.changelog.includes(`- **The bundled template is labelled Claude Code ${next}.** It was labelled ${maxTested}.`) && ok.changelog.indexOf('is in the supported range') < ok.changelog.indexOf('is labelled Claude Code'));
+  check('the template label: the changelog note names the user-agent written and the release the contents were captured on',
+    ok.changelog.includes(`Its \`user-agent\` value is \`claude-cli/${next} (external, sdk-cli)\`.`) && ok.changelog.includes('captured on Claude Code 2.1.100,'));
   check('the template label: the body and the reason say it moved', ok.out.prBody.includes(`labelled Claude Code ${next}`) && ok.out.prBody.includes(`it was ${maxTested}`) && ok.out.reason.includes(`template label ${maxTested} to ${next}`));
   check('the template label: the body names the capture version doctor compares, not the new label', ok.out.prBody.includes('still the capture made on Claude Code 2.1.100') && !ok.out.prBody.includes('captured contents are unchanged'));
   const uncaptured = draft(undefined, undefined, templateAt(maxTested, {}));
   check('a template with no _capturedVersion: fixed, the label left alone byte for byte and not staged, the body and the reason name the field', uncaptured.out.fixed === true && !uncaptured.out.changedFiles.includes(TEMPLATE) && uncaptured.template === templateAt(maxTested, {}) && uncaptured.out.prBody.includes('label was left alone: template JSON has no string _capturedVersion field') && uncaptured.out.reason.includes('_capturedVersion'));
   const current = draft(undefined, undefined, templateAt(next));
   check('a label already at the new version: fixed, the template left alone and not staged, the body and the reason say so', current.out.fixed === true && !current.out.changedFiles.includes(TEMPLATE) && current.template === templateAt(next) && !current.out.prBody.includes('labelled Claude Code') && current.out.prBody.includes(`label was left alone: the template is labelled ${next}, already at or past ${next}.`) && current.out.reason.includes(`template label left alone: the template is labelled ${next}, already at or past ${next}`));
+  // A bundle with no user-agent value: the label moves, and neither the body
+  // nor the changelog note claims a user-agent moved.
+  const headerless = JSON.stringify({ _version: maxTested, _supportedMaxTested: maxTested, _captured: '2026-10-01T00:00:00Z', _capturedVersion: '2.1.100', header_values: {} }, null, 2) + '\n';
+  const noAgent = draft(undefined, undefined, headerless);
+  check('a bundle with no user-agent: the label moves, the body and the note claim no user-agent move',
+    noAgent.out.fixed === true && JSON.parse(noAgent.template)._version === next
+    && noAgent.out.prBody.includes('has no `user-agent` value to move') && !noAgent.out.prBody.includes('`user-agent` value and')
+    && /captured on Claude Code 2\.1\.100,/.test(noAgent.changelog.split('\n').find((l) => l.includes(`labelled Claude Code ${next}.`)) ?? '')
+    && !(noAgent.changelog.split('\n').find((l) => l.includes(`labelled Claude Code ${next}.`)) ?? 'user-agent').includes('user-agent'));
   const noTemplate = draft(undefined, undefined, null);
   check('no template file: fixed, nothing staged for it, the body and the reason say there is none', noTemplate.out.fixed === true && !noTemplate.out.changedFiles.includes(TEMPLATE) && noTemplate.template === null && noTemplate.out.prBody.includes(`label was left alone: there is no ${TEMPLATE}.`) && noTemplate.out.reason.includes(`template label left alone: there is no ${TEMPLATE}`));
   const odd = '{"_version":"' + maxTested + '","_capturedVersion":"2.1.100","header_values":{}}\n';

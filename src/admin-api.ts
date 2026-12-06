@@ -95,9 +95,9 @@ import {
   parseCodexManualPaste,
   clearCodexDecline,
 } from './codex-accounts.js';
-import { consumeCodexResetCredit } from './codex-backend.js';
+import { consumeCodexResetCredit, codexGrantKey, seedCodexUsage } from './codex-backend.js';
 import type { CodexSeatState } from './codex-accounts.js';
-import { codexUsageView, type CodexUsageView } from './codex-usage.js';
+import { codexUsageView, forgetCodexUsage, type CodexUsageView } from './codex-usage.js';
 import { parseManualPaste } from './oauth.js';
 import type { LoginEngine, SharedPendingLogins } from './account-sync.js';
 import { grantAge } from './refresh-grant.js';
@@ -606,10 +606,10 @@ async function doCompleteCodexLogin(
   }
 }
 
-async function listCodexAccountRecords(): Promise<AdminCodexAccountRecord[]> {
-  const all = await loadAllCodexAccounts();
+async function listCodexAccountRecords(snapshot?: Awaited<ReturnType<typeof loadAllCodexAccounts>>): Promise<AdminCodexAccountRecord[]> {
+  const all = snapshot ?? await loadAllCodexAccounts();
   return all
-    .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias), usage: codexUsageView(a.alias) }))
+    .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias), usage: codexUsageView(a.alias, Date.now(), codexGrantKey(a)) }))
     .sort((x, y) => x.alias.localeCompare(y.alias));
 }
 
@@ -836,7 +836,32 @@ export async function handleAdminRequest(
     // GET /admin/codex/accounts
     if (urlPath === '/admin/codex/accounts') {
       if (method !== 'GET') { send(res, 405, { error: 'Method not allowed (use GET)' }); return true; }
-      const accounts = await listCodexAccountRecords();
+      // ?refresh=1 first tries a read of each seat's usage and reset counts from ChatGPT (a read: no
+      // model call, no reset used). Only a seat marked `read` is shown as just read; a seat that failed
+      // or was skipped shows what is cached. Each status belongs to the login that was read (by grant):
+      // the list and the statuses come from one snapshot taken after the reads, so a seat added or
+      // replaced while they were out is marked as not read, never with another login's result.
+      let refreshed: Map<string, { grant: string; status: 'read' | 'failed' | 'skipped: token needs a refresh' }> | undefined;
+      if (/[?&]refresh=1(&|$)/.test(req.url ?? '')) {
+        refreshed = new Map();
+        const seats = await loadAllCodexAccounts();
+        await Promise.all(seats.map(async (a) => {
+          const grant = codexGrantKey(a);
+          if (codexAccountNeedsRefresh(a)) { refreshed!.set(a.alias, { grant, status: 'skipped: token needs a refresh' }); return; }
+          refreshed!.set(a.alias, { grant, status: (await seedCodexUsage(a).catch(() => false)) ? 'read' : 'failed' });
+        }));
+      }
+      const snapshot = await loadAllCodexAccounts();
+      const accounts = await listCodexAccountRecords(snapshot);
+      if (refreshed) {
+        const refresh: Record<string, string> = {};
+        for (const a of snapshot) {
+          const r = refreshed.get(a.alias);
+          refresh[a.alias] = r && r.grant === codexGrantKey(a) ? r.status : 'not read: added or replaced during the refresh';
+        }
+        send(res, 200, { accounts, count: accounts.length, refresh });
+        return true;
+      }
       send(res, 200, { accounts, count: accounts.length });
       return true;
     }
@@ -848,14 +873,20 @@ export async function handleAdminRequest(
       const account = (await loadAllCodexAccounts()).find((a) => a.alias === alias);
       if (!account) { send(res, 404, { error: `no codex account "${alias}"` }); return true; }
       if (codexAccountNeedsRefresh(account)) {
-        send(res, 409, { error: 'the seat\'s token needs a refresh first; try again once dario has refreshed it' });
+        send(res, 409, { alias, ok: false, outcome: 'not_spent', error: 'the seat\'s token needs a refresh first; try again once dario has refreshed it' });
         return true;
       }
       const outcome = await consumeCodexResetCredit(account);
-      if (outcome.ok) clearCodexDecline(alias);
+      // Only the login the reset was used for: a seat replaced under the alias keeps its own cooldown.
+      if (outcome.ok) {
+        const current = (await loadAllCodexAccounts()).find((a) => a.alias === alias);
+        if (current && codexGrantKey(current) === outcome.grant) clearCodexDecline(alias);
+      }
       const status = outcome.ok ? 200 : outcome.status;
       deps.audit?.({ action: 'reset_credit_consume', ok: outcome.ok, status, alias, remote, engine: 'codex', detail: outcome.creditId });
-      send(res, status, { alias, ...outcome, usage: codexUsageView(alias) });
+      // The login key the outcome carries (it names the upstream account) is internal: it is not answered.
+      const { grant: _grant, ...shown } = outcome as typeof outcome & { grant?: string };
+      send(res, status, { alias, ...shown, usage: codexUsageView(alias, Date.now(), codexGrantKey(account)) });
       return true;
     }
     // DELETE /admin/codex/accounts/<alias>
@@ -864,6 +895,7 @@ export async function handleAdminRequest(
       try { alias = decodeURIComponent(urlPath.slice(CODEX_ACCOUNTS_PREFIX.length)); }
       catch { send(res, 400, { error: 'malformed alias' }); return true; }
       const removed = await removeCodexAccount(alias);
+      if (removed) forgetCodexUsage(alias);
       if (removed) await deps.onCodexAccountsChanged?.();
       deps.audit?.({ action: 'account_remove', ok: removed, status: removed ? 200 : 404, alias, remote, engine: 'codex' });
       send(res, removed ? 200 : 404, removed ? { alias, removed: true } : { error: `no codex account "${alias}"` });
