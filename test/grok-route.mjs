@@ -390,6 +390,22 @@ header('a store that cannot be listed');
   check('and the route serves again once the store can be listed', back.status === 200, back.status);
 }
 
+header('a record that cannot be read');
+{
+  // The store lists, and the account's file is not an account record.
+  await writeFile(grokFile, 'not an account record');
+  const before = chats.length;
+  const calls = claude.calls;
+  const bad = await chat('grok-4');
+  const badError = JSON.parse(bad.body).error;
+  check('a request is answered 503 whose error.message points at `dario grok list`, and goes to no provider',
+    bad.status === 503 && badError?.type === 'server_error' && typeof badError.message === 'string' && badError.message.includes('dario grok list')
+    && chats.length === before && claude.calls === calls, `${bad.status} ${bad.body.slice(0, 300)} ${chats.length - before} ${claude.calls - calls}`);
+  await storeGrok('grok-at-6', 'grok-rt-6', Date.now() + 6 * HOUR);
+  const back = await chat('grok-4');
+  check('and the route serves again once the record is whole', back.status === 200 && chats.at(-1).auth === 'Bearer grok-at-6', `${back.status} ${chats.at(-1)?.auth}`);
+}
+
 header('a model name in the log');
 {
   check('control characters and bytes outside ASCII are shown as ?, so a name cannot forge a line or drive the terminal',
