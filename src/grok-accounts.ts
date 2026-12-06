@@ -111,7 +111,11 @@ const REFRESH_BUFFER_MS = 30 * 60 * 1000;
 
 /** One refresh at a time per account: a second request waits for the first one's result. */
 const refreshing = new Map<string, Promise<GrokAccountCredentials | null>>();
-/** The refresh token xAI last rejected for an account, and the status it answered. It is not offered again; a new sign-in stores another. */
+/**
+ * The refresh token xAI last rejected for an account, and the status it
+ * answered. This process does not offer it again; a new sign-in stores another.
+ * Held in memory: a restarted proxy offers it once more and is refused again.
+ */
 const rejectedRefresh = new Map<string, { refreshToken: string; status: number }>();
 
 /**
@@ -124,6 +128,8 @@ async function refreshGrokAccount(creds: GrokAccountCredentials): Promise<GrokAc
   try {
     const tokens = await refreshGrokAccessToken(creds.refreshToken);
     // The file may have been removed, or replaced by a new sign-in, while xAI answered. Neither is undone.
+    // The check and the write below are not one step: a removal by another process that lands between
+    // them is written over.
     const current = await loadGrokAccount(creds.alias);
     if (!current) return null;
     if (current.refreshToken !== creds.refreshToken) return current;

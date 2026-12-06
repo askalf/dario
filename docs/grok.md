@@ -1,10 +1,9 @@
 # A Grok subscription
 
-dario can serve `grok-*` models from a SuperGrok or X Premium subscription, the way it serves `gpt-*` models from a ChatGPT plan.
+dario can serve `grok-*` models from a SuperGrok or X Premium subscription. It is an addition to a dario that already runs: `dario proxy` still needs a Claude or ChatGPT seat to start, and a Grok account does not count as one.
 
 ```bash
 dario add grok          # prints a URL and a short code; approve it in any browser
-dario proxy
 ```
 
 Then name a Grok model on the OpenAI endpoint:
@@ -18,14 +17,17 @@ curl http://localhost:3456/v1/chat/completions \
 ## What it does
 
 - **Sign-in.** `dario add grok [NAME]` runs xAI's device-code sign-in: dario prints a URL and a code, you approve it in a browser on any device, and dario stores the tokens in `~/.dario/grok-accounts/NAME.json` (owner-only). Nothing is pasted back. `dario grok list` shows what is stored and `dario grok remove NAME` deletes it.
-- **Routing.** A `/v1/chat/completions` request whose model is named `grok-*`, or carries a `grok:` or `xai:` prefix, goes to `https://api.x.ai/v1/chat/completions` with your subscription's access token. The body is forwarded as you sent it, minus the prefix, and the answer comes back unchanged, streams included.
-- **Refresh.** The access token is refreshed half an hour before it expires. If xAI rejects the refresh, requests answer `503` and name the account; sign in again with `dario grok remove NAME`, then `dario add grok NAME`.
+- **Routing.** A `/v1/chat/completions` request whose model is named `grok-*`, or carries a `grok:` or `xai:` prefix, goes to `https://api.x.ai/v1/chat/completions` with your subscription's access token. A body with no prefix is forwarded byte for byte; a prefix is removed by parsing the body and writing it back as JSON. The answer comes back unchanged, streams included. The `x-title`, `http-referer` and `x-openrouter-app` headers a client may send are not passed on.
+- **A prefix is binding.** A `grok:` or `xai:` request that cannot be served (no Grok account, or not `/v1/chat/completions`) is refused with `400` and goes to no other provider.
+- **Refresh.** The access token is refreshed half an hour before it expires. If xAI rejects the refresh, requests answer `503` and name the account; sign in again with `dario grok remove NAME`, then `dario add grok NAME`. If the token endpoint does not answer, requests answer `503` and the next one tries again.
 
 ## What it does not do yet
 
 - **`/v1/messages`.** A Grok model on the Anthropic endpoint is refused with `400`. There is no Messages translation on this route, so Claude Code and the Anthropic SDKs cannot use it.
 - **`GET /v1/models`.** Grok models are not listed; name the model yourself.
 - **More than one account.** Requests use one account, the first by name. There is no pool, no failover to or from the other plans, and no usage reading.
+- **Keys with a daily budget.** Grok requests are not written to the ledger, so a named key that has a budget is refused on this route with `403`.
+- **A server-wide `--model`.** `dario proxy --model=grok:...` is refused at startup; name the model in the request.
 - **Plans the API refuses.** If xAI answers `403` for your plan or for a model, dario passes that answer through.
 
 ## Which client this is

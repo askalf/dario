@@ -58,6 +58,17 @@ function formHeaders(): Record<string, string> {
   };
 }
 
+/** POST a form to a sign-in endpoint. A redirect is an error, so the form is never sent on to another address. */
+function postForm(url: string, form: Record<string, string>, timeoutMs: number = 30_000): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: formHeaders(),
+    body: new URLSearchParams(form),
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
 /** A count of seconds from xAI, or `fallback` when it is missing, not a number, or not positive. */
 function positiveSeconds(value: unknown, fallback: number): number {
   const n = Number(value);
@@ -86,12 +97,7 @@ function parseTokens(json: TokenResponse | null, currentRefresh?: string): GrokT
 
 /** Ask xAI for a device code. The person approves it at `verificationUrl`. */
 export async function requestGrokDeviceCode(): Promise<GrokDeviceCode> {
-  const res = await fetch(GROK_DEVICE_CODE_URL, {
-    method: 'POST',
-    headers: formHeaders(),
-    body: new URLSearchParams({ client_id: GROK_CLIENT_ID, scope: GROK_SCOPE, referrer: 'dario' }),
-    signal: AbortSignal.timeout(30_000),
-  });
+  const res = await postForm(GROK_DEVICE_CODE_URL, { client_id: GROK_CLIENT_ID, scope: GROK_SCOPE, referrer: 'dario' });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new Error(`Grok device code request failed (${res.status}): ${body.slice(0, 200)}`);
@@ -115,7 +121,9 @@ export async function requestGrokDeviceCode(): Promise<GrokDeviceCode> {
 
 /**
  * Poll the token endpoint until the person approves the device code, refuses
- * it, or it lapses. `sleep` and `now` are injectable so a test does not wait.
+ * it, or it lapses: no poll starts at or after the code's lifetime, and none
+ * waits for an answer past it. `sleep` and `now` are injectable so a test does
+ * not wait.
  */
 export async function pollGrokDeviceToken(
   device: GrokDeviceCode,
@@ -125,14 +133,15 @@ export async function pollGrokDeviceToken(
   const now = deps.now ?? (() => Date.now());
   const deadline = now() + device.expiresInSeconds * 1000;
   let intervalMs = device.intervalSeconds * 1000;
-  while (now() < deadline) {
-    await sleep(intervalMs);
-    const res = await fetch(GROK_TOKEN_URL, {
-      method: 'POST',
-      headers: formHeaders(),
-      body: new URLSearchParams({ grant_type: DEVICE_CODE_GRANT, client_id: GROK_CLIENT_ID, device_code: device.deviceCode }),
-      signal: AbortSignal.timeout(30_000),
-    });
+  for (;;) {
+    await sleep(Math.min(intervalMs, Math.max(0, deadline - now())));
+    const left = deadline - now();
+    if (left <= 0) break;
+    const res = await postForm(
+      GROK_TOKEN_URL,
+      { grant_type: DEVICE_CODE_GRANT, client_id: GROK_CLIENT_ID, device_code: device.deviceCode },
+      Math.min(30_000, left),
+    );
     const text = await res.text().catch(() => '');
     let json: Record<string, unknown> | null = null;
     try { json = JSON.parse(text) as Record<string, unknown>; } catch { /* not JSON: handled below */ }
@@ -151,12 +160,7 @@ export async function pollGrokDeviceToken(
 export async function refreshGrokAccessToken(refreshToken: string): Promise<GrokTokens> {
   let res: Response;
   try {
-    res = await fetch(GROK_TOKEN_URL, {
-      method: 'POST',
-      headers: formHeaders(),
-      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: GROK_CLIENT_ID }),
-      signal: AbortSignal.timeout(30_000),
-    });
+    res = await postForm(GROK_TOKEN_URL, { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: GROK_CLIENT_ID });
   } catch (err) {
     throw new GrokRefreshError(0, err instanceof Error ? err.message.slice(0, 200) : 'no response');
   }

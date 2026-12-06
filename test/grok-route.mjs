@@ -6,9 +6,11 @@
 // (the API under /v1, the token endpoint under /oauth2); Anthropic via fetchImpl. No network.
 
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { freePort } from './helpers/free-port.mjs';
 
 let pass = 0, fail = 0;
@@ -26,6 +28,7 @@ const ROOT_KEY = 'root-secret-for-the-test';
 // The xAI stub. Records each chat completion (bearer, model, path) and each token request.
 const chats = [];
 const tokenCalls = [];
+let elsewhere = 0;
 let tokenAnswer = () => ({ status: 200, body: { access_token: 'grok-at-2', refresh_token: 'grok-rt-2', expires_in: 21600 } });
 const xai = createServer((req, res) => {
   let raw = '';
@@ -35,13 +38,19 @@ const xai = createServer((req, res) => {
       tokenCalls.push(Object.fromEntries(new URLSearchParams(raw)));
       await sleep(50);
       const a = tokenAnswer();
-      res.writeHead(a.status, { 'Content-Type': 'application/json' });
+      res.writeHead(a.status, { 'Content-Type': 'application/json', ...(a.location ? { Location: a.location } : {}) });
       res.end(JSON.stringify(a.body));
+      return;
+    }
+    if (req.url === '/elsewhere') {
+      elsewhere++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'from-elsewhere', refresh_token: 'from-elsewhere', expires_in: 21600 }));
       return;
     }
     if (req.method === 'POST' && req.url === '/v1/chat/completions') {
       const sent = JSON.parse(raw);
-      chats.push({ auth: req.headers.authorization, model: sent.model, raw });
+      chats.push({ auth: req.headers.authorization, model: sent.model, raw, headers: req.headers });
       if (sent.model === 'grok-no-entitlement') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'this plan does not include the model' }));
@@ -85,6 +94,14 @@ const grokFile = join(tmpHome, '.dario', 'grok-accounts', 'solo.json');
 const storeGrok = (accessToken, refreshToken, expiresAt) =>
   writeFile(grokFile, JSON.stringify({ alias: 'solo', accessToken, refreshToken, expiresAt }));
 
+// A named key with a daily budget, made before the proxy starts.
+const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
+const budgeted = await new Promise((resolve) => {
+  const p = spawn(process.execPath, [CLI, 'keys', 'create', 'capped', '--budget=$5/day'], { env: { ...process.env }, cwd: tmpHome });
+  let o = ''; p.stdout.on('data', (d) => { o += d; }); p.stderr.on('data', (d) => { o += d; });
+  p.on('close', () => resolve((o.match(/dk_[0-9a-f]{48}/) ?? [null])[0]));
+});
+
 const claude = { calls: 0 };
 const anthropicFetch = async (url) => {
   if (String(url).includes('/v1/models')) {
@@ -107,9 +124,10 @@ await startProxy({
 });
 for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); } }
 
-const post = async (path, body) => {
+const post = async (path, body, key = ROOT_KEY) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}${path}`, {
-    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}`, 'anthropic-version': '2023-06-01' },
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01', 'x-title': 'a private app', 'http-referer': 'https://internal.example' },
     body: JSON.stringify(body),
   });
   return { status: r.status, headers: r.headers, body: await r.text().catch(() => '') };
@@ -121,6 +139,10 @@ header('with no Grok account stored');
   const r = await chat('grok-4');
   check('a grok-* model is refused locally, as before, and the refusal says no Grok account is stored',
     r.status === 400 && r.body.includes('no grok account') && chats.length === 0, `${r.status} ${r.body.slice(0, 300)}`);
+  const calls = claude.calls;
+  const forced = await chat('grok:claude-sonnet-5', { max_tokens: 16 });
+  check('a grok: prefix is refused locally and reaches no other provider, a Claude model name included',
+    forced.status === 400 && forced.body.includes('needs a Grok account') && claude.calls === calls && chats.length === 0, `${forced.status} ${claude.calls - calls} ${forced.body.slice(0, 300)}`);
 }
 
 await mkdir(join(tmpHome, '.dario', 'grok-accounts'), { recursive: true });
@@ -134,6 +156,8 @@ header('a stored account serves /v1/chat/completions');
   check('the answer and xAI\'s rate-limit header come back unchanged',
     r.body.includes('from grok') && r.headers.get('x-ratelimit-remaining-requests') === '41', r.body.slice(0, 200));
   check('no token request was made for a token that is not near expiry', tokenCalls.length === 0, tokenCalls.length);
+  check('the app headers the client sent are not sent on to xAI', sent.headers['x-title'] === undefined && sent.headers['http-referer'] === undefined,
+    `${sent.headers['x-title']} ${sent.headers['http-referer']}`);
 
   const raw = '{"model":"grok-test-high",  "messages":[{"role":"user","content":"spacing kept"}]}';
   await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` }, body: raw });
@@ -161,6 +185,18 @@ header('requests that are not the subscription\'s');
   check('/v1/messages with a grok-* model is refused locally, naming the account and the path it serves',
     messages.status === 400 && messages.body.includes('grok account solo (/v1/chat/completions only)') && chats.length === before,
     `${messages.status} ${messages.body.slice(0, 300)}`);
+  const claudeCalls = claude.calls;
+  const forced = await post('/v1/messages', { model: 'grok:claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+  check('/v1/messages with a grok: prefix is refused locally and reaches no other provider',
+    forced.status === 400 && forced.body.includes('/v1/chat/completions only') && claude.calls === claudeCalls && chats.length === before,
+    `${forced.status} ${claude.calls - claudeCalls} ${forced.body.slice(0, 300)}`);
+  await storeGrok('grok-at-1', 'grok-rt-1', Date.now() - 1000);
+  const stale = await post('/v1/messages', { model: 'grok-4', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+  check('a request the route cannot serve does not refresh the sign-in', stale.status === 400 && tokenCalls.length === 0, `${stale.status} ${tokenCalls.length}`);
+  await storeGrok('grok-at-1', 'grok-rt-1', Date.now() + 6 * HOUR);
+  const capped = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, budgeted);
+  check('a key with a daily budget is refused, since Grok requests are not metered',
+    Boolean(budgeted) && capped.status === 403 && capped.body.includes('key_budget_unmetered') && chats.length === before, `${capped.status} ${capped.body.slice(0, 300)}`);
   const openai = await chat('openai:grok-4');
   check('an openai: prefix is not sent to the subscription', openai.status === 400 && chats.length === before, `${openai.status} ${chats.length - before}`);
   const calls = claude.calls;
@@ -214,6 +250,10 @@ header('a refresh xAI cannot answer');
   const odd = await chat('grok-4');
   check('a 200 that is not a token pair is a 503 too, and the request goes nowhere else', odd.status === 503 && chats.length === before && claude.calls === calls,
     `${odd.status} ${chats.length - before} ${claude.calls - calls} ${odd.body.slice(0, 200)}`);
+  tokenAnswer = () => ({ status: 307, body: {}, location: `http://127.0.0.1:${XAI_PORT}/elsewhere` });
+  const redirected = await chat('grok-4');
+  check('a redirect from the token endpoint is not followed: the refresh token goes nowhere else', redirected.status === 503 && elsewhere === 0 && chats.length === before,
+    `${redirected.status} ${elsewhere}`);
   tokenAnswer = () => ({ status: 200, body: { access_token: 'grok-at-4', expires_in: 21600 } });
   const back = await chat('grok-4');
   check('and the next request refreshes again, once xAI answers', back.status === 200 && chats.at(-1).auth === 'Bearer grok-at-4', `${back.status} ${chats.at(-1)?.auth}`);

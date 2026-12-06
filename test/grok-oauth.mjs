@@ -25,7 +25,7 @@ const json = (status, body) => new Response(JSON.stringify(body), { status, head
 function script(answers) {
   const calls = [];
   globalThis.fetch = async (url, init) => {
-    calls.push({ url: String(url), headers: init.headers, form: Object.fromEntries(new URLSearchParams(String(init.body))) });
+    calls.push({ url: String(url), headers: init.headers, redirect: init.redirect, form: Object.fromEntries(new URLSearchParams(String(init.body))) });
     const next = answers.shift();
     if (next instanceof Error) throw next;
     return next;
@@ -50,6 +50,7 @@ header('requestGrokDeviceCode');
   check('posts to the device-code endpoint', calls.length === 1 && calls[0].url === GROK_DEVICE_CODE_URL, calls[0]?.url);
   check('sends the client id, the scope and dario as referrer',
     calls[0].form.client_id === GROK_CLIENT_ID && calls[0].form.scope === GROK_SCOPE && calls[0].form.referrer === 'dario', JSON.stringify(calls[0].form));
+  check('refuses a redirect', calls[0].redirect === 'error', calls[0].redirect);
   check('names dario in the User-Agent', /^dario\//.test(calls[0].headers['User-Agent']), calls[0].headers['User-Agent']);
   check('returns the codes, the complete URL, and xAI\'s interval and lifetime',
     d.deviceCode === 'dev-1' && d.userCode === 'ABCD-EFGH' && d.verificationUrl.endsWith('user_code=ABCD-EFGH') && d.intervalSeconds === 7 && d.expiresInSeconds === 900,
@@ -80,6 +81,7 @@ header('pollGrokDeviceToken');
   check('polls the token endpoint with the device grant',
     calls.length === 3 && calls.every((x) => x.url === GROK_TOKEN_URL && x.form.device_code === 'dev-1' && x.form.client_id === GROK_CLIENT_ID
       && x.form.grant_type === 'urn:ietf:params:oauth:grant-type:device_code'), JSON.stringify(calls.map((x) => x.form)));
+  check('refuses a redirect on every poll', calls.every((x) => x.redirect === 'error'));
   check('waits the interval before each poll, 5 s longer after slow_down', JSON.stringify(c.slept) === '[5000,5000,10000]', JSON.stringify(c.slept));
   check('returns the tokens with an expiry from expires_in',
     tokens.accessToken === 'at-1' && tokens.refreshToken === 'rt-1' && Math.abs(tokens.expiresAt - before - 21_600_000) < 5000, JSON.stringify(tokens));
@@ -93,7 +95,12 @@ header('pollGrokDeviceToken');
 
   const pending = script(Array.from({ length: 200 }, () => json(400, { error: 'authorization_pending' })));
   check('a code nobody approves stops at its lifetime', await pollGrokDeviceToken(device, clock()).then(() => false, (e) => /expired/.test(e.message)));
-  check('and polled no more often than the interval allows', pending.length === 120, pending.length);
+  check('and polled at the interval, with no poll at or after the lifetime', pending.length === 119, pending.length);
+  const short = clock();
+  const none = script([json(200, { access_token: 'late', refresh_token: 'late' })]);
+  check('a lifetime shorter than the interval ends with no poll, after waiting only the lifetime',
+    await pollGrokDeviceToken({ ...device, expiresInSeconds: 3 }, short).then(() => false, (e) => /expired/.test(e.message)) && none.length === 0 && JSON.stringify(short.slept) === '[3000]',
+    `${none.length} ${JSON.stringify(short.slept)}`);
 
   script([json(500, { error: 'server_error' })]);
   check('any other error ends the poll with the status', await pollGrokDeviceToken(device, clock()).then(() => false, (e) => /\(500\)/.test(e.message)));
@@ -106,8 +113,8 @@ header('refreshGrokAccessToken');
 {
   const calls = script([json(200, { access_token: 'at-2', refresh_token: 'rt-2', expires_in: 3600 })]);
   const rotated = await refreshGrokAccessToken('rt-1');
-  check('posts the refresh grant with the client id',
-    calls[0].url === GROK_TOKEN_URL && calls[0].form.grant_type === 'refresh_token' && calls[0].form.refresh_token === 'rt-1' && calls[0].form.client_id === GROK_CLIENT_ID,
+  check('posts the refresh grant with the client id, refusing a redirect',
+    calls[0].redirect === 'error' && calls[0].url === GROK_TOKEN_URL && calls[0].form.grant_type === 'refresh_token' && calls[0].form.refresh_token === 'rt-1' && calls[0].form.client_id === GROK_CLIENT_ID,
     JSON.stringify(calls[0].form));
   check('returns the new pair', rotated.accessToken === 'at-2' && rotated.refreshToken === 'rt-2');
 

@@ -2038,8 +2038,13 @@ async function grok() {
       await addGrokAccount(alias, await pollGrokDeviceToken(device));
       console.log('');
       console.log(`  Added Grok account "${alias}".`);
-      console.log('  A running proxy serves it from the next request: name a grok-* model');
-      console.log('  on /v1/chat/completions.');
+      const [serving] = await listGrokAccountAliases();
+      if (serving === alias) {
+        console.log('  A running proxy serves it from the next request: name a grok-* model');
+        console.log('  on /v1/chat/completions.');
+      } else {
+        console.log(`  Requests keep using "${serving}", the first account by name.`);
+      }
       console.log('');
     } catch (err) {
       console.error(`[dario] Failed to add Grok account: ${(err as Error).message}`);

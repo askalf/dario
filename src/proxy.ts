@@ -12,7 +12,7 @@ import { buildHealthResponse, derivePoolStatus, probeRequested, shouldDiscloseHe
 import { allowedHosts, isBrowserRequest, isCrossOriginAllowed, isHostAllowed, trustedOriginSet } from './browser-guard.js';
 import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
-import { getFreshGrokAccount, isGrokModel, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
+import { getFreshGrokAccount, listGrokAccountAliases, isGrokModel, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
 import { CC_TOOL_DEFINITIONS_UNADVERTISABLE, CC_TEMPLATE_PROMPT_BYTES, resolveMaxTokens, buildCCRequest, applyCcPromptCaching, isGenuineCCClient, isDesktopGatewayRequest, parseEffortSuffix, reverseMapResponse, createStreamingReverseMapper, orderHeadersForOutbound, overlayTemplateHeaderValues, forwardClientCCIdentityHeaders, isMcpToolName, UnsupportedClientToolError, CLIENT_TOOL_MCP_PREFIX, CC_TEMPLATE, CC_CACHE_CONTROL, effectiveCacheControl, withForced1hBeta, type ToolMapping, type RequestContext, type EffortValue } from './cc-template.js';
 import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity } from './body-identity.js';
@@ -1902,6 +1902,12 @@ export async function clearStaleSocket(path: string, timeoutMs = 1000): Promise<
 }
 
 export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
+  // A server-wide --model replaces the model of every request, on both paths; the Grok route
+  // serves /v1/chat/completions only, so it is named per request instead.
+  if (opts.model && parseProviderPrefix(opts.model)?.provider === 'grok') {
+    console.error('[dario] --model does not take a grok: or xai: prefix. Name a grok-* model in the request instead.');
+    process.exit(1);
+  }
   const port = opts.port ?? DEFAULT_PORT;
   const host = opts.host ?? process.env.DARIO_HOST ?? DEFAULT_HOST;
   const verbose = opts.verbose ?? false;
@@ -5346,16 +5352,23 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // own entry for that model and fall back to the unscoped chain.
           const requestPoolFallbackModels = selectPoolFallbackModels(poolFallbackSpec, rawModel);
           const requestPoolFallbackModel = requestPoolFallbackModels[0] ?? null;
-          // The Grok subscription, looked up only for a request that names it.
+          // The Grok subscription, for a request that names it. Only a chat request can be served,
+          // so only a chat request refreshes the sign-in; any other path reads the account's name
+          // for its refusal and nothing more.
+          const namesGrok = Boolean(rawModel) && (forcedProvider === 'grok' || (forcedProvider === null && isGrokModel(rawModel)));
           let grokCreds: GrokAccountCredentials | null = null;
           let grokUnavailable: GrokCredentialsUnavailableError | null = null;
-          if (rawModel && (forcedProvider === 'grok' || (forcedProvider === null && isGrokModel(rawModel)))) {
+          let grokAlias: string | null = null;
+          if (namesGrok && isOpenAI) {
             try {
               grokCreds = await getFreshGrokAccount();
             } catch (err) {
               if (!(err instanceof GrokCredentialsUnavailableError)) throw err;
               grokUnavailable = err;
             }
+            grokAlias = grokCreds?.alias ?? grokUnavailable?.alias ?? null;
+          } else if (namesGrok) {
+            grokAlias = (await listGrokAccountAliases())[0] ?? null;
           }
           const decision = routeProvider({
             isOpenAIPath: isOpenAI,
@@ -5378,6 +5391,19 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             requestCount++;
             res.writeHead(409, JSON_HEADERS);
             res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `${SEAT_PIN_HEADER} names a Claude pool seat, but this request routes to ${decision.provider}; drop the header or ask for a Claude model` } }));
+            return;
+          }
+          // A grok: or xai: prefix is binding: a request the Grok route cannot take is refused
+          // here and goes to no other provider.
+          if (forcedProvider === 'grok' && decision.provider !== 'grok') {
+            requestCount++;
+            const message = isOpenAI
+              ? 'a grok: or xai: prefix needs a Grok account, and none is stored; run `dario add grok`'
+              : 'a grok: or xai: prefix is served on /v1/chat/completions only';
+            res.writeHead(400, { ...JSON_HEADERS, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+            res.end(JSON.stringify(isOpenAI
+              ? { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }
+              : { type: 'error', error: { type: 'invalid_request_error', message } }));
             return;
           }
           if (rawModel && codexUnavailable && decision.provider === 'codex') {
@@ -5613,6 +5639,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           if (rawModel && decision.provider === 'grok') {
+            // Grok requests are not written to the ledger, so a key with a daily budget would spend none of it here.
+            if (requestAuth.key?.budget) {
+              requestCount++;
+              const message = `key "${requestAuth.key.name}" has a daily budget, and Grok requests are not metered; use a key without a budget for Grok models`;
+              res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+              res.end(JSON.stringify({ error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }));
+              return;
+            }
             if (grokUnavailable) {
               requestCount++;
               console.log(`[dario] #${requestCount} grok account ${grokUnavailable.alias} credentials unavailable — 503`);
@@ -5635,7 +5669,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               await forwardToOpenAI(
                 req, res, body,
                 { provider: 'grok', name: `grok:${grokCreds.alias}`, apiKey: grokCreds.accessToken, baseUrl: GROK_API_BASE_URL },
-                corsOrigin, SECURITY_HEADERS, upstreamTimeoutMs, verbose,
+                corsOrigin, SECURITY_HEADERS, upstreamTimeoutMs, verbose, false,
               );
               return;
             }
@@ -5667,7 +5701,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 ? `codex account ${(codexCreds ?? codexUnavailable)!.alias} (${codexModels.length} listed slug${codexModels.length === 1 ? '' : 's'} as Codex CLI ${CODEX_CLIENT_VERSION})`
                 : 'no codex account',
               openaiBackend ? `openai backend ${openaiBackend.name}${isOpenAI ? '' : ' (OpenAI path only)'}` : 'no openai backend',
-              ...(grokCreds || grokUnavailable ? [`grok account ${(grokCreds ?? grokUnavailable)!.alias} (/v1/chat/completions only)`] : isGrokModel(rawModel) || forcedProvider === 'grok' ? ['no grok account'] : []),
+              ...(grokAlias ? [`grok account ${grokAlias} (/v1/chat/completions only)`] : namesGrok ? ['no grok account'] : []),
               `claude catalog (${getCachedBases().length} bases)`,
             ].join(', ');
             if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) no provider lists ${rawModel}; refusing — consulted ${consulted}`);

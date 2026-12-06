@@ -75,6 +75,7 @@ header('dario add grok');
   const twice = await runCli(['add', 'grok']);
   check('a name already stored is refused before any sign-in', twice.code === 1 && twice.out.includes('already exists'), twice.out);
   const named = await runCli(['add', 'xai', 'work']);
+  check('and says which account keeps serving when it is not the new one', named.out.includes('Requests keep using "grok"') && added.out.includes('serves it from the next request'), named.out);
   check('`dario add xai NAME` is the same command under a chosen name', named.code === 0 && JSON.parse(await readFile(fileOf('work'), 'utf-8')).alias === 'work', named.out);
   const bad = await runCli(['grok', 'add', '../escape']);
   check('a name that is not a plain file name is refused', bad.code === 1 && bad.out.includes('Usage'), bad.out);
@@ -95,6 +96,12 @@ header('dario grok list and remove');
   check('remove deletes the file', removed.code === 0 && !(await readFile(fileOf('grok'), 'utf-8').catch(() => null)), removed.out);
   const missing = await runCli(['grok', 'remove', 'grok']);
   check('removing a name that is not stored fails', missing.code === 1 && missing.out.includes('No Grok account'), missing.out);
+}
+
+header('dario proxy --model');
+{
+  const refused = await runCli(['proxy', '--model=grok:grok-4', `--port=${await freePort()}`]);
+  check('a grok: prefix on the server-wide --model is refused at startup', refused.code === 1 && refused.out.includes('--model does not take a grok: or xai: prefix'), `${refused.code} ${refused.out.slice(-300)}`);
 }
 
 header('the store');
