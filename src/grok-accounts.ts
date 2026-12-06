@@ -4,15 +4,17 @@
  * One file per account under ~/.dario/grok-accounts. Requests are served by
  * one account, the first by name; there is no pool yet.
  *
- * The three writes are each one step against the file system, with no lock:
- * an add creates the file and fails if it exists, a removal unlinks it, and a
- * refresh writes through a handle opened on the existing file (see
- * commitGrokRefresh).
+ * An add, a removal and a refresh each run holding the account's lock file
+ * (account-lock.ts), so they never overlap, in this process or in another one
+ * that shares ~/.dario. A record is published whole, by rename, so a reader
+ * (which takes no lock) sees the old record or the new one.
  */
-import { open, readFile, mkdir, unlink, readdir } from 'node:fs/promises';
+import { readFile, mkdir, unlink, readdir, stat } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { GrokRefreshError, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
+import { AccountLockedError, withAccountLock } from './account-lock.js';
+import { durableWriteFile } from './durable-write.js';
 
 const GROK_ACCOUNTS_DIR = join(homedir(), '.dario', 'grok-accounts');
 
@@ -28,6 +30,75 @@ export function parseGrokModel(name: string): { model: string; prefixed: boolean
   const prefixed = /^(?:grok|xai):(.*)$/is.exec(name);
   if (prefixed) return { model: prefixed[1]!, prefixed: true };
   return /^grok-/i.test(name) ? { model: name, prefixed: false } : null;
+}
+
+/**
+ * `body`, a JSON object, with the value of each top-level "model" member
+ * replaced by `model` and every other byte as it came. The body is not written
+ * back from parsed values, so a number JavaScript cannot hold exactly is not
+ * rounded. JSON's structural characters are ASCII, which no multi-byte UTF-8
+ * sequence contains, so the scan is over bytes.
+ */
+export function withModelName(body: Buffer, model: string): Buffer {
+  const QUOTE = 0x22;
+  const space = (b: number | undefined): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
+  const opens = (b: number | undefined): boolean => b === 0x7b || b === 0x5b;
+  const closes = (b: number | undefined): boolean => b === 0x7d || b === 0x5d;
+  /** The index after the string that opens at `at`. */
+  const stringEnd = (at: number): number => {
+    for (let j = at + 1; j < body.length; j++) {
+      if (body[j] === 0x5c) j++;
+      else if (body[j] === QUOTE) return j + 1;
+    }
+    return body.length;
+  };
+  /** The index after the value that starts at `at`. */
+  const valueEnd = (at: number): number => {
+    if (body[at] === QUOTE) return stringEnd(at);
+    let depth = 0;
+    for (let j = at; j < body.length;) {
+      const b = body[j];
+      if (b === QUOTE) { j = stringEnd(j); continue; }
+      if (opens(b)) depth++;
+      else if (closes(b)) {
+        if (depth === 0) return j;
+        if (--depth === 0) return j + 1;
+      } else if (depth === 0 && (b === 0x2c || space(b))) return j;
+      j++;
+    }
+    return body.length;
+  };
+  const isModel = (name: Buffer): boolean => {
+    try { return JSON.parse(name.toString('utf-8')) === 'model'; } catch { return false; }
+  };
+  const value = Buffer.from(JSON.stringify(model));
+  const parts: Buffer[] = [];
+  let kept = 0;
+  let depth = 0;
+  for (let i = 0; i < body.length;) {
+    const b = body[i];
+    if (b !== QUOTE) {
+      if (opens(b)) depth++;
+      else if (closes(b)) depth--;
+      i++;
+      continue;
+    }
+    const end = stringEnd(i);
+    let colon = end;
+    while (space(body[colon])) colon++;
+    // At depth 1 a string followed by a colon is a member name of the top-level object.
+    if (depth === 1 && body[colon] === 0x3a && isModel(body.subarray(i, end))) {
+      let start = colon + 1;
+      while (space(body[start])) start++;
+      parts.push(body.subarray(kept, start), value);
+      kept = valueEnd(start);
+      i = kept;
+      continue;
+    }
+    i = end;
+  }
+  parts.push(body.subarray(kept));
+  return Buffer.concat(parts);
 }
 
 export interface GrokAccountCredentials {
@@ -86,34 +157,49 @@ export async function loadGrokAccount(alias: string): Promise<GrokAccountCredent
 }
 
 /**
+ * How long a store operation waits for the account's lock. A refresh in
+ * another process holds it for one token request, which gives up after 30
+ * seconds (grok-oauth.ts).
+ */
+const LOCK_WAIT_MS = 35_000;
+
+/**
  * Store the tokens a finished sign-in returned as a new account `alias`.
  * The file is created, never replaced: when one of that name exists, whoever
- * made it, this throws and the existing account stands.
+ * made it and whatever it holds, this throws and the existing file stands.
+ * Throws AccountLockedError when the account's lock stays held.
  */
-export async function addGrokAccount(alias: string, tokens: GrokTokens): Promise<GrokAccountCredentials> {
+export async function addGrokAccount(alias: string, tokens: GrokTokens, lockWaitMs: number = LOCK_WAIT_MS): Promise<GrokAccountCredentials> {
   const path = safeAliasPath(alias);
   if (!path) throw new Error(`invalid Grok account alias: ${alias}`);
   const creds: GrokAccountCredentials = { alias, ...tokens };
   await mkdir(GROK_ACCOUNTS_DIR, { recursive: true, mode: 0o700 });
-  const fh = await open(path, 'wx', 0o600).catch((err: NodeJS.ErrnoException) => {
-    throw err.code === 'EEXIST' ? new Error(`Grok account "${alias}" already exists`) : err;
+  return withAccountLock(path, lockWaitMs, async () => {
+    const exists = await stat(path).then(() => true, (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return false;
+      throw err;
+    });
+    if (exists) throw new Error(`Grok account "${alias}" already exists`);
+    await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
+    return creds;
   });
-  try {
-    await fh.writeFile(JSON.stringify(creds, null, 2));
-    await fh.sync();
-  } finally {
-    await fh.close();
-  }
-  return creds;
 }
 
-export async function removeGrokAccount(alias: string): Promise<boolean> {
+/**
+ * Delete the account's file: false when there is none. A refresh that is out
+ * holds the lock, so the removal waits for it and then deletes what it stored.
+ * Throws AccountLockedError when the lock stays held.
+ */
+export async function removeGrokAccount(alias: string, lockWaitMs: number = LOCK_WAIT_MS): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
   try {
-    await unlink(path);
-    return true;
-  } catch {
+    return await withAccountLock(path, lockWaitMs, async () => {
+      await unlink(path);
+      return true;
+    });
+  } catch (err) {
+    if (err instanceof AccountLockedError) throw err;
     return false;
   }
 }
@@ -121,16 +207,19 @@ export async function removeGrokAccount(alias: string): Promise<boolean> {
 /**
  * The stored account cannot serve: its refresh was rejected (`status` 400 or
  * 401: sign in again) or could not be made or stored (the status xAI
- * answered, or 0 for anything else).
+ * answered, or 0 for anything else). `lockPath` is set when the reason is the
+ * account's lock, still held when the wait ran out.
  */
 export class GrokCredentialsUnavailableError extends Error {
   readonly alias: string;
   readonly status: number;
-  constructor(alias: string, status: number) {
-    super(`Grok account "${alias}" could not refresh its sign-in (${status || 'no response'})`);
+  readonly lockPath?: string;
+  constructor(alias: string, status: number, lockPath?: string) {
+    super(`Grok account "${alias}" could not refresh its sign-in (${lockPath ? 'its lock is held' : status || 'no response'})`);
     this.name = 'GrokCredentialsUnavailableError';
     this.alias = alias;
     this.status = status;
+    this.lockPath = lockPath;
   }
 }
 
@@ -139,9 +228,8 @@ const REFRESH_BUFFER_MS = 30 * 60 * 1000;
 
 /**
  * One read of an account at a time in this process, with the refresh that may
- * follow it: a request that arrives while one is out waits for its result. A
- * refresh writes the file in place, so a read alongside it could catch part
- * of a record.
+ * follow it: a request that arrives while one is out waits for its result, so
+ * a process asks for the lock once however many requests are waiting.
  */
 const serving = new Map<string, Promise<GrokAccountCredentials | null>>();
 /**
@@ -152,58 +240,38 @@ const serving = new Map<string, Promise<GrokAccountCredentials | null>>();
 const rejectedRefresh = new Map<string, { refreshToken: string; status: number }>();
 
 /**
- * Store what a refresh returned, and answer with what the account holds
- * afterwards: null when it has no file.
+ * Refresh the account and store the result, holding its lock from the read
+ * through the token request to the write. The file is read again under the
+ * lock: while this process waited, another may have refreshed the sign-in
+ * (its record is the answer, and xAI is not asked again), removed it (null)
+ * or replaced it (the new one is refreshed if it needs it). An add and a
+ * removal take the same lock, so neither happens during the token request.
  *
- * The file is opened without creating it, then read and written through that
- * one handle. So a removed account is not brought back: with no file the open
- * fails, and a file unlinked after the open takes the write with it. And a
- * sign-in stored under the name since then is not written over: an add only
- * creates a file, so it is a different file from the one this handle is on.
- * When the file no longer holds the sign-in that was refreshed (another
- * process stored its own refresh before this one opened the file), it is left
- * as it is and its record is the answer. Two processes that reach this point
- * for one sign-in at the same moment are not kept apart: their writes and
- * truncates can cross and leave a file that holds no record (loadGrokAccount
- * answers null for it, and a removal clears it).
+ * Every failure is a GrokCredentialsUnavailableError: the status of a refresh
+ * xAI answered, 0 for anything else (no response, an answer that is not a
+ * token pair, a write that failed, a lock that stayed held).
  */
-async function commitGrokRefresh(before: GrokAccountCredentials, tokens: GrokTokens): Promise<GrokAccountCredentials | null> {
-  const path = safeAliasPath(before.alias);
+async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number): Promise<GrokAccountCredentials | null> {
+  const path = safeAliasPath(alias);
   if (!path) return null;
-  const fh = await open(path, 'r+').catch((err: NodeJS.ErrnoException) => {
-    if (err.code === 'ENOENT') return null;
-    throw err;
-  });
-  if (!fh) return null;
+  let offered: string | null = null;
   try {
-    const current = parseRecord(before.alias, await fh.readFile('utf-8'));
-    if (!current || current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken) return current;
-    const updated: GrokAccountCredentials = { alias: before.alias, ...tokens };
-    const data = Buffer.from(JSON.stringify(updated, null, 2));
-    // A write may take fewer bytes than it was given; the file is cut to length only once all are in.
-    for (let done = 0; done < data.length;) {
-      done += (await fh.write(data, done, data.length - done, done)).bytesWritten;
-    }
-    await fh.truncate(data.length);
-    await fh.sync();
-    return updated;
-  } finally {
-    await fh.close();
-  }
-}
-
-/**
- * Refresh and store. Every failure is a GrokCredentialsUnavailableError: the
- * status of a refresh xAI answered, 0 for anything else (no response, an
- * answer that is not a token pair, a write that failed).
- */
-async function refreshGrokAccount(creds: GrokAccountCredentials): Promise<GrokAccountCredentials | null> {
-  try {
-    return await commitGrokRefresh(creds, await refreshGrokAccessToken(creds.refreshToken));
+    return await withAccountLock(path, lockWaitMs, async () => {
+      const creds = await loadGrokAccount(alias);
+      if (!creds || now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
+      const rejected = rejectedRefresh.get(alias);
+      if (rejected?.refreshToken === creds.refreshToken) throw new GrokCredentialsUnavailableError(alias, rejected.status);
+      offered = creds.refreshToken;
+      const updated: GrokAccountCredentials = { alias, ...await refreshGrokAccessToken(creds.refreshToken) };
+      await durableWriteFile(path, JSON.stringify(updated, null, 2), 0o600);
+      return updated;
+    });
   } catch (err) {
+    if (err instanceof GrokCredentialsUnavailableError) throw err;
+    if (err instanceof AccountLockedError) throw new GrokCredentialsUnavailableError(alias, 0, err.lockPath);
     const status = err instanceof GrokRefreshError ? err.status : 0;
-    if (status === 400 || status === 401) rejectedRefresh.set(creds.alias, { refreshToken: creds.refreshToken, status });
-    throw new GrokCredentialsUnavailableError(creds.alias, status);
+    if (offered !== null && (status === 400 || status === 401)) rejectedRefresh.set(alias, { refreshToken: offered, status });
+    throw new GrokCredentialsUnavailableError(alias, status);
   }
 }
 
@@ -213,22 +281,21 @@ async function refreshGrokAccount(creds: GrokAccountCredentials): Promise<GrokAc
  * GrokCredentialsUnavailableError, and nothing else, when the stored one
  * cannot refresh.
  */
-export async function getFreshGrokAccount(now: number = Date.now()): Promise<GrokAccountCredentials | null> {
+export async function getFreshGrokAccount(now: number = Date.now(), lockWaitMs: number = LOCK_WAIT_MS): Promise<GrokAccountCredentials | null> {
   const [alias] = await listGrokAccountAliases();
   if (!alias) return null;
   let out = serving.get(alias);
   if (!out) {
-    out = readAndRefresh(alias, now).finally(() => { serving.delete(alias); });
+    out = readAndRefresh(alias, now, lockWaitMs).finally(() => { serving.delete(alias); });
     serving.set(alias, out);
   }
   return out;
 }
 
-async function readAndRefresh(alias: string, now: number): Promise<GrokAccountCredentials | null> {
+/** The stored record when its token is not about to expire, read without the lock; otherwise a refresh. */
+async function readAndRefresh(alias: string, now: number, lockWaitMs: number): Promise<GrokAccountCredentials | null> {
   const creds = await loadGrokAccount(alias);
   if (!creds) return null;
   if (now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
-  const rejected = rejectedRefresh.get(alias);
-  if (rejected?.refreshToken === creds.refreshToken) throw new GrokCredentialsUnavailableError(alias, rejected.status);
-  return refreshGrokAccount(creds);
+  return refreshGrokAccount(alias, now, lockWaitMs);
 }
