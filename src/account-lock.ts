@@ -33,6 +33,8 @@ export class AccountLockedError extends Error {
 export class AccountLockReleaseError extends Error {
   readonly lockPath: string;
   readonly completed: boolean;
+  /** What the operation threw, when it failed before its lock could not be removed. */
+  readonly operation?: unknown;
   constructor(lockPath: string, release: unknown, completed: boolean, operation?: unknown) {
     const why = (release as NodeJS.ErrnoException)?.code ?? 'unknown error';
     super(completed
@@ -41,6 +43,7 @@ export class AccountLockReleaseError extends Error {
     this.name = 'AccountLockReleaseError';
     this.lockPath = lockPath;
     this.completed = completed;
+    this.operation = operation;
   }
 }
 

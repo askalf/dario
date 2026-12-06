@@ -332,8 +332,9 @@ header('the store');
   await rm(lockOf('race'), { recursive: true });
   const afterCleared = await getFreshGrokAccount().then(() => null, (e) => e);
   globalThis.fetch = realFetch;
-  check('a rejected refresh whose lock cannot be removed reports the lock, and once it is cleared the rejected token is not offered again',
-    stuck instanceof GrokCredentialsUnavailableError && stuck.lockPath === lockOf('race') && afterCleared instanceof GrokCredentialsUnavailableError
+  check('a rejected refresh whose lock cannot be removed reports the lock and the rejection, and once it is cleared the rejected token is not offered again',
+    stuck instanceof GrokCredentialsUnavailableError && stuck.lockPath === lockOf('race') && stuck.status === 400 && stuck.message.includes('delete that file')
+    && stuck.message.includes('sign in again after that') && afterCleared instanceof GrokCredentialsUnavailableError
     && afterCleared.status === 400 && afterCleared.lockPath === undefined && rejectedAsks === 1, `${stuck?.lockPath} ${afterCleared?.status} ${afterCleared?.lockPath} ${rejectedAsks}`);
   await removeGrokAccount('race');
 
