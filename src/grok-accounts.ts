@@ -158,8 +158,9 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
  * When the file no longer holds the sign-in that was refreshed (another
  * process stored its own refresh before this one opened the file), it is left
  * as it is and its record is the answer. Two processes that reach this point
- * for one sign-in at the same moment are not kept apart: both write, and the
- * later write stands.
+ * for one sign-in at the same moment are not kept apart: their writes and
+ * truncates can cross and leave a file that holds no record (loadGrokAccount
+ * answers null for it, and a removal clears it).
  */
 async function commitGrokRefresh(before: GrokAccountCredentials, tokens: GrokTokens): Promise<GrokAccountCredentials | null> {
   const path = safeAliasPath(before.alias);
@@ -210,11 +211,16 @@ async function refreshGrokAccount(creds: GrokAccountCredentials): Promise<GrokAc
 export async function getFreshGrokAccount(now: number = Date.now()): Promise<GrokAccountCredentials | null> {
   const [alias] = await listGrokAccountAliases();
   if (!alias) return null;
+  // A refresh that is out is joined before the file is read: it writes in place, so a read now
+  // could catch part of its record.
+  const out = refreshing.get(alias);
+  if (out) return out;
   const creds = await loadGrokAccount(alias);
   if (!creds) return null;
   if (now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
   const rejected = rejectedRefresh.get(alias);
   if (rejected?.refreshToken === creds.refreshToken) throw new GrokCredentialsUnavailableError(alias, rejected.status);
+  // The file read above can let another request start a refresh first; that one is joined too.
   let pending = refreshing.get(alias);
   if (!pending) {
     pending = refreshGrokAccount(creds).finally(() => { refreshing.delete(alias); });

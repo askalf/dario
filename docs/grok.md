@@ -17,7 +17,7 @@ curl http://localhost:3456/v1/chat/completions \
 ## What it does
 
 - **Sign-in.** `dario add grok [NAME]` runs xAI's device-code sign-in: dario prints a URL and a code, you approve it in a browser on any device, and dario stores the tokens in `~/.dario/grok-accounts/NAME.json` (owner-only). Nothing is pasted back. `dario grok list` shows what is stored and `dario grok remove NAME` deletes it.
-- **Routing.** A `/v1/chat/completions` request whose model is named `grok-*`, or carries a `grok:` or `xai:` prefix, goes to `https://api.x.ai/v1/chat/completions` with your subscription's access token. A body whose model name needs no change is forwarded byte for byte; a prefix (or a `--model-alias` name) is replaced by writing the body back as JSON with only the model field changed. The answer comes back unchanged, streams included. A redirect from xAI is not followed. The `x-title`, `http-referer` and `x-openrouter-app` headers a client may send are not passed on.
+- **Routing.** A `/v1/chat/completions` request whose model is named `grok-*`, or carries a `grok:` or `xai:` prefix, goes to `https://api.x.ai/v1/chat/completions` with your subscription's access token. A body whose model name needs no change is forwarded byte for byte; a prefix (or a `--model-alias` name) is replaced by parsing the body and writing it back as JSON with the model replaced, so a number too large for JavaScript to hold exactly (an integer past 2^53) goes out rounded on that path. The answer comes back unchanged, streams included. A redirect from xAI is not followed. The `x-title`, `http-referer` and `x-openrouter-app` headers a client may send are not passed on.
 - **A prefix is binding.** A `grok:` or `xai:` request that cannot be served (no Grok account, or not `/v1/chat/completions`) is refused with `400` and goes to no other provider.
 - **Refresh.** The access token is refreshed half an hour before it expires. If xAI rejects the refresh, requests answer `503` and name the account; sign in again with `dario grok remove NAME`, then `dario add grok NAME`. If the token endpoint does not answer, requests answer `503` and the next one tries again.
 
@@ -26,10 +26,10 @@ curl http://localhost:3456/v1/chat/completions \
 - **`/v1/messages`.** There is no Messages translation on this route, so Claude Code and the Anthropic SDKs cannot use it. A bare `grok-*` name on the Anthropic endpoint is not routed to the subscription: it is handled as it was before, which by default is a `400` for a model no provider lists.
 - **Shadow compare.** `x-dario-compare` is not applied to a request the Grok account serves.
 - **`GET /v1/models`.** Grok models are not listed; name the model yourself.
-- **More than one account.** Requests use one account, the first by name. There is no pool, no failover to or from the other plans, and no usage reading.
+- **More than one account.** Requests use one account, the first by name. There is no pool, no failover to or from the other plans, and no usage reading. A request dario replays on its own (a mid-stream continuation, a family fallback) is refused on this route with `429`.
 - **Keys with a daily budget.** Grok requests are not written to the ledger, so a named key that has a budget is refused on this route with `403`.
 - **A server-wide `--model`.** `dario proxy --model=grok:...` is refused at startup; name the model in the request. Under any other `--model`, a bare `grok-*` name is left to that override, and a `grok:` or `xai:` prefix still goes to the subscription.
-- **Two proxies on one account file.** Refreshes are not coordinated between processes that share `~/.dario`.
+- **Two proxies on one account file.** Refreshes are not coordinated between processes that share `~/.dario`. Two that refresh the same sign-in at the same moment can leave a file that is not a record: `dario grok list` shows it as unreadable, and `dario grok remove NAME` clears it for a new sign-in.
 - **Plans the API refuses.** If xAI answers `403` for your plan or for a model, dario passes that answer through.
 
 ## Which client this is

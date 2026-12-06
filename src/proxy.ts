@@ -5119,9 +5119,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.end(JSON.stringify({ error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }));
             return;
           }
-          // One of dario's own replays carries the key's model list with it; the model that would
-          // go to xAI is held to that list like every other send.
-          if (fallbackWireRefused(() => grokTarget.model)) return;
+          // One of dario's own replays (a continuation leg, the family fallback's re-send) comes in
+          // under the root key, so the budget check above cannot see the key the client used. This
+          // route takes no failover, so a replay is refused here whatever it carries.
+          if (requestDepth > 0 || req.headers[FAMILY_FALLBACK_LEG_HEADER] !== undefined) {
+            const message = 'dario does not replay a request onto the Grok subscription.';
+            res.writeHead(429, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+            res.end(JSON.stringify({ error: { message, type: 'rate_limit_error', param: null, code: 'fallback_not_allowed' } }));
+            return;
+          }
           let grokCreds: GrokAccountCredentials | null;
           try {
             grokCreds = await getFreshGrokAccount();
@@ -5146,8 +5152,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.end(JSON.stringify({ error: 'The stored Grok account could not be read; see `dario grok list`.' }));
             return;
           }
-          // A name that was prefixed or aliased goes out as the bare model: the body is written back
-          // as JSON with only that field changed. Any other body goes out as it came in.
+          // A name that was prefixed or aliased goes out as the bare model: the body is parsed and
+          // written back as JSON with that field replaced, as the alias and prefix paths below do, so
+          // a number JavaScript cannot hold exactly (an integer past 2^53) goes out rounded. Any other
+          // body goes out as it came in.
           const grokBody = grokTarget.model === parsedBody.model
             ? body
             : Buffer.from(JSON.stringify({ ...parsedBody, model: grokTarget.model }));

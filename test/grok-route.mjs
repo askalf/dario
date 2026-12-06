@@ -192,7 +192,7 @@ header('a stored account serves /v1/chat/completions');
     prefixed.status === 200 && chats.length === before + 1 && chats.at(-1).model === 'some-future-model-high', `${prefixed.status} ${chats.at(-1)?.model}`);
   const claudeBefore = claude.calls;
   const odd = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: 'not a list', extra: { kept: true } });
-  check('a prefixed body goes to xAI and nowhere else whatever its other fields hold, with only the model field changed',
+  check('a prefixed body goes to xAI and nowhere else whatever its other fields hold, written back with its model replaced',
     chats.at(-1).raw === '{"model":"grok-4","messages":"not a list","extra":{"kept":true}}' && claude.calls === claudeBefore, `${odd.status} ${chats.at(-1)?.raw}`);
   const xaiPrefixed = await chat('xai:grok-code-fast-1');
   check('so does xai:', xaiPrefixed.status === 200 && chats.at(-1).model === 'grok-code-fast-1', `${xaiPrefixed.status} ${chats.at(-1)?.model}`);
@@ -242,13 +242,18 @@ header('requests that are not the subscription\'s');
   check('an alias whose target carries the prefix is served by the subscription as the bare model', aliased.status === 200 && chats.at(-1).model === 'grok-4', `${aliased.status} ${chats.at(-1)?.model}`);
   const afterAliases = chats.length;
   const overridden = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
-  check('under a server-wide --model a bare grok-* name is left to that override, not taken by the subscription', chats.length === afterAliases, `${overridden.status} ${chats.length - afterAliases}`);
+  check('under a server-wide --model a bare grok-* name is not taken by the subscription', chats.length === afterAliases, `${overridden.status} ${chats.length - afterAliases}`);
   const forcedUnder = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
   check('while a prefix is still binding there', forcedUnder.status === 200 && chats.length === afterAliases + 1 && chats.at(-1).model === 'grok-4', `${forcedUnder.status} ${chats.length - afterAliases}`);
+  // dario's own replays come in under the root key, which has no budget for the route to refuse.
   const replay = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY,
-    { 'x-dario-family-fallback-leg': '1', 'x-dario-key-models': 'claude-sonnet-5' });
-  check('a replay that carries a key\'s model list is held to it', replay.status === 429 && replay.body.includes('fallback_not_allowed') && chats.length === afterAliases + 1,
-    `${replay.status} ${replay.body.slice(0, 200)}`);
+    { 'x-dario-family-fallback-leg': '1' });
+  check('a family-fallback re-send is refused on this route, with no key model list to leave the model out',
+    replay.status === 429 && replay.body.includes('fallback_not_allowed') && chats.length === afterAliases + 1, `${replay.status} ${replay.body.slice(0, 200)}`);
+  const resumed = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY,
+    { 'x-dario-continuation': '1' });
+  check('and so is a continuation leg, prefixed or not',
+    resumed.status === 429 && resumed.body.includes('fallback_not_allowed') && chats.length === afterAliases + 1, `${resumed.status} ${resumed.body.slice(0, 200)}`);
   const openai = await chat('openai:grok-4');
   check('an openai: prefix is not sent to the subscription', openai.status === 400 && chats.length === afterAliases + 1, `${openai.status} ${chats.length - afterAliases}`);
   const calls = claude.calls;
