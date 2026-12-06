@@ -197,6 +197,30 @@ export function rateLimitWindow(rl: RateLimitSnapshot, now: number): RateLimitWi
   return { resetAt, resetInMs: Math.max(0, resetAt - now) };
 }
 
+/** When an account's own 7-day window rolls over, see `weeklyWindow`. */
+export interface WeeklyWindow {
+  /**
+   * Epoch ms the 7-day window resets at, from
+   * `anthropic-ratelimit-unified-7d-reset`; null when the snapshot holds none.
+   */
+  reset7dAt: number | null;
+  /** Ms until that reset, floored at 0 once it has passed; null when unknown. */
+  reset7dInMs: number | null;
+}
+
+/**
+ * The 7-day reset held in the snapshot (dario#2000), apart from
+ * `rateLimitWindow`, which is the representative claim's reset.
+ * `updateRateLimits` can keep `reset7d` from an earlier reading while `util7d`
+ * comes from the incoming one, so the two are not always from one response.
+ * Milliseconds, like `rateLimitWindow`.
+ */
+export function weeklyWindow(rl: RateLimitSnapshot, now: number): WeeklyWindow {
+  const reset7dAt = (rl.reset7d ?? 0) * 1000;
+  if (!(reset7dAt > 0)) return { reset7dAt: null, reset7dInMs: null };
+  return { reset7dAt, reset7dInMs: Math.max(0, reset7dAt - now) };
+}
+
 /**
  * One line for a log or a doctor row:
  * `5h 104%, 7d 25%, claim five_hour, resets in 37m`.
