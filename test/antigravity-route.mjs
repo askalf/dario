@@ -7,7 +7,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -360,8 +360,10 @@ header('a refresh Google rejects');
   const before = calls.length;
   const tokensBefore = tokenCalls.length;
   const r = await chat('antigravity:gemini-3-flash');
-  check('the client gets a 503 that names the account and the way back in',
-    r.status === 503 && r.body.includes('"account":"solo"') && r.body.includes('dario add antigravity solo --accept-risk') && r.headers.get('x-dario-upstream-rejection') === 'credential_rejected',
+  const refusedBody = JSON.parse(r.body);
+  check('the client gets a 503 whose error.message names the account and the way back in',
+    r.status === 503 && refusedBody.account === 'solo' && refusedBody.error.type === 'server_error' && refusedBody.error.code === 'antigravity_account_unavailable'
+    && refusedBody.error.message.includes('"solo"') && refusedBody.error.message.includes('dario add antigravity solo --accept-risk') && r.headers.get('x-dario-upstream-rejection') === 'credential_rejected',
     `${r.status} ${r.body.slice(0, 300)}`);
   check('Antigravity is not asked with the expired token', calls.length === before, calls.length - before);
   const again = await chat('antigravity:gemini-3-flash');
@@ -377,8 +379,9 @@ header('a refresh Google answers with an error or a non-token');
   await storeAccount('agy-at-old', 'agy-rt-3', Date.now() - 1000);
   tokenAnswer = () => ({ status: 502, body: { error: 'bad gateway' } });
   const down = await chat('antigravity:gemini-3-flash');
-  check('the client gets a 503 that says the next request tries again, not to sign in again',
-    down.status === 503 && down.body.includes('The next request tries again') && !down.body.includes('dario add antigravity') && down.headers.get('x-dario-upstream-rejection') === null,
+  const downMessage = JSON.parse(down.body).error?.message ?? '';
+  check('the client gets a 503 whose error.message says the next request tries again, not to sign in again',
+    down.status === 503 && downMessage.includes('The next request tries again') && !downMessage.includes('dario add antigravity') && down.headers.get('x-dario-upstream-rejection') === null,
     `${down.status} ${down.body.slice(0, 300)}`);
   const before = calls.length;
   const claudeCalls = claude.calls;
@@ -393,6 +396,25 @@ header('a refresh Google answers with an error or a non-token');
   tokenAnswer = () => ({ status: 200, body: { access_token: 'agy-at-4', expires_in: 3600 } });
   const back = await chat('antigravity:gemini-3-flash');
   check('and the next request refreshes again, once Google answers', back.status === 200 && calls.at(-1).auth === 'Bearer agy-at-4', `${back.status} ${calls.at(-1)?.auth}`);
+}
+
+header('a store that cannot be listed');
+{
+  // A file where the store's directory should be: the listing fails with something other than "not there".
+  const storeDir = join(tmpHome, '.dario', 'antigravity-accounts');
+  await rename(storeDir, `${storeDir}.aside`);
+  await writeFile(storeDir, 'not a directory');
+  const before = calls.length;
+  const claudeCalls = claude.calls;
+  const prefixed = await chat('antigravity:gemini-3-flash');
+  await unlink(storeDir);
+  await rename(`${storeDir}.aside`, storeDir);
+  const prefixedError = JSON.parse(prefixed.body).error;
+  check('a prefixed request is answered 503 with the reason in error.message, not "no account stored", and goes to no provider',
+    prefixed.status === 503 && prefixedError?.type === 'server_error' && prefixedError.message.includes('could not be read') && calls.length === before && claude.calls === claudeCalls,
+    `${prefixed.status} ${prefixed.body.slice(0, 300)} ${calls.length - before} ${claude.calls - claudeCalls}`);
+  const back = await chat('antigravity:gemini-3-flash');
+  check('and the route serves again once the store can be listed', back.status === 200, back.status);
 }
 
 console.log = origLog;

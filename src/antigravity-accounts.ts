@@ -17,7 +17,7 @@ import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
 import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { AntigravityRefreshError, refreshAntigravityAccessToken, type AntigravityTokens } from './antigravity-oauth.js';
-import { AccountLockedError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
+import { AccountLockedError, AccountLockReleaseError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
 
 const ANTIGRAVITY_ACCOUNTS_DIR = join(homedir(), '.dario', 'antigravity-accounts');
 
@@ -54,14 +54,20 @@ export function isValidAntigravityAlias(alias: string): boolean {
   return safeAliasPath(alias) !== null;
 }
 
-/** Stored account names, sorted. */
+/**
+ * Stored account names, sorted: none when the store's directory does not
+ * exist. Any other failure to list it is thrown, so a store that cannot be
+ * read (no permission, no file descriptor left) is not taken for an empty one.
+ */
 export async function listAntigravityAccountAliases(): Promise<string[]> {
+  let entries: string[];
   try {
-    const entries = await readdir(ANTIGRAVITY_ACCOUNTS_DIR);
-    return entries.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length)).sort();
-  } catch {
-    return [];
+    entries = await readdir(ANTIGRAVITY_ACCOUNTS_DIR);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
   }
+  return entries.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length)).sort();
 }
 
 /** The account record in `text`, or null when it is not one. */
@@ -216,7 +222,7 @@ async function refreshAntigravityAccount(alias: string, now: number, lockWaitMs:
     });
   } catch (err) {
     if (err instanceof AntigravityCredentialsUnavailableError) throw err;
-    if (err instanceof AccountLockedError) throw new AntigravityCredentialsUnavailableError(alias, 0, err.lockPath);
+    if (err instanceof AccountLockedError || err instanceof AccountLockReleaseError) throw new AntigravityCredentialsUnavailableError(alias, 0, err.lockPath);
     const status = err instanceof AntigravityRefreshError ? err.status : 0;
     if (offered !== null && (status === 400 || status === 401)) rejectedRefresh.set(alias, { refreshToken: offered, status });
     throw new AntigravityCredentialsUnavailableError(alias, status);
@@ -226,8 +232,8 @@ async function refreshAntigravityAccount(alias: string, now: number, lockWaitMs:
 /**
  * The account that serves Antigravity requests, with an access token that is
  * not about to expire: null when none is stored. Throws
- * AntigravityCredentialsUnavailableError, and nothing else, when the stored
- * one cannot refresh.
+ * AntigravityCredentialsUnavailableError when the stored one cannot refresh,
+ * and the listing's own error when the store cannot be read.
  */
 export async function getFreshAntigravityAccount(now: number = Date.now(), lockWaitMs: number = LOCK_WAIT_MS): Promise<AntigravityAccountCredentials | null> {
   const [alias] = await listAntigravityAccountAliases();

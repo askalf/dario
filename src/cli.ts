@@ -2125,8 +2125,14 @@ const ANTIGRAVITY_WARNING = [
 async function antigravity() {
   const sub = args[1];
 
+  // A store that cannot be listed is reported, not shown as empty.
+  const storedAliases = (): Promise<string[]> => listAntigravityAccountAliases().catch((err: unknown) => {
+    console.error(`[dario] The Antigravity account store could not be read: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+
   if (!sub || sub === 'list') {
-    const aliases = await listAntigravityAccountAliases();
+    const aliases = await storedAliases();
     console.log('');
     console.log('  dario — Antigravity accounts');
     console.log('  ────────────────────────────');
@@ -2172,7 +2178,7 @@ async function antigravity() {
       console.error('        Set DARIO_ANTIGRAVITY_CLIENT_SECRET to it and run this again; see docs/antigravity.md.');
       process.exit(1);
     }
-    if ((await listAntigravityAccountAliases()).includes(alias)) {
+    if ((await storedAliases()).includes(alias)) {
       console.error(`[dario] Antigravity account "${alias}" already exists. Remove it first with \`dario antigravity remove ${alias}\`.`);
       process.exit(1);
     }
@@ -2206,7 +2212,7 @@ async function antigravity() {
       await addAntigravityAccount(alias, tokens, projectId, ANTIGRAVITY_CLIENT_ID, clientSecret);
       console.log('');
       console.log(`  Added Antigravity account "${alias}".`);
-      const [serving] = await listAntigravityAccountAliases();
+      const [serving] = await storedAliases();
       if (serving === alias) {
         console.log('  A running proxy serves it from the next request: put antigravity: before');
         console.log('  the model name on /v1/chat/completions, as in antigravity:gemini-3-flash.');

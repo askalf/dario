@@ -1924,7 +1924,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     console.error('[dario] --model does not take an antigravity: prefix. Name the model in the request instead.');
     process.exit(1);
   }
-  if ((await listAntigravityAccountAliases()).length > 0) {
+  // A store that cannot be listed is said so here; requests on the prefix then answer 503.
+  const antigravityAtStart = await listAntigravityAccountAliases().catch((err: unknown) => {
+    console.error(`[dario] WARNING: the Antigravity account store (~/.dario/antigravity-accounts) could not be read (${(err as NodeJS.ErrnoException)?.code ?? 'unknown error'}).`);
+    return [] as string[];
+  });
+  if (antigravityAtStart.length > 0) {
     console.error('[dario] WARNING: an Antigravity account is stored. Google\'s terms prohibit serving it through dario, and Google suspends accounts for it. See docs/antigravity.md.');
   }
   const port = opts.port ?? DEFAULT_PORT;
@@ -5240,11 +5245,31 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             ? { error: { message, type, param: 'model', code } }
             : { type: 'error', error: { type, message } }));
         };
+        // The 503s this block answers itself, in the shape a chat completions client reads.
+        const antigravityUnavailable = (message: string, extraHeaders: Record<string, string> = {}, account?: string): void => {
+          res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extraHeaders });
+          res.end(JSON.stringify({ error: { message, type: 'server_error', param: null, code: 'antigravity_account_unavailable' }, ...(account ? { account } : {}) }));
+        };
+        // A store that cannot be listed is not "no account": the request is answered 503.
+        const antigravityStoreUnreadable = (err: unknown): void => {
+          const why = (err as NodeJS.ErrnoException)?.code ?? 'unknown error';
+          console.log(`[dario] #${requestCount} antigravity account store could not be read (${why}): 503`);
+          antigravityUnavailable(`The Antigravity account store (~/.dario/antigravity-accounts) could not be read (${why}), so this request was not served.`);
+        };
+        let antigravityStored = false;
+        if (isOpenAI && antigravityModel !== '') {
+          try {
+            antigravityStored = (await listAntigravityAccountAliases()).length > 0;
+          } catch (err) {
+            antigravityStoreUnreadable(err);
+            return;
+          }
+        }
         const unroutable = !isOpenAI
           ? 'an antigravity: prefix is served on /v1/chat/completions only'
           : antigravityModel === ''
             ? 'an antigravity: prefix needs a model name after it'
-            : (await listAntigravityAccountAliases()).length === 0
+            : !antigravityStored
               ? 'an antigravity: prefix needs an Antigravity account, and none is stored; see docs/antigravity.md before running `dario add antigravity`'
               : null;
         if (unroutable !== null) {
@@ -5280,29 +5305,29 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         try {
           antigravityCreds = await getFreshAntigravityAccount();
         } catch (err) {
-          if (!(err instanceof AntigravityCredentialsUnavailableError)) throw err;
-          console.log(`[dario] #${requestCount} antigravity account ${err.alias} credentials unavailable — 503`);
+          // The listing inside getFreshAntigravityAccount is the only other thing it throws.
+          if (!(err instanceof AntigravityCredentialsUnavailableError)) { antigravityStoreUnreadable(err); return; }
+          console.log(`[dario] #${requestCount} antigravity account ${err.alias} credentials unavailable: 503`);
           // 400 and 401 mean Google refused the stored sign-in; anything else may clear, and the next request asks again.
           const rejected = err.status === 400 || err.status === 401;
-          res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...(rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}) });
-          res.end(JSON.stringify({
-            error: err.lockPath
-              ? `Antigravity account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/antigravity-accounts) is held by another dario process, or was left by one stopped during a refresh. If no other dario is running, delete that file.`
+          antigravityUnavailable(
+            err.lockPath
+              ? `Antigravity account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/antigravity-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.`
               : `Antigravity account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the Google token endpoint). `
                 + (rejected
                   ? `Sign in again: \`dario antigravity remove ${err.alias}\`, then \`dario add antigravity ${err.alias} --accept-risk\`.`
                   : 'The next request tries again.'),
-            account: err.alias,
-          }));
+            rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {},
+            err.alias,
+          );
           return;
         }
         if (!antigravityCreds) {
           // Stored a moment ago and gone now, or the first file by name is not an account record.
-          res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-          res.end(JSON.stringify({ error: 'The stored Antigravity account could not be read; see `dario antigravity list`.' }));
+          antigravityUnavailable('The stored Antigravity account could not be read; see `dario antigravity list`.');
           return;
         }
-        if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${antigravityModel}) → antigravity (${antigravityCreds.alias})`);
+        if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${modelForLog(antigravityModel)}) → antigravity (${antigravityCreds.alias})`);
         const streamOptions = parsedBody.stream_options as { include_usage?: unknown } | null | undefined;
         await forwardToAntigravity(
           res, antigravityRequest, antigravityModel,

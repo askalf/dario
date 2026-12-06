@@ -43,7 +43,7 @@ The name after the prefix is sent to Antigravity as it is. Which names it accept
 - **Translation.** The chat completions body is rewritten into the Gemini-shaped request Antigravity takes: system, user, assistant and tool messages with text content, function tools, `tool_choice`, `temperature`, `top_p`, the token limit and `stop`. The answer is rewritten back into a `chat.completion`, or into `chat.completion.chunk` events when you asked for a stream.
 - **Cut-short answers.** If Antigravity's answer ends before it says why, dario does not pass it off as complete: a stream ends without `[DONE]`, and a non-stream request gets `502`.
 - **Errors from Google.** An error status from Antigravity (a quota `429`, a `403` for an account or a model) reaches your client with Google's body.
-- **Refresh.** The access token is refreshed five minutes before it expires. If Google rejects the refresh, requests answer `503` and name the account; sign in again with `dario antigravity remove NAME`, then `dario add antigravity NAME --accept-risk`. If the token endpoint does not answer, requests answer `503` and the next one tries again.
+- **Refresh.** The access token is refreshed five minutes before it expires. If Google rejects the refresh, requests answer `503` and name the account; sign in again with `dario antigravity remove NAME`, then `dario add antigravity NAME --accept-risk`. If the token endpoint does not answer, requests answer `503` and the next one tries again. Each of these `503`s carries its reason in `error.message`. If `~/.dario/antigravity-accounts` exists and cannot be listed, `dario antigravity list` reports the error, the proxy says so at startup, and a prefixed request answers `503` saying so.
 
 ## What it does not do
 

@@ -6,7 +6,7 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, mkdir, rmdir } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, mkdir, rmdir, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -189,6 +189,7 @@ header('the store');
 {
   const { getFreshAntigravityAccount, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias, parseAntigravityModel, AntigravityCredentialsUnavailableError } = await import('../dist/antigravity-accounts.js');
   const { AccountLockedError } = await import('../dist/account-lock.js');
+  const { listAntigravityAccountAliases } = await import('../dist/antigravity-accounts.js');
   const one = await getFreshAntigravityAccount();
   check('the serving account is the first by name, with the client secret the sign-in stored', one?.alias === 'work' && one.accessToken === 'agy-at-1' && one.projectId === 'proj-obj' && one.clientSecret === 'agy-client-secret-test' && one.clientId.endsWith('.apps.googleusercontent.com'), one?.alias);
   check('alias guard', isValidAntigravityAlias('work.2') && !isValidAntigravityAlias('../x') && !isValidAntigravityAlias('') && !isValidAntigravityAlias('a/b'));
@@ -380,6 +381,23 @@ header('the store');
   check('a record with no client id is not an account record either', (await loadAntigravityAccount('bbb')) === null);
   await addAntigravityAccount('zzz', pair('z'), 'proj-z', CLIENT, SECRET);
   check('and, sorting first, leaves no account to serve', (await getFreshAntigravityAccount()) === null);
+
+  // A store that cannot be listed (a file where its directory should be) is an error, not an
+  // empty store; a store that is not there is an empty one.
+  const storeDir = join(tmpHome, '.dario', 'antigravity-accounts');
+  await rename(storeDir, `${storeDir}.aside`);
+  const absent = await listAntigravityAccountAliases().then((v) => v, (e) => e);
+  await writeFile(storeDir, 'not a directory');
+  const unlistable = await listAntigravityAccountAliases().then(() => null, (e) => e);
+  const unservable = await getFreshAntigravityAccount().then(() => null, (e) => e);
+  const listed = await runCli(['antigravity', 'list']);
+  await unlink(storeDir);
+  await rename(`${storeDir}.aside`, storeDir);
+  check('with no store directory the list is empty', Array.isArray(absent) && absent.length === 0, String(absent));
+  check('a store that cannot be listed throws, from the listing and from the account read',
+    unlistable instanceof Error && unlistable.code !== 'ENOENT' && unservable instanceof Error && unservable.code === unlistable.code, `${unlistable?.code} ${unservable?.code}`);
+  check('and `dario antigravity list` reports it and exits 1, not "no accounts"',
+    listed.code === 1 && listed.out.includes('could not be read') && !listed.out.includes('No Antigravity accounts.'), `${listed.code} ${listed.out.slice(0, 200)}`);
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);
