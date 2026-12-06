@@ -240,7 +240,8 @@ export class GrokCredentialsUnavailableError extends Error {
   readonly lockPath?: string;
   /**
    * `status` is the token endpoint's answer, 0 when there was none that could
-   * be used. `cause` is 'store' when xAI answered and the new record could not
+   * be used; it is kept beside `lockPath` when a lock could not be removed
+   * after a rejection. `cause` is 'store' when xAI answered and the new record could not
    * be written, 'lock' when the lock file could not be made and so nothing was
    * asked. The message is the one the client is given, so it names the failure
    * that happened and no other.
@@ -248,7 +249,7 @@ export class GrokCredentialsUnavailableError extends Error {
   constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' | 'lock' = 'token') {
     const head = `Grok account "${alias}" cannot refresh its sign-in`;
     super(lockPath
-      ? `${head}: its lock file (${alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.`
+      ? `${head}: its lock file (${alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.${status === 400 || status === 401 ? ` xAI also rejected the stored sign-in (${status}), so sign in again after that: \`dario grok remove ${alias}\`, then \`dario add grok ${alias}\`.` : ''}`
       : cause === 'store'
         ? `${head}: the refreshed sign-in could not be written to ~/.dario/grok-accounts. The next request tries again.`
         : cause === 'lock'
@@ -316,7 +317,12 @@ async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number
     });
   } catch (err) {
     if (err instanceof GrokCredentialsUnavailableError) throw err;
-    if (err instanceof AccountLockedError || err instanceof AccountLockReleaseError) throw new GrokCredentialsUnavailableError(alias, 0, err.lockPath);
+    if (err instanceof AccountLockedError) throw new GrokCredentialsUnavailableError(alias, 0, err.lockPath);
+    if (err instanceof AccountLockReleaseError) {
+      // A rejection that came before the lock could not be removed is reported with it: deleting the lock does not bring the sign-in back.
+      const refused = err.operation instanceof GrokCredentialsUnavailableError ? err.operation.status : 0;
+      throw new GrokCredentialsUnavailableError(alias, refused, err.lockPath);
+    }
     // What is left is a lock that could not be made: nothing was asked of xAI.
     throw new GrokCredentialsUnavailableError(alias, 0, undefined, 'lock');
   }
