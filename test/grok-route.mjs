@@ -205,6 +205,9 @@ header('a stored account serves /v1/chat/completions');
   check('a prefixed and an aliased body reach xAI with the model value replaced and every other byte as sent',
     byPrefix === 200 && byAlias === 200 && prefixRaw === `{ "model": "grok-4"${exactTail}` && chats.at(-1).raw === `{ "model": "grok-4"${exactTail}`,
     `${byPrefix} ${byAlias} ${prefixRaw} | ${chats.at(-1)?.raw}`);
+  const sentBefore = chats.length;
+  const twice = await rawPost('{ "model": "grok:grok-4", "messages":[{"role":"user","content":"hi"}], "model": "grok:grok-4" }');
+  check('a prefixed body that names model twice is refused and nothing is sent', twice === 400 && chats.length === sentBefore, `${twice} ${chats.length - sentBefore}`);
   const xaiPrefixed = await chat('xai:grok-code-fast-1');
   check('so does xai:', xaiPrefixed.status === 200 && chats.at(-1).model === 'grok-code-fast-1', `${xaiPrefixed.status} ${chats.at(-1)?.model}`);
 

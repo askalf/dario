@@ -1,6 +1,7 @@
 /**
- * A lock file beside an account file, for the stores whose writes must not
- * cross between processes that share ~/.dario (grok-accounts.ts).
+ * A lock file beside an account file, and the write made under it, for the
+ * stores whose writes must not cross between processes that share ~/.dario
+ * (grok-accounts.ts).
  *
  * `<path>.lock` is created with O_EXCL, so one holder wins. A caller that finds
  * it taken tries again until `waitMs` has passed, then fails. An existing lock
@@ -9,7 +10,8 @@
  * is the operator's to delete (acquireSocketLock in proxy.ts takes the same
  * line).
  */
-import { open, unlink } from 'node:fs/promises';
+import { open, rename, unlink } from 'node:fs/promises';
+import { dirname } from 'node:path';
 
 /** The lock was still held when the wait ran out. */
 export class AccountLockedError extends Error {
@@ -42,4 +44,35 @@ export async function withAccountLock<T>(path: string, waitMs: number, fn: () =>
   } finally {
     await unlink(lock).catch(() => { /* already gone */ });
   }
+}
+
+/**
+ * Store `data` as the account file at `path`, whole: written to `<path>.tmp`
+ * and synced, then renamed over the file, so a reader sees the old file or the
+ * new one. The live file is never opened for writing: when the write or the
+ * rename fails, it is left as it was, the temporary file is removed and the
+ * error is thrown. Call it holding the account's lock, which is what keeps
+ * two writers off the one temporary name.
+ */
+export async function publishAccountFile(path: string, data: string, renameFile: typeof rename = rename): Promise<void> {
+  const tmp = `${path}.tmp`;
+  try {
+    const fh = await open(tmp, 'w', 0o600);
+    try {
+      await fh.writeFile(data);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await renameFile(tmp, path);
+  } catch (err) {
+    await unlink(tmp).catch(() => { /* never created, or already renamed */ });
+    throw err;
+  }
+  // Sync the directory so the rename survives a power loss, where the file system allows it
+  // (durable-write.ts does the same, for the same reason).
+  try {
+    const dh = await open(dirname(path), 'r');
+    try { await dh.sync(); } finally { await dh.close(); }
+  } catch { /* not supported here */ }
 }

@@ -6,15 +6,15 @@
  *
  * An add, a removal and a refresh each run holding the account's lock file
  * (account-lock.ts), so they never overlap, in this process or in another one
- * that shares ~/.dario. A record is published whole, by rename, so a reader
- * (which takes no lock) sees the old record or the new one.
+ * that shares ~/.dario. A record is published whole, by rename
+ * (publishAccountFile), so a reader, which takes no lock, sees the old record
+ * or the new one.
  */
-import { readFile, mkdir, unlink, readdir, stat } from 'node:fs/promises';
+import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { GrokRefreshError, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
-import { AccountLockedError, withAccountLock } from './account-lock.js';
-import { durableWriteFile } from './durable-write.js';
+import { AccountLockedError, withAccountLock, publishAccountFile } from './account-lock.js';
 
 const GROK_ACCOUNTS_DIR = join(homedir(), '.dario', 'grok-accounts');
 
@@ -33,13 +33,17 @@ export function parseGrokModel(name: string): { model: string; prefixed: boolean
 }
 
 /**
- * `body`, a JSON object, with the value of each top-level "model" member
+ * `body`, a JSON object, with the value of its top-level "model" member
  * replaced by `model` and every other byte as it came. The body is not written
  * back from parsed values, so a number JavaScript cannot hold exactly is not
  * rounded. JSON's structural characters are ASCII, which no multi-byte UTF-8
  * sequence contains, so the scan is over bytes.
+ *
+ * Null when the object does not have exactly one such member: with two, which
+ * one a reader takes is the reader's choice, and replacing each could grow the
+ * body by the name's length times their count.
  */
-export function withModelName(body: Buffer, model: string): Buffer {
+export function withModelName(body: Buffer, model: string): Buffer | null {
   const QUOTE = 0x22;
   const space = (b: number | undefined): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
   const opens = (b: number | undefined): boolean => b === 0x7b || b === 0x5b;
@@ -71,9 +75,7 @@ export function withModelName(body: Buffer, model: string): Buffer {
   const isModel = (name: Buffer): boolean => {
     try { return JSON.parse(name.toString('utf-8')) === 'model'; } catch { return false; }
   };
-  const value = Buffer.from(JSON.stringify(model));
-  const parts: Buffer[] = [];
-  let kept = 0;
+  let found: { start: number; end: number } | null = null;
   let depth = 0;
   for (let i = 0; i < body.length;) {
     const b = body[i];
@@ -88,17 +90,17 @@ export function withModelName(body: Buffer, model: string): Buffer {
     while (space(body[colon])) colon++;
     // At depth 1 a string followed by a colon is a member name of the top-level object.
     if (depth === 1 && body[colon] === 0x3a && isModel(body.subarray(i, end))) {
+      if (found) return null;
       let start = colon + 1;
       while (space(body[start])) start++;
-      parts.push(body.subarray(kept, start), value);
-      kept = valueEnd(start);
-      i = kept;
+      found = { start, end: valueEnd(start) };
+      i = found.end;
       continue;
     }
     i = end;
   }
-  parts.push(body.subarray(kept));
-  return Buffer.concat(parts);
+  if (!found) return null;
+  return Buffer.concat([body.subarray(0, found.start), Buffer.from(JSON.stringify(model)), body.subarray(found.end)]);
 }
 
 export interface GrokAccountCredentials {
@@ -175,12 +177,13 @@ export async function addGrokAccount(alias: string, tokens: GrokTokens, lockWait
   const creds: GrokAccountCredentials = { alias, ...tokens };
   await mkdir(GROK_ACCOUNTS_DIR, { recursive: true, mode: 0o700 });
   return withAccountLock(path, lockWaitMs, async () => {
-    const exists = await stat(path).then(() => true, (err: NodeJS.ErrnoException) => {
+    // lstat, so a link whose target is gone still counts as an entry of that name.
+    const exists = await lstat(path).then(() => true, (err: NodeJS.ErrnoException) => {
       if (err.code === 'ENOENT') return false;
       throw err;
     });
     if (exists) throw new Error(`Grok account "${alias}" already exists`);
-    await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
+    await publishAccountFile(path, JSON.stringify(creds, null, 2));
     return creds;
   });
 }
@@ -241,7 +244,9 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
 
 /**
  * Refresh the account and store the result, holding its lock from the read
- * through the token request to the write. The file is read again under the
+ * through the token request to the write. When the write fails after xAI has
+ * answered, the new pair is lost with it: the file keeps the pair that was
+ * offered, which xAI may no longer accept. The file is read again under the
  * lock: while this process waited, another may have refreshed the sign-in
  * (its record is the answer, and xAI is not asked again), removed it (null)
  * or replaced it (the new one is refreshed if it needs it). An add and a
@@ -263,7 +268,7 @@ async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number
       if (rejected?.refreshToken === creds.refreshToken) throw new GrokCredentialsUnavailableError(alias, rejected.status);
       offered = creds.refreshToken;
       const updated: GrokAccountCredentials = { alias, ...await refreshGrokAccessToken(creds.refreshToken) };
-      await durableWriteFile(path, JSON.stringify(updated, null, 2), 0o600);
+      await publishAccountFile(path, JSON.stringify(updated, null, 2));
       return updated;
     });
   } catch (err) {

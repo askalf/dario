@@ -5128,6 +5128,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.end(JSON.stringify({ error: { message, type: 'rate_limit_error', param: null, code: 'fallback_not_allowed' } }));
             return;
           }
+          // A name that was prefixed or aliased goes out as the bare model: the bytes of the body's
+          // model value are replaced and the rest of the body goes out as it came in, as a body whose
+          // name needs no change does whole. A body that names `model` more than once is not rewritten.
+          const grokBody = grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model);
+          if (grokBody === null) {
+            res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+            res.end(JSON.stringify({ error: { message: 'the request body names `model` more than once', type: 'invalid_request_error', param: 'model', code: null } }));
+            return;
+          }
           let grokCreds: GrokAccountCredentials | null;
           try {
             grokCreds = await getFreshGrokAccount();
@@ -5154,10 +5163,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.end(JSON.stringify({ error: 'The stored Grok account could not be read; see `dario grok list`.' }));
             return;
           }
-          // A name that was prefixed or aliased goes out as the bare model: the bytes of the body's
-          // model value are replaced and the rest of the body goes out as it came in, as a body whose
-          // name needs no change does whole.
-          const grokBody = grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model);
           if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${grokTarget.model}) → grok subscription (${grokCreds.alias})`);
           await forwardToOpenAI(
             req, res, grokBody,
