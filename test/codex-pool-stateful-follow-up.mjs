@@ -47,6 +47,7 @@ const codexStub = createServer((req, res) => {
     return;
   }
   if (req.url.startsWith('/models')) {
+    if (alias === 'golf') { res.writeHead(500).end(); return; }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ models: [{ slug: CATALOG_SLUG[alias] ?? SLUG, visibility: 'list' }] }));
     return;
@@ -343,6 +344,64 @@ header('an unknown follow-up reads an effort suffix against the pinned seat, not
   await unlink(join(codexDir, 'echo.json'));
   await unlink(join(codexDir, 'foxtrot.json'));
   accounts.resetCodexPresenceCache();
+  accounts._resetCodexPoolForTest();
+}
+
+header('an unknown follow-up whose suffix only a peer can read stays on the subscription, sent as written');
+{
+  await writeFile(join(codexDir, 'delta.json'), JSON.stringify(seat('delta')));
+  await writeFile(join(codexDir, 'echo.json'), JSON.stringify(seat('echo')));
+  await writeFile(join(codexDir, 'golf.json'), JSON.stringify(seat('golf')));
+  accounts.resetCodexPresenceCache();
+  process.env.DARIO_CODEX_ACCOUNT = 'echo';
+  state.seen.length = 0;
+  const warm = await ask({ text: 'echo lists the base name', model: SUFFIXED });
+  check('echo serves the base name it lists', warm.status === 200 && servedBy() === 'echo', `${warm.status} ${servedBy()}`);
+
+  // delta lists neither spelling; echo, a peer, lists only the base
+  process.env.DARIO_CODEX_ACCOUNT = 'delta';
+  state.seen.length = 0;
+  let backendBefore = state.apiKeyBackendHits;
+  let claudeBefore = claude.messages;
+  const neither = await ask({ text: 'pinned to a seat that lists neither spelling', previous: 'resp_unknown_peer_base', model: `${SUFFIXED}:high` });
+  check('the pinned seat gets it', neither.status === 200 && servedBy() === 'delta', `${neither.status} ${servedBy()} ${neither.body.slice(0, 160)}`);
+  check('the API-key backend and Claude were not asked', state.apiKeyBackendHits === backendBefore && claude.messages === claudeBefore,
+    `${state.apiKeyBackendHits - backendBefore} ${claude.messages - claudeBefore}`);
+  check('as written: the pinned seat lists no base to read the suffix off', state.seen.at(-1)?.model === `${SUFFIXED}:high`, String(state.seen.at(-1)?.model));
+
+  // golf has no catalog at all (its model discovery fails)
+  process.env.DARIO_CODEX_ACCOUNT = 'golf';
+  state.seen.length = 0;
+  backendBefore = state.apiKeyBackendHits;
+  claudeBefore = claude.messages;
+  const blind = await ask({ text: 'pinned to a seat with no catalog', previous: 'resp_unknown_no_catalog', model: `${SUFFIXED}:high` });
+  check('a pinned seat with no catalog gets it', blind.status === 200 && servedBy() === 'golf', `${blind.status} ${servedBy()} ${blind.body.slice(0, 160)}`);
+  check('again without the API-key backend or Claude', state.apiKeyBackendHits === backendBefore && claude.messages === claudeBefore,
+    `${state.apiKeyBackendHits - backendBefore} ${claude.messages - claudeBefore}`);
+  check('as written: a peer\'s list does not rewrite what this seat is sent', state.seen.at(-1)?.model === `${SUFFIXED}:high`, String(state.seen.at(-1)?.model));
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  for (const alias of ['delta', 'echo', 'golf']) await unlink(join(codexDir, `${alias}.json`));
+  accounts.resetCodexPresenceCache();
+  accounts._resetCodexPoolForTest();
+}
+
+header('a replay refused at the key\'s allowlist leaves no seat held');
+{
+  state.seen.length = 0;
+  const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      // what dario's own continuation leg carries: its depth and the client key's allowlist
+      'x-dario-continuation': '1',
+      'x-dario-key-models': Buffer.from(JSON.stringify(['claude-*'])).toString('base64url'),
+    },
+    body: JSON.stringify({ model: SLUG, stream: true, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'a replay the key does not allow' }] }] }),
+  });
+  const body = await r.text().catch(() => '');
+  check('refused with 429 and no seat asked', r.status === 429 && state.seen.length === 0, `${r.status} ${state.seen.length} ${body.slice(0, 160)}`);
+  check('no seat counts as busy straight after the refusal', SEATS.every((a) => accounts.codexInFlightFor(a) === 0),
+    SEATS.map((a) => `${a}=${accounts.codexInFlightFor(a)}`).join(' '));
   accounts._resetCodexPoolForTest();
 }
 

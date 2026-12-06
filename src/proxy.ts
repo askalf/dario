@@ -5489,10 +5489,24 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // Placed HERE rather than beside its siblings because `codexModels` is
           // THIS request's account's list, resolved just above; the suffix cannot
           // be told apart from a real id without it.
-          const suffixCatalog = codexDestinationModels && codexDestinationModels.length > 0 ? codexDestinationModels : codexModels;
-          if (rawModel && suffixCatalog.length > 0 && !isCodexModel(rawModel, suffixCatalog)) {
+          //
+          // Two questions, each asked of its own catalog. What the name means on
+          // the wire is asked of the seat the request is sent to and of no other:
+          // a peer's list says nothing about what this seat's backend accepts, so
+          // a seat that lists neither spelling, or lists nothing, gets the name as
+          // written. Which provider serves the request is asked of the routing
+          // catalog, below. The two differ only for a follow-up whose issuer is
+          // unknown, which routes on every seat's list and is sent to one seat.
+          const wireCatalog = codexDestinationModels ?? codexModels;
+          let codexRouteModel = rawModel;
+          if (rawModel && !isCodexModel(rawModel, wireCatalog)) {
             const eff = parseEffortSuffix(rawModel);
-            if (eff.effort && isCodexModel(eff.model, suffixCatalog)) {
+            // A suffixed name whose base only a peer lists is still the
+            // subscription's request. Routed as written it matches no slug and
+            // leaves the subscription: to the API-key backend when that claims
+            // the name, to a 400 when nothing does.
+            if (eff.effort && !isCodexModel(rawModel, codexModels) && isCodexModel(eff.model, codexModels)) codexRouteModel = eff.model;
+            if (eff.effort && isCodexModel(eff.model, wireCatalog)) {
               if (verbose) console.log(`[dario] effort suffix: ${rawModel} → model ${eff.model} (codex, effort: ${eff.effort})`);
               requestEffort = eff.effort;
               rawModel = eff.model;
@@ -5502,6 +5516,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               // alias and provider-prefix blocks above do.
               peek.model = eff.model;
               body = Buffer.from(JSON.stringify(parsedBody));
+              codexRouteModel = rawModel;
             }
           }
           // Chosen AFTER the strip above, not before it: a per-model fallback
@@ -5512,7 +5527,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const requestPoolFallbackModel = requestPoolFallbackModels[0] ?? null;
           const decision = routeProvider({
             isOpenAIPath: isOpenAI,
-            model: rawModel,
+            model: codexRouteModel,
             forcedProvider,
             hasOpenAIBackend: openaiBackend !== null,
             hasCodexAccount: codexCreds !== null || codexUnavailable !== null || codexStatefulMiss !== null,
@@ -5547,7 +5562,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           if (rawModel && codexCreds && decision.provider === 'codex') {
-            if (fallbackWireRefused(() => wireModelOf(body))) return;
+            // The seat was claimed for a send that is refused here: without the
+            // release it counts as busy until the hold times out.
+            if (fallbackWireRefused(() => wireModelOf(body))) {
+              releaseHeldCodexSeat();
+              return;
+            }
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → codex account ${codexCreds.alias}`);
             }

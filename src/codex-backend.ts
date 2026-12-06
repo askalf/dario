@@ -749,7 +749,8 @@ export function pickClaudeTarget(
 
 export function codexLoginOf(creds: CodexAccountCredentials): string | null {
   const accountId = extractChatGPTAccountId(creds.idToken);
-  if (creds.grantedAt === undefined || accountId === null) return null;
+  // The record is parsed JSON, not a checked type: a null or text grant time names no login either.
+  if (typeof creds.grantedAt !== 'number' || accountId === null) return null;
   return `${creds.grantedAt}:${accountId}`;
 }
 

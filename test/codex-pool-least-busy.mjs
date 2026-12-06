@@ -274,6 +274,50 @@ header('a removed seat drops its binding even while it is busy');
 }
 
 // ----------------------------------------------------------------------
+header('a seat whose drained login was replaced is read as the login it holds now');
+// ----------------------------------------------------------------------
+{
+  _resetCodexPoolForTest();
+  const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+  const login = (accountId, grantedAt) => ({
+    alias: 'swap', accessToken: 'at-swap', refreshToken: 'rt-swap', expiresAt: FAR_FUTURE, idToken: idTokenFor(accountId), grantedAt,
+  });
+  const drainedLogin = login('acct-old', Date.now() - 864e5);
+  await writeFile(join(accountsDir, 'swap.json'), JSON.stringify(drainedLogin));
+  accounts.resetCodexPresenceCache();
+  usage.recordCodexUsage('swap', {
+    primary: { usedPercent: 100, windowMinutes: WEEK, resetAt: Date.now() + 5 * 864e5 },
+    secondary: null, limitReached: null, observedAt: Date.now(), source: 'headers',
+  }, undefined, backend.codexGrantKey(drainedLogin));
+  // bravo is above the floor and busy; every other seat is out of the pick
+  const others = new Set(['alpha', 'charlie', 'drained']);
+  codexInFlightStart('bravo');
+  check('while the drained login holds the seat, the busy peer above the floor is picked',
+    aliasOf(await selectCodexAccountExcluding(others)) === 'bravo');
+  await writeFile(join(accountsDir, 'swap.json'), JSON.stringify(login('acct-new', Date.now())));
+  check('the replacement login has no reading of its own, so the idle seat is picked',
+    aliasOf(await selectCodexAccountExcluding(others)) === 'swap');
+  const claim = await claimCodexAccountExcluding(others);
+  check('and claimed', claimedAlias(claim) === 'swap', claimedAlias(claim));
+  claim?.release();
+  codexInFlightEnd('bravo');
+  await unlink(join(accountsDir, 'swap.json'));
+  accounts.resetCodexPresenceCache();
+  usage.forgetCodexUsage('swap');
+}
+
+// ----------------------------------------------------------------------
+header('a stored record with no number for its grant time names no login');
+// ----------------------------------------------------------------------
+{
+  const idToken = `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-1' } })).toString('base64url')}.y`;
+  const record = { alias: 'legacy', accessToken: 'x', refreshToken: 'y', expiresAt: FAR_FUTURE, idToken };
+  check('a number names a login', backend.codexLoginOf({ ...record, grantedAt: 1700000000000 }) === '1700000000000:acct-1');
+  check('null names none', backend.codexLoginOf({ ...record, grantedAt: null }) === null, backend.codexLoginOf({ ...record, grantedAt: null }));
+  check('absent names none', backend.codexLoginOf(record) === null);
+}
+
+// ----------------------------------------------------------------------
 header('the forwarder counts a request in flight until it returns, failure included');
 // ----------------------------------------------------------------------
 {

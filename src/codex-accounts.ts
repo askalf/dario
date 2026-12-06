@@ -712,10 +712,12 @@ function seatsThatFitModel<T extends { alias: string }>(
   return fits.filter((f) => f.fit === undefined || f.fit === best).map((f) => f.seat);
 }
 
-function roomiestCodexSeats<T extends { alias: string }>(eligible: readonly T[]): T[] {
+function roomiestCodexSeats<T extends { alias: string; idToken?: string; grantedAt?: number }>(eligible: readonly T[]): T[] {
   const now = Date.now();
   const { floor } = currentCodexRouting();
-  const aboveFloor = eligible.filter((seat) => (codexHeadroom(seat.alias, now) ?? 1) > floor);
+  // The seat's own login's reading, as orderCodexSeats reads it: one left by a login since replaced
+  // under the alias says nothing about the login that holds the seat now.
+  const aboveFloor = eligible.filter((seat) => (codexHeadroom(seat.alias, now, codexGrantKey(seat)) ?? 1) > floor);
   return aboveFloor.length > 0 ? aboveFloor : eligible.slice(0, 1);
 }
 
