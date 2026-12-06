@@ -63,6 +63,46 @@ export function startAntigravitySignIn(): { authorizeUrl: string; codeVerifier: 
   return { authorizeUrl: url.toString(), codeVerifier, state };
 }
 
+/** The longest answer read from the sign-in, the refresh or the project lookup: these are small control responses. */
+export const CONTROL_BODY_LIMIT = 64 * 1024;
+
+/**
+ * A response body that ends within `limit` bytes. Null when it runs longer or
+ * stops part way (the connection closed, the deadline passed): what arrived of
+ * such a body is not taken for the body, even when it parses.
+ */
+export async function wholeBody(res: Response, limit: number): Promise<Uint8Array | null> {
+  const reader = res.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(parts);
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      parts.push(value);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** The text of a small control response: '' when it runs past CONTROL_BODY_LIMIT or stops part way. */
+export async function controlText(res: Response): Promise<string> {
+  const body = await wholeBody(res, CONTROL_BODY_LIMIT);
+  return body === null ? '' : Buffer.from(body).toString('utf8');
+}
+
+/** A small control response as JSON: null when there is no such text, or it does not parse. */
+export async function controlJson(res: Response): Promise<unknown> {
+  try { return JSON.parse(await controlText(res)); } catch { return null; }
+}
+
 // A redirect is an error: a code, the client secret or a refresh token is not sent on to another address.
 function postForm(form: Record<string, string>): Promise<Response> {
   return fetch(ANTIGRAVITY_TOKEN_URL, {
@@ -76,7 +116,7 @@ function postForm(form: Record<string, string>): Promise<Response> {
 
 /** The token pair in a token endpoint answer. A refresh answer carries no refresh token, so the one sent is kept. */
 async function parseTokens(res: Response, sentRefreshToken: string | null): Promise<AntigravityTokens> {
-  const json = await res.json().catch(() => null) as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null;
+  const json = await controlJson(res) as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null;
   const refreshToken = typeof json?.refresh_token === 'string' && json.refresh_token ? json.refresh_token : sentRefreshToken;
   if (typeof json?.access_token !== 'string' || !json.access_token || !refreshToken) {
     throw new Error('the Google token endpoint answered without an access token and a refresh token');
@@ -99,7 +139,7 @@ export async function exchangeAntigravityCode(code: string, codeVerifier: string
     redirect_uri: ANTIGRAVITY_REDIRECT_URI,
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => '');
+    const body = await controlText(res);
     // The body is not quoted: one that repeats the form would show the code and the client secret.
     throw new Error(`Google refused the sign-in code (${res.status}${oauthErrorCode(body) && `, ${oauthErrorCode(body)}`})`);
   }
@@ -115,7 +155,7 @@ export async function refreshAntigravityAccessToken(refreshToken: string, client
     refresh_token: refreshToken,
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => '');
+    const body = await controlText(res);
     throw new AntigravityRefreshError(res.status, oauthErrorCode(body));
   }
   return parseTokens(res, refreshToken);

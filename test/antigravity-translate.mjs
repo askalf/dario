@@ -208,7 +208,7 @@ header('reading an event stream');
 
 header('an answer');
 {
-  const answer = new AntigravityAnswer('chatcmpl-x', 'gemini-test', 7);
+  const answer = new AntigravityAnswer('chatcmpl-x', 'gemini-test', 7, false);
   const first = answer.push({ response: { candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'thinking' }, { text: 'Hel' }] } }] } });
   const second = answer.push({ response: { candidates: [{ content: { parts: [{ text: 'lo' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, thoughtsTokenCount: 3, totalTokenCount: 10 } } });
   check('the first text chunk carries the role, and thinking parts are left out',
@@ -221,7 +221,31 @@ header('an answer');
     closing.length === 2 && same(closing[0].choices, [{ index: 0, delta: {}, finish_reason: 'stop' }])
     && same(closing[1].choices, []) && same(closing[1].usage, { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 }), JSON.stringify(closing));
   check('and without the usage when not', answer.close(false).length === 1);
-  const whole = answer.completion();
+  const notStreamed = new AntigravityAnswer('chatcmpl-x', 'gemini-test', 7);
+  const built = [
+    ...notStreamed.push({ response: { candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'thinking' }, { text: 'Hel' }] } }] } }),
+    ...notStreamed.push({ response: { candidates: [{ content: { parts: [{ text: 'lo' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, thoughtsTokenCount: 3, totalTokenCount: 10 } } }),
+  ];
+  const whole = notStreamed.completion();
+  check('an answer that is not streamed builds no chunks', built.length === 0);
+  {
+    const small = { candidates: [{ content: { parts: Array.from({ length: 10000 }, (_, n) => ({ text: String(n % 10) })) }, finishReason: 'STOP' }] };
+    const text = small.candidates[0].content.parts.map((p) => p.text).join('');
+    const manyStream = new AntigravityAnswer('i', 'm', 1, false);
+    const manyChunks = manyStream.push(small);
+    const manyWhole = new AntigravityAnswer('i', 'm', 1);
+    const noChunks = manyWhole.push(small);
+    const around = new AntigravityAnswer('i', 'm', 1, false);
+    const mixed = around.push({ candidates: [{ content: { parts: [{ text: 'a' }, { functionCall: { name: 'f', args: {} } }, { text: 'b' }] }, finishReason: 'STOP' }] });
+    check('one event of many small text parts is one chunk on a stream and none on a whole answer, with the text in order; text around a held call is one chunk too',
+      manyChunks.length === 1 && manyChunks[0].choices[0].delta.content === text && manyChunks[0].choices[0].delta.role === 'assistant'
+      && noChunks.length === 0 && manyWhole.completion().choices[0].message.content === text
+      && mixed.length === 1 && mixed[0].choices[0].delta.content === 'ab' && JSON.stringify(around.close(false)).includes('tool_calls'), `${manyChunks.length} ${noChunks.length} ${mixed.length}`);
+    const dead = new AntigravityAnswer('i', 'm', 1, false);
+    const before = dead.failed;
+    dead.push({ error: { code: 500 } });
+    check('an answer says once it cannot become usable', before === false && dead.failed === true && new AntigravityAnswer('i', 'm', 1).failed === false);
+  }
   check('the whole answer is one chat.completion',
     whole.object === 'chat.completion' && same(whole.choices, [{ index: 0, message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }]) && same(whole.usage, { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 }),
     JSON.stringify(whole));

@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { withoutSecrets } from './redact.js';
+import { controlJson, controlText, wholeBody } from './antigravity-oauth.js';
 import { AntigravityAnswer, SseData } from './antigravity-translate.js';
 import type { AntigravityAccountCredentials } from './antigravity-accounts.js';
 
@@ -49,10 +50,10 @@ export async function loadAntigravityProject(accessToken: string): Promise<strin
     throw new Error('Antigravity gave no answer to the project lookup (a network error or a timeout)');
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => '');
+    const body = await controlText(res);
     throw new Error(`Antigravity refused the account (${res.status}): ${withoutSecrets(body, [accessToken]).slice(0, 200)}`);
   }
-  const json = await res.json().catch(() => null) as { cloudaicompanionProject?: unknown } | null;
+  const json = await controlJson(res) as { cloudaicompanionProject?: unknown } | null;
   const project = json?.cloudaicompanionProject;
   const id = typeof project === 'string' ? project : (project as { id?: unknown } | null | undefined)?.id;
   return typeof id === 'string' && id.trim() ? id.trim() : null;
@@ -67,32 +68,6 @@ function validRetryAfter(value: string): boolean {
 
 // The longest error body a message is taken from.
 const ERROR_BODY_LIMIT = 64 * 1024;
-
-/**
- * A response body that ends within `limit` bytes. Null when it runs longer or
- * stops part way (the connection closed, the deadline passed): what arrived of
- * such a body is not taken for the body, even when it parses.
- */
-async function wholeBody(res: Response, limit: number): Promise<Uint8Array | null> {
-  const reader = res.body?.getReader();
-  if (!reader) return new Uint8Array();
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(parts);
-      size += value.byteLength;
-      if (size > limit) {
-        await reader.cancel().catch(() => undefined);
-        return null;
-      }
-      parts.push(value);
-    }
-  } catch {
-    return null;
-  }
-}
 
 /**
  * The `error.message` of an error body, less `secrets`: '' when there is no
@@ -236,9 +211,11 @@ export async function forwardToAntigravity(
             break;
           }
           for (const event of events.push(read)) await send(answer.push(event, events.inexact(event)));
-          // An event past its bound, or a turn that keeps more than its bound, is not read to the end: the
-          // upstream is let go, and the answer is incomplete.
-          if (events.overflow || answer.overflow) {
+          // An answer already known to be incomplete is not read to its end: a stream that certifies nothing
+          // (an event past its bound, one that did not parse, one named error) or a turn that cannot become
+          // a usable answer (more kept than its bound, an unusable call or finish). The upstream is let go,
+          // so keepalives after the failure do not hold the client.
+          if (events.corrupt || answer.failed) {
             await reader.cancel().catch(() => undefined);
             break;
           }

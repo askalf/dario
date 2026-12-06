@@ -38,6 +38,7 @@ let tokenAnswer = () => ({ status: 200, body: { access_token: 'agy-at-2', expire
 const event = (response) => `data: ${JSON.stringify({ response })}\n\n`;
 let endlessChunks = 0;
 let manyCallsSent = 0;
+let keepalivesSent = 0;
 const text = (t, more = {}) => ({ candidates: [{ content: { role: 'model', parts: [{ text: t }] }, ...more }] });
 const google = createServer((req, res) => {
   let raw = '';
@@ -126,8 +127,16 @@ const google = createServer((req, res) => {
       }
       if (sent.model === 'agy-sseerror') {
         // A call and its STOP, then an SSE event named error whose data has no `error` property.
-        res.end(event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'a' } } }] }, finishReason: 'STOP' }] })
+        res.write(event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'a' } } }] }, finishReason: 'STOP' }] })
           + 'event: error\ndata: {"code":503,"message":"overloaded"}\n\n');
+        // Keepalives after the error, for as long as the proxy keeps reading (five seconds at most).
+        keepalivesSent = 0;
+        while (keepalivesSent < 100 && !res.destroyed) {
+          await sleep(50);
+          res.write(': keepalive\n\n');
+          keepalivesSent++;
+        }
+        if (!res.destroyed) res.end();
         return;
       }
       if (sent.model === 'agy-manycalls') {
@@ -346,10 +355,11 @@ header('a stored account serves /v1/chat/completions under the prefix');
     && bigIntStream.status === 200 && !bigIntStream.body.includes('tool_calls') && !bigIntStream.body.includes('900719925474099') && !bigIntStream.body.includes('[DONE]'),
     `${bigInt.status} ${bigInt.body.slice(0, 200)} | ${bigIntStream.status} ${bigIntStream.body.slice(0, 200)}`);
   const sseError = await chat('antigravity:agy-sseerror', readTool);
+  const keepalivesWhole = keepalivesSent;
   const sseErrorStream = await chat('antigravity:agy-sseerror', { ...readTool, stream: true });
-  check('a call and its STOP followed by an SSE event named error are released in neither shape',
-    sseError.status === 502 && sseError.body.includes('upstream_incomplete') && !sseError.body.includes('tool_calls')
-    && sseErrorStream.status === 200 && !sseErrorStream.body.includes('tool_calls') && !sseErrorStream.body.includes('[DONE]'),
+  check('a call and its STOP followed by an SSE event named error are released in neither shape, and the answer does not wait on the keepalives that follow',
+    sseError.status === 502 && sseError.body.includes('upstream_incomplete') && !sseError.body.includes('tool_calls') && keepalivesWhole < 100
+    && sseErrorStream.status === 200 && !sseErrorStream.body.includes('tool_calls') && !sseErrorStream.body.includes('[DONE]') && keepalivesSent < 100,
     `${sseError.status} ${sseError.body.slice(0, 200)} | ${sseErrorStream.status} ${sseErrorStream.body.slice(0, 200)}`);
   const many = await chat('antigravity:agy-manycalls', readTool);
   await sleep(200);

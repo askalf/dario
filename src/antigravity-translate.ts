@@ -376,7 +376,8 @@ export class AntigravityAnswer {
   /** Set when the turn passed what is kept of one: nothing more is taken, and the caller stops the upstream. */
   overflow = false;
 
-  // `keepText` is false for a stream: its text has gone out in chunks, and `completion()` is not asked for.
+  // `keepText` is false for a stream: its text goes out in chunks, and `completion()` is not asked for.
+  // When it is true the answer is not streamed: `push` keeps the text and gives no chunks.
   // `limits` bounds what is kept of the turn: `chars` of held calls and kept text, and `calls` held.
   constructor(private readonly id: string, private readonly model: string, private readonly created: number, private readonly keepText = true,
     private readonly limits: { chars: number; calls: number } = { chars: MAX_TURN_CHARS, calls: MAX_TURN_CALLS }) {}
@@ -397,7 +398,8 @@ export class AntigravityAnswer {
   }
 
   /**
-   * Take one event; the chunks it adds to a stream. `inexact` says the event's
+   * Take one event; the chunks it adds to a stream (none for an answer that is
+   * not streamed, at most one of text for one that is). `inexact` says the event's
    * text held a number its parsed form does not keep exactly (SseData.inexact).
    */
   push(event: unknown, inexact = false): Json[] {
@@ -421,6 +423,10 @@ export class AntigravityAnswer {
     // and the turn is unusable. Usage that trails the finish is still read below.
     const late = this.upstreamFinish !== null && parts.length > 0;
     if (late) this.unusable = true;
+    // The text of one event goes out as one chunk, however many parts it came in, and an answer that
+    // is not streamed builds no chunk at all: an event of many small parts makes no object per part.
+    // Calls are held to the end, so the text of the event keeps its place before them.
+    let streamed = '';
     for (const part of late ? [] : parts) {
       if (!isObject(part) || part.thought === true) continue;
       const call = part.functionCall;
@@ -428,9 +434,9 @@ export class AntigravityAnswer {
         if (this.keepText) {
           if (!this.keep(part.text.length)) return out;
           this.text += part.text;
+        } else {
+          streamed += part.text;
         }
-        out.push(this.chunk(this.started ? { content: part.text } : { role: 'assistant', content: part.text }, null));
-        this.started = true;
       } else if (call !== undefined && call !== null) {
         // A whole call is handed on as it was sent or not at all. One with no name is not dropped from among
         // the turn's calls; arguments that were sent and are not an object are not swapped for none,
@@ -452,6 +458,10 @@ export class AntigravityAnswer {
         if (!this.keep(id.length + call.name.length + args.length, 1)) return out;
         this.toolCalls.push({ id, type: 'function', function: { name: call.name, arguments: args } });
       }
+    }
+    if (streamed !== '') {
+      out.push(this.chunk(this.started ? { content: streamed } : { role: 'assistant', content: streamed }, null));
+      this.started = true;
     }
     // The first finish is the turn's outcome. A different one after it does not replace it (a STOP
     // after MAX_TOKENS would release a call that was cut short): the turn is unusable.
@@ -486,6 +496,11 @@ export class AntigravityAnswer {
    */
   get finished(): boolean {
     return this.upstreamFinish !== null && !this.unusable;
+  }
+
+  /** True once the turn cannot become a usable answer, whatever comes after: the caller need not read on. */
+  get failed(): boolean {
+    return this.unusable;
   }
 
   private finishReason(): string {

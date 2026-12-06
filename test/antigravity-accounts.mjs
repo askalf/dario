@@ -529,6 +529,58 @@ header('the store');
     listed.code === 1 && listed.out.includes('could not be read') && !listed.out.includes('No Antigravity accounts.'), `${listed.code} ${listed.out.slice(0, 200)}`);
 }
 
+header('control responses are read within a bound');
+{
+  const { refreshAntigravityAccessToken, exchangeAntigravityCode, AntigravityRefreshError, CONTROL_BODY_LIMIT } = await import('../dist/antigravity-oauth.js');
+  const { loadAntigravityProject } = await import('../dist/antigravity-backend.js');
+  const realFetch = globalThis.fetch;
+  // A body that goes on for 1000 reads past its opening: a read with no bound takes them all.
+  let pulls = 0;
+  const longBody = (status, opening) => {
+    let sent = false;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        pulls++;
+        controller.enqueue(new TextEncoder().encode(sent ? 'p'.repeat(16 * 1024) : opening));
+        sent = true;
+        if (pulls > 1000) controller.close();
+      },
+    }), { status });
+  };
+  const answerWith = (res) => { pulls = 0; globalThis.fetch = async () => res; };
+  const caught = (promise) => promise.then((v) => ({ value: v }), (e) => ({ error: e }));
+
+  answerWith(new Response('{"error":"invalid_grant"}', { status: 400 }));
+  const smallRefusal = await caught(refreshAntigravityAccessToken('r', 's', 'c'));
+  answerWith(longBody(400, '{"error":"invalid_grant","pad":"'));
+  const longRefusal = await caught(refreshAntigravityAccessToken('r', 's', 'c'));
+  const refusalPulls = pulls;
+  check('a refresh refusal past the bound is cancelled and gives the status with no detail from the body, where a small one gives its code',
+    smallRefusal.error instanceof AntigravityRefreshError && smallRefusal.error.message.includes('invalid_grant')
+    && longRefusal.error instanceof AntigravityRefreshError && longRefusal.error.status === 400 && !longRefusal.error.message.includes('invalid_grant')
+    && refusalPulls < 50 && CONTROL_BODY_LIMIT === 64 * 1024, `${longRefusal.error?.message} ${refusalPulls}`);
+
+  answerWith(longBody(200, '{"access_token":"at","expires_in":3600,"pad":"'));
+  const longTokens = await caught(refreshAntigravityAccessToken('r', 's', 'c'));
+  const tokenPulls = pulls;
+  answerWith(longBody(400, '{"error":"invalid_grant","pad":"'));
+  const longExchange = await caught(exchangeAntigravityCode('code', 'verifier', 's'));
+  check('a token answer past the bound is not taken for tokens, and a sign-in refusal past it names the status alone',
+    longTokens.error instanceof Error && longTokens.error.message.includes('without an access token') && tokenPulls < 50
+    && longExchange.error instanceof Error && longExchange.error.message === 'Google refused the sign-in code (400)' && pulls < 50,
+    `${longTokens.error?.message} ${tokenPulls} | ${longExchange.error?.message} ${pulls}`);
+
+  answerWith(longBody(403, '{"error":{"message":"denied '));
+  const longLookup = await caught(loadAntigravityProject('at'));
+  const lookupPulls = pulls;
+  answerWith(longBody(200, '{"cloudaicompanionProject":"proj-long","pad":"'));
+  const longProject = await caught(loadAntigravityProject('at'));
+  check('the project lookup is read within the bound too: a refusal past it carries no body text, and an answer past it names no project',
+    longLookup.error instanceof Error && longLookup.error.message === 'Antigravity refused the account (403): ' && lookupPulls < 50
+    && longProject.value === null && pulls < 50, `${longLookup.error?.message} ${lookupPulls} | ${JSON.stringify(longProject.value)} ${pulls}`);
+  globalThis.fetch = realFetch;
+}
+
 console.log(`\n${pass} pass, ${fail} fail`);
 stub.close();
 process.exit(fail ? 1 : 0);
