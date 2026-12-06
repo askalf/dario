@@ -91,7 +91,7 @@ function parseTokens(json: TokenResponse | null, currentRefresh?: string): GrokT
   const access = typeof json?.access_token === 'string' ? json.access_token : '';
   const refresh = typeof json?.refresh_token === 'string' && json.refresh_token ? json.refresh_token : currentRefresh ?? '';
   if (!access || !refresh) {
-    throw new Error(`Grok token response missing required fields: ${JSON.stringify(Object.keys(json ?? {}))}`);
+    throw new Error('The xAI token endpoint answered without an access token and a refresh token');
   }
   return { accessToken: access, refreshToken: refresh, expiresAt: Date.now() + positiveSeconds(json?.expires_in, 3600) * 1000 };
 }

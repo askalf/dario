@@ -241,15 +241,18 @@ export class GrokCredentialsUnavailableError extends Error {
   /**
    * `status` is the token endpoint's answer, 0 when there was none that could
    * be used. `cause` is 'store' when xAI answered and the new record could not
-   * be written. The message is the one the client is given, so it names the
-   * failure that happened and no other.
+   * be written, 'lock' when the lock file could not be made and so nothing was
+   * asked. The message is the one the client is given, so it names the failure
+   * that happened and no other.
    */
-  constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' = 'token') {
+  constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' | 'lock' = 'token') {
     const head = `Grok account "${alias}" cannot refresh its sign-in`;
     super(lockPath
       ? `${head}: its lock file (${alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.`
       : cause === 'store'
         ? `${head}: the refreshed sign-in could not be written to ~/.dario/grok-accounts. The next request tries again.`
+        : cause === 'lock'
+          ? `${head}: its lock file could not be made in ~/.dario/grok-accounts, so no refresh was tried. The next request tries again.`
         : status === 400 || status === 401
           ? `${head} (${status} from the xAI token endpoint). Sign in again: \`dario grok remove ${alias}\`, then \`dario add grok ${alias}\`.`
           : `${head} (${status ? `${status} from` : 'no usable answer from'} the xAI token endpoint). The next request tries again.`);
@@ -306,14 +309,16 @@ async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number
         throw new GrokCredentialsUnavailableError(alias, status);
       });
       const updated: GrokAccountCredentials = { alias, ...tokens };
-      await publishAccountFile(path, JSON.stringify(updated, null, 2));
+      await publishAccountFile(path, JSON.stringify(updated, null, 2)).catch(() => {
+        throw new GrokCredentialsUnavailableError(alias, 0, undefined, 'store');
+      });
       return updated;
     });
   } catch (err) {
     if (err instanceof GrokCredentialsUnavailableError) throw err;
     if (err instanceof AccountLockedError || err instanceof AccountLockReleaseError) throw new GrokCredentialsUnavailableError(alias, 0, err.lockPath);
-    // What is left is a write that failed.
-    throw new GrokCredentialsUnavailableError(alias, 0, undefined, 'store');
+    // What is left is a lock that could not be made: nothing was asked of xAI.
+    throw new GrokCredentialsUnavailableError(alias, 0, undefined, 'lock');
   }
 }
 
