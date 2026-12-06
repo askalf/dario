@@ -267,15 +267,27 @@ header('the store');
     await removeAntigravityAccount('huge');
   }
   {
-    // A new refresh token with a byte in it that is not UTF-8: the answer is not read with U+FFFD in its place.
+    // A new refresh token that would not come back as it was sent: a byte that is not UTF-8 (not read with
+    // U+FFFD in its place), a lone surrogate written as a JSON escape (it parses; form encoding changes it),
+    // a space, and a value that is not text.
     await addAntigravityAccount('bytes', pair('stale', Date.now() - 1000), 'proj-bytes', CLIENT, SECRET);
     const before = await readFile(fileOf('bytes'), 'utf-8');
-    const answer = Buffer.concat([Buffer.from('{"access_token":"at-new","expires_in":3600,"refresh_token":"rt-'), Buffer.from([0xff]), Buffer.from('new"}')]);
-    globalThis.fetch = async () => new Response(answer, { status: 200, headers: { 'content-type': 'application/json' } });
-    let failed;
-    try { failed = await getFreshAntigravityAccount().then(() => null, (e) => e); } finally { globalThis.fetch = realFetch; }
-    check('a refresh answer whose bytes are not UTF-8 is not taken: the refresh fails and the account file is as it was',
-      failed instanceof AntigravityCredentialsUnavailableError && (await readFile(fileOf('bytes'), 'utf-8')) === before, String(failed?.message ?? failed));
+    const head = '{"access_token":"at-new","expires_in":3600,"refresh_token":';
+    const answers = {
+      'a byte that is not UTF-8': Buffer.concat([Buffer.from(head + '"rt-'), Buffer.from([0xff]), Buffer.from('new"}')]),
+      'a lone surrogate': Buffer.from(head + '"rt-\\ud800new"}'),
+      'a space': Buffer.from(head + '"rt new"}'),
+      'a number': Buffer.from(head + '7}'),
+    };
+    const kept = [];
+    for (const [what, answer] of Object.entries(answers)) {
+      globalThis.fetch = async () => new Response(answer, { status: 200, headers: { 'content-type': 'application/json' } });
+      let failed;
+      try { failed = await getFreshAntigravityAccount().then(() => null, (e) => e); } finally { globalThis.fetch = realFetch; }
+      if (!(failed instanceof AntigravityCredentialsUnavailableError) || (await readFile(fileOf('bytes'), 'utf-8')) !== before) kept.push(`${what}: ${String(failed?.message ?? failed)}`);
+    }
+    check('a refresh answered with a new refresh token that is not printable ASCII with no space in it fails, and the account file is as it was',
+      kept.length === 0 && JSON.parse(answers['a lone surrogate'].toString()).refresh_token.length === 7, kept.join(' | '));
     await removeAntigravityAccount('bytes');
   }
 
