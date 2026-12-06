@@ -196,13 +196,17 @@ export function chatToAntigravityRequest(body: Json): Json {
   return request;
 }
 
+// The most held of one event that has not ended. A whole function call comes in one event, so this is far above any real one.
+const MAX_EVENT_CHARS = 16 * 1024 * 1024;
+
 /**
  * Reads an event stream into one JSON payload per event. An event ends at a
  * blank line, and its `data:` fields are joined with a line break first, so a
  * payload that spans several `data:` lines is read whole. `corrupt` is set
  * when an answer event's data is not JSON, or the stream ends inside an event,
  * so the caller does not let a finish certify an answer a dropped event left
- * incomplete, or take a finish from an event that was never closed. `inexact` tells
+ * incomplete, or take a finish from an event that was never closed. One event
+ * that passes `maxEvent` before it ends sets `overflow` and `corrupt`. `inexact` tells
  * of an event whose text held a number its parsed form does not keep exactly.
  */
 export class SseData {
@@ -210,9 +214,15 @@ export class SseData {
   // Set when the last read ended on a CR, which was taken as a line end: an LF that opens the next read is the rest of that CRLF.
   private afterCr = false;
   private dataLines: string[] = [];
+  private dataChars = 0;
   private sawData = false;
   corrupt = false;
+  /** Set when one event that had not ended passed `maxEvent`: nothing more is read, and the caller stops the upstream. */
+  overflow = false;
   private readonly rounded = new WeakSet<object>();
+
+  /** `maxEvent` bounds what is held of one event that has not ended yet: its data lines and the line being read. */
+  constructor(private readonly maxEvent: number = MAX_EVENT_CHARS) {}
 
   /** Whether `event`, one this reader gave, was parsed from text with a number JavaScript does not keep exactly. */
   inexact(event: unknown): boolean {
@@ -223,6 +233,7 @@ export class SseData {
     if (!this.sawData) return undefined;
     const raw = this.dataLines.join('\n');
     this.dataLines = [];
+    this.dataChars = 0;
     this.sawData = false;
     let event: unknown;
     try { event = JSON.parse(raw); } catch { this.corrupt = true; return undefined; }
@@ -237,11 +248,12 @@ export class SseData {
     const field = colon === -1 ? line : line.slice(0, colon);
     let value = colon === -1 ? '' : line.slice(colon + 1);
     if (value.startsWith(' ')) value = value.slice(1);
-    if (field === 'data') { this.dataLines.push(value); this.sawData = true; }
+    if (field === 'data') { this.dataLines.push(value); this.dataChars += value.length; this.sawData = true; }
     return undefined;
   }
 
   push(text: string): unknown[] {
+    if (this.overflow) return [];
     if (this.afterCr && text !== '') {
       if (text.startsWith('\n')) text = text.slice(1);
       this.afterCr = false;
@@ -275,6 +287,15 @@ export class SseData {
       if (ev !== undefined) out.push(ev);
     }
     this.buffer = this.buffer.slice(i);
+    // An event that keeps coming with no end is not held without limit: what is held of it is dropped.
+    if (this.buffer.length + this.dataChars > this.maxEvent) {
+      this.overflow = true;
+      this.corrupt = true;
+      this.buffer = '';
+      this.dataLines = [];
+      this.dataChars = 0;
+      this.sawData = false;
+    }
     return out;
   }
 
@@ -290,6 +311,7 @@ export class SseData {
     }
     if (this.sawData) {
       this.dataLines = [];
+      this.dataChars = 0;
       this.sawData = false;
       this.corrupt = true;
     }
@@ -316,7 +338,8 @@ export class AntigravityAnswer {
   private readonly toolCalls: ChatToolCall[] = [];
   private upstreamFinish: string | null = null;
   // Set when Antigravity ends with an outcome that is not a usable answer (an unusable function call),
-  // sends a function call that cannot be handed on as it was sent, sends content after its finish, or finishes twice with different outcomes.
+  // sends a function call that cannot be handed on as it was sent, sends content after its finish, finishes
+  // twice with different outcomes, sends a candidate other than the one asked for, or sends an error event.
   private unusable = false;
   private usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
   private started = false;
@@ -336,7 +359,17 @@ export class AntigravityAnswer {
     const response = isObject(event) && isObject(event.response) ? event.response : event;
     if (!isObject(response)) return [];
     const out: Json[] = [];
-    const candidate: unknown = Array.isArray(response.candidates) ? response.candidates[0] : undefined;
+    // One candidate is asked for and read, and a position in `candidates` says nothing across events:
+    // a second candidate, or one whose index is not 0, could finish a call that is not its own. An
+    // error event ends the turn whatever came before it. Either makes the turn unusable.
+    const candidates: unknown[] = Array.isArray(response.candidates) ? response.candidates : [];
+    const first: unknown = candidates[0];
+    const sent = (v: unknown): boolean => v !== undefined && v !== null;
+    if (candidates.length > 1 || (isObject(first) && sent(first.index) && first.index !== 0) || sent(response.error) || (isObject(event) && sent(event.error))) {
+      this.unusable = true;
+      return out;
+    }
+    const candidate: unknown = first;
     const parts: unknown[] = isObject(candidate) && isObject(candidate.content) && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
     // Content that comes after the event that finished the turn was not finished by it: it is not taken,
     // and the turn is unusable. Usage that trails the finish is still read below.

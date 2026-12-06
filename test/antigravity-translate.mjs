@@ -143,6 +143,18 @@ header('reading an event stream');
       same(closed, [{ a: 1 }]) && marked === false && cutEvent.corrupt === true && lastLine.corrupt === true && comment.corrupt === false && cutEvent.end() === undefined);
   }
 
+  {
+    const endless = new SseData(1000);
+    const before = endless.push('data: {"a":1}\n\ndata: ');
+    for (let n = 0; n < 5 && !endless.overflow; n++) endless.push('x'.repeat(300));
+    const lines = new SseData(1000);
+    for (let n = 0; n < 50 && !lines.overflow; n++) lines.push(`data: ${'y'.repeat(50)}\n`);
+    const within = new SseData(1000);
+    const big = within.push(`data: {"t":"${'z'.repeat(900)}"}\n\n`);
+    check('one event that passes the bound before it ends, as one long line or as many data lines, stops the reader and marks the stream; an event within it is read',
+      same(before, [{ a: 1 }]) && endless.overflow === true && endless.corrupt === true && same(endless.push('\n\ndata: {"b":2}\n\n'), [])
+      && lines.overflow === true && lines.corrupt === true && within.overflow === false && big.length === 1 && within.corrupt === false);
+  }
   for (const [nl, label] of [['\n', 'LF'], ['\r\n', 'CRLF'], ['\r', 'CR']]) {
     const s = new SseData();
     const got = s.push(`data: {"x":1}${nl}${nl}data: {"y":2}${nl}${nl}`);
@@ -257,6 +269,23 @@ header('an answer');
     const blockedOnly = new AntigravityAnswer('i', 'm', 1);
     blockedOnly.push({ promptFeedback: { blockReason: 'SAFETY' } });
     check('while a prompt block alone is still a filtered answer', blockedOnly.finished === true && blockedOnly.completion().choices[0].finish_reason === 'content_filter', JSON.stringify(blockedOnly.completion()));
+    const unfinished = { candidates: [{ index: 0, content: { parts: [{ functionCall: { name: 'f', args: { a: 1 } } }] } }] };
+    const otherStop = { candidates: [{ index: 1, finishReason: 'STOP' }] };
+    const wholeCall = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: { a: 1 } } }] }, finishReason: 'STOP' }] };
+    const none = (events) => {
+      const whole = new AntigravityAnswer('i', 'm', 1);
+      const streamed = new AntigravityAnswer('i', 'm', 1, false);
+      for (const e of events) { whole.push(e); streamed.push(e); }
+      return whole.finished === false && whole.completion().choices[0].message.tool_calls === undefined
+        && streamed.finished === false && !JSON.stringify(streamed.close(false)).includes('tool_calls');
+    };
+    check('a STOP for another candidate does not finish the first one\'s call, in either shape', none([unfinished, otherStop]));
+    check('nor does an event with two candidates', none([{ candidates: [wholeCall.candidates[0], { index: 1, finishReason: 'STOP' }] }]));
+    check('an error event after a call and its STOP makes the turn unusable, wrapped or bare',
+      none([wholeCall, { error: { code: 500, message: 'internal' } }]) && none([wholeCall, { response: { error: { code: 500 } } }]));
+    const indexed = new AntigravityAnswer('i', 'm', 1);
+    indexed.push({ candidates: [{ index: 0, ...wholeCall.candidates[0] }] });
+    check('while the one candidate, with its index 0 written out, is served', indexed.finished === true && indexed.completion().choices[0].message.tool_calls?.length === 1, JSON.stringify(indexed.completion()));
     const pieces = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', partialArgs: [{ jsonPath: '$.path', stringValue: 'a' }], willContinue: true } }] }, finishReason: 'STOP' }] };
     const partial = new AntigravityAnswer('i', 'm', 1);
     partial.push(pieces);

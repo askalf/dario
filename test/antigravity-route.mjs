@@ -36,6 +36,7 @@ let abortedUpstream = 0;
 let tokenDelayMs = 50;
 let tokenAnswer = () => ({ status: 200, body: { access_token: 'agy-at-2', expires_in: 3600 } });
 const event = (response) => `data: ${JSON.stringify({ response })}\n\n`;
+let endlessChunks = 0;
 const text = (t, more = {}) => ({ candidates: [{ content: { role: 'model', parts: [{ text: t }] }, ...more }] });
 const google = createServer((req, res) => {
   let raw = '';
@@ -120,6 +121,18 @@ const google = createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       if (sent.model === 'agy-cut') {
         res.end(event(text('half an ans')));
+        return;
+      }
+      if (sent.model === 'agy-endless') {
+        // One data line that never ends, a mebibyte at a time, for as long as the proxy keeps reading.
+        const chunk = 'x'.repeat(1024 * 1024);
+        res.write('data: ');
+        endlessChunks = 0;
+        while (endlessChunks < 64 && !res.destroyed) {
+          await new Promise((resolve) => res.write(chunk, () => resolve()));
+          endlessChunks++;
+        }
+        if (!res.destroyed) res.end();
         return;
       }
       if (sent.model === 'agy-noblank') {
@@ -314,6 +327,10 @@ header('a stored account serves /v1/chat/completions under the prefix');
     bigInt.status === 502 && bigInt.body.includes('upstream_incomplete') && !bigInt.body.includes('900719925474099')
     && bigIntStream.status === 200 && !bigIntStream.body.includes('tool_calls') && !bigIntStream.body.includes('900719925474099') && !bigIntStream.body.includes('[DONE]'),
     `${bigInt.status} ${bigInt.body.slice(0, 200)} | ${bigIntStream.status} ${bigIntStream.body.slice(0, 200)}`);
+  const endless = await chat('antigravity:agy-endless');
+  await sleep(200);
+  check('an event that never ends is cut off: the answer is a 502, and the upstream is let go before it has sent it all',
+    endless.status === 502 && endless.body.includes('upstream_incomplete') && endlessChunks >= 16 && endlessChunks < 64, `${endless.status} ${endless.body.slice(0, 200)} ${endlessChunks}`);
   const noBlank = await chat('antigravity:agy-noblank', readTool);
   const noBlankStream = await chat('antigravity:agy-noblank', { ...readTool, stream: true });
   check('a call and its STOP in an event the stream ends inside are released in neither shape',

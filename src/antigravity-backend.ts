@@ -236,6 +236,11 @@ export async function forwardToAntigravity(
             break;
           }
           for (const event of events.push(read)) await send(answer.push(event, events.inexact(event)));
+          // One event that never ends is not read to the end: the upstream is let go, and the answer is incomplete.
+          if (events.overflow) {
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
         }
       } finally {
         reader.releaseLock();
