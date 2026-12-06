@@ -192,8 +192,19 @@ header('a stored account serves /v1/chat/completions');
     prefixed.status === 200 && chats.length === before + 1 && chats.at(-1).model === 'some-future-model-high', `${prefixed.status} ${chats.at(-1)?.model}`);
   const claudeBefore = claude.calls;
   const odd = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: 'not a list', extra: { kept: true } });
-  check('a prefixed body goes to xAI and nowhere else whatever its other fields hold, written back with its model replaced',
+  check('a prefixed body goes to xAI and nowhere else whatever its other fields hold, with only its model changed',
     chats.at(-1).raw === '{"model":"grok-4","messages":"not a list","extra":{"kept":true}}' && claude.calls === claudeBefore, `${odd.status} ${chats.at(-1)?.raw}`);
+  // The bytes xAI receives, with a seed JavaScript cannot hold exactly: only the model value differs.
+  const rawPost = async (text) => (await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` }, body: text,
+  })).status;
+  const exactTail = ', "seed": 9007199254740993, "messages":[{"role":"user","content":"hi"}] }';
+  const byPrefix = await rawPost(`{ "model": "grok:grok-4"${exactTail}`);
+  const prefixRaw = chats.at(-1).raw;
+  const byAlias = await rawPost(`{ "model": "quick"${exactTail}`);
+  check('a prefixed and an aliased body reach xAI with the model value replaced and every other byte as sent',
+    byPrefix === 200 && byAlias === 200 && prefixRaw === `{ "model": "grok-4"${exactTail}` && chats.at(-1).raw === `{ "model": "grok-4"${exactTail}`,
+    `${byPrefix} ${byAlias} ${prefixRaw} | ${chats.at(-1)?.raw}`);
   const xaiPrefixed = await chat('xai:grok-code-fast-1');
   check('so does xai:', xaiPrefixed.status === 200 && chats.at(-1).model === 'grok-code-fast-1', `${xaiPrefixed.status} ${chats.at(-1)?.model}`);
 

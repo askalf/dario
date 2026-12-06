@@ -12,7 +12,7 @@ import { buildHealthResponse, derivePoolStatus, probeRequested, shouldDiscloseHe
 import { allowedHosts, isBrowserRequest, isCrossOriginAllowed, isHostAllowed, trustedOriginSet } from './browser-guard.js';
 import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
-import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
+import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
 import { getFreshAntigravityAccount, listAntigravityAccountAliases, parseAntigravityModel, AntigravityCredentialsUnavailableError, type AntigravityAccountCredentials } from './antigravity-accounts.js';
 import { chatToAntigravityRequest, AntigravityRequestError } from './antigravity-translate.js';
 import { forwardToAntigravity } from './antigravity-backend.js';
@@ -5155,10 +5155,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             const rejected = err.status === 400 || err.status === 401;
             res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...(rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}) });
             res.end(JSON.stringify({
-              error: `Grok account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the xAI token endpoint). `
-                + (rejected
-                  ? `Sign in again: \`dario grok remove ${err.alias}\`, then \`dario add grok ${err.alias}\`.`
-                  : 'The next request tries again.'),
+              error: err.lockPath
+                ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one stopped during a refresh. If no other dario is running, delete that file.`
+                : `Grok account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the xAI token endpoint). `
+                  + (rejected
+                    ? `Sign in again: \`dario grok remove ${err.alias}\`, then \`dario add grok ${err.alias}\`.`
+                    : 'The next request tries again.'),
               account: err.alias,
             }));
             return;
@@ -5169,13 +5171,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.end(JSON.stringify({ error: 'The stored Grok account could not be read; see `dario grok list`.' }));
             return;
           }
-          // A name that was prefixed or aliased goes out as the bare model: the body is parsed and
-          // written back as JSON with that field replaced, as the alias and prefix paths below do, so
-          // a number JavaScript cannot hold exactly (an integer past 2^53) goes out rounded. Any other
-          // body goes out as it came in.
-          const grokBody = grokTarget.model === parsedBody.model
-            ? body
-            : Buffer.from(JSON.stringify({ ...parsedBody, model: grokTarget.model }));
+          // A name that was prefixed or aliased goes out as the bare model: the bytes of the body's
+          // model value are replaced and the rest of the body goes out as it came in, as a body whose
+          // name needs no change does whole.
+          const grokBody = grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model);
           if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${grokTarget.model}) → grok subscription (${grokCreds.alias})`);
           await forwardToOpenAI(
             req, res, grokBody,

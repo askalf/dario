@@ -5,7 +5,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -106,7 +106,8 @@ header('dario proxy --model');
 
 header('the store');
 {
-  const { getFreshGrokAccount, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias, parseGrokModel } = await import('../dist/grok-accounts.js');
+  const { getFreshGrokAccount, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias, parseGrokModel, withModelName, GrokCredentialsUnavailableError } = await import('../dist/grok-accounts.js');
+  const { AccountLockedError } = await import('../dist/account-lock.js');
   const one = await getFreshGrokAccount();
   check('the serving account is the first by name', one?.alias === 'work' && one.accessToken === 'grok-at-1', one?.alias);
   check('alias guard', isValidGrokAlias('work.2') && !isValidGrokAlias('../x') && !isValidGrokAlias('') && !isValidGrokAlias('a/b'));
@@ -116,6 +117,19 @@ header('the store');
     && same(parseGrokModel('grok:any-name:high'), 'any-name:high', true) && same(parseGrokModel('XAI:grok-4'), 'grok-4', true)
     && same(parseGrokModel('grok:'), '', true)
     && [parseGrokModel('grok'), parseGrokModel('gpt-4o'), parseGrokModel('xgrok-4'), parseGrokModel('openai:grok-4')].every((v) => v === null));
+
+  const renamed = (text) => withModelName(Buffer.from(text), 'grok-4').toString('utf-8');
+  check('withModelName replaces the model value and leaves every other byte, a number past 2^53 and a "model" inside a string included',
+    renamed('{"model":"grok:grok-4","seed":9007199254740993,"messages":[{"role":"user","content":"say \\"model\\":\\"x\\" {["}]}')
+      === '{"model":"grok-4","seed":9007199254740993,"messages":[{"role":"user","content":"say \\"model\\":\\"x\\" {["}]}');
+  check('it reads an escaped member name and keeps the spacing around the value, and leaves a nested model alone',
+    renamed('{ "tools":[{"model":"inner","n":1.0e400}] ,\n "\\u006dodel" :\t"xai:g" , "top_p":0.10 }')
+      === '{ "tools":[{"model":"inner","n":1.0e400}] ,\n "\\u006dodel" :\t"grok-4" , "top_p":0.10 }');
+  check('it replaces every top-level model member, whatever value each held, and one that ends the body',
+    renamed('{"model":12,"a":{"model":"n"},"model":{"x":["}"]},"b":[1,2],"model":"grok:x"}')
+      === '{"model":"grok-4","a":{"model":"n"},"model":"grok-4","b":[1,2],"model":"grok-4"}');
+  check('it keeps text outside ASCII byte for byte',
+    withModelName(Buffer.from('{"content":"h\u00e9llo \u2603 \ud83d\ude00","model":"grok:x"}'), 'grok-4').equals(Buffer.from('{"content":"h\u00e9llo \u2603 \ud83d\ude00","model":"grok-4"}')));
 
   const pair = (n, expiresAt = Date.now() + 6 * 3_600_000) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, expiresAt });
   const taken = await addGrokAccount('work', pair('other')).then(() => null, (e) => e.message);
@@ -174,14 +188,69 @@ header('the store');
   check('a request that arrives while a refresh is out waits for its result and does not read the file', waited && second === first, `${waited} ${JSON.stringify(second)} ${JSON.stringify(first)}`);
   await removeGrokAccount('race');
 
+  // A removal, and a removal followed by a new sign-in, made while a refresh is out. Both take
+  // the account's lock, which the refresh holds until it has stored its result.
+  const duringRefresh = async (change) => {
+    let done = false;
+    let changing;
+    let early;
+    const refreshed = await heldRefresh(async () => {
+      changing = change().then((v) => { done = true; return v; });
+      await new Promise((r) => setTimeout(r, 150));
+      early = done;
+    });
+    return { refreshed, early, changed: await changing };
+  };
   await addGrokAccount('race', pair('stale', Date.now() - 1000));
-  const gone = await heldRefresh(() => removeGrokAccount('race'));
-  check('an account removed while its refresh was out is not brought back', gone === null && (await readFile(fileOf('race'), 'utf-8').catch(() => null)) === null, JSON.stringify(gone));
+  const gone = await duringRefresh(() => removeGrokAccount('race'));
+  check('a removal made while a refresh is out waits for it, then deletes what the refresh stored',
+    gone.early === false && gone.changed === true && gone.refreshed?.accessToken === 'at-refreshed' && (await readFile(fileOf('race'), 'utf-8').catch(() => null)) === null,
+    JSON.stringify(gone));
 
   await addGrokAccount('race', pair('stale', Date.now() - 1000));
-  const swapped = await heldRefresh(async () => { await removeGrokAccount('race'); await addGrokAccount('race', pair('new')); });
-  check('a sign-in stored under the name while the refresh was out is kept and is the answer',
-    swapped?.accessToken === 'at-new' && (await loadGrokAccount('race')).refreshToken === 'rt-new', JSON.stringify(swapped));
+  const swapped = await duringRefresh(async () => { await removeGrokAccount('race'); return addGrokAccount('race', pair('new')); });
+  check('a sign-in stored under the name while a refresh is out waits too, and is what the file holds afterwards',
+    swapped.early === false && swapped.refreshed?.accessToken === 'at-refreshed' && (await loadGrokAccount('race')).refreshToken === 'rt-new', JSON.stringify(swapped));
+  await removeGrokAccount('race');
+
+  // Another process holding the lock, played by a lock file this test creates and deletes.
+  const lockOf = (alias) => `${fileOf(alias)}.lock`;
+  let tokenAsks = 0;
+  globalThis.fetch = async () => {
+    tokenAsks++;
+    return new Response(JSON.stringify({ access_token: 'at-refreshed', refresh_token: 'rt-refreshed', expires_in: 21600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  await addGrokAccount('race', pair('stale', Date.now() - 1000));
+  await writeFile(lockOf('race'), '');
+  const behind = getFreshGrokAccount(Date.now(), 5000);
+  await new Promise((r) => setTimeout(r, 150));
+  // The other process stores a longer record than the stale one, then lets go.
+  await writeFile(fileOf('race'), JSON.stringify({ ...pair('theirs'), accessToken: 'at-theirs-' + 'x'.repeat(400) }));
+  await unlink(lockOf('race'));
+  const theirs = await behind;
+  check('a refresh that waited for another process\'s lock takes the record that process stored and does not ask xAI again',
+    tokenAsks === 0 && theirs?.refreshToken === 'rt-theirs' && (await loadGrokAccount('race')).refreshToken === 'rt-theirs', `${tokenAsks} ${JSON.stringify(theirs)}`);
+  await removeGrokAccount('race');
+
+  await addGrokAccount('race', pair('stale', Date.now() - 1000));
+  await writeFile(lockOf('race'), '');
+  const locked = await getFreshGrokAccount(Date.now(), 200).then(() => null, (e) => e);
+  check('a lock that stays held fails the refresh with the lock named, without asking xAI or touching the file',
+    locked instanceof GrokCredentialsUnavailableError && locked.lockPath === lockOf('race') && tokenAsks === 0 && (await loadGrokAccount('race')).refreshToken === 'rt-stale',
+    `${locked?.name} ${locked?.lockPath} ${tokenAsks}`);
+  const lockedRemove = await removeGrokAccount('race', 200).then(() => null, (e) => e);
+  const lockedAdd = await addGrokAccount('race', pair('other'), 200).then(() => null, (e) => e);
+  check('and a removal and an add of that account fail the same way, leaving the file and the lock',
+    lockedRemove instanceof AccountLockedError && lockedAdd instanceof AccountLockedError && (await loadGrokAccount('race')).refreshToken === 'rt-stale'
+    && (await stat(lockOf('race')).then(() => true, () => false)), `${lockedRemove?.name} ${lockedAdd?.name}`);
+  await unlink(lockOf('race'));
+
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } });
+  const refused = await getFreshGrokAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  check('a refresh xAI refuses lets go of the lock, and leaves no temporary file',
+    refused instanceof GrokCredentialsUnavailableError && refused.status === 400 && refused.lockPath === undefined
+    && (await readdir(dirname(fileOf('race')))).join(',') === 'race.json', `${refused?.status} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
   await removeGrokAccount('race');
 
   await writeFile(fileOf('aaa'), JSON.stringify({ alias: 'aaa', accessToken: 'x' }));
