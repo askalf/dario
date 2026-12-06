@@ -183,6 +183,29 @@ header('reading an event stream');
       same(got, [{ a: 1 }]) && named.corrupt === true && named.overflow === false && same(after, [{ d: 4 }]) && bare.corrupt === true && cutName.corrupt === true
       && same(plain, [{ b: 2 }, { c: 3 }]) && message.corrupt === false);
   }
+  {
+    // One long line in reads of one character: the pieces held stay few (each read merges into the last
+    // where it can), and the line is read whole when it ends. `pieces` is the reader's own field.
+    const drip = new SseData();
+    const payload = `{"t":"${'d'.repeat(50000)}"}`;
+    let most = 0;
+    for (const ch of `data: ${payload}`) { drip.push(ch); most = Math.max(most, drip.pieces.length); }
+    const whole = drip.push('\n\n');
+    // Reads that shrink by one each time, then one large read: the pieces before it are merged in one join.
+    const ladder = new SseData();
+    ladder.push('data: {"t":"');
+    for (let n = 300; n > 0; n--) ladder.push('l'.repeat(n));
+    const rungs = ladder.pieces.length;
+    ladder.push('L'.repeat(60000));
+    const afterLarge = ladder.pieces.length;
+    const laddered = ladder.push('"}\n\n');
+    const crSplit = new SseData();
+    const parts = [...crSplit.push('data: {"a":1}\r'), ...crSplit.push('\n\r'), ...crSplit.push('\ndata: {"b":2}\r\n\r\n')];
+    check('a line that arrives one character at a time, or in reads that shrink and then one large one, is held in a few merged pieces and read whole at its end; a CRLF split between reads is still one line end',
+      most <= 20 && whole.length === 1 && whole[0].t.length === 50000 && drip.pieces.length === 0 && !drip.corrupt
+      && rungs <= 20 && afterLarge === 1 && laddered.length === 1 && laddered[0].t.length === 45150 + 60000
+      && same(parts, [{ a: 1 }, { b: 2 }]) && !crSplit.corrupt, `${most} ${rungs} ${afterLarge} ${whole.length} ${JSON.stringify(parts)}`);
+  }
   for (const [nl, label] of [['\n', 'LF'], ['\r\n', 'CRLF'], ['\r', 'CR']]) {
     const s = new SseData();
     const got = s.push(`data: {"x":1}${nl}${nl}data: {"y":2}${nl}${nl}`);

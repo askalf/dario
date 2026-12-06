@@ -211,7 +211,11 @@ const MAX_EVENT_CHARS = 16 * 1024 * 1024;
  * of an event whose text held a number its parsed form does not keep exactly.
  */
 export class SseData {
-  private buffer = '';
+  // The line being read, in the pieces it came in: it has no line end in it yet. Pieces are merged as they
+  // come so that few are held (each at least twice as long as the one after it), and the line is joined
+  // once, when it ends.
+  private pieces: string[] = [];
+  private heldChars = 0;
   // Set when the last read ended on a CR, which was taken as a line end: an LF that opens the next read is the rest of that CRLF.
   private afterCr = false;
   private dataLines: string[] = [];
@@ -231,7 +235,8 @@ export class SseData {
   private drop(): void {
     this.overflow = true;
     this.corrupt = true;
-    this.buffer = '';
+    this.pieces = [];
+    this.heldChars = 0;
     this.dataLines = [];
     this.eventChars = 0;
     this.eventType = '';
@@ -281,45 +286,67 @@ export class SseData {
     return undefined;
   }
 
+  // Hold a piece of a line that has not ended. It is merged with the pieces before it for as long as what
+  // is merged is more than half the piece before that, in one join. So a piece that is merged into a
+  // larger one grows by half or more each time: no character is copied more than a few dozen times, and
+  // the pieces held are few, however small the reads.
+  private hold(piece: string): void {
+    this.heldChars += piece.length;
+    const p = this.pieces;
+    let from = p.length;
+    let chars = piece.length;
+    while (from > 0 && chars * 2 > p[from - 1].length) {
+      from--;
+      chars += p[from].length;
+    }
+    p.push(from === p.length ? piece : [...p.splice(from), piece].join(''));
+  }
+
+  // The line that `tail` ends: what was held of it, then `tail`.
+  private line(tail: string): string {
+    if (this.pieces.length === 0) return tail;
+    const whole = [...this.pieces, tail].join('');
+    this.pieces = [];
+    this.heldChars = 0;
+    return whole;
+  }
+
   push(text: string): unknown[] {
     if (this.overflow) return [];
     if (this.afterCr && text !== '') {
       if (text.startsWith('\n')) text = text.slice(1);
       this.afterCr = false;
     }
-    // What was held back from the last read has no line end in it, so the search starts past it; and
-    // a CR or LF is looked for again only once the one last found is behind, never once none is left.
-    const held = this.buffer.length;
-    this.buffer += text;
+    // Only the new text is searched: what is held has no line end in it. A CR or LF is looked for again
+    // only once the one last found is behind, never once none is left.
     const out: unknown[] = [];
     let i = 0;
     let cr = -2;
     let lf = -2;
     for (;;) {
-      const from = Math.max(i, held);
-      if (cr !== -1 && cr < from) cr = this.buffer.indexOf('\r', from);
-      if (lf !== -1 && lf < from) lf = this.buffer.indexOf('\n', from);
+      if (cr !== -1 && cr < i) cr = text.indexOf('\r', i);
+      if (lf !== -1 && lf < i) lf = text.indexOf('\n', i);
       if (cr === -1 && lf === -1) break;
       let end: number;
       let next: number;
       if (cr !== -1 && (lf === -1 || cr < lf)) {
         // A CR at the very end is a line end now, so an event it completes is not held for the next read.
-        if (cr === this.buffer.length - 1) this.afterCr = true;
+        if (cr === text.length - 1) this.afterCr = true;
         end = cr;
-        next = this.buffer[cr + 1] === '\n' ? cr + 2 : cr + 1;
+        next = text[cr + 1] === '\n' ? cr + 2 : cr + 1;
       } else {
         end = lf;
         next = lf + 1;
       }
-      const ev = this.take(this.buffer.slice(i, end));
+      const ev = this.take(this.line(text.slice(i, end)));
       if (this.overflow) return out;
       i = next;
       if (ev !== undefined) out.push(ev);
     }
-    this.buffer = this.buffer.slice(i);
+    if (i < text.length) this.hold(text.slice(i));
     // A line that has not ended is charged as it will be once it has, so the bound falls at the same
     // place however the bytes were split into reads.
-    if (this.buffer.length > 0 && this.eventChars + this.buffer.length + 1 > this.maxEvent) this.drop();
+    if (this.heldChars > 0 && this.eventChars + this.heldChars + 1 > this.maxEvent) this.drop();
     return out;
   }
 
@@ -329,10 +356,7 @@ export class SseData {
    * after them) is not given as an event, and sets `corrupt`.
    */
   end(): void {
-    if (this.buffer.length > 0) {
-      this.take(this.buffer);
-      this.buffer = '';
-    }
+    if (this.heldChars > 0) this.take(this.line(''));
     if (this.sawData || this.eventType === 'error') {
       this.dataLines = [];
       this.eventChars = 0;
