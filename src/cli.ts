@@ -2223,7 +2223,8 @@ async function antigravity() {
       console.error('');
       process.exit(1);
     }
-    // A lock that stays held (another dario writing the account, or one stopped while it was) is thrown.
+    // A lock that stays held (another dario writing the account, or one stopped while it was) is
+    // thrown, as is a file system error other than there being no such file.
     const removed = await removeAntigravityAccount(alias).catch((err: unknown) => {
       console.error(`[dario] ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
