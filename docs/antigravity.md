@@ -57,7 +57,7 @@ The name after the prefix is sent to Antigravity as it is. Which names it accept
 - **A server-wide `--model`.** `dario proxy --model=antigravity:...` is refused at startup; name the model in the request.
 - **Shadow compare.** `x-dario-compare` is not applied to a request the Antigravity account serves.
 - **The startup login check and `/health`.** An Antigravity account does not count for either.
-- **Two proxies on one account file.** Refreshes are not coordinated between processes that share `~/.dario`.
+- **A lock left behind.** An add, a removal and a refresh hold a lock file beside the account (`NAME.json.lock`), so two proxies that share `~/.dario` do not refresh the same sign-in at once. dario never takes a lock from its holder, so one stopped in the middle of a refresh leaves the file: requests then answer `503` naming it, `dario antigravity remove NAME` fails naming it too, and deleting the file clears it.
 
 ## Keeping it working
 

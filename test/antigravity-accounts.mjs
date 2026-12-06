@@ -6,7 +6,7 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -187,7 +187,8 @@ header('dario proxy --model');
 
 header('the store');
 {
-  const { getFreshAntigravityAccount, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias, parseAntigravityModel } = await import('../dist/antigravity-accounts.js');
+  const { getFreshAntigravityAccount, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias, parseAntigravityModel, AntigravityCredentialsUnavailableError } = await import('../dist/antigravity-accounts.js');
+  const { AccountLockedError } = await import('../dist/account-lock.js');
   const one = await getFreshAntigravityAccount();
   check('the serving account is the first by name, with the client secret the sign-in stored', one?.alias === 'work' && one.accessToken === 'agy-at-1' && one.projectId === 'proj-obj' && one.clientSecret === 'agy-client-secret-test' && one.clientId.endsWith('.apps.googleusercontent.com'), one?.alias);
   check('alias guard', isValidAntigravityAlias('work.2') && !isValidAntigravityAlias('../x') && !isValidAntigravityAlias('') && !isValidAntigravityAlias('a/b'));
@@ -258,14 +259,70 @@ header('the store');
   check('a request that arrives while a refresh is out waits for its result and does not read the file', waited && second === first, `${waited} ${JSON.stringify(second)} ${JSON.stringify(first)}`);
   await removeAntigravityAccount('race');
 
+  // A removal, and a removal followed by a new sign-in, made while a refresh is out. Both take
+  // the account's lock, which the refresh holds until it has stored its result.
+  const duringRefresh = async (change) => {
+    let done = false;
+    let changing;
+    let early;
+    const refreshed = await heldRefresh(async () => {
+      changing = change().then((v) => { done = true; return v; });
+      await new Promise((r) => setTimeout(r, 150));
+      early = done;
+    });
+    return { refreshed, early, changed: await changing };
+  };
   await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
-  const gone = await heldRefresh(() => removeAntigravityAccount('race'));
-  check('an account removed while its refresh was out is not brought back', gone === null && (await readFile(fileOf('race'), 'utf-8').catch(() => null)) === null, JSON.stringify(gone));
+  const gone = await duringRefresh(() => removeAntigravityAccount('race'));
+  check('a removal made while a refresh is out waits for it, then deletes what the refresh stored',
+    gone.early === false && gone.changed === true && gone.refreshed?.accessToken === 'at-refreshed' && (await readFile(fileOf('race'), 'utf-8').catch(() => null)) === null,
+    JSON.stringify(gone));
 
   await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
-  const swapped = await heldRefresh(async () => { await removeAntigravityAccount('race'); await addAntigravityAccount('race', pair('new'), 'proj-new', CLIENT, SECRET); });
-  check('a sign-in stored under the name while the refresh was out is kept and is the answer',
-    swapped?.accessToken === 'at-new' && swapped.projectId === 'proj-new' && (await loadAntigravityAccount('race')).refreshToken === 'rt-new', JSON.stringify(swapped));
+  const swapped = await duringRefresh(async () => { await removeAntigravityAccount('race'); return addAntigravityAccount('race', pair('new'), 'proj-new', CLIENT, SECRET); });
+  const afterSwap = await loadAntigravityAccount('race');
+  check('a sign-in stored under the name while a refresh is out waits too, and is what the file holds afterwards',
+    swapped.early === false && swapped.refreshed?.accessToken === 'at-refreshed' && afterSwap.refreshToken === 'rt-new' && afterSwap.projectId === 'proj-new', JSON.stringify(swapped));
+  await removeAntigravityAccount('race');
+
+  // Another process holding the lock, played by a lock file this test creates and deletes.
+  const lockOf = (alias) => `${fileOf(alias)}.lock`;
+  let tokenAsks = 0;
+  globalThis.fetch = async () => {
+    tokenAsks++;
+    return new Response(JSON.stringify({ access_token: 'at-refreshed', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  await writeFile(lockOf('race'), '');
+  const behind = getFreshAntigravityAccount(Date.now(), 5000);
+  await new Promise((r) => setTimeout(r, 150));
+  // The other process stores a longer record than the stale one, then lets go.
+  await writeFile(fileOf('race'), JSON.stringify({ ...pair('theirs'), accessToken: 'at-theirs-' + 'x'.repeat(400), projectId: 'proj-race', clientId: CLIENT, clientSecret: SECRET }));
+  await unlink(lockOf('race'));
+  const theirs = await behind;
+  check('a refresh that waited for another process\'s lock takes the record that process stored and does not ask Google again',
+    tokenAsks === 0 && theirs?.refreshToken === 'rt-theirs' && (await loadAntigravityAccount('race')).refreshToken === 'rt-theirs', `${tokenAsks} ${JSON.stringify(theirs)}`);
+  await removeAntigravityAccount('race');
+
+  await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  await writeFile(lockOf('race'), '');
+  const locked = await getFreshAntigravityAccount(Date.now(), 200).then(() => null, (e) => e);
+  check('a lock that stays held fails the refresh with the lock named, without asking Google or touching the file',
+    locked instanceof AntigravityCredentialsUnavailableError && locked.lockPath === lockOf('race') && tokenAsks === 0 && (await loadAntigravityAccount('race')).refreshToken === 'rt-stale',
+    `${locked?.name} ${locked?.lockPath} ${tokenAsks}`);
+  const lockedRemove = await removeAntigravityAccount('race', 200).then(() => null, (e) => e);
+  const lockedAdd = await addAntigravityAccount('race', pair('other'), 'proj-other', CLIENT, SECRET, 200).then(() => null, (e) => e);
+  check('and a removal and an add of that account fail the same way, leaving the file and the lock',
+    lockedRemove instanceof AccountLockedError && lockedAdd instanceof AccountLockedError && (await loadAntigravityAccount('race')).refreshToken === 'rt-stale'
+    && (await stat(lockOf('race')).then(() => true, () => false)), `${lockedRemove?.name} ${lockedAdd?.name}`);
+  await unlink(lockOf('race'));
+
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } });
+  const refused = await getFreshAntigravityAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  check('a refresh Google refuses lets go of the lock, and leaves no temporary file',
+    refused instanceof AntigravityCredentialsUnavailableError && refused.status === 400 && refused.lockPath === undefined
+    && (await readdir(dirname(fileOf('race')))).join(',') === 'race.json', `${refused?.status} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
   await removeAntigravityAccount('race');
 
   await addAntigravityAccount('soon', pair('soon', Date.now() + 10 * 60_000), 'proj-soon', CLIENT, SECRET);

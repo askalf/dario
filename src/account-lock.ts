@@ -1,6 +1,7 @@
 /**
  * A lock file beside an account file, for the stores whose writes must not
- * cross between processes that share ~/.dario (grok-accounts.ts).
+ * cross between processes that share ~/.dario (grok-accounts.ts,
+ * antigravity-accounts.ts).
  *
  * `<path>.lock` is created with O_EXCL, so one holder wins. A caller that finds
  * it taken tries again until `waitMs` has passed, then fails. An existing lock

@@ -2222,7 +2222,12 @@ async function antigravity() {
       console.error('');
       process.exit(1);
     }
-    if (await removeAntigravityAccount(alias)) {
+    // A lock that stays held (another dario writing the account, or one stopped while it was) is thrown.
+    const removed = await removeAntigravityAccount(alias).catch((err: unknown) => {
+      console.error(`[dario] ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    });
+    if (removed) {
       console.log(`[dario] Antigravity account "${alias}" removed.`);
     } else {
       console.error(`[dario] No Antigravity account "${alias}" found.`);

@@ -7,18 +7,17 @@
  * A record holds the token pair, the Google Cloud project Antigravity
  * assigned the account, and the OAuth client id and secret the user signed in
  * with (a refresh needs them again, and the proxy's environment may differ).
- * The three writes take no lock and lean on the open mode for what they
- * guarantee: an add creates the file and fails if the name exists, so it never
- * overwrites one; a removal unlinks it; a refresh writes through a handle
- * opened on the existing file, so it never recreates one already unlinked. A
- * read in this process, and the refresh that may follow it, is one operation
- * at a time, so none overlaps that write; a reader in another process can
- * still catch a record part-written.
+ * An add, a removal and a refresh each run holding the account's lock file
+ * (account-lock.ts), so they never overlap, in this process or in another one
+ * that shares ~/.dario. A record is published whole, by rename, so a reader
+ * (which takes no lock) sees the old record or the new one.
  */
-import { open, readFile, mkdir, unlink, readdir } from 'node:fs/promises';
+import { readFile, mkdir, unlink, readdir, stat } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { AntigravityRefreshError, refreshAntigravityAccessToken, type AntigravityTokens } from './antigravity-oauth.js';
+import { AccountLockedError, withAccountLock } from './account-lock.js';
+import { durableWriteFile } from './durable-write.js';
 
 const ANTIGRAVITY_ACCOUNTS_DIR = join(homedir(), '.dario', 'antigravity-accounts');
 
@@ -93,34 +92,49 @@ export async function loadAntigravityAccount(alias: string): Promise<Antigravity
 }
 
 /**
- * Store a finished sign-in as a new account `alias`. The file is created,
- * never replaced: when one of that name exists this throws and the existing
- * account stands.
+ * How long a store operation waits for the account's lock. A refresh in
+ * another process holds it for one token request, which gives up after 30
+ * seconds (antigravity-oauth.ts).
  */
-export async function addAntigravityAccount(alias: string, tokens: AntigravityTokens, projectId: string, clientId: string, clientSecret: string): Promise<AntigravityAccountCredentials> {
+const LOCK_WAIT_MS = 35_000;
+
+/**
+ * Store a finished sign-in as a new account `alias`. The file is created,
+ * never replaced: when one of that name exists, whatever it holds, this throws
+ * and the existing file stands. Throws AccountLockedError when the account's
+ * lock stays held.
+ */
+export async function addAntigravityAccount(alias: string, tokens: AntigravityTokens, projectId: string, clientId: string, clientSecret: string, lockWaitMs: number = LOCK_WAIT_MS): Promise<AntigravityAccountCredentials> {
   const path = safeAliasPath(alias);
   if (!path) throw new Error(`invalid Antigravity account alias: ${alias}`);
   const creds: AntigravityAccountCredentials = { alias, ...tokens, projectId, clientId, clientSecret };
   await mkdir(ANTIGRAVITY_ACCOUNTS_DIR, { recursive: true, mode: 0o700 });
-  const fh = await open(path, 'wx', 0o600).catch((err: NodeJS.ErrnoException) => {
-    throw err.code === 'EEXIST' ? new Error(`Antigravity account "${alias}" already exists`) : err;
+  return withAccountLock(path, lockWaitMs, async () => {
+    const exists = await stat(path).then(() => true, (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return false;
+      throw err;
+    });
+    if (exists) throw new Error(`Antigravity account "${alias}" already exists`);
+    await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
+    return creds;
   });
-  try {
-    await fh.writeFile(JSON.stringify(creds, null, 2));
-    await fh.sync();
-  } finally {
-    await fh.close();
-  }
-  return creds;
 }
 
-export async function removeAntigravityAccount(alias: string): Promise<boolean> {
+/**
+ * Delete the account's file: false when there is none. A refresh that is out
+ * holds the lock, so the removal waits for it and then deletes what it stored.
+ * Throws AccountLockedError when the lock stays held.
+ */
+export async function removeAntigravityAccount(alias: string, lockWaitMs: number = LOCK_WAIT_MS): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
   try {
-    await unlink(path);
-    return true;
-  } catch {
+    return await withAccountLock(path, lockWaitMs, async () => {
+      await unlink(path);
+      return true;
+    });
+  } catch (err) {
+    if (err instanceof AccountLockedError) throw err;
     return false;
   }
 }
@@ -128,16 +142,19 @@ export async function removeAntigravityAccount(alias: string): Promise<boolean> 
 /**
  * The stored account cannot serve: its refresh was rejected (`status` 400 or
  * 401: sign in again) or could not be made or stored (the status Google
- * answered, or 0 for anything else).
+ * answered, or 0 for anything else). `lockPath` is set when the reason is the
+ * account's lock, still held when the wait ran out.
  */
 export class AntigravityCredentialsUnavailableError extends Error {
   readonly alias: string;
   readonly status: number;
-  constructor(alias: string, status: number) {
-    super(`Antigravity account "${alias}" could not refresh its sign-in (${status || 'no response'})`);
+  readonly lockPath?: string;
+  constructor(alias: string, status: number, lockPath?: string) {
+    super(`Antigravity account "${alias}" could not refresh its sign-in (${lockPath ? 'its lock is held' : status || 'no response'})`);
     this.name = 'AntigravityCredentialsUnavailableError';
     this.alias = alias;
     this.status = status;
+    this.lockPath = lockPath;
   }
 }
 
@@ -146,9 +163,8 @@ const REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
 /**
  * One read of an account at a time in this process, with the refresh that may
- * follow it: a request that arrives while one is out waits for its result. A
- * refresh writes the file in place, so a read alongside it could catch part
- * of a record.
+ * follow it: a request that arrives while one is out waits for its result, so
+ * a process asks for the lock once however many requests are waiting.
  */
 const serving = new Map<string, Promise<AntigravityAccountCredentials | null>>();
 /**
@@ -159,56 +175,40 @@ const serving = new Map<string, Promise<AntigravityAccountCredentials | null>>()
 const rejectedRefresh = new Map<string, { refreshToken: string; status: number }>();
 
 /**
- * Store what a refresh returned, and answer with what the account holds
- * afterwards: null when it has no file.
+ * Refresh the account and store the result, holding its lock from the read
+ * through the token request to the write. The file is read again under the
+ * lock: while this process waited, another may have refreshed the sign-in
+ * (its record is the answer, and Google is not asked again), removed it (null)
+ * or replaced it (the new one is refreshed if it needs it). An add and a
+ * removal take the same lock, so neither happens during the token request.
+ * The record keeps its project and its client id and secret.
  *
- * The file is opened without creating it, then read and written through that
- * one handle, so a removed account is not brought back and a sign-in added
- * under the name since then is not written over (an add only creates a file,
- * so it is a different file from the one this handle is on). When the file no
- * longer holds the sign-in that was refreshed it is left as it is and its
- * record is the answer. Two processes that reach this point for one sign-in
- * at the same moment are not kept apart: their writes and truncates can
- * interleave and leave a file that is not a record, which then needs a new
- * sign-in (dario antigravity list shows it unreadable).
+ * Every failure is an AntigravityCredentialsUnavailableError: the status of a
+ * refresh Google answered, 0 for anything else (no response, an answer that is
+ * not a token, a write that failed, a lock that stayed held).
  */
-async function commitAntigravityRefresh(before: AntigravityAccountCredentials, tokens: AntigravityTokens): Promise<AntigravityAccountCredentials | null> {
-  const path = safeAliasPath(before.alias);
+async function refreshAntigravityAccount(alias: string, now: number, lockWaitMs: number): Promise<AntigravityAccountCredentials | null> {
+  const path = safeAliasPath(alias);
   if (!path) return null;
-  const fh = await open(path, 'r+').catch((err: NodeJS.ErrnoException) => {
-    if (err.code === 'ENOENT') return null;
-    throw err;
-  });
-  if (!fh) return null;
+  let offered: string | null = null;
   try {
-    const current = parseRecord(before.alias, await fh.readFile('utf-8'));
-    if (!current || current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken) return current;
-    const updated: AntigravityAccountCredentials = { alias: before.alias, ...tokens, projectId: current.projectId, clientId: current.clientId, clientSecret: current.clientSecret };
-    const data = Buffer.from(JSON.stringify(updated, null, 2));
-    // A write may take fewer bytes than it was given; the file is cut to length only once all are in.
-    for (let done = 0; done < data.length;) {
-      done += (await fh.write(data, done, data.length - done, done)).bytesWritten;
-    }
-    await fh.truncate(data.length);
-    await fh.sync();
-    return updated;
-  } finally {
-    await fh.close();
-  }
-}
-
-/**
- * Refresh and store. Every failure is an AntigravityCredentialsUnavailableError:
- * the status of a refresh Google answered, 0 for anything else (no response,
- * an answer that is not a token, a write that failed).
- */
-async function refreshAntigravityAccount(creds: AntigravityAccountCredentials): Promise<AntigravityAccountCredentials | null> {
-  try {
-    return await commitAntigravityRefresh(creds, await refreshAntigravityAccessToken(creds.refreshToken, creds.clientSecret, creds.clientId));
+    return await withAccountLock(path, lockWaitMs, async () => {
+      const creds = await loadAntigravityAccount(alias);
+      if (!creds || now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
+      const rejected = rejectedRefresh.get(alias);
+      if (rejected?.refreshToken === creds.refreshToken) throw new AntigravityCredentialsUnavailableError(alias, rejected.status);
+      offered = creds.refreshToken;
+      const tokens = await refreshAntigravityAccessToken(creds.refreshToken, creds.clientSecret, creds.clientId);
+      const updated: AntigravityAccountCredentials = { alias, ...tokens, projectId: creds.projectId, clientId: creds.clientId, clientSecret: creds.clientSecret };
+      await durableWriteFile(path, JSON.stringify(updated, null, 2), 0o600);
+      return updated;
+    });
   } catch (err) {
+    if (err instanceof AntigravityCredentialsUnavailableError) throw err;
+    if (err instanceof AccountLockedError) throw new AntigravityCredentialsUnavailableError(alias, 0, err.lockPath);
     const status = err instanceof AntigravityRefreshError ? err.status : 0;
-    if (status === 400 || status === 401) rejectedRefresh.set(creds.alias, { refreshToken: creds.refreshToken, status });
-    throw new AntigravityCredentialsUnavailableError(creds.alias, status);
+    if (offered !== null && (status === 400 || status === 401)) rejectedRefresh.set(alias, { refreshToken: offered, status });
+    throw new AntigravityCredentialsUnavailableError(alias, status);
   }
 }
 
@@ -218,22 +218,21 @@ async function refreshAntigravityAccount(creds: AntigravityAccountCredentials): 
  * AntigravityCredentialsUnavailableError, and nothing else, when the stored
  * one cannot refresh.
  */
-export async function getFreshAntigravityAccount(now: number = Date.now()): Promise<AntigravityAccountCredentials | null> {
+export async function getFreshAntigravityAccount(now: number = Date.now(), lockWaitMs: number = LOCK_WAIT_MS): Promise<AntigravityAccountCredentials | null> {
   const [alias] = await listAntigravityAccountAliases();
   if (!alias) return null;
   let out = serving.get(alias);
   if (!out) {
-    out = readAndRefresh(alias, now).finally(() => { serving.delete(alias); });
+    out = readAndRefresh(alias, now, lockWaitMs).finally(() => { serving.delete(alias); });
     serving.set(alias, out);
   }
   return out;
 }
 
-async function readAndRefresh(alias: string, now: number): Promise<AntigravityAccountCredentials | null> {
+/** The stored record when its token is not about to expire, read without the lock; otherwise a refresh. */
+async function readAndRefresh(alias: string, now: number, lockWaitMs: number): Promise<AntigravityAccountCredentials | null> {
   const creds = await loadAntigravityAccount(alias);
   if (!creds) return null;
   if (now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
-  const rejected = rejectedRefresh.get(alias);
-  if (rejected?.refreshToken === creds.refreshToken) throw new AntigravityCredentialsUnavailableError(alias, rejected.status);
-  return refreshAntigravityAccount(creds);
+  return refreshAntigravityAccount(alias, now, lockWaitMs);
 }

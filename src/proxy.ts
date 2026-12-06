@@ -5247,10 +5247,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const rejected = err.status === 400 || err.status === 401;
           res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...(rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}) });
           res.end(JSON.stringify({
-            error: `Antigravity account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the Google token endpoint). `
-              + (rejected
-                ? `Sign in again: \`dario antigravity remove ${err.alias}\`, then \`dario add antigravity ${err.alias} --accept-risk\`.`
-                : 'The next request tries again.'),
+            error: err.lockPath
+              ? `Antigravity account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/antigravity-accounts) is held by another dario process, or was left by one stopped during a refresh. If no other dario is running, delete that file.`
+              : `Antigravity account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the Google token endpoint). `
+                + (rejected
+                  ? `Sign in again: \`dario antigravity remove ${err.alias}\`, then \`dario add antigravity ${err.alias} --accept-risk\`.`
+                  : 'The next request tries again.'),
             account: err.alias,
           }));
           return;
