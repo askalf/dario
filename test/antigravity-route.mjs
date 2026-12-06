@@ -116,6 +116,18 @@ const google = createServer((req, res) => {
         res.end(event(text('half an ans')));
         return;
       }
+      if (sent.model === 'agy-badutf8') {
+        // A function call that ends the turn, with one byte in its arguments that is not UTF-8.
+        const whole = event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'a?b' } } }] }, finishReason: 'STOP' }] });
+        const at = whole.indexOf('?');
+        res.end(Buffer.concat([Buffer.from(whole.slice(0, at)), Buffer.from([0xff]), Buffer.from(whole.slice(at + 1))]));
+        return;
+      }
+      if (sent.model === 'agy-badtail') {
+        // A whole function call, then the stream ends part way through a character.
+        res.end(Buffer.concat([Buffer.from(event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'a' } } }] }, finishReason: 'STOP' }] })), Buffer.from([0xe2, 0x82])]));
+        return;
+      }
       if (sent.model === 'agy-tools') {
         res.end(event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'a' } } }] }, finishReason: 'STOP' }] }));
         return;
@@ -272,6 +284,20 @@ header('a stored account serves /v1/chat/completions under the prefix');
   check('a function call comes back as a tool call, and the declared tool went out',
     toolChoice.finish_reason === 'tool_calls' && toolChoice.message.tool_calls[0].function.name === 'read' && toolChoice.message.tool_calls[0].function.arguments === '{"path":"a"}'
     && calls.at(-1).sent.request.tools[0].functionDeclarations[0].name === 'read', tools.body.slice(0, 400));
+
+  const readTool = { tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }] };
+  const badUtf8 = await chat('antigravity:agy-badutf8', readTool);
+  const badUtf8Stream = await chat('antigravity:agy-badutf8', { ...readTool, stream: true });
+  check('a function call with a byte that is not UTF-8 in its arguments is released in neither shape: a 502, and a stream that ends with no call and no [DONE]',
+    badUtf8.status === 502 && badUtf8.body.includes('upstream_incomplete') && !badUtf8.body.includes('tool_calls')
+    && badUtf8Stream.status === 200 && !badUtf8Stream.body.includes('tool_calls') && !badUtf8Stream.body.includes('[DONE]'),
+    `${badUtf8.status} ${badUtf8.body.slice(0, 200)} | ${badUtf8Stream.status} ${badUtf8Stream.body.slice(0, 200)}`);
+  const badTail = await chat('antigravity:agy-badtail', readTool);
+  const badTailStream = await chat('antigravity:agy-badtail', { ...readTool, stream: true });
+  check('and so is one in a stream that ends part way through a character',
+    badTail.status === 502 && badTail.body.includes('upstream_incomplete') && !badTail.body.includes('tool_calls')
+    && badTailStream.status === 200 && !badTailStream.body.includes('tool_calls') && !badTailStream.body.includes('[DONE]'),
+    `${badTail.status} ${badTail.body.slice(0, 200)} | ${badTailStream.status} ${badTailStream.body.slice(0, 200)}`);
 
   const cut = await chat('antigravity:agy-cut');
   check('an answer Antigravity cuts short is a 502, not half an answer passed off as whole', cut.status === 502 && cut.body.includes('upstream_incomplete') && !cut.body.includes('half an ans'), `${cut.status} ${cut.body.slice(0, 200)}`);

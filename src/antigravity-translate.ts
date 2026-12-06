@@ -119,6 +119,11 @@ export function chatToAntigravityRequest(body: Json): Json {
       if (!isObject(fn) || typeof fn.name !== 'string' || !fn.name) {
         throw new AntigravityRequestError(`tools[${i}]: only function tools with a name are served on the Antigravity route`);
       }
+      // A schema that was sent and is not an object (JSON Schema allows `true` and `false`) is not
+      // swapped for one that permits other arguments.
+      if (fn.parameters !== undefined && fn.parameters !== null && !isObject(fn.parameters)) {
+        throw new AntigravityRequestError(`tools[${i}]: parameters must be a JSON Schema object on the Antigravity route`);
+      }
       toolNames.push(fn.name);
       return {
         name: fn.name,
@@ -198,12 +203,18 @@ export class SseData {
       if (text.startsWith('\n')) text = text.slice(1);
       this.afterCr = false;
     }
+    // What was held back from the last read has no line end in it, so the search starts past it; and
+    // a CR or LF is looked for again only once the one last found is behind, never once none is left.
+    const held = this.buffer.length;
     this.buffer += text;
     const out: unknown[] = [];
     let i = 0;
+    let cr = -2;
+    let lf = -2;
     for (;;) {
-      const cr = this.buffer.indexOf('\r', i);
-      const lf = this.buffer.indexOf('\n', i);
+      const from = Math.max(i, held);
+      if (cr !== -1 && cr < from) cr = this.buffer.indexOf('\r', from);
+      if (lf !== -1 && lf < from) lf = this.buffer.indexOf('\n', from);
       if (cr === -1 && lf === -1) break;
       let end: number;
       let next: number;

@@ -103,6 +103,9 @@ header('what the route cannot carry is refused, not dropped');
 {
   check('an image part', /only text content parts/.test(refused({ messages: [user([{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }])] }) ?? ''));
   check('a tool that is not a function', /tools\[0\]/.test(refused({ messages: [user('x')], tools: [{ type: 'web_search' }] }) ?? ''));
+  check('a tool whose schema was sent and is not an object (false, true, a list), while one with none, or null, is taken',
+    [false, true, ['object']].every((parameters) => /tools\[0\]: parameters must be a JSON Schema object/.test(refused({ messages: [user('x')], tools: [{ type: 'function', function: { name: 'f', parameters } }] }) ?? ''))
+    && refused({ messages: [user('x')], tools: [{ type: 'function', function: { name: 'f' } }, { type: 'function', function: { name: 'g', parameters: null } }] }) === null);
   check('n above 1', /n other than 1/.test(refused({ messages: [user('x')], n: 2 }) ?? ''));
   check('a response_format other than text', /response_format/.test(refused({ messages: [user('x')], response_format: { type: 'json_object' } }) ?? ''));
   check('a response_format that is a string or an array does not slip past the text-only check',
@@ -220,6 +223,19 @@ header('an answer');
   noArgs.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f' } }] }, finishReason: 'STOP' }] });
   check('a call sent with no arguments at all is released with an empty object',
     noArgs.finished === true && noArgs.completion().choices[0].message.tool_calls?.[0]?.function.arguments === '{}', JSON.stringify(noArgs.completion()));
+  {
+    // Many LF-only lines in one read, and a long line that arrives over many reads.
+    const many = new SseData();
+    const got = many.push('data: {"n":1}\n\n'.repeat(2000));
+    const slow = new SseData();
+    const long = `data: {"t":"${'x'.repeat(5000)}"}`;
+    const early = [];
+    for (let at = 0; at < long.length; at += 7) early.push(...slow.push(long.slice(at, at + 7)));
+    const late = slow.push('\r\n\r\n');
+    check('many LF-only lines in one read, and a long line split over many reads, each give their events once',
+      got.length === 2000 && got.every((e) => e.n === 1) && early.length === 0 && late.length === 1 && late[0].t.length === 5000 && !many.corrupt && !slow.corrupt,
+      `${got.length} ${early.length} ${late.length}`);
+  }
   const noCopy = new AntigravityAnswer('i', 'm', 1, false);
   const noCopyChunks = noCopy.push({ candidates: [{ content: { parts: [{ text: 'sent on' }] }, finishReason: 'STOP' }] });
   check('an answer made for a stream sends the text in its chunk and keeps no copy of it',

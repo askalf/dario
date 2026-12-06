@@ -192,7 +192,18 @@ export async function forwardToAntigravity(
     timeout.streaming();
     const answer = new AntigravityAnswer(`chatcmpl-${randomUUID().replace(/-/g, '')}`, model, Math.floor(Date.now() / 1000), !stream.on);
     const events = new SseData();
-    const decoder = new TextDecoder();
+    // Bytes that are not UTF-8 are not replaced with a stand-in character, which could hand the client
+    // a function call whose arguments Antigravity did not send: the answer ends there, incomplete.
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const decoding = { failed: false };
+    const decoded = (bytes?: Uint8Array): string => {
+      try {
+        return bytes ? decoder.decode(bytes, { stream: true }) : decoder.decode();
+      } catch {
+        decoding.failed = true;
+        return '';
+      }
+    };
     // When res.write says its buffer is full, wait for it to drain (or for the client to leave)
     // before writing more, so a slow reader does not pile the rest of the answer up in memory.
     const writeChunk = async (s: string): Promise<void> => {
@@ -217,15 +228,22 @@ export async function forwardToAntigravity(
           const { done, value } = await reader.read();
           timeout.touch();
           if (done) break;
-          for (const event of events.push(decoder.decode(value, { stream: true }))) await send(answer.push(event));
+          const read = decoded(value);
+          if (decoding.failed) {
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+          for (const event of events.push(read)) await send(answer.push(event));
         }
       } finally {
         reader.releaseLock();
       }
     }
-    for (const event of events.end()) await send(answer.push(event));
-    // A data event that did not parse leaves the answer incomplete, like one that stopped early.
-    const complete = answer.finished && !events.corrupt;
+    // The end of the stream is the end of the text too: a character left unfinished there fails the decoding.
+    const last = decoding.failed ? '' : decoded();
+    if (!decoding.failed) for (const event of [...events.push(last), ...events.end()]) await send(answer.push(event));
+    // A data event that did not parse, or bytes that were not UTF-8, leave the answer incomplete, like one that stopped early.
+    const complete = answer.finished && !events.corrupt && !decoding.failed;
 
     if (downstreamClosed) {
       // The client is gone; there is nothing to answer.
