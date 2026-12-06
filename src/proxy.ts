@@ -18,7 +18,7 @@ import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity } from './body-identity.js';
 import { foldTiming, timingHeaders, timingLogFields, type RequestTiming } from './timing.js';
 import { describeTemplate, detectDrift, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
-import { AccountPool, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, maskEmail } from './pool.js';
+import { AccountPool, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, weeklyWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, maskEmail } from './pool.js';
 import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
 import { AccountSync, DEFAULT_ACCOUNT_SYNC_INTERVAL_MS } from './account-sync.js';
@@ -3725,6 +3725,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               // must not be the one place a stale reading still looks current.
               ...utilFreshness(a.rateLimit, snapNow),
               ...rateLimitWindow(a.rateLimit, snapNow),
+              ...weeklyWindow(a.rateLimit, snapNow),
               claim: a.rateLimit.claim,
               status: reportedAccountStatus(a, snapNow),
               action: accountAction(a, snapNow),
@@ -3952,6 +3953,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // When that window rolls (dario#1244): for a rejected seat, when
           // the rejection lifts. Milliseconds, like expiresInMs.
           ...rateLimitWindow(a.rateLimit, now),
+          // When the seat's 7-day window rolls, which the line above says only
+          // when the week is the representative claim (dario#2000).
+          ...weeklyWindow(a.rateLimit, now),
           claim: a.rateLimit.claim,
           status: reportedAccountStatus(a, now),
           // The one-word next step: none · wait · regrant (dario#1244).
