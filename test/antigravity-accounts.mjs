@@ -266,6 +266,18 @@ header('the store');
       got?.accessToken === 'at-huge' && stored?.accessToken === 'at-huge' && stored.refreshToken === 'rt-stale' && Math.abs(stored.expiresAt - Date.now() - 3_600_000) < 5000, JSON.stringify(stored));
     await removeAntigravityAccount('huge');
   }
+  {
+    // A new refresh token with a byte in it that is not UTF-8: the answer is not read with U+FFFD in its place.
+    await addAntigravityAccount('bytes', pair('stale', Date.now() - 1000), 'proj-bytes', CLIENT, SECRET);
+    const before = await readFile(fileOf('bytes'), 'utf-8');
+    const answer = Buffer.concat([Buffer.from('{"access_token":"at-new","expires_in":3600,"refresh_token":"rt-'), Buffer.from([0xff]), Buffer.from('new"}')]);
+    globalThis.fetch = async () => new Response(answer, { status: 200, headers: { 'content-type': 'application/json' } });
+    let failed;
+    try { failed = await getFreshAntigravityAccount().then(() => null, (e) => e); } finally { globalThis.fetch = realFetch; }
+    check('a refresh answer whose bytes are not UTF-8 is not taken: the refresh fails and the account file is as it was',
+      failed instanceof AntigravityCredentialsUnavailableError && (await readFile(fileOf('bytes'), 'utf-8')) === before, String(failed?.message ?? failed));
+    await removeAntigravityAccount('bytes');
+  }
 
   // Two requests at once: one read of the file and one refresh, shared.
   await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);

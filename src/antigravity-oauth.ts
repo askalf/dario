@@ -100,7 +100,10 @@ export async function controlText(res: Response): Promise<string> {
 }
 
 /**
- * A small control response as JSON: null when its text does not parse. Throws,
+ * A small control response as JSON: null when its bytes are not UTF-8 or its
+ * text does not parse. The bytes are decoded strictly: a lenient decoder puts
+ * U+FFFD where a byte is not UTF-8, and a token read that way is one the
+ * endpoint never issued. Throws,
  * naming `what` and the HTTP status, when the answer runs past
  * CONTROL_BODY_LIMIT or stops part way: such an answer is not read as one that
  * holds nothing.
@@ -110,7 +113,7 @@ export async function controlJson(res: Response, what: string): Promise<unknown>
   if (body === null) {
     throw new Error(`${what} answered (${res.status}) with more than ${CONTROL_BODY_LIMIT / 1024} KiB, or its answer stopped part way; nothing of it was taken`);
   }
-  try { return JSON.parse(Buffer.from(body).toString('utf8')); } catch { return null; }
+  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)); } catch { return null; }
 }
 
 // A redirect is an error: a code, the client secret or a refresh token is not sent on to another address.
