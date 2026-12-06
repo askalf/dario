@@ -12,7 +12,7 @@ import { buildHealthResponse, derivePoolStatus, probeRequested, shouldDiscloseHe
 import { allowedHosts, isBrowserRequest, isCrossOriginAllowed, isHostAllowed, trustedOriginSet } from './browser-guard.js';
 import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
-import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
+import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
 import { getFreshAntigravityAccount, listAntigravityAccountAliases, parseAntigravityModel, AntigravityCredentialsUnavailableError, type AntigravityAccountCredentials } from './antigravity-accounts.js';
 import { chatToAntigravityRequest, AntigravityRequestError } from './antigravity-translate.js';
 import { forwardToAntigravity } from './antigravity-backend.js';
@@ -5145,10 +5145,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.end(JSON.stringify({ error: { message, type: 'rate_limit_error', param: null, code: 'fallback_not_allowed' } }));
             return;
           }
-          // A name that was prefixed or aliased goes out as the bare model: the bytes of the body's
-          // model value are replaced and the rest of the body goes out as it came in, as a body whose
-          // name needs no change does whole. A body that names `model` more than once is not rewritten.
-          const grokBody = grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model);
+          // The body goes to xAI as bytes, so it must name `model` once: with two members the one
+          // checked and routed on here (the last) need not be the one xAI reads. A name that was
+          // prefixed or aliased goes out as the bare model, with the bytes of that value replaced and
+          // the rest of the body as it came in; a body whose name needs no change goes out whole.
+          const grokBody = modelValueSpan(body) === null ? null
+            : grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model);
           if (grokBody === null) {
             res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
             res.end(JSON.stringify({ error: { message: 'the request body names `model` more than once', type: 'invalid_request_error', param: 'model', code: null } }));

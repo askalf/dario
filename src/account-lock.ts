@@ -10,7 +10,8 @@
  * is the operator's to delete (acquireSocketLock in proxy.ts takes the same
  * line).
  */
-import { open, rename, unlink } from 'node:fs/promises';
+import { open, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
 import { dirname } from 'node:path';
 
 /** The lock was still held when the wait ran out. */
@@ -47,17 +48,19 @@ export async function withAccountLock<T>(path: string, waitMs: number, fn: () =>
 }
 
 /**
- * Store `data` as the account file at `path`, whole: written to `<path>.tmp`
- * and synced, then renamed over the file, so a reader sees the old file or the
- * new one. The live file is never opened for writing: when the write or the
- * rename fails, it is left as it was, the temporary file is removed and the
- * error is thrown. Call it holding the account's lock, which is what keeps
- * two writers off the one temporary name.
+ * Store `data` as the account file at `path`, whole: written to a temporary
+ * file beside it and synced, then renamed over the file, so a reader sees the
+ * old file or the new one. The temporary file is new each time, under a random
+ * name and created with O_EXCL and mode 0600, so nothing already in the
+ * directory is opened, written or given to the rename. The live file is never
+ * opened for writing: when the write or the rename fails, it is left as it
+ * was, the temporary file this call made is removed and the error is thrown.
  */
 export async function publishAccountFile(path: string, data: string, renameFile: typeof rename = rename): Promise<void> {
-  const tmp = `${path}.tmp`;
+  const tmp = `${path}.${randomBytes(8).toString('hex')}.tmp`;
+  // A failure here leaves nothing of this call's to remove: the name was taken, or the directory refused it.
+  const fh: FileHandle = await open(tmp, 'wx', 0o600);
   try {
-    const fh = await open(tmp, 'w', 0o600);
     try {
       await fh.writeFile(data);
       await fh.sync();
@@ -66,7 +69,7 @@ export async function publishAccountFile(path: string, data: string, renameFile:
     }
     await renameFile(tmp, path);
   } catch (err) {
-    await unlink(tmp).catch(() => { /* never created, or already renamed */ });
+    await unlink(tmp).catch(() => { /* already renamed */ });
     throw err;
   }
   // Sync the directory so the rename survives a power loss, where the file system allows it
