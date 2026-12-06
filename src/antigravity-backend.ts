@@ -220,6 +220,10 @@ export async function forwardToAntigravity(
             break;
           }
         }
+      } catch (err) {
+        // A read or a translation that throws lets the upstream go too: releasing the lock alone leaves its response open.
+        await reader.cancel().catch(() => undefined);
+        throw err;
       } finally {
         reader.releaseLock();
       }

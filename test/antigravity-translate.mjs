@@ -361,6 +361,14 @@ header('an answer');
       && longText.overflow === true && longText.finished === false && longText.completion().choices[0].message.content === ''
       && streamedText.overflow === false && streamedText.finished === true,
       `${atBound} ${manyCalls.overflow} ${bigArgs.overflow} ${longText.overflow} ${streamedText.overflow}`);
+    const tiny = new AntigravityAnswer('i', 'm', 1, true, { chars: 2000, calls: 3 });
+    tiny.push(callOf(0));
+    let tinyEvents = 0;
+    while (tinyEvents < 1000 && !tiny.overflow) { tiny.push({ candidates: [{ content: { parts: [{ text: 'a' }] } }] }); tinyEvents++; }
+    tiny.push(stopOnly);
+    check('one-character parts across many events reach the bound by their count, long before by their characters, and no call is released',
+      tiny.overflow === true && tinyEvents < 40 && tiny.finished === false && tiny.failed === true
+      && tiny.completion().choices[0].message.tool_calls === undefined && tiny.completion().choices[0].message.content === '', `${tinyEvents}`);
     const pieces = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', partialArgs: [{ jsonPath: '$.path', stringValue: 'a' }], willContinue: true } }] }, finishReason: 'STOP' }] };
     const partial = new AntigravityAnswer('i', 'm', 1);
     partial.push(pieces);

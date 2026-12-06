@@ -355,6 +355,10 @@ const UNUSABLE = new Set(['MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL']);
 // The most kept of one turn: the calls held until the finish, and the text of an answer that is not streamed.
 const MAX_TURN_CHARS = 32 * 1024 * 1024;
 const MAX_TURN_CALLS = 1024;
+// What one kept piece of text is charged beside its length. Each append may leave a node of its own in
+// the kept string, so many one-character parts cost more than their characters: with this the bound
+// also limits how many pieces a turn keeps (32 MiB / 64 is 524,288).
+const TEXT_PIECE_COST = 64;
 
 /**
  * One Antigravity answer, read event by event: the chat.completion chunks
@@ -378,7 +382,8 @@ export class AntigravityAnswer {
 
   // `keepText` is false for a stream: its text goes out in chunks, and `completion()` is not asked for.
   // When it is true the answer is not streamed: `push` keeps the text and gives no chunks.
-  // `limits` bounds what is kept of the turn: `chars` of held calls and kept text, and `calls` held.
+  // `limits` bounds what is kept of the turn: `chars` of held calls and kept text (each kept piece of
+  // text charged TEXT_PIECE_COST beside its length), and `calls` held.
   constructor(private readonly id: string, private readonly model: string, private readonly created: number, private readonly keepText = true,
     private readonly limits: { chars: number; calls: number } = { chars: MAX_TURN_CHARS, calls: MAX_TURN_CALLS }) {}
 
@@ -432,7 +437,7 @@ export class AntigravityAnswer {
       const call = part.functionCall;
       if (typeof part.text === 'string' && part.text !== '') {
         if (this.keepText) {
-          if (!this.keep(part.text.length)) return out;
+          if (!this.keep(part.text.length + TEXT_PIECE_COST)) return out;
           this.text += part.text;
         } else {
           streamed += part.text;
