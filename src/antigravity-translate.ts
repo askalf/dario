@@ -13,6 +13,31 @@ import { randomUUID } from 'node:crypto';
 type Json = Record<string, unknown>;
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 
+/** A JSON number as its sign, its digits without the zeros at either end, and its power of ten. */
+function decimalOf(token: string): string {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token);
+  if (!m) return token;
+  const digits = (m[2]! + (m[3] ?? '')).replace(/^0+/, '');
+  const significant = digits.replace(/0+$/, '');
+  if (significant === '') return '0';
+  return `${m[1]}${significant}e${Number(m[4] ?? 0) - (m[3]?.length ?? 0) + digits.length - significant.length}`;
+}
+
+/**
+ * Whether `json`, a text JSON.parse has taken, holds a number that does not
+ * come back out of JSON.stringify with the value it was written with: an
+ * integer past 2^53, more digits than a double carries, an exponent out of
+ * range. Strings are stepped over, so digits inside one are not read as a number.
+ */
+export function hasInexactNumber(json: string): boolean {
+  for (const [token] of json.matchAll(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token.startsWith('"')) continue;
+    const kept = Number(token);
+    if (!Number.isFinite(kept) || decimalOf(token) !== decimalOf(String(kept))) return true;
+  }
+  return false;
+}
+
 /** The request cannot be put on the Antigravity wire. The message is for the client. */
 export class AntigravityRequestError extends Error {
   constructor(message: string) {
@@ -89,6 +114,10 @@ export function chatToAntigravityRequest(body: Json): Json {
             args = fn.arguments;
           }
           if (!isObject(args)) throw new AntigravityRequestError(`${where}: tool call ${call.id} has arguments that are not a JSON object`);
+          // The arguments go on as an object, so a number in them that JavaScript does not keep exactly would reach Antigravity changed.
+          if (typeof fn.arguments === 'string' && hasInexactNumber(fn.arguments)) {
+            throw new AntigravityRequestError(`${where}: tool call ${call.id} has a number in its arguments that cannot be kept exactly on the Antigravity route`);
+          }
           callNames.set(call.id, fn.name);
           parts.push({ functionCall: { id: call.id, name: fn.name, args }, thoughtSignature: UNSIGNED_CALL });
         }
@@ -169,7 +198,8 @@ export function chatToAntigravityRequest(body: Json): Json {
  * blank line, and its `data:` fields are joined with a line break first, so a
  * payload that spans several `data:` lines is read whole. `corrupt` is set
  * when an answer event's data is not JSON, so the caller does not let a later
- * finish certify an answer a dropped event left incomplete.
+ * finish certify an answer a dropped event left incomplete. `inexact` tells
+ * of an event whose text held a number its parsed form does not keep exactly.
  */
 export class SseData {
   private buffer = '';
@@ -178,13 +208,22 @@ export class SseData {
   private dataLines: string[] = [];
   private sawData = false;
   corrupt = false;
+  private readonly rounded = new WeakSet<object>();
+
+  /** Whether `event`, one this reader gave, was parsed from text with a number JavaScript does not keep exactly. */
+  inexact(event: unknown): boolean {
+    return typeof event === 'object' && event !== null && this.rounded.has(event);
+  }
 
   private dispatch(): unknown {
     if (!this.sawData) return undefined;
     const raw = this.dataLines.join('\n');
     this.dataLines = [];
     this.sawData = false;
-    try { return JSON.parse(raw); } catch { this.corrupt = true; return undefined; }
+    let event: unknown;
+    try { event = JSON.parse(raw); } catch { this.corrupt = true; return undefined; }
+    if (typeof event === 'object' && event !== null && hasInexactNumber(raw)) this.rounded.add(event);
+    return event;
   }
 
   private take(line: string): unknown {
@@ -269,7 +308,7 @@ export class AntigravityAnswer {
   private readonly toolCalls: ChatToolCall[] = [];
   private upstreamFinish: string | null = null;
   // Set when Antigravity ends with an outcome that is not a usable answer (an unusable function call),
-  // or sends a call whose arguments are not an object.
+  // or sends a function call that cannot be handed on as it was sent.
   private unusable = false;
   private usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
   private started = false;
@@ -281,8 +320,11 @@ export class AntigravityAnswer {
     return { id: this.id, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: finishReason }] };
   }
 
-  /** Take one event; the chunks it adds to a stream. */
-  push(event: unknown): Json[] {
+  /**
+   * Take one event; the chunks it adds to a stream. `inexact` says the event's
+   * text held a number its parsed form does not keep exactly (SseData.inexact).
+   */
+  push(event: unknown, inexact = false): Json[] {
     const response = isObject(event) && isObject(event.response) ? event.response : event;
     if (!isObject(response)) return [];
     const out: Json[] = [];
@@ -295,10 +337,16 @@ export class AntigravityAnswer {
         if (this.keepText) this.text += part.text;
         out.push(this.chunk(this.started ? { content: part.text } : { role: 'assistant', content: part.text }, null));
         this.started = true;
-      } else if (isObject(call) && typeof call.name === 'string' && call.name) {
-        // Arguments that were sent and are not an object are not swapped for none, which a tool with
-        // optional parameters would run: the turn is unusable, and no call of it is released.
-        if (call.args !== undefined && !isObject(call.args)) { this.unusable = true; continue; }
+      } else if (call !== undefined && call !== null) {
+        // A call is handed on as it was sent or not at all. One with no name is not dropped from among
+        // the turn's calls; arguments that were sent and are not an object are not swapped for none,
+        // which a tool with optional parameters would run; and a call from an event with a number
+        // JavaScript does not keep exactly could carry changed arguments. In each case the turn is
+        // unusable, and no call of it is released.
+        if (!isObject(call) || typeof call.name !== 'string' || !call.name || (call.args !== undefined && !isObject(call.args)) || inexact) {
+          this.unusable = true;
+          continue;
+        }
         // A call comes whole, so its arguments are kept in one piece. Gemini models send no id; the client needs one to answer the call.
         // The call is held, not streamed: an executable call is released only when the turn finishes cleanly (see close and completion).
         this.toolCalls.push({

@@ -116,6 +116,11 @@ const google = createServer((req, res) => {
         res.end(event(text('half an ans')));
         return;
       }
+      if (sent.model === 'agy-bigint') {
+        // Written out as text: an integer JavaScript does not keep exactly, in a call that ends the turn.
+        res.end('data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"id":9007199254740993}}}]},"finishReason":"STOP"}]}}\n\n');
+        return;
+      }
       if (sent.model === 'agy-badutf8') {
         // A function call that ends the turn, with one byte in its arguments that is not UTF-8.
         const whole = event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'a?b' } } }] }, finishReason: 'STOP' }] });
@@ -292,6 +297,12 @@ header('a stored account serves /v1/chat/completions under the prefix');
     badUtf8.status === 502 && badUtf8.body.includes('upstream_incomplete') && !badUtf8.body.includes('tool_calls')
     && badUtf8Stream.status === 200 && !badUtf8Stream.body.includes('tool_calls') && !badUtf8Stream.body.includes('[DONE]'),
     `${badUtf8.status} ${badUtf8.body.slice(0, 200)} | ${badUtf8Stream.status} ${badUtf8Stream.body.slice(0, 200)}`);
+  const bigInt = await chat('antigravity:agy-bigint', readTool);
+  const bigIntStream = await chat('antigravity:agy-bigint', { ...readTool, stream: true });
+  check('a function call with an integer past 2^53 in its arguments is released in neither shape, rounded or not',
+    bigInt.status === 502 && bigInt.body.includes('upstream_incomplete') && !bigInt.body.includes('900719925474099')
+    && bigIntStream.status === 200 && !bigIntStream.body.includes('tool_calls') && !bigIntStream.body.includes('900719925474099') && !bigIntStream.body.includes('[DONE]'),
+    `${bigInt.status} ${bigInt.body.slice(0, 200)} | ${bigIntStream.status} ${bigIntStream.body.slice(0, 200)}`);
   const badTail = await chat('antigravity:agy-badtail', readTool);
   const badTailStream = await chat('antigravity:agy-badtail', { ...readTool, stream: true });
   check('and so is one in a stream that ends part way through a character',

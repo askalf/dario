@@ -233,7 +233,7 @@ export async function forwardToAntigravity(
             await reader.cancel().catch(() => undefined);
             break;
           }
-          for (const event of events.push(read)) await send(answer.push(event));
+          for (const event of events.push(read)) await send(answer.push(event, events.inexact(event)));
         }
       } finally {
         reader.releaseLock();
@@ -241,7 +241,7 @@ export async function forwardToAntigravity(
     }
     // The end of the stream is the end of the text too: a character left unfinished there fails the decoding.
     const last = decoding.failed ? '' : decoded();
-    if (!decoding.failed) for (const event of [...events.push(last), ...events.end()]) await send(answer.push(event));
+    if (!decoding.failed) for (const event of [...events.push(last), ...events.end()]) await send(answer.push(event, events.inexact(event)));
     // A data event that did not parse, or bytes that were not UTF-8, leave the answer incomplete, like one that stopped early.
     const complete = answer.finished && !events.corrupt && !decoding.failed;
 

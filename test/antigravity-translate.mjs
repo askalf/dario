@@ -3,7 +3,7 @@
 // and Antigravity's answer events back to chat.completion chunks and a whole completion.
 // No network, no files.
 
-import { chatToAntigravityRequest, AntigravityRequestError, AntigravityAnswer, SseData } from '../dist/antigravity-translate.js';
+import { chatToAntigravityRequest, AntigravityRequestError, AntigravityAnswer, SseData, hasInexactNumber } from '../dist/antigravity-translate.js';
 
 let pass = 0, fail = 0;
 const check = (name, cond, detail) => {
@@ -111,6 +111,9 @@ header('what the route cannot carry is refused, not dropped');
   check('a response_format that is a string or an array does not slip past the text-only check',
     /response_format/.test(refused({ messages: [user('x')], response_format: 'json' }) ?? '') && /response_format/.test(refused({ messages: [user('x')], response_format: ['text'] }) ?? ''));
   check('while response_format text and n 1 are fine', refused({ messages: [user('x')], response_format: { type: 'text' }, n: 1 }) === null);
+  check('a tool call in the history whose arguments hold a number that cannot be kept exactly, while the same digits in a string are fine',
+    /cannot be kept exactly/.test(refused({ messages: [user('x'), { role: 'assistant', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: '{"id":9007199254740993}' } }] }, { role: 'tool', tool_call_id: 'c1', content: 'r' }] }) ?? '')
+    && refused({ messages: [user('x'), { role: 'assistant', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: '{"id":"9007199254740993","n":3}' } }] }, { role: 'tool', tool_call_id: 'c1', content: 'r' }] }) === null);
   check('a tool result with no call before it', /tool_call_id/.test(refused({ messages: [user('x'), { role: 'tool', tool_call_id: 'nope', content: 'r' }] }) ?? ''));
   check('tool call arguments that are not a JSON object',
     /not a JSON object/.test(refused({ messages: [user('x'), { role: 'assistant', tool_calls: [{ id: 'c', type: 'function', function: { name: 'f', arguments: '[1' } }] }] }) ?? ''));
@@ -219,6 +222,32 @@ header('an answer');
   check('a call whose arguments were sent and are not an object makes the turn unusable: neither shape carries a call to run',
     badArgs.finished === false && badArgs.completion().choices[0].message.tool_calls === undefined && badArgs.completion().choices[0].finish_reason === 'stop'
     && badArgsStream.finished === false && !JSON.stringify(badArgsStream.close(false)).includes('tool_calls'), JSON.stringify(badArgs.completion()));
+  {
+    // Literal event text, as it comes off the wire: the number is never a JavaScript number on its way in.
+    const wire = (args) => `data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":${args}}}]},"finishReason":"STOP"}]}}\n\n`;
+    const through = (args, keepText) => {
+      const events = new SseData();
+      const answer = new AntigravityAnswer('i', 'm', 1, keepText);
+      for (const event of events.push(wire(args))) answer.push(event, events.inexact(event));
+      return answer;
+    };
+    const big = through('{"id":9007199254740993}', true);
+    const bigStream = through('{"id":9007199254740993}', false);
+    check('a call whose arguments hold an integer past 2^53 is released in neither shape, rather than with the number rounded',
+      big.finished === false && big.completion().choices[0].message.tool_calls === undefined
+      && bigStream.finished === false && !JSON.stringify(bigStream.close(false)).includes('tool_calls'), JSON.stringify(big.completion()));
+    const exact = through('{"id":9007199254740991,"x":1.50,"y":1e3,"s":"9007199254740993"}', true);
+    check('numbers that are kept exactly, and digits inside a string, go through',
+      exact.finished === true && exact.completion().choices[0].message.tool_calls?.[0]?.function.arguments === '{"id":9007199254740991,"x":1.5,"y":1000,"s":"9007199254740993"}',
+      JSON.stringify(exact.completion()));
+    check('which numbers are kept exactly',
+      ['9007199254740993', '-9007199254740993', '0.12345678901234567890', '1e999', '1e-999', '[1,{"a":123456789012345678}]'].every((j) => hasInexactNumber(j) === true)
+      && ['0', '-0', '1.0', '0.1', '1e5', '1.5E-7', '9007199254740992', '123456789012345680', '"9007199254740993"', '{"a\\"1":"\\\\","b":2}', '1e21', '0e999'].every((j) => hasInexactNumber(j) === false));
+    const nameless = new AntigravityAnswer('i', 'm', 1);
+    nameless.push({ candidates: [{ content: { parts: [{ functionCall: { args: { a: 1 } } }, { functionCall: { name: 'f', args: {} } }] }, finishReason: 'STOP' }] });
+    check('a call with no name beside a whole one makes the turn unusable: the whole one is not passed off as all of it',
+      nameless.finished === false && nameless.completion().choices[0].message.tool_calls === undefined, JSON.stringify(nameless.completion()));
+  }
   const noArgs = new AntigravityAnswer('i', 'm', 1);
   noArgs.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f' } }] }, finishReason: 'STOP' }] });
   check('a call sent with no arguments at all is released with an empty object',
