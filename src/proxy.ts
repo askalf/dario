@@ -5228,7 +5228,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // on the name the client sent or on the target of a --model-alias; no bare model name goes
       // there. Decided here for the reasons the Grok block above gives: a request this block takes
       // is answered in it, so a prefixed request reaches no other provider.
-      const antigravityClientModel = parsedBody !== null && typeof parsedBody.model === 'string' ? parsedBody.model : null;
+      // As in the Grok block: on /v1/responses the name is read from the body as the client sent it.
+      const antigravityNameSource = responsesBodyRaw ?? parsedBody;
+      const antigravityClientModel = antigravityNameSource !== null && typeof antigravityNameSource.model === 'string' ? antigravityNameSource.model : null;
       const antigravityModel = antigravityClientModel === null
         ? null
         : parseAntigravityModel(antigravityClientModel) ?? parseAntigravityModel(applyModelAlias(antigravityClientModel, modelAliases) ?? antigravityClientModel);

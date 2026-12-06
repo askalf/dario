@@ -58,14 +58,45 @@ export async function loadAntigravityProject(accessToken: string): Promise<strin
   return typeof id === 'string' && id.trim() ? id.trim() : null;
 }
 
-// A Retry-After that is a delay in seconds or an HTTP date; anything else is not passed on.
-const RETRY_AFTER = /^(?:\d{1,9}|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT)$/;
+/** A Retry-After worth passing on: a delay in seconds, or an HTTP date that names a real moment. */
+function validRetryAfter(value: string): boolean {
+  if (/^\d{1,9}$/.test(value)) return true;
+  const at = Date.parse(value);
+  return !Number.isNaN(at) && new Date(at).toUTCString() === value;
+}
+
+// As much of an error body as is read for its message.
+const ERROR_BODY_LIMIT = 64 * 1024;
+
+/**
+ * The start of a response body, `limit` bytes at most. A body that stops part
+ * way (the connection closed, the deadline passed) gives what had arrived.
+ */
+async function bodyStart(res: Response, limit: number): Promise<Uint8Array> {
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  const reader = res.body?.getReader();
+  if (reader) {
+    try {
+      while (size < limit) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        size += value.byteLength;
+      }
+    } catch {
+      // What was read is all there is.
+    }
+    await reader.cancel().catch(() => undefined);
+  }
+  return Buffer.concat(parts).subarray(0, limit);
+}
 
 /**
  * The `error.message` of an error body, less `secrets`: '' when the body is
- * not UTF-8 JSON that carries one.
+ * not UTF-8 JSON that carries one (a body cut short is not).
  */
-function upstreamErrorMessage(body: ArrayBuffer, secrets: readonly string[]): string {
+function upstreamErrorMessage(body: Uint8Array, secrets: readonly string[]): string {
   try {
     const json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)) as { error?: { message?: unknown } } | null;
     const message = json?.error?.message;
@@ -142,11 +173,12 @@ export async function forwardToAntigravity(
     if (!upstream.ok) {
       // Antigravity's refusal is restated, not passed through: its status, its message less the account's
       // credentials, and a Retry-After that is a delay or a date. No other header or byte of it reaches the client.
+      // The status and Retry-After do not wait on the body: one that cannot be read leaves the message out.
       const retryAfter = upstream.headers.get('retry-after') ?? '';
-      const said = upstreamErrorMessage(await upstream.arrayBuffer(), [account.accessToken, account.refreshToken, account.clientSecret]);
+      const said = upstreamErrorMessage(await bodyStart(upstream, ERROR_BODY_LIMIT), [account.accessToken, account.refreshToken, account.clientSecret]);
       res.writeHead(upstream.status, {
         'Content-Type': 'application/json',
-        ...(RETRY_AFTER.test(retryAfter) ? { 'Retry-After': retryAfter } : {}),
+        ...(validRetryAfter(retryAfter) ? { 'Retry-After': retryAfter } : {}),
         ...baseHeaders,
       });
       res.end(JSON.stringify({ error: { message: said || `Antigravity answered ${upstream.status}`, type: 'upstream_error', param: null, code: 'upstream_refused' } }));

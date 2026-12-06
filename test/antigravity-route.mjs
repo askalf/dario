@@ -83,6 +83,18 @@ const google = createServer((req, res) => {
         res.end('slow down');
         return;
       }
+      if (sent.model === 'agy-cutbody') {
+        // The status and headers arrive, then the connection closes part way through the body.
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '7', 'Content-Length': '500' });
+        res.write('{"error":{"message":"quota exh');
+        setTimeout(() => res.socket?.destroy(), 100);
+        return;
+      }
+      if (sent.model === 'agy-baddate') {
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': 'Wed, 99 Oct 2026 87:28:00 GMT' });
+        res.end(JSON.stringify({ error: { message: 'try later' } }));
+        return;
+      }
       if (sent.model === 'agy-latin1') {
         res.writeHead(500, { 'Content-Type': 'application/json; charset=iso-8859-1', 'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT' });
         res.end(Buffer.from('{"error":{"message":"quota d\u00e9pass\u00e9"}}', 'latin1'));
@@ -203,6 +215,7 @@ await storeAccount('agy-at-1', 'agy-rt-1', Date.now() + HOUR);
 await startProxy({
   port: PROXY_PORT_2, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
   pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch, model: 'openai:gpt-4o',
+  modelAliases: { quick: 'antigravity:gemini-3-flash' },
 });
 await ready(PROXY_PORT_2);
 
@@ -279,6 +292,13 @@ header('a stored account serves /v1/chat/completions under the prefix');
   check('an error body that is not UTF-8 is not re-encoded: the client gets the status alone, as JSON, and a Retry-After that is a date',
     latin1.status === 500 && JSON.parse(latin1.body).error.message === 'Antigravity answered 500' && latin1.headers.get('content-type') === 'application/json'
     && latin1.headers.get('retry-after') === 'Wed, 21 Oct 2026 07:28:00 GMT', `${latin1.status} ${latin1.body} ${latin1.headers.get('retry-after')}`);
+  const cutBody = await chat('antigravity:agy-cutbody');
+  check('an error whose body breaks off still reaches the client with its status and Retry-After, the message left out',
+    cutBody.status === 429 && cutBody.headers.get('retry-after') === '7' && JSON.parse(cutBody.body).error.message === 'Antigravity answered 429',
+    `${cutBody.status} ${cutBody.headers.get('retry-after')} ${cutBody.body}`);
+  const badDate = await chat('antigravity:agy-baddate');
+  check('a Retry-After shaped like a date that is not one is not passed on',
+    badDate.status === 503 && badDate.headers.get('retry-after') === null && JSON.parse(badDate.body).error.message === 'try later', `${badDate.status} ${badDate.headers.get('retry-after')}`);
   const redirected = await chat('antigravity:agy-redirect');
   check('a redirect from Antigravity is not followed: the conversation goes nowhere else', redirected.status === 502 && elsewhere === 0, `${redirected.status} ${elsewhere}`);
 
@@ -466,6 +486,23 @@ header('a store that cannot be listed');
     `${startedHealth} ${startedWarned} ${startedPrefixed.status} ${startedPrefixed.body.slice(0, 200)}`);
   const back = await chat('antigravity:gemini-3-flash');
   check('and the route serves again once the store can be listed', back.status === 200, back.status);
+}
+
+header('an alias on /v1/responses');
+{
+  // The translation renames a model sent with reasoning effort (quick becomes quick:high); the alias is
+  // still read from the name the client sent, so the request is refused and goes to no provider.
+  const viaResponses = async (port) => {
+    const before = calls.length;
+    const claudeBefore = claude.calls;
+    const r = await post('/v1/responses', { model: 'quick', input: 'hi', reasoning: { effort: 'high' } }, ROOT_KEY, {}, port);
+    return r.status === 400 && r.body.includes('/v1/chat/completions only') && calls.length === before && claude.calls === claudeBefore
+      ? 'refused' : `${r.status} ${r.body.slice(0, 160)} ${calls.length - before} ${claude.calls - claudeBefore}`;
+  };
+  const plain = await viaResponses(PROXY_PORT);
+  const underOverride = await viaResponses(PROXY_PORT_2);
+  check('an alias to antigravity: sent on /v1/responses with reasoning effort is refused and reaches no provider, with or without a server-wide --model',
+    plain === 'refused' && underOverride === 'refused', `${plain} | ${underOverride}`);
 }
 
 header('a client that stays connected and never drains');

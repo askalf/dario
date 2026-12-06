@@ -257,7 +257,8 @@ export class AntigravityAnswer {
   private text = '';
   private readonly toolCalls: ChatToolCall[] = [];
   private upstreamFinish: string | null = null;
-  // Set when Antigravity ends with an outcome that is not a usable answer (an unusable function call).
+  // Set when Antigravity ends with an outcome that is not a usable answer (an unusable function call),
+  // or sends a call whose arguments are not an object.
   private unusable = false;
   private usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
   private started = false;
@@ -284,6 +285,9 @@ export class AntigravityAnswer {
         out.push(this.chunk(this.started ? { content: part.text } : { role: 'assistant', content: part.text }, null));
         this.started = true;
       } else if (isObject(call) && typeof call.name === 'string' && call.name) {
+        // Arguments that were sent and are not an object are not swapped for none, which a tool with
+        // optional parameters would run: the turn is unusable, and no call of it is released.
+        if (call.args !== undefined && !isObject(call.args)) { this.unusable = true; continue; }
         // A call comes whole, so its arguments are kept in one piece. Gemini models send no id; the client needs one to answer the call.
         // The call is held, not streamed: an executable call is released only when the turn finishes cleanly (see close and completion).
         this.toolCalls.push({

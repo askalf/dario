@@ -209,6 +209,17 @@ header('an answer');
   check('a blocked prompt is a finished, filtered, empty answer',
     blocked.finished && same(blocked.completion().choices[0], { index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' })
     && same(blocked.close(false)[0].choices[0].delta, { role: 'assistant', content: '' }), JSON.stringify(blocked.completion()));
+  const badArgs = new AntigravityAnswer('i', 'm', 1);
+  badArgs.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: 'everything' } }] }, finishReason: 'STOP' }] });
+  const badArgsStream = new AntigravityAnswer('i', 'm', 1, false);
+  badArgsStream.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: ['everything'] } }] }, finishReason: 'STOP' }] });
+  check('a call whose arguments were sent and are not an object makes the turn unusable: neither shape carries a call to run',
+    badArgs.finished === false && badArgs.completion().choices[0].message.tool_calls === undefined && badArgs.completion().choices[0].finish_reason === 'stop'
+    && badArgsStream.finished === false && !JSON.stringify(badArgsStream.close(false)).includes('tool_calls'), JSON.stringify(badArgs.completion()));
+  const noArgs = new AntigravityAnswer('i', 'm', 1);
+  noArgs.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f' } }] }, finishReason: 'STOP' }] });
+  check('a call sent with no arguments at all is released with an empty object',
+    noArgs.finished === true && noArgs.completion().choices[0].message.tool_calls?.[0]?.function.arguments === '{}', JSON.stringify(noArgs.completion()));
   const noCopy = new AntigravityAnswer('i', 'm', 1, false);
   const noCopyChunks = noCopy.push({ candidates: [{ content: { parts: [{ text: 'sent on' }] }, finishReason: 'STOP' }] });
   check('an answer made for a stream sends the text in its chunk and keeps no copy of it',
