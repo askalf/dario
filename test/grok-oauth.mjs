@@ -65,7 +65,8 @@ header('requestGrokDeviceCode');
   check('a response with no device code is an error', await requestGrokDeviceCode().then(() => false, (e) => /missing/.test(e.message)));
 
   script([json(403, { error: 'forbidden' })]);
-  check('a refused request is an error that carries the status and the error code', await requestGrokDeviceCode().then(() => false, (e) => /\(403, forbidden\)/.test(e.message)));
+  check('a refused request is an error that carries the status, and not an error value OAuth does not name',
+    await requestGrokDeviceCode().then(() => false, (e) => /\(403\)/.test(e.message) && !e.message.includes('forbidden')));
 }
 
 header('pollGrokDeviceToken');
@@ -108,13 +109,15 @@ header('pollGrokDeviceToken');
   // An answer that echoes what was submitted: the code is quoted, the rest of the body is not.
   script([json(400, { error: 'invalid_request', error_description: 'device_code=SECRET-DEVICE-CODE was not recognised' })]);
   const echoed = await pollGrokDeviceToken(device, clock()).then(() => '', (e) => e.message);
-  script([json(400, { error: 'refresh_token=SECRET-DEVICE-CODE' })]);
+  // A value that is spelled like a code and is not one: the device code itself, echoed as the error.
+  script([json(400, { error: 'secretdevicecode' })]);
   const echoedInCode = await pollGrokDeviceToken(device, clock()).then(() => '', (e) => e.message);
   check('an error body that echoes the submitted form is not quoted: the status and a well-formed error code only',
-    /\(400, invalid_request\)/.test(echoed) && !echoed.includes('SECRET') && /\(400\)/.test(echoedInCode) && !echoedInCode.includes('SECRET'), echoed + ' | ' + echoedInCode);
+    /\(400, invalid_request\)/.test(echoed) && !echoed.includes('SECRET') && /\(400\)/.test(echoedInCode) && !echoedInCode.includes('secretdevicecode'), echoed + ' | ' + echoedInCode);
 
   script([json(200, { access_token: 'at-1' })]);
-  check('a success with no refresh token is an error', await pollGrokDeviceToken(device, clock()).then(() => false, (e) => /missing required fields/.test(e.message)));
+  check('a success with no refresh token is an error that quotes nothing of the answer',
+    await pollGrokDeviceToken(device, clock()).then(() => false, (e) => e.message === 'The xAI token endpoint answered without an access token and a refresh token'));
 }
 
 header('refreshGrokAccessToken');

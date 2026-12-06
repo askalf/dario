@@ -265,9 +265,12 @@ header('requests that are not the subscription\'s');
   const aliased = await chat('quick');
   check('an alias whose target carries the prefix is served by the subscription as the bare model', aliased.status === 200 && chats.at(-1).model === 'grok-4', `${aliased.status} ${chats.at(-1)?.model}`);
   const afterAliases = chats.length;
+  const beforeOverride = claude.calls;
   const overridden = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
-  check('under a server-wide --model a bare grok-* name is not taken by the subscription: the override\'s provider answers it',
-    chats.length === afterAliases && overridden.status === 200, `${overridden.status} ${overridden.body.slice(0, 300)} ${chats.length - afterAliases}`);
+  // This fixture has no OpenAI-compatible backend, so a request under that --model is answered on the Claude path.
+  check('under a server-wide --model a bare grok-* name is not taken by the subscription: it is answered where that proxy answers every request',
+    chats.length === afterAliases && overridden.status === 200 && claude.calls === beforeOverride + 1 && overridden.body.includes('from claude'),
+    `${overridden.status} ${overridden.body.slice(0, 300)} ${chats.length - afterAliases} ${claude.calls - beforeOverride}`);
   const forcedUnder = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
   check('while a prefix is still binding there', forcedUnder.status === 200 && chats.length === afterAliases + 1 && chats.at(-1).model === 'grok-4', `${forcedUnder.status} ${chats.length - afterAliases}`);
   // dario's own replays come in under the root key, which has no budget for the route to refuse.

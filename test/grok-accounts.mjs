@@ -9,6 +9,7 @@ import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, rename, m
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { freePort } from './helpers/free-port.mjs';
 
 let pass = 0, fail = 0;
@@ -342,6 +343,26 @@ header('the store');
     unwritten instanceof GrokCredentialsUnavailableError && unwritten.status === 0 && unwritten.lockPath === undefined
     && unwritten.message.includes('could not be written') && !unwritten.message.includes('token endpoint') && (await readdir(dirname(fileOf('race')))).join(',') === '',
     `${unwritten?.message} | ${(await readdir(dirname(fileOf('race')))).join(',')}`);
+
+  // The lock cannot be made (as in a store that is read-only): open() fails for the lock alone,
+  // through the built-in module the store imports it from.
+  await addGrokAccount('race', pair('ro', Date.now() - 1000));
+  const fsPromises = createRequire(import.meta.url)('node:fs/promises');
+  const realOpen = fsPromises.open;
+  fsPromises.open = (path, ...rest) => (String(path).endsWith('.lock')
+    ? Promise.reject(Object.assign(new Error('EROFS: read-only file system'), { code: 'EROFS' }))
+    : realOpen(path, ...rest));
+  syncBuiltinESMExports();
+  let lockAsks = 0;
+  globalThis.fetch = async () => { lockAsks++; return new Response('{}', { status: 500 }); };
+  const noLock = await getFreshGrokAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  fsPromises.open = realOpen;
+  syncBuiltinESMExports();
+  check('a lock that cannot be made says that, asks xAI nothing, and does not say a refreshed sign-in was lost',
+    noLock instanceof GrokCredentialsUnavailableError && noLock.lockPath === undefined && noLock.message.includes('lock file could not be made')
+    && !noLock.message.includes('could not be written') && lockAsks === 0, `${noLock?.message} ${lockAsks}`);
+  await removeGrokAccount('race');
 
   // A write of the account that was stopped before its rename left the tokens in a temporary file.
   const leftover = (alias, hex) => `${fileOf(alias)}.${hex}.tmp`;
