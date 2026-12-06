@@ -46,6 +46,12 @@ export interface InboundTranslation {
    * a 400 naming the field rather than silently ignoring it.
    */
   unsupported: string[];
+  /**
+   * The effort suffix this translation put on `body.model` for the client's separate
+   * `reasoning.effort` (":high"). The client did not write it: a route that forwards the client's own
+   * body must not send it as part of the model name.
+   */
+  effortSuffix?: string;
 }
 
 export class ResponsesRequestError extends Error {
@@ -246,14 +252,16 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
   const choice = translateToolChoice(req.tool_choice, req.parallel_tool_calls);
   if (choice && tools.length > 0) body.tool_choice = choice;
   const effort = (req.reasoning as { effort?: unknown } | undefined)?.effort;
+  let effortSuffix: string | undefined;
   if (typeof effort === 'string' && EFFORTS[effort]) {
     // dario's own per-request effort spelling (model:high), parsed on the
     // Claude path and the codex path alike — see parseEffortSuffix.
     body.model = `${model}:${EFFORTS[effort]}`;
+    effortSuffix = `:${EFFORTS[effort]}`;
   }
   const text = req.text as { format?: { type?: string } } | undefined;
   if (text?.format && text.format.type && text.format.type !== 'text') warnings.push(`text.format ${text.format.type} dropped (structured output is not translated on this route)`);
-  return { body, warnings, unsupported };
+  return { body, warnings, unsupported, ...(effortSuffix ? { effortSuffix } : {}) };
 }
 
 /** The 400 the Claude pool answers for a Responses feature it cannot serve. */

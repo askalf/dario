@@ -57,7 +57,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat, codexResponseOwner, loadCodexAccount, codexCooldownRemainingMs, askableCodexAliases, type CodexModelFit, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, bindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, getCodexRefreshFailure, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, claimCodexAccount, claimCodexAccountExcluding, claimCodexSeat, codexResponseOwner, loadCodexAccount, codexCooldownRemainingMs, askableCodexAliases, type CodexModelFit, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, bindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   setCodexRouting,
 } from './codex-accounts.js';
@@ -258,6 +258,19 @@ async function loadCodexSeatOnce(seat: CodexAccountCredentials): Promise<CodexSe
   }
 }
 
+/** A seat not asked this time because its refresh failure is still remembered, and whose cached list fits the model. */
+async function rememberedFittingCodexFailure(
+  modelFit: (alias: string) => CodexModelFit | undefined,
+  tried: ReadonlySet<string>,
+): Promise<CodexSeatLoad | null> {
+  for (const seat of await loadAllCodexAccounts()) {
+    if (tried.has(seat.alias) || codexFitRank(modelFit(seat.alias)) === 0) continue;
+    const failure = codexAccountNeedsRefresh(seat) ? getCodexRefreshFailure(seat.alias) : null;
+    if (failure) return { creds: null, models: peekCodexModelSlugs(seat.alias) ?? [], unavailable: new CodexCredentialsUnavailableError(seat.alias, failure) };
+  }
+  return null;
+}
+
 async function resolveUnpinnedCodexSeat(
   pick: { stickyKey: string | null; modelFit: (alias: string) => CodexModelFit | undefined },
   requestedModel: string | null | undefined,
@@ -265,6 +278,7 @@ async function resolveUnpinnedCodexSeat(
   const tried = new Set<string>();
   let best: (LoadedCodexSeat & { rank: number }) | null = null;
   let firstFailure: CodexSeatLoad | null = null;
+  let fittingFailure: CodexSeatLoad | null = null;
   let stickyBefore: string | null | undefined;
   let candidate = await claimCodexAccount(undefined, { ...pick, deferBind: true });
   if (!candidate) return null;
@@ -279,7 +293,10 @@ async function resolveUnpinnedCodexSeat(
         best = { claim: candidate, creds: load.creds, models: load.models, rank };
       } else {
         candidate.release();
-        if (!load.creds) firstFailure ??= load;
+        if (!load.creds) {
+          firstFailure ??= load;
+          if (rank > 0) fittingFailure ??= load;
+        }
       }
       candidate = null;
       if (best && (!requestedModel || best.rank === codexFitRank('exact'))) break;
@@ -294,10 +311,20 @@ async function resolveUnpinnedCodexSeat(
       candidate = await claimCodexAccount(undefined, { ...pick, deferBind: true, exclude: new Set([...tried, ...notBetter]) });
     }
     candidate?.release();
+    candidate = null;
+    // A seat whose refresh failure is still remembered is never a candidate above, so it is looked for here.
+    if (requestedModel && (!best || best.rank === 0)) fittingFailure ??= await rememberedFittingCodexFailure(pick.modelFit, tried);
   } catch (err) {
     candidate?.release();
     best?.claim.release();
     throw err;
+  }
+  // The best usable seat is not the answer when it does not list the model and a seat that does is
+  // out with bad credentials: the request is the subscription's and gets that seat's credentials
+  // error. Routed on the usable seat's list it would match no slug and leave the subscription.
+  if (fittingFailure && (!best || best.rank === 0)) {
+    best?.claim.release();
+    return { loaded: null, unavailable: fittingFailure };
   }
   if (best) {
     if (stickyBefore !== undefined) bindCodexStickyIfUnchanged(pick.stickyKey, stickyBefore, best.claim.account.alias);
@@ -5166,10 +5193,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // asserted in test/responses-inbound-wiring.mjs ("previous_response_id
       // on a ChatGPT-subscription model → forwarded untouched").
       let responsesUnsupported: string[] = [];
+      // The suffix the translation put on the model for the client's separate `reasoning.effort`.
+      let responsesEffortSuffix: string | null = null;
       if (isResponses && parsedBody !== null) {
         try {
           responsesBodyRaw = parsedBody;
           const t = responsesRequestToAnthropic(parsedBody);
+          responsesEffortSuffix = t.effortSuffix ?? null;
           if (verbose && t.warnings.length > 0) console.log(`[dario] #${requestCount} /v1/responses: ${t.warnings.join('; ')}`);
           responsesUnsupported = t.unsupported;
           parsedBody = t.body;
@@ -5202,6 +5232,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // built-in `claude-*` name collision (Cursor reroutes any name it
       // recognizes through its own Anthropic gateway, bypassing localhost).
       let forcedProvider: 'openai' | 'claude' | 'codex' | null = cliProviderOverride;
+      // The provider the request itself names with a prefix, apart from the server-wide default
+      // above, and the client's model when --model=openai:<name> replaced it.
+      let requestProvider: 'openai' | 'claude' | 'codex' | null = null;
+      let modelBeforeServerDefault: string | null = null;
       let requestEffort: EffortValue | undefined; // dario#419 — per-request effort parsed from a model-name suffix (model:high / model-high)
       // `parsedBody` was parsed by the invalid-body guard above and is shared
       // with the template-build block further down so the same bytes are not
@@ -5227,6 +5261,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const prefix = parseProviderPrefix(miniMaxShorthand(rawModel, compatBackendKind(openaiBackend)));
           if (prefix) {
             forcedProvider = prefix.provider;
+            requestProvider = prefix.provider;
             // dario#419 — optional effort suffix (model:high / model-high). Claude
             // path ONLY: OpenAI backends keep their own -high/-low suffixes, so we
             // strip it before the alias lookup only when routing to the subscription.
@@ -5249,6 +5284,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // --model=openai:<name> forces the openai backend and replaces
             // the model name server-wide. Body gets rewritten so the openai
             // route below sees the CLI-chosen model.
+            modelBeforeServerDefault = rawModel;
             parsed.model = cliModelRaw;
             body = Buffer.from(JSON.stringify(parsed));
           } else if (isOpenAI && forcedProvider === null && isMiniMaxBackend(openaiBackend) && /^MiniMax-M/i.test(rawModel)) {
@@ -5419,10 +5455,23 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           let codexSeatToLoad: CodexAccountCredentials | null = null;
           let codexFollowUpCatalog: readonly string[] | null = null;
           let codexDestinationModels: readonly string[] | null = null;
-          const codexFollowUpId = forcedProvider === null || forcedProvider === 'codex' ? previousResponseId : null;
-          const codexIssuer = codexFollowUpId ? codexResponseOwner(codexFollowUpId) : null;
+          // A follow-up to a response a ChatGPT account issued goes to that account unless the
+          // request itself names another provider. A server-wide default is not the request naming
+          // one: under --model=openai:<name> an unprefixed follow-up still belongs to its issuer.
+          const codexIssuer = previousResponseId && (requestProvider === null || requestProvider === 'codex')
+            ? codexResponseOwner(previousResponseId)
+            : null;
+          const codexFollowUpId = codexIssuer || forcedProvider === null || forcedProvider === 'codex' ? previousResponseId : null;
           if (codexIssuer && codexFollowUpId) {
             forcedProvider = 'codex';
+            if (modelBeforeServerDefault !== null) {
+              // The server default replaced the model for the API-key route. This turn does not go
+              // there, so it carries the model the client sent.
+              rawModel = modelBeforeServerDefault;
+              peek.model = rawModel;
+              body = Buffer.from(JSON.stringify(parsedBody));
+              requestFamily = modelFamily(rawModel);
+            }
             const issuerSeat = await loadCodexAccount(codexIssuer.alias);
             const mismatch = issuerSeat ? codexLoginMismatch(issuerSeat, codexIssuer.login) : 'is no longer configured';
             if (issuerSeat && mismatch === null) {
@@ -5505,8 +5554,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // subscription's request. Routed as written it matches no slug and
             // leaves the subscription: to the API-key backend when that claims
             // the name, to a 400 when nothing does.
-            if (eff.effort && !isCodexModel(rawModel, codexModels) && isCodexModel(eff.model, codexModels)) codexRouteModel = eff.model;
-            if (eff.effort && isCodexModel(eff.model, wireCatalog)) {
+            const baseRoutes = eff.effort !== undefined && !isCodexModel(rawModel, codexModels) && isCodexModel(eff.model, codexModels);
+            if (baseRoutes) codexRouteModel = eff.model;
+            // "As written" means as the client wrote it. A Responses client's separate
+            // `reasoning.effort` arrives here as a suffix the translation added; on its way to
+            // the subscription it comes off whatever the seat lists, and the effort stays where
+            // the client put it, in the body the passthrough forwards.
+            const addedByTranslation = eff.effort !== undefined && responsesEffortSuffix !== null
+              && rawModel === eff.model + responsesEffortSuffix
+              && (forcedProvider === 'codex' || (forcedProvider === null && baseRoutes));
+            if (eff.effort && (isCodexModel(eff.model, wireCatalog) || addedByTranslation)) {
               if (verbose) console.log(`[dario] effort suffix: ${rawModel} → model ${eff.model} (codex, effort: ${eff.effort})`);
               requestEffort = eff.effort;
               rawModel = eff.model;

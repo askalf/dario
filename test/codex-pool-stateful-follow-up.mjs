@@ -18,6 +18,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
+const OPENAI_DEFAULT_PORT = await freePort();
 const SLUG = 'gpt-target';
 const SEATS = ['alpha', 'bravo', 'charlie'];
 const DELTA_ONLY = 'gpt-delta-only';
@@ -57,7 +58,7 @@ const codexStub = createServer((req, res) => {
     req.on('data', (c) => { raw += c; });
     req.on('end', async () => {
       const body = JSON.parse(raw || '{}');
-      state.seen.push({ alias, previous: body.previous_response_id ?? null, model: body.model ?? null });
+      state.seen.push({ alias, previous: body.previous_response_id ?? null, model: body.model ?? null, effort: body.reasoning?.effort ?? null });
       if (state.unauthorized.has(alias)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'token rejected' } }));
@@ -139,20 +140,29 @@ await startProxy({
   passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
   poolFallbackModel: `${SLUG},claude-sonnet-5`,
 });
-for (let i = 0; i < 50; i++) {
-  try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); }
+// a second proxy whose server-wide default sends every unprefixed request to the API-key backend
+await startProxy({
+  port: OPENAI_DEFAULT_PORT, host: '127.0.0.1', verbose: false,
+  passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
+  model: 'openai:gpt-server-default',
+});
+for (const port of [PROXY_PORT, OPENAI_DEFAULT_PORT]) {
+  for (let i = 0; i < 50; i++) {
+    try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); }
+  }
 }
 
 const busy = (alias, n) => { for (let i = 0; i < n; i++) accounts.codexInFlightStart(alias); };
 const idle = (alias, n) => { for (let i = 0; i < n; i++) accounts.codexInFlightEnd(alias); };
 const servedBy = () => state.seen.at(-1)?.alias ?? null;
-const ask = async ({ text = `probe ${Math.random()}`, previous, model = SLUG } = {}) => {
-  const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
+const ask = async ({ text = `probe ${Math.random()}`, previous, model = SLUG, effort, port = PROXY_PORT } = {}) => {
+  const r = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       model, stream: true,
       ...(previous ? { previous_response_id: previous } : {}),
+      ...(effort ? { reasoning: { effort } } : {}),
       input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
     }),
   });
@@ -379,9 +389,40 @@ header('an unknown follow-up whose suffix only a peer can read stays on the subs
   check('again without the API-key backend or Claude', state.apiKeyBackendHits === backendBefore && claude.messages === claudeBefore,
     `${state.apiKeyBackendHits - backendBefore} ${claude.messages - claudeBefore}`);
   check('as written: a peer\'s list does not rewrite what this seat is sent', state.seen.at(-1)?.model === `${SUFFIXED}:high`, String(state.seen.at(-1)?.model));
+
+  // the client names the base and asks for the effort in its own field: no suffix is the client's
+  for (const pinned of ['golf', 'delta']) {
+    process.env.DARIO_CODEX_ACCOUNT = pinned;
+    state.seen.length = 0;
+    const apart = await ask({ text: `effort in its own field, pinned to ${pinned}`, previous: `resp_unknown_effort_${pinned}`, model: SUFFIXED, effort: 'high' });
+    check(`${pinned}: the pinned seat gets it`, apart.status === 200 && servedBy() === pinned, `${apart.status} ${servedBy()} ${apart.body.slice(0, 160)}`);
+    check(`${pinned}: under the model the client named, with no suffix`, state.seen.at(-1)?.model === SUFFIXED, String(state.seen.at(-1)?.model));
+    check(`${pinned}: and the effort still in the client's own field`, state.seen.at(-1)?.effort === 'high', String(state.seen.at(-1)?.effort));
+  }
   delete process.env.DARIO_CODEX_ACCOUNT;
   for (const alias of ['delta', 'echo', 'golf']) await unlink(join(codexDir, `${alias}.json`));
   accounts.resetCodexPresenceCache();
+  accounts._resetCodexPoolForTest();
+}
+
+header('under a server-wide openai: default, an unprefixed follow-up still goes to the account that issued it');
+{
+  accounts._resetCodexPoolForTest();
+  state.seen.length = 0;
+  const opened = await ask({ text: 'opened with a codex: prefix under an openai: default', model: `codex:${SLUG}`, port: OPENAI_DEFAULT_PORT });
+  const issuer = servedBy();
+  check('the opening turn is served by a ChatGPT seat', opened.status === 200 && opened.id !== null && issuer !== null, `${opened.status} ${opened.id} ${issuer}`);
+  state.seen.length = 0;
+  const backendBefore = state.apiKeyBackendHits;
+  const followUp = await ask({ text: 'no prefix this time', previous: opened.id, port: OPENAI_DEFAULT_PORT });
+  check('the issuer gets the follow-up', followUp.status === 200 && servedBy() === issuer, `${followUp.status} ${servedBy()} ${issuer} ${followUp.body.slice(0, 160)}`);
+  check('the API-key backend was not asked', state.apiKeyBackendHits === backendBefore, state.apiKeyBackendHits - backendBefore);
+  check('under the model the client sent, not the server default', state.seen.at(-1)?.model === SLUG, String(state.seen.at(-1)?.model));
+  state.seen.length = 0;
+  const openaiNamed = await ask({ text: 'now naming the API key', previous: opened.id, model: `openai:${SLUG}`, port: OPENAI_DEFAULT_PORT });
+  check('a request that names openai: is still not answered as a follow-up to the issuer', openaiNamed.status !== 200 && !openaiNamed.body.includes('was issued by'),
+    `${openaiNamed.status} ${openaiNamed.body.slice(0, 160)}`);
+  check('and no ChatGPT seat was asked', state.seen.length === 0, state.seen.map((s) => s.alias).join(','));
   accounts._resetCodexPoolForTest();
 }
 

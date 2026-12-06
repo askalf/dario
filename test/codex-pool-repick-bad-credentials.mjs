@@ -20,14 +20,21 @@ const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
 const BASE = 'gpt-eff';
 const SUFFIXED = 'gpt-eff:high';
-const CATALOGS = { alpha: [BASE], bravo: [SUFFIXED], charlie: [] };
+const BRAVO_ONLY = 'gpt-bravo-only';
+const CATALOGS = { alpha: [BASE], bravo: [SUFFIXED, BRAVO_ONLY], charlie: [] };
 const SEATS = Object.keys(CATALOGS);
 
-const state = { seen: [], refreshes: 0 };
+const state = { seen: [], refreshes: 0, apiKeyBackendHits: 0 };
 const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
 
 const codexStub = createServer((req, res) => {
   const alias = bearerAlias(req);
+  if (req.url.startsWith('/api-key-backend')) {
+    state.apiKeyBackendHits++;
+    res.writeHead(500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'api-key backend reached' } }));
+    return;
+  }
   if (req.url.startsWith('/oauth/token')) {
     state.refreshes++;
     res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -73,6 +80,11 @@ const seat = (alias, expiresAt) => ({ alias, accessToken: `codex-at-${alias}`, r
 await writeFile(join(tmpHome, '.dario', 'codex-accounts', 'alpha.json'), JSON.stringify(seat('alpha', SIX_HOURS)));
 await writeFile(join(tmpHome, '.dario', 'codex-accounts', 'bravo.json'), JSON.stringify(seat('bravo', Date.now() - 60_000)));
 await writeFile(join(tmpHome, '.dario', 'codex-accounts', 'charlie.json'), JSON.stringify(seat('charlie', SIX_HOURS)));
+// a metered backend beside the subscription: where a request must not go when a seat lists its model
+await mkdir(join(tmpHome, '.dario', 'backends'), { recursive: true });
+await writeFile(join(tmpHome, '.dario', 'backends', 'openai.json'), JSON.stringify({
+  provider: 'openai', name: 'openai', apiKey: 'sk-test', baseUrl: `http://127.0.0.1:${CODEX_PORT}/api-key-backend`,
+}));
 
 const outbound = refuseOutboundFetch();
 const { startProxy } = await import('../dist/proxy.js');
@@ -98,12 +110,12 @@ for (let i = 0; i < 50; i++) {
   try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); }
 }
 
-const ask = (text) => fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
+const ask = (text, model = SUFFIXED) => fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   signal: AbortSignal.timeout(10_000),
   body: JSON.stringify({
-    model: SUFFIXED, stream: true,
+    model, stream: true,
     input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
   }),
 }).then(async (r) => ({ status: r.status, body: await r.text().catch(() => '') }), (err) => ({ status: 0, body: String(err) }));
@@ -137,6 +149,23 @@ header('a seat that fits worse never replaces the best one that loaded');
     check(`${turn}: charlie, which lists neither, served nothing`, !state.seen.some((s) => s.alias === 'charlie'));
   }
   check('bravo was tried in the fresh pool, then skipped', state.refreshes === refreshesBefore + 1, state.refreshes - refreshesBefore);
+  check('no seat is left held or in flight', idleEverywhere(), loads());
+}
+
+header('a model only a seat with bad credentials lists gets that seat\'s error, not the metered backend');
+{
+  accounts._resetCodexPoolForTest();
+  accounts._resetCodexRefreshFailuresForTest();
+  const refreshesBefore = state.refreshes;
+  const backendBefore = state.apiKeyBackendHits;
+  for (const turn of ['the refresh fails on this request', 'the failure is remembered']) {
+    state.seen.length = 0;
+    const r = await ask(`only bravo lists this model: ${turn}`, BRAVO_ONLY);
+    check(`${turn}: answered with bravo's credentials error`, r.status === 503 && r.body.includes('bravo'), `${r.status} ${r.body.slice(0, 160)}`);
+    check(`${turn}: no seat that does not list it was asked`, state.seen.length === 0, state.seen.map((s) => s.alias).join(','));
+  }
+  check('the metered backend was never asked', state.apiKeyBackendHits === backendBefore, state.apiKeyBackendHits - backendBefore);
+  check('bravo was tried once, then remembered', state.refreshes === refreshesBefore + 1, state.refreshes - refreshesBefore);
   check('no seat is left held or in flight', idleEverywhere(), loads());
 }
 
