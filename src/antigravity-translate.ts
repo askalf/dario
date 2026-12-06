@@ -463,7 +463,8 @@ export class AntigravityAnswer {
       if (!isObject(part)) continue;
       const call = part.functionCall;
       const hasCall = call !== undefined && call !== null;
-      const hasText = typeof part.text === 'string' && part.text !== '';
+      const text = typeof part.text === 'string' ? part.text : '';
+      const hasText = text !== '';
       // A part is one thing: text, thinking, or a call. One that carries a call beside text, or in a thinking
       // part, is not read as the text or the thinking with its call left unchecked: the turn is unusable.
       if (hasCall && (hasText || part.thought === true)) {
@@ -473,10 +474,10 @@ export class AntigravityAnswer {
       if (part.thought === true) continue;
       if (hasText) {
         if (this.keepText) {
-          if (!this.keep(part.text.length + TEXT_PIECE_COST)) return out;
-          this.text += part.text;
+          if (!this.keep(text.length + TEXT_PIECE_COST)) return out;
+          this.text += text;
         } else {
-          streamed += part.text;
+          streamed += text;
         }
       } else if (hasCall) {
         // A whole call is handed on as it was sent or not at all. One with no name is not dropped from among
