@@ -1992,8 +1992,14 @@ async function codex() {
 async function grok() {
   const sub = args[1];
 
+  // A store that cannot be listed is reported, not shown as empty.
+  const storedAliases = (): Promise<string[]> => listGrokAccountAliases().catch((err: unknown) => {
+    console.error(`[dario] The Grok account store could not be read: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+
   if (!sub || sub === 'list') {
-    const aliases = await listGrokAccountAliases();
+    const aliases = await storedAliases();
     console.log('');
     console.log('  dario — Grok accounts');
     console.log('  ─────────────────────');
@@ -2023,7 +2029,7 @@ async function grok() {
       console.error('');
       process.exit(1);
     }
-    if ((await listGrokAccountAliases()).includes(alias)) {
+    if ((await storedAliases()).includes(alias)) {
       console.error(`[dario] Grok account "${alias}" already exists. Remove it first with \`dario grok remove ${alias}\`.`);
       process.exit(1);
     }
@@ -2041,7 +2047,7 @@ async function grok() {
       await addGrokAccount(alias, await pollGrokDeviceToken(device));
       console.log('');
       console.log(`  Added Grok account "${alias}".`);
-      const [serving] = await listGrokAccountAliases();
+      const [serving] = await storedAliases();
       if (serving === alias) {
         console.log('  A running proxy serves it from the next request: name a grok-* model');
         console.log('  on /v1/chat/completions.');

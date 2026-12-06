@@ -152,7 +152,8 @@ export async function forwardToOpenAI(
   // Some openai-compat providers (OpenRouter) want their own custom headers
   // for attribution. If the client sent an x-title or http-referer, forward
   // those through so the upstream provider sees them.
-  // A subscription route (`subscription` true, the Grok account) sends its upstream nothing about the client.
+  // A subscription route (`subscription` true, the Grok account) forwards none of these three.
+  // The client's Accept, above, still goes through.
   for (const h of subscription ? [] : ['x-title', 'http-referer', 'x-openrouter-app']) {
     const v = req.headers[h];
     if (typeof v === 'string') headers[h] = v;

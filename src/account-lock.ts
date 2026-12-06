@@ -24,6 +24,26 @@ export class AccountLockedError extends Error {
   }
 }
 
+/**
+ * The lock was taken and could not be removed afterwards, for a reason other
+ * than its already being gone. `completed` says whether the operation under it
+ * finished: the account file is then as the operation left it, and only the
+ * lock is in the way of the next one.
+ */
+export class AccountLockReleaseError extends Error {
+  readonly lockPath: string;
+  readonly completed: boolean;
+  constructor(lockPath: string, release: unknown, completed: boolean, operation?: unknown) {
+    const why = (release as NodeJS.ErrnoException)?.code ?? 'unknown error';
+    super(completed
+      ? `The account operation finished, but its lock ${lockPath} could not be removed (${why}). Delete that file before the next add, refresh or removal.`
+      : `The account operation failed (${operation instanceof Error ? operation.message : String(operation)}), and its lock ${lockPath} could not be removed (${why}). Delete that file before the next add, refresh or removal.`);
+    this.name = 'AccountLockReleaseError';
+    this.lockPath = lockPath;
+    this.completed = completed;
+  }
+}
+
 const RETRY_MS = 50;
 
 /** Run `fn` holding the lock of the account file at `path`. The file's directory must exist. */
@@ -40,11 +60,20 @@ export async function withAccountLock<T>(path: string, waitMs: number, fn: () =>
       await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
     }
   }
+  // A lock that is already gone is released; any other failure to remove it is thrown, since
+  // the lock then stays and every later operation on the account would time out on it.
+  const release = (): Promise<unknown> => unlink(lock).then(() => null, (err: NodeJS.ErrnoException) => (err.code === 'ENOENT' ? null : err));
+  let result: T;
   try {
-    return await fn();
-  } finally {
-    await unlink(lock).catch(() => { /* already gone */ });
+    result = await fn();
+  } catch (err) {
+    const stuck = await release();
+    if (stuck) throw new AccountLockReleaseError(lock, stuck, false, err);
+    throw err;
   }
+  const stuck = await release();
+  if (stuck) throw new AccountLockReleaseError(lock, stuck, true);
+  return result;
 }
 
 /**

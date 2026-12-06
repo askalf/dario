@@ -1688,6 +1688,16 @@ export function writeLogLine(stream: WriteStream | null, entry: ProxyLogEntry): 
   }
 }
 
+/**
+ * A name the client chose, as a log line can carry it: printable ASCII only
+ * and at most 120 characters, so a line break or a terminal control sequence
+ * in a model name cannot forge a line or drive the operator's terminal.
+ */
+export function modelForLog(name: string): string {
+  const shown = name.slice(0, 120).replace(/[^\x20-\x7e]/g, '?');
+  return name.length > 120 ? `${shown}...` : shown;
+}
+
 export function sanitizeError(err: unknown): string {
   // Pattern set lives in src/redact.ts so OAuth call sites can run the
   // same redaction directly on response-body strings without importing
@@ -5107,7 +5117,28 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           ? null
           : parseGrokModel(applyModelAlias(grokClientModel, modelAliases) ?? grokClientModel);
       if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
-        const grokStored = isOpenAI && (await listGrokAccountAliases()).length > 0;
+        // The 503s this block answers itself, in the shape a chat completions client reads.
+        const grokUnavailable = (message: string, extraHeaders: Record<string, string> = {}, account?: string): void => {
+          res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extraHeaders });
+          res.end(JSON.stringify({ error: { message, type: 'server_error', param: null, code: 'grok_account_unavailable' }, ...(account ? { account } : {}) }));
+        };
+        // A store that cannot be listed is not "no account": the request is answered here and
+        // goes to no other provider.
+        const grokStoreUnreadable = (err: unknown): void => {
+          const why = (err as NodeJS.ErrnoException)?.code ?? 'unknown error';
+          console.log(`[dario] #${requestCount} grok account store could not be read (${why}): 503`);
+          grokUnavailable(`The Grok account store (~/.dario/grok-accounts) could not be read (${why}), so this request was not routed.`);
+        };
+        let grokStored = false;
+        if (isOpenAI) {
+          try {
+            grokStored = (await listGrokAccountAliases()).length > 0;
+          } catch (err) {
+            requestCount++;
+            grokStoreUnreadable(err);
+            return;
+          }
+        }
         if (grokTarget.prefixed && (!grokStored || grokTarget.model === '')) {
           requestCount++;
           const message = !isOpenAI
@@ -5149,8 +5180,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // checked and routed on here (the last) need not be the one xAI reads. A name that was
           // prefixed or aliased goes out as the bare model, with the bytes of that value replaced and
           // the rest of the body as it came in; a body whose name needs no change goes out whole.
-          const grokBody = modelValueSpan(body) === null ? null
-            : grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model);
+          const grokModelSpan = modelValueSpan(body);
+          const grokBody = grokModelSpan === null ? null
+            : grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model, grokModelSpan);
           if (grokBody === null) {
             res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
             res.end(JSON.stringify({ error: { message: 'the request body names `model` more than once', type: 'invalid_request_error', param: 'model', code: null } }));
@@ -5160,29 +5192,29 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           try {
             grokCreds = await getFreshGrokAccount();
           } catch (err) {
-            if (!(err instanceof GrokCredentialsUnavailableError)) throw err;
-            console.log(`[dario] #${requestCount} grok account ${err.alias} credentials unavailable — 503`);
+            // The listing inside getFreshGrokAccount is the only other thing it throws.
+            if (!(err instanceof GrokCredentialsUnavailableError)) { grokStoreUnreadable(err); return; }
+            console.log(`[dario] #${requestCount} grok account ${err.alias} credentials unavailable: 503`);
             // 400 and 401 mean xAI refused the stored sign-in; anything else may clear, and the next request asks again.
             const rejected = err.status === 400 || err.status === 401;
-            res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...(rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}) });
-            res.end(JSON.stringify({
-              error: err.lockPath
-                ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one stopped during a refresh. If no other dario is running, delete that file.`
+            grokUnavailable(
+              err.lockPath
+                ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.`
                 : `Grok account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the xAI token endpoint). `
                   + (rejected
                     ? `Sign in again: \`dario grok remove ${err.alias}\`, then \`dario add grok ${err.alias}\`.`
                     : 'The next request tries again.'),
-              account: err.alias,
-            }));
+              rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {},
+              err.alias,
+            );
             return;
           }
           if (!grokCreds) {
             // Stored a moment ago and gone now, or the first file by name is not an account record.
-            res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-            res.end(JSON.stringify({ error: 'The stored Grok account could not be read; see `dario grok list`.' }));
+            grokUnavailable('The stored Grok account could not be read; see `dario grok list`.');
             return;
           }
-          if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${grokTarget.model}) → grok subscription (${grokCreds.alias})`);
+          if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${modelForLog(grokTarget.model)}) → grok subscription (${grokCreds.alias})`);
           await forwardToOpenAI(
             req, res, grokBody,
             { provider: 'grok', name: `grok:${grokCreds.alias}`, apiKey: grokCreds.accessToken, baseUrl: GROK_API_BASE_URL },

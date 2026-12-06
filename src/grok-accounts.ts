@@ -14,7 +14,7 @@ import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
 import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { GrokRefreshError, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
-import { AccountLockedError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
+import { AccountLockedError, AccountLockReleaseError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
 
 const GROK_ACCOUNTS_DIR = join(homedir(), '.dario', 'grok-accounts');
 
@@ -103,10 +103,10 @@ export function modelValueSpan(body: Buffer): { start: number; end: number } | n
  * `body` with the value of its one top-level "model" member replaced by
  * `model` and every other byte as it came: null when modelValueSpan finds no
  * single member. The body is not written back from parsed values, so a number
- * JavaScript cannot hold exactly is not rounded.
+ * JavaScript cannot hold exactly is not rounded. A caller that has the span
+ * already passes it, and the body is not scanned again.
  */
-export function withModelName(body: Buffer, model: string): Buffer | null {
-  const span = modelValueSpan(body);
+export function withModelName(body: Buffer, model: string, span: { start: number; end: number } | null = modelValueSpan(body)): Buffer | null {
   if (!span) return null;
   return Buffer.concat([body.subarray(0, span.start), Buffer.from(JSON.stringify(model)), body.subarray(span.end)]);
 }
@@ -132,14 +132,20 @@ export function isValidGrokAlias(alias: string): boolean {
   return safeAliasPath(alias) !== null;
 }
 
-/** Stored account names, sorted. */
+/**
+ * Stored account names, sorted: none when the store's directory does not
+ * exist. Any other failure to list it is thrown, so a store that cannot be
+ * read (no permission, no file descriptor left) is not taken for an empty one.
+ */
 export async function listGrokAccountAliases(): Promise<string[]> {
+  let entries: string[];
   try {
-    const entries = await readdir(GROK_ACCOUNTS_DIR);
-    return entries.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length)).sort();
-  } catch {
-    return [];
+    entries = await readdir(GROK_ACCOUNTS_DIR);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
   }
+  return entries.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length)).sort();
 }
 
 /** The account record in `text`, or null when it is not one. */
@@ -288,7 +294,7 @@ async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number
     });
   } catch (err) {
     if (err instanceof GrokCredentialsUnavailableError) throw err;
-    if (err instanceof AccountLockedError) throw new GrokCredentialsUnavailableError(alias, 0, err.lockPath);
+    if (err instanceof AccountLockedError || err instanceof AccountLockReleaseError) throw new GrokCredentialsUnavailableError(alias, 0, err.lockPath);
     const status = err instanceof GrokRefreshError ? err.status : 0;
     if (offered !== null && (status === 400 || status === 401)) rejectedRefresh.set(alias, { refreshToken: offered, status });
     throw new GrokCredentialsUnavailableError(alias, status);
@@ -298,8 +304,8 @@ async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number
 /**
  * The account that serves Grok requests, with an access token that is not
  * about to expire: null when none is stored. Throws
- * GrokCredentialsUnavailableError, and nothing else, when the stored one
- * cannot refresh.
+ * GrokCredentialsUnavailableError when the stored one cannot refresh, and the
+ * listing's own error when the store cannot be read.
  */
 export async function getFreshGrokAccount(now: number = Date.now(), lockWaitMs: number = LOCK_WAIT_MS): Promise<GrokAccountCredentials | null> {
   const [alias] = await listGrokAccountAliases();
