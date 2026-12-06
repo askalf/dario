@@ -10,6 +10,7 @@ You point every tool at one URL. dario reads each request, decides which plan or
 | OpenAI Chat | `gpt-*` / `o1-*` / `o3-*` / `o4-*` | OpenAI-compat backend | Auth swap, body forwarded byte-for-byte |
 | OpenAI Chat | a slug your ChatGPT account lists | Codex engine | chat/completions→Responses translation, subscription auth |
 | OpenAI Chat | `grok-*`, with a Grok account stored | Grok subscription | Auth swap, body forwarded byte-for-byte to `api.x.ai` ([grok.md](grok.md)) |
+| OpenAI Chat | `antigravity:<model>`, with an Antigravity account stored | Antigravity account | Translated to Antigravity's Gemini-shaped wire and back; against Google's terms ([antigravity.md](antigravity.md)) |
 | OpenAI Chat | `claude-*` | Claude pool | OpenAI→Anthropic translation, then the Claude path |
 | Either | `<provider>:<model>` | Forced by prefix | Explicit override |
 

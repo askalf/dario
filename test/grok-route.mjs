@@ -132,7 +132,7 @@ const { startProxy } = await import('../dist/proxy.js');
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
   pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch,
-  modelAliases: { 'grok:work': 'claude-sonnet-5', quick: 'grok:grok-4' },
+  modelAliases: { 'grok:work': 'claude-sonnet-5', quick: 'grok:grok-4', 'antigravity:collide': 'grok:grok-4' },
 });
 // A second proxy with a server-wide --model.
 await startProxy({
@@ -256,6 +256,10 @@ header('requests that are not the subscription\'s');
     resumed.status === 429 && resumed.body.includes('fallback_not_allowed') && chats.length === afterAliases + 1, `${resumed.status} ${resumed.body.slice(0, 200)}`);
   const openai = await chat('openai:grok-4');
   check('an openai: prefix is not sent to the subscription', openai.status === 400 && chats.length === afterAliases + 1, `${openai.status} ${chats.length - afterAliases}`);
+  const collideBefore = chats.length;
+  const collide = await chat('antigravity:collide');
+  check('a name whose own prefix is antigravity: is never routed to grok, even when an alias of that name targets a grok model',
+    collide.status === 400 && chats.length === collideBefore, `${collide.status} ${chats.length - collideBefore} ${collide.body.slice(0, 200)}`);
   const calls = claude.calls;
   const claudeChat = await chat('claude-sonnet-5', { max_tokens: 16 });
   check('a Claude model still goes to the Claude seat', claude.calls === calls + 1 && chats.length === afterAliases + 1, `${claudeChat.status} ${claude.calls - calls} ${chats.length - afterAliases}`);

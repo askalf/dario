@@ -1,0 +1,213 @@
+#!/usr/bin/env node
+// The Antigravity translation: an OpenAI chat completions body to the Gemini-shaped request,
+// and Antigravity's answer events back to chat.completion chunks and a whole completion.
+// No network, no files.
+
+import { chatToAntigravityRequest, AntigravityRequestError, AntigravityAnswer, SseData } from '../dist/antigravity-translate.js';
+
+let pass = 0, fail = 0;
+const check = (name, cond, detail) => {
+  if (cond) { console.log(`  OK ${name}`); pass++; }
+  else { console.log(`  FAIL ${name}${detail !== undefined ? ' :: ' + String(detail).slice(0, 600) : ''}`); fail++; }
+};
+const header = (n) => console.log(`\n=== ${n} ===`);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const refused = (body) => {
+  try { chatToAntigravityRequest(body); return null; } catch (err) { return err instanceof AntigravityRequestError ? err.message : `other: ${err}`; }
+};
+const user = (content) => ({ role: 'user', content });
+
+header('a request');
+{
+  const r = chatToAntigravityRequest({
+    model: 'ignored-here',
+    messages: [
+      { role: 'system', content: 'be brief' },
+      { role: 'developer', content: [{ type: 'text', text: 'and exact' }] },
+      user('hello'),
+      { role: 'assistant', content: 'hi' },
+      user([{ type: 'text', text: 'two ' }, { type: 'text', text: 'parts' }]),
+    ],
+  });
+  check('system and developer messages become one system instruction',
+    same(r.systemInstruction, { role: 'user', parts: [{ text: 'be brief\n\nand exact' }] }), JSON.stringify(r.systemInstruction));
+  check('user and assistant turns become user and model contents, in order',
+    same(r.contents, [
+      { role: 'user', parts: [{ text: 'hello' }] },
+      { role: 'model', parts: [{ text: 'hi' }] },
+      { role: 'user', parts: [{ text: 'two parts' }] },
+    ]), JSON.stringify(r.contents));
+  check('with nothing else asked for, nothing else is sent', same(Object.keys(r), ['contents', 'systemInstruction']), Object.keys(r));
+
+  const g = chatToAntigravityRequest({ messages: [user('x')], temperature: 0.2, top_p: 0.9, max_tokens: 100, max_completion_tokens: 50, stop: 'END', stream: true, user: 'someone', reasoning_effort: 'high' });
+  check('temperature, top_p, the token limit and stop are carried; max_completion_tokens wins over max_tokens',
+    same(g.generationConfig, { temperature: 0.2, topP: 0.9, maxOutputTokens: 50, stopSequences: ['END'] }), JSON.stringify(g.generationConfig));
+  check('other fields are not sent', same(Object.keys(g), ['contents', 'generationConfig']), Object.keys(g));
+  check('a list of stop strings is carried as it is', same(chatToAntigravityRequest({ messages: [user('x')], stop: ['a', 'b'] }).generationConfig, { stopSequences: ['a', 'b'] }));
+}
+
+header('tools');
+{
+  const tools = [
+    { type: 'function', function: { name: 'read', description: 'read a file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } },
+    { type: 'function', function: { name: 'now' } },
+  ];
+  const r = chatToAntigravityRequest({
+    tools,
+    messages: [
+      user('read both'),
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'c1', type: 'function', function: { name: 'read', arguments: '{"path":"a"}' } },
+        { id: 'c2', type: 'function', function: { name: 'now', arguments: '' } },
+      ] },
+      { role: 'tool', tool_call_id: 'c1', content: 'A' },
+      { role: 'tool', tool_call_id: 'c2', content: [{ type: 'text', text: 'noon' }] },
+      user('thanks'),
+    ],
+  });
+  check('function tools become declarations, with the schema as the client wrote it and an empty one where there is none',
+    same(r.tools, [{ functionDeclarations: [
+      { name: 'read', description: 'read a file', parametersJsonSchema: tools[0].function.parameters },
+      { name: 'now', parametersJsonSchema: { type: 'object', properties: {} } },
+    ] }]), JSON.stringify(r.tools));
+  check('an assistant turn with tool calls becomes function calls, each marked as not signed by the model',
+    same(r.contents[1], { role: 'model', parts: [
+      { functionCall: { id: 'c1', name: 'read', args: { path: 'a' } }, thoughtSignature: 'skip_thought_signature_validator' },
+      { functionCall: { id: 'c2', name: 'now', args: {} }, thoughtSignature: 'skip_thought_signature_validator' },
+    ] }), JSON.stringify(r.contents[1]));
+  check('tool results that follow one another go back as one turn, each under the name its call had',
+    same(r.contents[2], { role: 'user', parts: [
+      { functionResponse: { id: 'c1', name: 'read', response: { output: 'A' } } },
+      { functionResponse: { id: 'c2', name: 'now', response: { output: 'noon' } } },
+    ] }), JSON.stringify(r.contents[2]));
+  check('and the user turn after them is its own turn', r.contents.length === 4 && same(r.contents[3], { role: 'user', parts: [{ text: 'thanks' }] }), JSON.stringify(r.contents[3]));
+  check('with no tool_choice, or auto, no tool config is sent',
+    r.toolConfig === undefined && chatToAntigravityRequest({ tools, tool_choice: 'auto', messages: [user('x')] }).toolConfig === undefined);
+
+  const choice = (tool_choice) => chatToAntigravityRequest({ tools, tool_choice, messages: [user('x')] }).toolConfig;
+  check('tool_choice none, required and a named function map to NONE, ANY and ANY limited to that function',
+    same(choice('none'), { functionCallingConfig: { mode: 'NONE' } })
+    && same(choice('required'), { functionCallingConfig: { mode: 'ANY' } })
+    && same(choice({ type: 'function', function: { name: 'now' } }), { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['now'] } }),
+    JSON.stringify([choice('none'), choice('required')]));
+  check('a tool_choice naming a function that is not declared is refused', /tool_choice/.test(refused({ tools, tool_choice: { type: 'function', function: { name: 'gone' } }, messages: [user('x')] }) ?? ''));
+  check('tool_choice given with no tools declared is refused, not quietly turned into a free text request',
+    /function tool/.test(refused({ tool_choice: 'required', messages: [user('x')] }) ?? '') && /function tool/.test(refused({ tool_choice: { type: 'function', function: { name: 'f' } }, messages: [user('x')] }) ?? ''));
+  check('tool_choice none with no tools is allowed (it means the same as sending neither field)',
+    refused({ tool_choice: 'none', messages: [user('x')] }) === null && chatToAntigravityRequest({ tool_choice: 'none', messages: [user('x')] }).toolConfig === undefined);
+  const objArgs = chatToAntigravityRequest({ messages: [user('x'), { role: 'assistant', tool_calls: [{ id: 'c', type: 'function', function: { name: 'f', arguments: { path: 'a' } } }] }] });
+  check('a tool call whose arguments are an object are kept, not dropped to {}', same(objArgs.contents[1].parts[0].functionCall.args, { path: 'a' }), JSON.stringify(objArgs.contents[1]));
+}
+
+header('what the route cannot carry is refused, not dropped');
+{
+  check('an image part', /only text content parts/.test(refused({ messages: [user([{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }])] }) ?? ''));
+  check('a tool that is not a function', /tools\[0\]/.test(refused({ messages: [user('x')], tools: [{ type: 'web_search' }] }) ?? ''));
+  check('n above 1', /n other than 1/.test(refused({ messages: [user('x')], n: 2 }) ?? ''));
+  check('a response_format other than text', /response_format/.test(refused({ messages: [user('x')], response_format: { type: 'json_object' } }) ?? ''));
+  check('a response_format that is a string or an array does not slip past the text-only check',
+    /response_format/.test(refused({ messages: [user('x')], response_format: 'json' }) ?? '') && /response_format/.test(refused({ messages: [user('x')], response_format: ['text'] }) ?? ''));
+  check('while response_format text and n 1 are fine', refused({ messages: [user('x')], response_format: { type: 'text' }, n: 1 }) === null);
+  check('a tool result with no call before it', /tool_call_id/.test(refused({ messages: [user('x'), { role: 'tool', tool_call_id: 'nope', content: 'r' }] }) ?? ''));
+  check('tool call arguments that are not a JSON object',
+    /not a JSON object/.test(refused({ messages: [user('x'), { role: 'assistant', tool_calls: [{ id: 'c', type: 'function', function: { name: 'f', arguments: '[1' } }] }] }) ?? ''));
+  check('a role it does not know', /role "function"/.test(refused({ messages: [{ role: 'function', content: 'x' }] }) ?? ''));
+  check('no messages, and messages that are not a list', /non-empty list/.test(refused({ messages: [] }) ?? '') && /non-empty list/.test(refused({ messages: 'hi' }) ?? ''));
+  check('only a system message', /must hold a user/.test(refused({ messages: [{ role: 'system', content: 's' }] }) ?? ''));
+}
+
+header('reading an event stream');
+{
+  const sse = new SseData();
+  const a = sse.push('data: {"a":1}\r\n\r\nevent: x\ndata: {"b"');
+  const b = sse.push(':2}\n\ndata: not json\n\ndata: {"c":3}');
+  check('data lines are parsed across chunk boundaries, and other lines skipped', same(a, [{ a: 1 }]) && same(b, [{ b: 2 }]), JSON.stringify([a, b]));
+  check('a last line with no line break is still read at the end', same(sse.end(), [{ c: 3 }]));
+
+  for (const [nl, label] of [['\n', 'LF'], ['\r\n', 'CRLF'], ['\r', 'CR']]) {
+    const s = new SseData();
+    const got = [...s.push(`data: {"x":1}${nl}${nl}data: {"y":2}${nl}`), ...s.end()];
+    check(`events delimited by ${label} are read the same`, same(got, [{ x: 1 }, { y: 2 }]) && s.corrupt === false, `${label}: ${JSON.stringify(got)}`);
+  }
+  const split = new SseData();
+  const half = split.push('data: {"z":3}\r\n\r');   // the data line, then the blank line's CR; its LF has not arrived
+  const rest = split.push('\n');                      // the blank line completes across the read boundary
+  check('a CRLF blank line split across two reads still ends one event', same(half, []) && same(rest, [{ z: 3 }]), `${JSON.stringify(half)} ${JSON.stringify(rest)}`);
+
+  const multi = new SseData();
+  const joined = multi.push('data: {"a":1,\ndata: "b":2}\n\n');
+  check('an event whose JSON spans several data lines is read whole', same(joined, [{ a: 1, b: 2 }]) && multi.corrupt === false, JSON.stringify(joined));
+  const bad = new SseData();
+  const got = bad.push('data: {"a":1}\n\ndata: not\ndata: json\n\n');
+  check('a data event that is not JSON is dropped and sets corrupt, so a later finish cannot certify it',
+    same(got, [{ a: 1 }]) && bad.corrupt === true, `${JSON.stringify(got)} corrupt=${bad.corrupt}`);
+}
+
+header('an answer');
+{
+  const answer = new AntigravityAnswer('chatcmpl-x', 'gemini-test', 7);
+  const first = answer.push({ response: { candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'thinking' }, { text: 'Hel' }] } }] } });
+  const second = answer.push({ response: { candidates: [{ content: { parts: [{ text: 'lo' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, thoughtsTokenCount: 3, totalTokenCount: 10 } } });
+  check('the first text chunk carries the role, and thinking parts are left out',
+    first.length === 1 && same(first[0].choices, [{ index: 0, delta: { role: 'assistant', content: 'Hel' }, finish_reason: null }]) && first[0].object === 'chat.completion.chunk' && first[0].id === 'chatcmpl-x' && first[0].model === 'gemini-test',
+    JSON.stringify(first));
+  check('later chunks carry only the new text', same(second[0].choices[0].delta, { content: 'lo' }), JSON.stringify(second));
+  check('the answer is finished once a finish reason came', answer.finished === true && new AntigravityAnswer('i', 'm', 1).finished === false);
+  const closing = answer.close(true);
+  check('a finished stream closes with the finish reason, then the usage when asked for',
+    closing.length === 2 && same(closing[0].choices, [{ index: 0, delta: {}, finish_reason: 'stop' }])
+    && same(closing[1].choices, []) && same(closing[1].usage, { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 }), JSON.stringify(closing));
+  check('and without the usage when not', answer.close(false).length === 1);
+  const whole = answer.completion();
+  check('the whole answer is one chat.completion',
+    whole.object === 'chat.completion' && same(whole.choices, [{ index: 0, message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }]) && same(whole.usage, { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 }),
+    JSON.stringify(whole));
+
+  const calls = new AntigravityAnswer('i', 'm', 1);
+  const streamed = [
+    ...calls.push({ response: { candidates: [{ content: { parts: [{ functionCall: { id: 'toolu_1', name: 'read', args: { path: 'a' } }, thoughtSignature: 'sig' }] } }] } }),
+    ...calls.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'now' } }] }, finishReason: 'STOP' }] }),
+  ];
+  check('a call is held as it arrives, not streamed before the turn finishes', same(streamed, []), JSON.stringify(streamed));
+  const closing2 = calls.close(false);
+  const [one, two] = closing2[0].choices[0].delta.tool_calls;
+  check('the closing chunk carries the whole calls, with arguments in one piece and an id supplied when missing, then a tool_calls terminator',
+    closing2.length === 2 && closing2[0].choices[0].delta.role === 'assistant'
+    && same(one, { index: 0, id: 'toolu_1', type: 'function', function: { name: 'read', arguments: '{"path":"a"}' } })
+    && two.index === 1 && /^call_[0-9a-f]{32}$/.test(two.id) && two.function.name === 'now' && two.function.arguments === '{}'
+    && same(closing2[1].choices, [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]), JSON.stringify(closing2));
+  const done = calls.completion().choices[0];
+  check('an answer with tool calls finishes as tool_calls, with null content', done.finish_reason === 'tool_calls' && done.message.content === null && done.message.tool_calls.length === 2, JSON.stringify(done));
+
+  const reason = (finishReason) => { const a = new AntigravityAnswer('i', 'm', 1); a.push({ candidates: [{ content: { parts: [{ text: 'x' }] }, finishReason }] }); return a.completion().choices[0].finish_reason; };
+  const withCall = (finishReason) => { const a = new AntigravityAnswer('i', 'm', 1); a.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: {} } }] }, finishReason }] }); return a; };
+  check('a truncated or filtered tool turn is length or content_filter, not tool_calls, and only a clean stop is tool_calls',
+    withCall('MAX_TOKENS').completion().choices[0].finish_reason === 'length' && withCall('SAFETY').completion().choices[0].finish_reason === 'content_filter'
+    && withCall('STOP').completion().choices[0].finish_reason === 'tool_calls'
+    && withCall('OTHER').completion().choices[0].finish_reason === 'stop');
+  check('an unusable function call is not a finished answer, whichever way the provider names it, so the caller does not pass it off as complete',
+    withCall('MALFORMED_FUNCTION_CALL').finished === false && withCall('UNEXPECTED_TOOL_CALL').finished === false);
+  check('a non-clean tool turn releases no runnable call, not just a non-tool-calls label, in either shape',
+    withCall('OTHER').completion().choices[0].message.tool_calls === undefined
+    && withCall('MAX_TOKENS').completion().choices[0].message.tool_calls === undefined
+    && !withCall('OTHER').close(false).some((c) => c.choices[0]?.delta?.tool_calls)
+    && withCall('STOP').completion().choices[0].message.tool_calls.length === 1
+    && withCall('STOP').close(false).some((c) => c.choices[0]?.delta?.tool_calls));
+  const pendingCall = new AntigravityAnswer('i', 'm', 1);
+  pendingCall.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: {} } }] } }] });   // a call, but no finish event has arrived
+  check('a call with no finish event yet is released by neither serializer, even when they are called directly',
+    pendingCall.completion().choices[0].message.tool_calls === undefined && pendingCall.completion().choices[0].finish_reason === 'stop'
+    && !pendingCall.close(false).some((c) => c.choices[0]?.delta?.tool_calls));
+  check('MAX_TOKENS is length, a safety stop is content_filter, anything else is stop',
+    reason('MAX_TOKENS') === 'length' && reason('SAFETY') === 'content_filter' && reason('RECITATION') === 'content_filter' && reason('OTHER') === 'stop',
+    [reason('MAX_TOKENS'), reason('SAFETY'), reason('OTHER')].join(' '));
+  const blocked = new AntigravityAnswer('i', 'm', 1);
+  blocked.push({ response: { promptFeedback: { blockReason: 'SAFETY' } } });
+  check('a blocked prompt is a finished, filtered, empty answer',
+    blocked.finished && same(blocked.completion().choices[0], { index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' })
+    && same(blocked.close(false)[0].choices[0].delta, { role: 'assistant', content: '' }), JSON.stringify(blocked.completion()));
+  check('an event that is not an object adds nothing', new AntigravityAnswer('i', 'm', 1).push('junk').length === 0 && new AntigravityAnswer('i', 'm', 1).push(null).length === 0);
+}
+
+console.log(`\n${pass} pass, ${fail} fail`);
+process.exit(fail ? 1 : 0);

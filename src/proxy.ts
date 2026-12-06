@@ -13,6 +13,9 @@ import { allowedHosts, isBrowserRequest, isCrossOriginAllowed, isHostAllowed, tr
 import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
 import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
+import { getFreshAntigravityAccount, listAntigravityAccountAliases, parseAntigravityModel, AntigravityCredentialsUnavailableError, type AntigravityAccountCredentials } from './antigravity-accounts.js';
+import { chatToAntigravityRequest, AntigravityRequestError } from './antigravity-translate.js';
+import { forwardToAntigravity } from './antigravity-backend.js';
 import { CC_TOOL_DEFINITIONS_UNADVERTISABLE, CC_TEMPLATE_PROMPT_BYTES, resolveMaxTokens, buildCCRequest, applyCcPromptCaching, isGenuineCCClient, isDesktopGatewayRequest, parseEffortSuffix, reverseMapResponse, createStreamingReverseMapper, orderHeadersForOutbound, overlayTemplateHeaderValues, forwardClientCCIdentityHeaders, isMcpToolName, UnsupportedClientToolError, CLIENT_TOOL_MCP_PREFIX, CC_TEMPLATE, CC_CACHE_CONTROL, effectiveCacheControl, withForced1hBeta, type ToolMapping, type RequestContext, type EffortValue } from './cc-template.js';
 import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity } from './body-identity.js';
@@ -1905,6 +1908,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   if (opts.model && parseGrokModel(opts.model)?.prefixed) {
     console.error('[dario] --model does not take a grok: or xai: prefix. Name a grok-* model in the request instead.');
     process.exit(1);
+  }
+  // The same holds for the Antigravity route.
+  if (opts.model && parseAntigravityModel(opts.model) !== null) {
+    console.error('[dario] --model does not take an antigravity: prefix. Name the model in the request instead.');
+    process.exit(1);
+  }
+  if ((await listAntigravityAccountAliases()).length > 0) {
+    console.error('[dario] WARNING: an Antigravity account is stored. Google\'s terms prohibit serving it through dario, and Google suspends accounts for it. See docs/antigravity.md.');
   }
   const port = opts.port ?? DEFAULT_PORT;
   const host = opts.host ?? process.env.DARIO_HOST ?? DEFAULT_HOST;
@@ -5086,9 +5097,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // routing below, as before.
       const grokClientModel = parsedBody !== null && typeof parsedBody.model === 'string' ? parsedBody.model : null;
       const grokNamed = grokClientModel === null ? null : parseGrokModel(grokClientModel);
+      // The Antigravity route's own prefix on the name the client sent. It is binding too, so a name
+      // that carries it is not resolved as an alias for the Grok route: an alias of that very name
+      // whose target is a Grok model would otherwise send an Antigravity-bound conversation to xAI.
+      const antigravityNamedForGrok = grokClientModel === null ? null : parseAntigravityModel(grokClientModel);
       const grokTarget = grokClientModel === null || grokNamed?.prefixed
         ? grokNamed
-        : parseGrokModel(applyModelAlias(grokClientModel, modelAliases) ?? grokClientModel);
+        : antigravityNamedForGrok !== null
+          ? null
+          : parseGrokModel(applyModelAlias(grokClientModel, modelAliases) ?? grokClientModel);
       if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
         const grokStored = isOpenAI && (await listGrokAccountAliases()).length > 0;
         if (grokTarget.prefixed && (!grokStored || grokTarget.model === '')) {
@@ -5167,6 +5184,88 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           );
           return;
         }
+      }
+
+      // An Antigravity account (antigravity-accounts.ts). Reached only by an `antigravity:` prefix,
+      // on the name the client sent or on the target of a --model-alias; no bare model name goes
+      // there. Decided here for the reasons the Grok block above gives: a request this block takes
+      // is answered in it, so a prefixed request reaches no other provider.
+      const antigravityClientModel = parsedBody !== null && typeof parsedBody.model === 'string' ? parsedBody.model : null;
+      const antigravityModel = antigravityClientModel === null
+        ? null
+        : parseAntigravityModel(antigravityClientModel) ?? parseAntigravityModel(applyModelAlias(antigravityClientModel, modelAliases) ?? antigravityClientModel);
+      if (parsedBody !== null && antigravityModel !== null) {
+        requestCount++;
+        const refuse = (status: number, message: string, type: string, code: string, extra: Record<string, string> = {}): void => {
+          res.writeHead(status, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extra });
+          res.end(JSON.stringify(isOpenAI
+            ? { error: { message, type, param: 'model', code } }
+            : { type: 'error', error: { type, message } }));
+        };
+        const unroutable = !isOpenAI
+          ? 'an antigravity: prefix is served on /v1/chat/completions only'
+          : antigravityModel === ''
+            ? 'an antigravity: prefix needs a model name after it'
+            : (await listAntigravityAccountAliases()).length === 0
+              ? 'an antigravity: prefix needs an Antigravity account, and none is stored; see docs/antigravity.md before running `dario add antigravity`'
+              : null;
+        if (unroutable !== null) {
+          refuse(400, unroutable, 'invalid_request_error', 'model_not_found', { 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+          return;
+        }
+        // The refusals that need nothing from Google come first, so none of them refreshes the sign-in.
+        if (pinnedAccount) {
+          refuse(409, `${SEAT_PIN_HEADER} names a Claude pool seat, but this request routes to antigravity; drop the header or ask for a Claude model`, 'invalid_request_error', 'seat_pin_unroutable');
+          return;
+        }
+        // Antigravity requests are not written to the ledger, so a key with a daily budget would spend none of it here.
+        if (requestAuth.key?.budget) {
+          refuse(403, `key "${requestAuth.key.name}" has a daily budget, and Antigravity requests are not metered; use a key without a budget for the Antigravity route`, 'permission_error', 'key_budget_unmetered');
+          return;
+        }
+        // One of dario's own replays carries the key's model list with it; the model that would
+        // go to Google is held to that list like every other send.
+        if (fallbackWireRefused(() => antigravityModel)) return;
+        let antigravityRequest: Record<string, unknown>;
+        try {
+          antigravityRequest = chatToAntigravityRequest(parsedBody);
+        } catch (err) {
+          if (!(err instanceof AntigravityRequestError)) throw err;
+          refuse(400, err.message, 'invalid_request_error', 'unsupported_on_route');
+          return;
+        }
+        let antigravityCreds: AntigravityAccountCredentials | null;
+        try {
+          antigravityCreds = await getFreshAntigravityAccount();
+        } catch (err) {
+          if (!(err instanceof AntigravityCredentialsUnavailableError)) throw err;
+          console.log(`[dario] #${requestCount} antigravity account ${err.alias} credentials unavailable — 503`);
+          // 400 and 401 mean Google refused the stored sign-in; anything else may clear, and the next request asks again.
+          const rejected = err.status === 400 || err.status === 401;
+          res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...(rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}) });
+          res.end(JSON.stringify({
+            error: `Antigravity account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the Google token endpoint). `
+              + (rejected
+                ? `Sign in again: \`dario antigravity remove ${err.alias}\`, then \`dario add antigravity ${err.alias} --accept-risk\`.`
+                : 'The next request tries again.'),
+            account: err.alias,
+          }));
+          return;
+        }
+        if (!antigravityCreds) {
+          // Stored a moment ago and gone now, or the first file by name is not an account record.
+          res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+          res.end(JSON.stringify({ error: 'The stored Antigravity account could not be read; see `dario antigravity list`.' }));
+          return;
+        }
+        if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${antigravityModel}) → antigravity (${antigravityCreds.alias})`);
+        const streamOptions = parsedBody.stream_options as { include_usage?: unknown } | null | undefined;
+        await forwardToAntigravity(
+          res, antigravityRequest, antigravityModel,
+          { on: parsedBody.stream === true, includeUsage: streamOptions?.include_usage === true },
+          antigravityCreds, corsOrigin, SECURITY_HEADERS, upstreamTimeoutMs, verbose,
+        );
+        return;
       }
 
       // Provider prefix (v3.10.0). If the body's model field is `<provider>:<model>`

@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+// The Antigravity account store and its commands: `dario add antigravity`, `dario antigravity list`,
+// `dario antigravity remove`. The sign-in runs against a local stub of Google's token endpoint and
+// of Antigravity's project lookup. No network, and HOME is a temp dir.
+
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { freePort } from './helpers/free-port.mjs';
+
+let pass = 0, fail = 0;
+const check = (name, cond, detail) => {
+  if (cond) { console.log(`  OK ${name}`); pass++; }
+  else { console.log(`  FAIL ${name}${detail !== undefined ? ' :: ' + String(detail).slice(0, 600) : ''}`); fail++; }
+};
+const header = (n) => console.log(`\n=== ${n} ===`);
+const here = dirname(fileURLToPath(import.meta.url));
+const CLI = join(here, '..', 'dist', 'cli.js');
+
+const PORT = await freePort();
+const tokenCalls = [];
+const projectCalls = [];
+let lastExchange = null;
+let projectAnswer = () => ({ status: 200, body: { cloudaicompanionProject: 'proj-abc' } });
+const stub = createServer((req, res) => {
+  let raw = '';
+  req.on('data', (d) => { raw += d; });
+  req.on('end', () => {
+    const send = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (req.method === 'POST' && req.url === '/token') {
+      const form = Object.fromEntries(new URLSearchParams(raw));
+      tokenCalls.push(form);
+      if (form.grant_type === 'authorization_code' && form.code === 'good-code') { lastExchange = form; return send(200, { access_token: 'agy-at-1', refresh_token: 'agy-rt-1', expires_in: 3600 }); }
+      if (form.grant_type === 'authorization_code' && form.code === 'no-refresh') return send(200, { access_token: 'agy-at-1', expires_in: 3600 });
+      return send(400, { error: 'invalid_grant' });
+    }
+    if (req.method === 'POST' && req.url === '/v1internal:loadCodeAssist') {
+      projectCalls.push({ auth: req.headers.authorization, agent: req.headers['user-agent'], body: raw });
+      const a = projectAnswer();
+      return send(a.status, a.body);
+    }
+    send(404, {});
+  });
+});
+await new Promise((r) => stub.listen(PORT, '127.0.0.1', r));
+
+const tmpHome = await mkdtemp(join(tmpdir(), 'dario-antigravity-accounts-'));
+process.env.HOME = tmpHome; process.env.USERPROFILE = tmpHome;
+process.env.DARIO_ANTIGRAVITY_TOKEN_URL = `http://127.0.0.1:${PORT}/token`;
+process.env.DARIO_ANTIGRAVITY_BASE_URL = `http://127.0.0.1:${PORT}`;
+process.env.DARIO_ANTIGRAVITY_CLIENT_SECRET = 'agy-client-secret-test';
+// `answer` is what goes to stdin: a string, or a function of the output so far that returns the
+// line to type once it can (the sign-in URL has to be printed before its state can be pasted back).
+const runCli = (args, answer = '') => new Promise((resolve) => {
+  const p = spawn(process.execPath, [CLI, ...args], { env: { ...process.env }, cwd: tmpHome });
+  let o = '';
+  let typed = false;
+  const type = () => {
+    if (typed) return;
+    const line = typeof answer === 'function' ? answer(o) : answer;
+    if (line === null) return;
+    typed = true;
+    p.stdin.end(line === '' ? '' : `${line}\n`);
+  };
+  p.stdout.on('data', (d) => { o += d; type(); });
+  p.stderr.on('data', (d) => { o += d; type(); });
+  p.on('close', (code) => resolve({ code, out: o }));
+  type();
+});
+const fileOf = (alias) => join(tmpHome, '.dario', 'antigravity-accounts', `${alias}.json`);
+const stored = async (alias) => JSON.parse(await readFile(fileOf(alias), 'utf-8').catch(() => 'null'));
+const signInUrl = (out) => (out.match(/https:\/\/accounts\.google\.com\/\S+/) ?? [null])[0];
+
+header('the warning comes first');
+{
+  const stopped = await runCli(['add', 'antigravity']);
+  check('without --accept-risk the command prints the warning and stops',
+    stopped.code === 1 && stopped.out.includes('WARNING: THIS BREAKS GOOGLE\'S ANTIGRAVITY TERMS') && stopped.out.includes('Nothing was done'), `${stopped.code} ${stopped.out}`);
+  check('the warning says what the terms prohibit, what Google does about it, and what dario sends',
+    stopped.out.includes('prohibit, by name') && stopped.out.includes('Google suspends accounts for it') && stopped.out.includes('presents itself to Google as the Antigravity app'), stopped.out);
+  check('and names the command that goes ahead', stopped.out.includes('dario add antigravity antigravity --accept-risk'), stopped.out);
+  check('no sign-in URL is printed, nothing is asked of Google and nothing is stored',
+    signInUrl(stopped.out) === null && tokenCalls.length === 0 && projectCalls.length === 0 && (await stored('antigravity')) === null, stopped.out);
+}
+
+header('dario add antigravity --accept-risk');
+{
+  const added = await runCli(['add', 'antigravity', '--accept-risk'], 'good-code');
+  const url = new URL(signInUrl(added.out) ?? 'http://none.test');
+  check('the warning is printed again, then the Google sign-in URL',
+    added.out.includes('WARNING: THIS BREAKS GOOGLE') && url.hostname === 'accounts.google.com' && added.out.indexOf('WARNING') < added.out.indexOf('accounts.google.com'), added.out);
+  check('the URL asks for a code under PKCE, with offline access, for the app\'s redirect address',
+    url.searchParams.get('response_type') === 'code' && url.searchParams.get('code_challenge_method') === 'S256' && url.searchParams.get('access_type') === 'offline'
+    && url.searchParams.get('prompt') === 'consent' && url.searchParams.get('redirect_uri') === 'http://localhost:51121/oauth-callback' && Boolean(url.searchParams.get('state')),
+    url.search);
+  const sent = tokenCalls.at(-1);
+  check('the pasted code is traded with the verifier the URL\'s challenge was made from',
+    sent?.grant_type === 'authorization_code' && sent.code === 'good-code' && sent.redirect_uri === 'http://localhost:51121/oauth-callback'
+    && createHash('sha256').update(sent.code_verifier ?? '').digest('base64url') === url.searchParams.get('code_challenge'), JSON.stringify(Object.keys(sent ?? {})));
+  const lookup = projectCalls.at(-1);
+  check('the project is asked for with the new access token, under the Antigravity app\'s name',
+    lookup?.auth === 'Bearer agy-at-1' && lookup.agent.startsWith('antigravity/hub/') && lookup.body === '{"metadata":{"ideType":"ANTIGRAVITY"}}', JSON.stringify(lookup));
+  const file = await stored('antigravity');
+  check('the account is stored under the default name with the pair, the project and an expiry about an hour out',
+    added.code === 0 && added.out.includes('Added Antigravity account "antigravity"') && file?.alias === 'antigravity' && file.accessToken === 'agy-at-1'
+    && file.refreshToken === 'agy-rt-1' && file.projectId === 'proj-abc' && file.clientSecret === 'agy-client-secret-test'
+    && file.clientId.endsWith('.apps.googleusercontent.com')
+    && Math.abs(file.expiresAt - Date.now() - 3_600_000) < 60_000, `${added.code} ${JSON.stringify(Object.keys(file ?? {}))}`);
+  check('the exchange sent the client secret and did not print it', lastExchange?.client_secret === 'agy-client-secret-test' && !added.out.includes('agy-client-secret-test'), JSON.stringify(Object.keys(lastExchange ?? {})));
+  if (process.platform !== 'win32') {
+    check('the file is readable by its owner only', ((await stat(fileOf('antigravity'))).mode & 0o777) === 0o600, ((await stat(fileOf('antigravity'))).mode & 0o777).toString(8));
+  }
+  check('neither token is printed', !added.out.includes('agy-at-1') && !added.out.includes('agy-rt-1'));
+  check('and the command says how a request reaches it', added.out.includes('put antigravity: before'), added.out);
+
+  const twice = await runCli(['add', 'antigravity', '--accept-risk'], 'good-code');
+  check('a name already stored is refused before any sign-in', twice.code === 1 && twice.out.includes('already exists') && signInUrl(twice.out) === null, twice.out);
+
+  projectAnswer = () => ({ status: 200, body: { cloudaicompanionProject: { id: 'proj-obj' } } });
+  const pasteUrl = (out) => {
+    const printed = signInUrl(out);
+    return printed ? `http://localhost:51121/oauth-callback?state=${new URL(printed).searchParams.get('state')}&code=good-code&scope=x` : null;
+  };
+  const named = await runCli(['add', 'antigravity', '--accept-risk', 'work'], pasteUrl);
+  check('a whole pasted redirect URL with the right state is accepted, the flag may come before the name, and a project given as an object is read',
+    named.code === 0 && (await stored('work'))?.projectId === 'proj-obj', `${named.code} ${named.out.slice(-300)}`);
+  check('and the command says which account keeps serving when it is not the new one', named.out.includes('Requests keep using "antigravity"'), named.out);
+
+  const before = tokenCalls.length;
+  const forged = await runCli(['antigravity', 'add', 'forged', '--accept-risk'], 'http://localhost:51121/oauth-callback?state=not-this-one&code=good-code');
+  check('a pasted redirect with another state is refused, and its code is not traded',
+    forged.code === 1 && forged.out.includes('state mismatch') && tokenCalls.length === before && (await stored('forged')) === null, forged.out);
+  const empty = await runCli(['antigravity', 'add', 'empty', '--accept-risk'], ' ');
+  check('a blank line at the prompt is refused', empty.code === 1 && empty.out.includes('No code found'), empty.out);
+
+  const refusedCode = await runCli(['antigravity', 'add', 'refused', '--accept-risk'], 'bad-code');
+  check('a code Google refuses stores nothing', refusedCode.code === 1 && refusedCode.out.includes('Google refused the sign-in code (400)') && (await stored('refused')) === null, refusedCode.out);
+  const half = await runCli(['antigravity', 'add', 'half', '--accept-risk'], 'no-refresh');
+  check('an answer with no refresh token stores nothing', half.code === 1 && half.out.includes('without an access token and a refresh token') && (await stored('half')) === null, half.out);
+
+  projectAnswer = () => ({ status: 200, body: {} });
+  const unset = await runCli(['antigravity', 'add', 'unset', '--accept-risk'], 'good-code');
+  check('an account Antigravity has no project for stores nothing and says to open the app once',
+    unset.code === 1 && unset.out.includes('Open the Antigravity app once') && (await stored('unset')) === null, unset.out);
+  projectAnswer = () => ({ status: 403, body: { error: { message: 'account disabled' } } });
+  const banned = await runCli(['antigravity', 'add', 'banned', '--accept-risk'], 'good-code');
+  check('an account Antigravity refuses stores nothing and shows the refusal',
+    banned.code === 1 && banned.out.includes('Antigravity refused the account (403)') && banned.out.includes('account disabled') && (await stored('banned')) === null, banned.out);
+  projectAnswer = () => ({ status: 200, body: { cloudaicompanionProject: 'proj-abc' } });
+
+  const bad = await runCli(['antigravity', 'add', '../escape', '--accept-risk']);
+  check('a name that is not a plain file name is refused', bad.code === 1 && bad.out.includes('Usage'), bad.out);
+
+  const noSecret = await new Promise((resolve) => {
+    const env = { ...process.env }; delete env.DARIO_ANTIGRAVITY_CLIENT_SECRET;
+    const p = spawn(process.execPath, [CLI, 'add', 'antigravity', '--accept-risk', 'nosec'], { env, cwd: tmpHome });
+    let o = ''; p.stdout.on('data', (d) => { o += d; }); p.stderr.on('data', (d) => { o += d; });
+    p.on('close', (code) => resolve({ code, out: o }));
+  });
+  check('without DARIO_ANTIGRAVITY_CLIENT_SECRET the sign-in refuses before any URL and stores nothing',
+    noSecret.code === 1 && noSecret.out.includes('does not ship') && signInUrl(noSecret.out) === null && (await stored('nosec')) === null, noSecret.out);
+}
+
+header('dario antigravity list and remove');
+{
+  const list = await runCli(['antigravity', 'list']);
+  const lines = list.out.split('\n').filter((l) => /token expires in/.test(l));
+  check('lists both accounts with the time left on each token', lines.length === 2 && /antigravity\s+token expires in 5\dm/.test(lines[0]) && /work\s+token expires in/.test(lines[1]), list.out);
+  check('marks the first by name as the one that serves', lines[0].includes('(serves requests)') && !lines[1].includes('(serves requests)'), list.out);
+  check('and repeats that the terms prohibit it', list.out.includes('terms prohibit'), list.out);
+  const removed = await runCli(['antigravity', 'remove', 'antigravity']);
+  check('remove deletes the file', removed.code === 0 && (await stored('antigravity')) === null, removed.out);
+  const missing = await runCli(['antigravity', 'remove', 'antigravity']);
+  check('removing a name that is not stored fails', missing.code === 1 && missing.out.includes('No Antigravity account'), missing.out);
+}
+
+header('dario proxy --model');
+{
+  const refused = await runCli(['proxy', '--model=antigravity:gemini-3-flash', `--port=${await freePort()}`]);
+  check('an antigravity: prefix on the server-wide --model is refused at startup',
+    refused.code === 1 && refused.out.includes('--model does not take an antigravity: prefix'), `${refused.code} ${refused.out.slice(-300)}`);
+}
+
+header('the store');
+{
+  const { getFreshAntigravityAccount, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias, parseAntigravityModel } = await import('../dist/antigravity-accounts.js');
+  const one = await getFreshAntigravityAccount();
+  check('the serving account is the first by name, with the client secret the sign-in stored', one?.alias === 'work' && one.accessToken === 'agy-at-1' && one.projectId === 'proj-obj' && one.clientSecret === 'agy-client-secret-test' && one.clientId.endsWith('.apps.googleusercontent.com'), one?.alias);
+  check('alias guard', isValidAntigravityAlias('work.2') && !isValidAntigravityAlias('../x') && !isValidAntigravityAlias('') && !isValidAntigravityAlias('a/b'));
+  check('parseAntigravityModel takes the antigravity: prefix and nothing else',
+    parseAntigravityModel('antigravity:gemini-3-flash') === 'gemini-3-flash' && parseAntigravityModel('Antigravity:claude-sonnet-4-6:high') === 'claude-sonnet-4-6:high'
+    && parseAntigravityModel('antigravity:') === ''
+    && [parseAntigravityModel('antigravity'), parseAntigravityModel('gemini-3-flash'), parseAntigravityModel('claude-sonnet-4-6'), parseAntigravityModel('openai:antigravity:x')].every((v) => v === null));
+
+  const SECRET = 'stored-secret';
+  const CLIENT = 'stored-client';
+  const pair = (n, expiresAt = Date.now() + 3_600_000) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, expiresAt });
+  const taken = await addAntigravityAccount('work', pair('other'), 'proj-other', CLIENT, SECRET).then(() => null, (e) => e.message);
+  check('an add never replaces a stored account, whoever asks', /already exists/.test(taken ?? '') && (await loadAntigravityAccount('work')).accessToken === 'agy-at-1', taken);
+
+  // A refresh held open at Google while the account changes underneath it. `gate` is the barrier:
+  // the token request does not answer until the test has made its change.
+  const realFetch = globalThis.fetch;
+  const heldRefresh = async (change) => {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let asked;
+    const reached = new Promise((r) => { asked = r; });
+    globalThis.fetch = async () => {
+      asked();
+      await gate;
+      // As Google answers a refresh: a new access token and no refresh token.
+      return new Response(JSON.stringify({ access_token: 'at-refreshed', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    const pending = getFreshAntigravityAccount();
+    await reached;
+    await change();
+    release();
+    try { return await pending; } finally { globalThis.fetch = realFetch; }
+  };
+  await removeAntigravityAccount('work');
+
+  await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  const kept = await heldRefresh(async () => {});
+  const after = await loadAntigravityAccount('race');
+  check('a refresh nothing interferes with stores the new access token, and keeps the refresh token and the project',
+    kept?.accessToken === 'at-refreshed' && after.accessToken === 'at-refreshed' && after.refreshToken === 'rt-stale' && after.projectId === 'proj-race' && after.clientSecret === SECRET && after.clientId === CLIENT, JSON.stringify(kept));
+  await removeAntigravityAccount('race');
+
+  await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  const gone = await heldRefresh(() => removeAntigravityAccount('race'));
+  check('an account removed while its refresh was out is not brought back', gone === null && (await readFile(fileOf('race'), 'utf-8').catch(() => null)) === null, JSON.stringify(gone));
+
+  await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  const swapped = await heldRefresh(async () => { await removeAntigravityAccount('race'); await addAntigravityAccount('race', pair('new'), 'proj-new', CLIENT, SECRET); });
+  check('a sign-in stored under the name while the refresh was out is kept and is the answer',
+    swapped?.accessToken === 'at-new' && swapped.projectId === 'proj-new' && (await loadAntigravityAccount('race')).refreshToken === 'rt-new', JSON.stringify(swapped));
+  await removeAntigravityAccount('race');
+
+  await addAntigravityAccount('soon', pair('soon', Date.now() + 10 * 60_000), 'proj-soon', CLIENT, SECRET);
+  let asked = 0;
+  globalThis.fetch = async () => { asked++; return new Response('{}', { status: 500 }); };
+  const unhurried = await getFreshAntigravityAccount();
+  globalThis.fetch = realFetch;
+  check('a token with more than five minutes left is not refreshed', unhurried?.accessToken === 'at-soon' && asked === 0, asked);
+  await removeAntigravityAccount('soon');
+
+  await writeFile(fileOf('aaa'), JSON.stringify({ alias: 'aaa', accessToken: 'x', refreshToken: 'y', expiresAt: Date.now() + 3_600_000, clientSecret: 's', clientId: 'c' }));
+  check('a record with no project is not an account record', (await loadAntigravityAccount('aaa')) === null);
+  await writeFile(fileOf('bbb'), JSON.stringify({ alias: 'bbb', accessToken: 'x', refreshToken: 'y', expiresAt: Date.now() + 3_600_000, projectId: 'p', clientSecret: 's' }));
+  check('a record with no client id is not an account record either', (await loadAntigravityAccount('bbb')) === null);
+  await addAntigravityAccount('zzz', pair('z'), 'proj-z', CLIENT, SECRET);
+  check('and, sorting first, leaves no account to serve', (await getFreshAntigravityAccount()) === null);
+}
+
+console.log(`\n${pass} pass, ${fail} fail`);
+stub.close();
+process.exit(fail ? 1 : 0);

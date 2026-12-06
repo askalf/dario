@@ -1,0 +1,367 @@
+/**
+ * OpenAI chat completions to and from the Gemini-shaped wire Antigravity
+ * speaks. No I/O here; antigravity-backend.ts does the sending.
+ *
+ * What is translated: system, user, assistant and tool messages with text
+ * content, function tools, tool_choice, temperature, top_p, the token limit
+ * and stop sequences. A request holding anything this cannot carry (an image
+ * part, another tool type, n above 1, a response_format other than text) is
+ * refused, not sent without it. Other fields are not sent.
+ */
+import { randomUUID } from 'node:crypto';
+
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** The request cannot be put on the Antigravity wire. The message is for the client. */
+export class AntigravityRequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AntigravityRequestError';
+  }
+}
+
+/**
+ * Sent in place of a signature on a function call replayed from the client's
+ * history. Gemini signs the calls it makes and an OpenAI-shaped client does
+ * not hand the signature back; Google documents this value for that case.
+ */
+const UNSIGNED_CALL = 'skip_thought_signature_validator';
+
+function textOf(content: unknown, where: string): string {
+  if (typeof content === 'string') return content;
+  if (content === null || content === undefined) return '';
+  if (!Array.isArray(content)) throw new AntigravityRequestError(`${where}: content must be a string or a list of parts`);
+  let text = '';
+  for (const part of content) {
+    if (!isObject(part) || part.type !== 'text' || typeof part.text !== 'string') {
+      throw new AntigravityRequestError(`${where}: only text content parts are served on the Antigravity route`);
+    }
+    text += part.text;
+  }
+  return text;
+}
+
+/** The `request` object of an Antigravity call for an OpenAI chat completions body. Throws AntigravityRequestError. */
+export function chatToAntigravityRequest(body: Json): Json {
+  const messages = body.messages;
+  if (!Array.isArray(messages) || messages.length === 0) throw new AntigravityRequestError('messages must be a non-empty list');
+  if (body.n !== undefined && body.n !== null && body.n !== 1) {
+    throw new AntigravityRequestError('n other than 1 is not served on the Antigravity route');
+  }
+  if (body.response_format !== undefined && body.response_format !== null
+      && !(isObject(body.response_format) && body.response_format.type === 'text')) {
+    throw new AntigravityRequestError('a response_format other than text is not served on the Antigravity route');
+  }
+
+  const system: string[] = [];
+  const contents: Array<{ role: 'user' | 'model'; parts: Json[] }> = [];
+  // The function each tool call id named: a tool result is sent back under that name.
+  const callNames = new Map<string, string>();
+  // The turn tool results are being gathered into. Results that follow one another answer one model turn and go back as one.
+  let toolTurn: Json[] | null = null;
+  for (let i = 0; i < messages.length; i++) {
+    const m: unknown = messages[i];
+    const where = `messages[${i}]`;
+    if (!isObject(m)) throw new AntigravityRequestError(`${where}: not a message`);
+    if (m.role !== 'tool') toolTurn = null;
+    if (m.role === 'system' || m.role === 'developer') {
+      const text = textOf(m.content, where);
+      if (text) system.push(text);
+    } else if (m.role === 'user') {
+      contents.push({ role: 'user', parts: [{ text: textOf(m.content, where) }] });
+    } else if (m.role === 'assistant') {
+      const parts: Json[] = [];
+      const text = textOf(m.content, where);
+      if (text) parts.push({ text });
+      if (m.tool_calls !== undefined && m.tool_calls !== null) {
+        if (!Array.isArray(m.tool_calls)) throw new AntigravityRequestError(`${where}: tool_calls must be a list`);
+        for (const call of m.tool_calls as unknown[]) {
+          const fn = isObject(call) ? call.function : null;
+          if (!isObject(call) || typeof call.id !== 'string' || !call.id || !isObject(fn) || typeof fn.name !== 'string' || !fn.name) {
+            throw new AntigravityRequestError(`${where}: each tool call needs an id and a function name`);
+          }
+          let args: unknown = {};
+          if (typeof fn.arguments === 'string') {
+            if (fn.arguments.trim() !== '') { try { args = JSON.parse(fn.arguments); } catch { args = null; } }
+          } else if (fn.arguments !== undefined && fn.arguments !== null) {
+            // Some clients send the object itself rather than a JSON string: keep it rather than drop it.
+            args = fn.arguments;
+          }
+          if (!isObject(args)) throw new AntigravityRequestError(`${where}: tool call ${call.id} has arguments that are not a JSON object`);
+          callNames.set(call.id, fn.name);
+          parts.push({ functionCall: { id: call.id, name: fn.name, args }, thoughtSignature: UNSIGNED_CALL });
+        }
+      }
+      if (parts.length > 0) contents.push({ role: 'model', parts });
+    } else if (m.role === 'tool') {
+      const name = typeof m.tool_call_id === 'string' ? callNames.get(m.tool_call_id) : undefined;
+      if (name === undefined) throw new AntigravityRequestError(`${where}: tool_call_id does not match a tool call earlier in the conversation`);
+      if (!toolTurn) {
+        toolTurn = [];
+        contents.push({ role: 'user', parts: toolTurn });
+      }
+      toolTurn.push({ functionResponse: { id: m.tool_call_id, name, response: { output: textOf(m.content, where) } } });
+    } else {
+      throw new AntigravityRequestError(`${where}: role ${JSON.stringify(m.role)} is not served on the Antigravity route`);
+    }
+  }
+  if (contents.length === 0) throw new AntigravityRequestError('messages must hold a user, assistant or tool message');
+
+  const request: Json = { contents };
+  if (system.length > 0) request.systemInstruction = { role: 'user', parts: [{ text: system.join('\n\n') }] };
+
+  const toolNames: string[] = [];
+  if (body.tools !== undefined && body.tools !== null) {
+    if (!Array.isArray(body.tools)) throw new AntigravityRequestError('tools must be a list');
+    const functionDeclarations = (body.tools as unknown[]).map((tool, i) => {
+      const fn = isObject(tool) && tool.type === 'function' ? tool.function : null;
+      if (!isObject(fn) || typeof fn.name !== 'string' || !fn.name) {
+        throw new AntigravityRequestError(`tools[${i}]: only function tools with a name are served on the Antigravity route`);
+      }
+      toolNames.push(fn.name);
+      return {
+        name: fn.name,
+        ...(typeof fn.description === 'string' ? { description: fn.description } : {}),
+        parametersJsonSchema: isObject(fn.parameters) ? fn.parameters : { type: 'object', properties: {} },
+      };
+    });
+    if (functionDeclarations.length > 0) request.tools = [{ functionDeclarations }];
+  }
+  const choice = body.tool_choice;
+  const choiceSupplied = choice !== undefined && choice !== null && choice !== 'auto';
+  // 'none' with no tools means the same as sending neither field, so it is allowed; a choice that
+  // needs a tool (required, or a named function) with no tools declared is refused.
+  if (choiceSupplied && choice !== 'none' && toolNames.length === 0) {
+    throw new AntigravityRequestError('tool_choice needs a function tool, but the request declares none');
+  }
+  if (toolNames.length > 0 && choiceSupplied) {
+    const named = isObject(choice) && choice.type === 'function' && isObject(choice.function) ? choice.function.name : undefined;
+    if (choice === 'none') {
+      request.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+    } else if (choice === 'required') {
+      request.toolConfig = { functionCallingConfig: { mode: 'ANY' } };
+    } else if (typeof named === 'string' && toolNames.includes(named)) {
+      request.toolConfig = { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [named] } };
+    } else {
+      throw new AntigravityRequestError('tool_choice must be auto, none, required or one of the declared functions');
+    }
+  }
+
+  const generationConfig: Json = {};
+  if (typeof body.temperature === 'number') generationConfig.temperature = body.temperature;
+  if (typeof body.top_p === 'number') generationConfig.topP = body.top_p;
+  const limit = typeof body.max_completion_tokens === 'number' ? body.max_completion_tokens : body.max_tokens;
+  if (typeof limit === 'number') generationConfig.maxOutputTokens = limit;
+  const stop = typeof body.stop === 'string' ? [body.stop] : body.stop;
+  if (Array.isArray(stop) && stop.length > 0 && stop.every((s) => typeof s === 'string')) generationConfig.stopSequences = stop;
+  if (Object.keys(generationConfig).length > 0) request.generationConfig = generationConfig;
+  return request;
+}
+
+/**
+ * Reads an event stream into one JSON payload per event. An event ends at a
+ * blank line, and its `data:` fields are joined with a line break first, so a
+ * payload that spans several `data:` lines is read whole. `corrupt` is set
+ * when an answer event's data is not JSON, so the caller does not let a later
+ * finish certify an answer a dropped event left incomplete.
+ */
+export class SseData {
+  private buffer = '';
+  private dataLines: string[] = [];
+  private sawData = false;
+  corrupt = false;
+
+  private dispatch(): unknown {
+    if (!this.sawData) return undefined;
+    const raw = this.dataLines.join('\n');
+    this.dataLines = [];
+    this.sawData = false;
+    try { return JSON.parse(raw); } catch { this.corrupt = true; return undefined; }
+  }
+
+  private take(line: string): unknown {
+    if (line === '') return this.dispatch();   // a blank line ends the event
+    if (line.startsWith(':')) return undefined; // a comment line
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'data') { this.dataLines.push(value); this.sawData = true; }
+    return undefined;
+  }
+
+  push(text: string): unknown[] {
+    this.buffer += text;
+    const out: unknown[] = [];
+    let i = 0;
+    for (;;) {
+      const cr = this.buffer.indexOf('\r', i);
+      const lf = this.buffer.indexOf('\n', i);
+      if (cr === -1 && lf === -1) break;
+      let end: number;
+      let next: number;
+      if (cr !== -1 && (lf === -1 || cr < lf)) {
+        // A lone CR at the very end may be the first half of a CRLF split across reads: wait for more.
+        if (cr === this.buffer.length - 1) break;
+        end = cr;
+        next = this.buffer[cr + 1] === '\n' ? cr + 2 : cr + 1;
+      } else {
+        end = lf;
+        next = lf + 1;
+      }
+      const ev = this.take(this.buffer.slice(i, end));
+      i = next;
+      if (ev !== undefined) out.push(ev);
+    }
+    this.buffer = this.buffer.slice(i);
+    return out;
+  }
+
+  /** Flush a last event that arrived without its terminating blank line. */
+  end(): unknown[] {
+    const out: unknown[] = [];
+    if (this.buffer.length > 0) {
+      const ev = this.take(this.buffer.replace(/\r$/, ''));
+      this.buffer = '';
+      if (ev !== undefined) out.push(ev);
+    }
+    const pending = this.dispatch();
+    if (pending !== undefined) out.push(pending);
+    return out;
+  }
+}
+
+interface ChatToolCall {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
+const FILTERED = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY']);
+// Terminal outcomes that are not a usable answer: the model's tool turn was rejected.
+const UNUSABLE = new Set(['MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL']);
+
+/**
+ * One Antigravity answer, read event by event: the chat.completion chunks
+ * each event adds to a stream, and the whole answer for a client that did not
+ * ask for one. The model's thinking parts are left out of both.
+ */
+export class AntigravityAnswer {
+  private text = '';
+  private readonly toolCalls: ChatToolCall[] = [];
+  private upstreamFinish: string | null = null;
+  // Set when Antigravity ends with an outcome that is not a usable answer (an unusable function call).
+  private unusable = false;
+  private usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
+  private started = false;
+
+  constructor(private readonly id: string, private readonly model: string, private readonly created: number) {}
+
+  private chunk(delta: Json, finishReason: string | null): Json {
+    return { id: this.id, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: finishReason }] };
+  }
+
+  /** Take one event; the chunks it adds to a stream. */
+  push(event: unknown): Json[] {
+    const response = isObject(event) && isObject(event.response) ? event.response : event;
+    if (!isObject(response)) return [];
+    const out: Json[] = [];
+    const candidate: unknown = Array.isArray(response.candidates) ? response.candidates[0] : undefined;
+    const parts: unknown[] = isObject(candidate) && isObject(candidate.content) && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
+    for (const part of parts) {
+      if (!isObject(part) || part.thought === true) continue;
+      const call = part.functionCall;
+      if (typeof part.text === 'string' && part.text !== '') {
+        this.text += part.text;
+        out.push(this.chunk(this.started ? { content: part.text } : { role: 'assistant', content: part.text }, null));
+        this.started = true;
+      } else if (isObject(call) && typeof call.name === 'string' && call.name) {
+        // A call comes whole, so its arguments are kept in one piece. Gemini models send no id; the client needs one to answer the call.
+        // The call is held, not streamed: an executable call is released only when the turn finishes cleanly (see close and completion).
+        this.toolCalls.push({
+          id: typeof call.id === 'string' && call.id ? call.id : `call_${randomUUID().replace(/-/g, '')}`,
+          type: 'function',
+          function: { name: call.name, arguments: JSON.stringify(isObject(call.args) ? call.args : {}) },
+        });
+      }
+    }
+    if (isObject(candidate) && typeof candidate.finishReason === 'string' && candidate.finishReason) {
+      this.upstreamFinish = candidate.finishReason;
+      if (UNUSABLE.has(candidate.finishReason)) this.unusable = true;
+    }
+    // A prompt Google blocks is answered with no candidate at all.
+    if (isObject(response.promptFeedback) && typeof response.promptFeedback.blockReason === 'string') this.upstreamFinish = 'SAFETY';
+    const u = response.usageMetadata;
+    if (isObject(u) && typeof u.promptTokenCount === 'number') {
+      const answer = (typeof u.candidatesTokenCount === 'number' ? u.candidatesTokenCount : 0) + (typeof u.thoughtsTokenCount === 'number' ? u.thoughtsTokenCount : 0);
+      this.usage = {
+        prompt_tokens: u.promptTokenCount,
+        completion_tokens: answer,
+        total_tokens: typeof u.totalTokenCount === 'number' ? u.totalTokenCount : u.promptTokenCount + answer,
+      };
+    }
+    return out;
+  }
+
+  /**
+   * True once Antigravity has given a finish reason that is a usable answer.
+   * False while the answer is still coming, and for a terminal outcome that is
+   * not usable (an unusable function call), so the caller treats it the way it
+   * treats a cut-short answer rather than passing it off as complete.
+   */
+  get finished(): boolean {
+    return this.upstreamFinish !== null && !this.unusable;
+  }
+
+  private finishReason(): string {
+    // The upstream outcome is read before the tool calls: a truncated or filtered
+    // tool turn is length or content_filter, not tool_calls.
+    if (this.upstreamFinish === 'MAX_TOKENS') return 'length';
+    if (this.upstreamFinish !== null && FILTERED.has(this.upstreamFinish)) return 'content_filter';
+    // tool_calls only when the turn finished with an explicit STOP: a pending answer (no finish
+    // event yet) or any other terminal outcome is reported as stop, never as a call to run. This
+    // does not lean on the caller's finished check; the serializer withholds the call on its own.
+    const cleanStop = this.finished && this.upstreamFinish === 'STOP';
+    return cleanStop && this.toolCalls.length > 0 ? 'tool_calls' : 'stop';
+  }
+
+  /** The chunks that close a finished stream: any released calls, the finish reason, then the usage when the client asked for it and Antigravity gave it. */
+  close(includeUsage: boolean): Json[] {
+    const out: Json[] = [];
+    const reason = this.finishReason();
+    // finishReason() is 'tool_calls' only on an explicit STOP, so a pending, rejected or cut-short turn releases no call.
+    if (reason === 'tool_calls') {
+      const delta = { tool_calls: this.toolCalls.map((c, index) => ({ index, ...c })) };
+      out.push(this.chunk(this.started ? delta : { role: 'assistant', ...delta }, null));
+      this.started = true;
+    }
+    out.push(this.chunk(this.started ? {} : { role: 'assistant', content: '' }, reason));
+    if (includeUsage && this.usage) {
+      out.push({ id: this.id, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [], usage: this.usage });
+    }
+    return out;
+  }
+
+  /** The whole answer as one chat.completion. */
+  completion(): Json {
+    const reason = this.finishReason();
+    const releaseCalls = reason === 'tool_calls';
+    return {
+      id: this.id,
+      object: 'chat.completion',
+      created: this.created,
+      model: this.model,
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: this.text === '' && releaseCalls ? null : this.text,
+          ...(releaseCalls ? { tool_calls: this.toolCalls } : {}),
+        },
+        finish_reason: reason,
+      }],
+      ...(this.usage ? { usage: this.usage } : {}),
+    };
+  }
+}

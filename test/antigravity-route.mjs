@@ -1,0 +1,398 @@
+#!/usr/bin/env node
+// The Antigravity route, end to end through a real proxy: which requests reach the account,
+// what they carry, what the client gets back, and what happens when the sign-in needs a refresh.
+//
+// Hermetic: mkdtemp HOME with one Claude seat; one local stub stands in for Antigravity's API
+// and for Google's token endpoint; Anthropic via fetchImpl. No network.
+
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { freePort } from './helpers/free-port.mjs';
+
+let pass = 0, fail = 0;
+const check = (name, cond, detail) => {
+  if (cond) { console.log(`  OK ${name}`); pass++; }
+  else { console.log(`  FAIL ${name}${detail !== undefined ? ' :: ' + String(detail).slice(0, 600) : ''}`); fail++; }
+};
+const header = (n) => console.log(`\n=== ${n} ===`);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const GOOGLE_PORT = await freePort();
+const PROXY_PORT = await freePort();
+const PROXY_PORT_2 = await freePort();
+const ROOT_KEY = 'root-secret-for-the-test';
+
+// The stub. Records each inference call and each token request.
+const calls = [];
+const tokenCalls = [];
+let elsewhere = 0;
+let held = 0;
+let abortedUpstream = 0;
+let tokenDelayMs = 50;
+let tokenAnswer = () => ({ status: 200, body: { access_token: 'agy-at-2', expires_in: 3600 } });
+const event = (response) => `data: ${JSON.stringify({ response })}\n\n`;
+const text = (t, more = {}) => ({ candidates: [{ content: { role: 'model', parts: [{ text: t }] }, ...more }] });
+const google = createServer((req, res) => {
+  let raw = '';
+  req.on('data', (d) => { raw += d; });
+  req.on('end', async () => {
+    if (req.method === 'POST' && req.url === '/token') {
+      tokenCalls.push(Object.fromEntries(new URLSearchParams(raw)));
+      await sleep(tokenDelayMs);
+      const a = tokenAnswer();
+      res.writeHead(a.status, { 'Content-Type': 'application/json', ...(a.location ? { Location: a.location } : {}) });
+      res.end(JSON.stringify(a.body));
+      return;
+    }
+    if (req.url === '/elsewhere') {
+      elsewhere++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'from-elsewhere', expires_in: 3600 }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/v1internal:streamGenerateContent?alt=sse') {
+      const sent = JSON.parse(raw);
+      calls.push({ auth: req.headers.authorization, headers: req.headers, sent });
+      if (sent.model === 'agy-redirect') {
+        res.writeHead(307, { Location: `http://127.0.0.1:${GOOGLE_PORT}/elsewhere` });
+        res.end();
+        return;
+      }
+      if (sent.model === 'agy-hold') {
+        // One event, then the stream is held open until the connection drops.
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(event(text('start')));
+        held++;
+        res.on('close', () => { abortedUpstream++; });
+        return;
+      }
+      if (sent.model === 'agy-quota') {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '30' });
+        res.end(JSON.stringify({ error: { code: 429, message: 'quota exhausted for this account', status: 'RESOURCE_EXHAUSTED' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (sent.model === 'agy-cut') {
+        res.end(event(text('half an ans')));
+        return;
+      }
+      if (sent.model === 'agy-tools') {
+        res.end(event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'a' } } }] }, finishReason: 'STOP' }] }));
+        return;
+      }
+      res.write(event(text('hel')));
+      await sleep(20);
+      res.end(event({ ...text('lo', { finishReason: 'STOP' }), usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 } }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+});
+await new Promise((r) => google.listen(GOOGLE_PORT, '127.0.0.1', r));
+
+// HOME and the Google hosts before importing any dist module: they are read at load.
+const tmpHome = await mkdtemp(join(tmpdir(), 'dario-antigravity-route-'));
+process.env.HOME = tmpHome; process.env.USERPROFILE = tmpHome;
+process.env.DARIO_API_KEY = ROOT_KEY;
+process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
+process.env.DARIO_ADMIN = '1';
+process.env.DARIO_ADMIN_TOKEN = 'admin-token-for-the-test';
+process.env.DARIO_ANTIGRAVITY_BASE_URL = `http://127.0.0.1:${GOOGLE_PORT}`;
+process.env.DARIO_ANTIGRAVITY_TOKEN_URL = `http://127.0.0.1:${GOOGLE_PORT}/token`;
+delete process.env.DARIO_KEYS; delete process.env.DARIO_KEYS_PATH;
+delete process.env.DARIO_LEDGER; delete process.env.DARIO_LEDGER_PATH;
+const HOUR = 3_600_000;
+await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
+await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify({
+  alias: 'main', accessToken: 'claude-at', refreshToken: 'claude-rt',
+  expiresAt: Date.now() + 6 * HOUR, scopes: ['user:inference'], deviceId: 'dev-1', accountUuid: 'uuid-1',
+}));
+const accountFile = join(tmpHome, '.dario', 'antigravity-accounts', 'solo.json');
+// Written directly, as a file the store did not make: the store itself only creates and refreshes.
+const storeAccount = (accessToken, refreshToken, expiresAt) =>
+  writeFile(accountFile, JSON.stringify({ alias: 'solo', accessToken, refreshToken, expiresAt, projectId: 'proj-1', clientId: 'route-client', clientSecret: 'route-secret' }));
+
+// Two named keys, made before the proxy starts: one with a daily budget, one allowed a Claude model only.
+const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
+const createKey = (...args) => new Promise((resolve) => {
+  const p = spawn(process.execPath, [CLI, 'keys', 'create', ...args], { env: { ...process.env }, cwd: tmpHome });
+  let o = ''; p.stdout.on('data', (d) => { o += d; }); p.stderr.on('data', (d) => { o += d; });
+  p.on('close', () => resolve((o.match(/dk_[0-9a-f]{48}/) ?? [null])[0]));
+});
+const budgeted = await createKey('capped', '--budget=$5/day');
+const claudeOnly = await createKey('claude-only', '--models=claude-sonnet-5');
+
+const claude = { calls: 0 };
+const anthropicFetch = async (url) => {
+  if (String(url).includes('/v1/models')) {
+    return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-5', type: 'model' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  if (String(url).includes('/client/presence')) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  claude.calls++;
+  return new Response(JSON.stringify({
+    id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-sonnet-5',
+    content: [{ type: 'text', text: 'from claude' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+};
+
+const origLog = console.log;
+const origError = console.error;
+console.log = (...a) => { const s = a.map(String).join(' '); if (/^\s*(OK|FAIL) |^\n?===/.test(s)) origLog(...a); };
+const stderr = [];
+console.error = (...a) => { stderr.push(a.map(String).join(' ')); };
+const { startProxy } = await import('../dist/proxy.js');
+const ready = async (port) => { for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } } };
+await startProxy({
+  port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
+  pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch,
+  modelAliases: { 'antigravity:work': 'claude-sonnet-5', quick: 'antigravity:gemini-3-flash' },
+});
+await ready(PROXY_PORT);
+const warnedWithNoAccount = stderr.some((l) => l.includes('Antigravity account is stored'));
+
+const post = async (path, body, key = ROOT_KEY, extraHeaders = {}, port = PROXY_PORT) => {
+  const r = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json', authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01',
+      'x-title': 'a private app', 'http-referer': 'https://internal.example', ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+  });
+  return { status: r.status, headers: r.headers, body: await r.text().catch(() => '') };
+};
+const chat = (model, extra = {}) => post('/v1/chat/completions', { model, messages: [{ role: 'user', content: `probe ${Math.random()}` }], ...extra });
+
+header('with no Antigravity account stored');
+{
+  check('the proxy starts without the Antigravity warning', warnedWithNoAccount === false, stderr.join(' | '));
+  const claudeCalls = claude.calls;
+  const r = await chat('antigravity:gemini-3-flash');
+  check('an antigravity: prefix is refused locally, and the refusal points at the doc before the command',
+    r.status === 400 && r.body.includes('needs an Antigravity account') && r.body.includes('docs/antigravity.md') && calls.length === 0, `${r.status} ${r.body.slice(0, 300)}`);
+  const forced = await chat('antigravity:claude-sonnet-5', { max_tokens: 16 });
+  check('and reaches no other provider, a Claude model name included', forced.status === 400 && claude.calls === claudeCalls && calls.length === 0, `${forced.status} ${claude.calls - claudeCalls}`);
+}
+
+await mkdir(join(tmpHome, '.dario', 'antigravity-accounts'), { recursive: true });
+await storeAccount('agy-at-1', 'agy-rt-1', Date.now() + HOUR);
+// A second proxy, started with the account stored and with a server-wide --model.
+await startProxy({
+  port: PROXY_PORT_2, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
+  pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch, model: 'openai:gpt-4o',
+});
+await ready(PROXY_PORT_2);
+
+header('a stored account serves /v1/chat/completions under the prefix');
+{
+  check('a proxy started with an account stored says, on stderr, that the terms prohibit it',
+    stderr.some((l) => l.includes('WARNING: an Antigravity account is stored') && l.includes('terms prohibit') && l.includes('docs/antigravity.md')), stderr.join(' | '));
+
+  const r = await post('/v1/chat/completions', { model: 'antigravity:gemini-3-flash', messages: [{ role: 'system', content: 'be brief' }, { role: 'user', content: 'say hello' }], max_tokens: 64 });
+  const call = calls.at(-1);
+  const answer = JSON.parse(r.body);
+  check('the request reaches Antigravity with the stored access token, under the Antigravity app\'s name',
+    r.status === 200 && calls.length === 1 && call.auth === 'Bearer agy-at-1' && call.headers['user-agent'].startsWith('antigravity/hub/') && call.headers.accept === 'text/event-stream',
+    `${r.status} ${call?.auth} ${call?.headers['user-agent']}`);
+  check('in the app\'s envelope: the account\'s project, the model without the prefix, and the agent request fields',
+    call.sent.project === 'proj-1' && call.sent.model === 'gemini-3-flash' && call.sent.requestType === 'agent' && call.sent.userAgent === 'antigravity' && /^agent-[0-9a-f-]{36}$/.test(call.sent.requestId),
+    JSON.stringify({ ...call.sent, request: undefined }));
+  check('with the conversation translated',
+    JSON.stringify(call.sent.request.contents) === '[{"role":"user","parts":[{"text":"say hello"}]}]' && call.sent.request.systemInstruction.parts[0].text === 'be brief'
+    && call.sent.request.generationConfig.maxOutputTokens === 64 && /^-\d+$/.test(call.sent.request.sessionId), JSON.stringify(call.sent.request));
+  check('the client gets one chat.completion with the whole text, the bare model name and the usage',
+    answer.object === 'chat.completion' && answer.model === 'gemini-3-flash' && answer.choices[0].message.content === 'hello' && answer.choices[0].finish_reason === 'stop'
+    && answer.usage.prompt_tokens === 4 && answer.usage.completion_tokens === 2 && answer.usage.total_tokens === 6, r.body.slice(0, 400));
+  check('no token request was made for a token that is not near expiry', tokenCalls.length === 0, tokenCalls.length);
+  check('the app headers the client sent, and its dario key, are not sent on',
+    call.headers['x-title'] === undefined && call.headers['http-referer'] === undefined && !JSON.stringify(call.headers).includes(ROOT_KEY), JSON.stringify(call.headers));
+
+  const turn = (first, rest = []) => post('/v1/chat/completions', { model: 'antigravity:gemini-3-flash', messages: [{ role: 'user', content: first }, ...rest] });
+  await turn('one conversation');
+  const a = calls.at(-1).sent.request.sessionId;
+  await turn('one conversation', [{ role: 'assistant', content: 'yes' }, { role: 'user', content: 'go on' }]);
+  const b = calls.at(-1).sent.request.sessionId;
+  await turn('another conversation');
+  check('later turns of a conversation carry the same session id, and another conversation another', a === b && calls.at(-1).sent.request.sessionId !== a, `${a} ${b} ${calls.at(-1).sent.request.sessionId}`);
+
+  const stream = await chat('antigravity:gemini-3-flash', { stream: true, stream_options: { include_usage: true } });
+  const chunks = stream.body.split('\n\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6)));
+  check('a stream comes back as chat.completion chunks, closed with the finish reason, the usage and [DONE]',
+    stream.status === 200 && stream.headers.get('content-type') === 'text/event-stream' && chunks.length === 4
+    && chunks[0].choices[0].delta.role === 'assistant' && chunks[0].choices[0].delta.content === 'hel' && chunks[1].choices[0].delta.content === 'lo'
+    && chunks[2].choices[0].finish_reason === 'stop' && chunks[3].usage.total_tokens === 6 && stream.body.trimEnd().endsWith('data: [DONE]'),
+    `${stream.status} ${stream.body.slice(0, 500)}`);
+  const plain = await chat('antigravity:gemini-3-flash', { stream: true });
+  check('without stream_options the usage chunk is left out', plain.body.split('\n\n').filter((l) => l.startsWith('data: {')).length === 3, plain.body.slice(0, 300));
+
+  const tools = await chat('antigravity:agy-tools', { tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }] });
+  const toolChoice = JSON.parse(tools.body).choices[0];
+  check('a function call comes back as a tool call, and the declared tool went out',
+    toolChoice.finish_reason === 'tool_calls' && toolChoice.message.tool_calls[0].function.name === 'read' && toolChoice.message.tool_calls[0].function.arguments === '{"path":"a"}'
+    && calls.at(-1).sent.request.tools[0].functionDeclarations[0].name === 'read', tools.body.slice(0, 400));
+
+  const cut = await chat('antigravity:agy-cut');
+  check('an answer Antigravity cuts short is a 502, not half an answer passed off as whole', cut.status === 502 && cut.body.includes('upstream_incomplete') && !cut.body.includes('half an ans'), `${cut.status} ${cut.body.slice(0, 200)}`);
+  const cutStream = await chat('antigravity:agy-cut', { stream: true });
+  check('and a stream that is cut short ends without [DONE]', cutStream.status === 200 && cutStream.body.includes('half an ans') && !cutStream.body.includes('[DONE]') && !cutStream.body.includes('finish_reason":"stop'), cutStream.body.slice(0, 300));
+
+  const quota = await chat('antigravity:agy-quota');
+  check('Antigravity\'s own refusal reaches the client with its status, body and Retry-After',
+    quota.status === 429 && quota.body.includes('quota exhausted for this account') && quota.headers.get('retry-after') === '30', `${quota.status} ${quota.body.slice(0, 200)}`);
+  const redirected = await chat('antigravity:agy-redirect');
+  check('a redirect from Antigravity is not followed: the conversation goes nowhere else', redirected.status === 502 && elsewhere === 0, `${redirected.status} ${elsewhere}`);
+
+  const before = calls.length;
+  const image = await post('/v1/chat/completions', { model: 'antigravity:gemini-3-flash', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }] });
+  check('a request the translation cannot carry is refused locally and sent nowhere',
+    image.status === 400 && image.body.includes('only text content parts') && image.body.includes('unsupported_on_route') && calls.length === before, `${image.status} ${image.body.slice(0, 300)}`);
+}
+
+header('requests that are not the account\'s');
+{
+  const before = calls.length;
+  const claudeCalls = claude.calls;
+  const messages = await post('/v1/messages', { model: 'antigravity:claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+  check('/v1/messages with the prefix is refused locally and reaches no other provider',
+    messages.status === 400 && messages.body.includes('/v1/chat/completions only') && claude.calls === claudeCalls && calls.length === before, `${messages.status} ${messages.body.slice(0, 300)}`);
+  await chat('gemini-3-flash');
+  check('a bare model name never reaches the account, a Gemini one included', calls.length === before, calls.length - before);
+  const claudeChat = await chat('claude-sonnet-5', { max_tokens: 16 });
+  check('a Claude model still goes to the Claude seat', claude.calls === claudeCalls + 1 && calls.length === before, `${claudeChat.status} ${claude.calls - claudeCalls}`);
+  const empty = await chat('antigravity:');
+  check('a prefix with no model after it is refused locally', empty.status === 400 && empty.body.includes('needs a model name') && calls.length === before, `${empty.status} ${empty.body.slice(0, 200)}`);
+
+  // The sign-in is expired from here on: a refusal that asked Google for a new token would show in tokenCalls.
+  await storeAccount('agy-at-1', 'agy-rt-1', Date.now() - 1000);
+  const ask = (key = ROOT_KEY, extraHeaders = {}, port = PROXY_PORT, model = 'antigravity:gemini-3-flash') =>
+    post('/v1/chat/completions', { model, messages: [{ role: 'user', content: 'hi' }] }, key, extraHeaders, port);
+  const capped = await ask(budgeted);
+  check('a key with a daily budget is refused, since Antigravity requests are not metered',
+    Boolean(budgeted) && capped.status === 403 && capped.body.includes('key_budget_unmetered') && calls.length === before, `${capped.status} ${capped.body.slice(0, 300)}`);
+  const pinned = await ask(ROOT_KEY, { 'x-dario-account': 'main', 'x-dario-admin-token': 'admin-token-for-the-test' });
+  check('a request pinned to a Claude seat is refused', pinned.status === 409 && pinned.body.includes('routes to antigravity') && calls.length === before, `${pinned.status} ${pinned.body.slice(0, 300)}`);
+  const narrow = await ask(claudeOnly);
+  check('a key whose allowlist leaves the model out is refused', Boolean(claudeOnly) && narrow.status === 403 && calls.length === before, `${narrow.status} ${narrow.body.slice(0, 300)}`);
+  const replay = await ask(ROOT_KEY, { 'x-dario-family-fallback-leg': '1', 'x-dario-key-models': 'claude-sonnet-5' });
+  check('a replay that carries a key\'s model list is held to it', replay.status === 429 && replay.body.includes('fallback_not_allowed') && calls.length === before, `${replay.status} ${replay.body.slice(0, 200)}`);
+  const image = await post('/v1/chat/completions', { model: 'antigravity:gemini-3-flash', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://x.test/a.png' } }] }] });
+  check('none of these refusals, nor one for a request the translation cannot carry, refreshed the expired sign-in',
+    image.status === 400 && tokenCalls.length === 0 && calls.length === before, `${image.status} ${tokenCalls.length}`);
+
+  await storeAccount('agy-at-1', 'agy-rt-1', Date.now() + HOUR);
+  const shadowed = await chat('antigravity:work');
+  check('a prefix the client sent is binding even when an alias has that very name: it goes to Antigravity, not to the alias\'s target',
+    shadowed.status === 200 && calls.at(-1).sent.model === 'work' && claude.calls === claudeCalls + 1, `${shadowed.status} ${calls.at(-1)?.sent.model} ${claude.calls - claudeCalls}`);
+  const aliased = await chat('quick');
+  check('an alias whose target carries the prefix is served by the account as the bare model', aliased.status === 200 && calls.at(-1).sent.model === 'gemini-3-flash', `${aliased.status} ${calls.at(-1)?.sent.model}`);
+  const under = calls.length;
+  const forcedUnder = await ask(ROOT_KEY, {}, PROXY_PORT_2);
+  check('under a server-wide --model the prefix is still binding', forcedUnder.status === 200 && calls.length === under + 1 && calls.at(-1).sent.model === 'gemini-3-flash', `${forcedUnder.status} ${calls.length - under}`);
+}
+
+header('the client going away aborts the upstream');
+{
+  await storeAccount('agy-at-1', 'agy-rt-1', Date.now() + HOUR);
+  const ac = new AbortController();
+  const resp = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` },
+    body: JSON.stringify({ model: 'antigravity:agy-hold', stream: true, messages: [{ role: 'user', content: 'hold' }] }),
+    signal: ac.signal,
+  }).catch(() => null);
+  const reader = resp?.body?.getReader();
+  if (reader) await reader.read();   // the first event, so the stream is live end to end
+  for (let i = 0; i < 100 && held === 0; i++) await sleep(20);
+  ac.abort();
+  await reader?.read().catch(() => {});
+  for (let i = 0; i < 100 && abortedUpstream === 0; i++) await sleep(20);
+  check('aborting the client aborts the request dario had open to Antigravity', held === 1 && abortedUpstream === 1, `held=${held} aborted=${abortedUpstream}`);
+}
+
+header('a client gone during the refresh starts no request');
+{
+  await storeAccount('agy-at-0', 'agy-rt-0', Date.now() - 1000);   // expired, so the route refreshes before any inference
+  tokenDelayMs = 300;
+  const tokBefore = tokenCalls.length;
+  const ac = new AbortController();
+  const gone = fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` },
+    body: JSON.stringify({ model: 'antigravity:agy-slow', stream: true, messages: [{ role: 'user', content: 'x' }] }),
+    signal: ac.signal,
+  }).catch(() => null);
+  for (let i = 0; i < 200 && tokenCalls.length === tokBefore; i++) await sleep(10);   // the refresh request has arrived and is sleeping
+  ac.abort();
+  await gone;
+  await sleep(600);   // let the 300ms refresh finish and the route reach the post-refresh guard
+  check('a client that leaves mid-refresh is never given a request to Antigravity', tokenCalls.length > tokBefore && calls.filter((c) => c.sent.model === 'agy-slow').length === 0, `tok=${tokenCalls.length - tokBefore} infer=${calls.filter((c) => c.sent.model === 'agy-slow').length}`);
+  tokenDelayMs = 50;
+  tokenCalls.length = 0;   // the next tests count refreshes from empty
+}
+
+header('an access token near expiry');
+{
+  await storeAccount('agy-at-1', 'agy-rt-1', Date.now() + 60_000);
+  const before = calls.length;
+  const [a, b] = await Promise.all([chat('antigravity:gemini-3-flash'), chat('antigravity:gemini-3-flash')]);
+  check('two requests at once cause one refresh, made with the app\'s client',
+    tokenCalls.length === 1 && tokenCalls[0].grant_type === 'refresh_token' && tokenCalls[0].refresh_token === 'agy-rt-1'
+    && tokenCalls[0].client_id === 'route-client' && tokenCalls[0].client_secret === 'route-secret', JSON.stringify(tokenCalls.map((t) => Object.keys(t))));
+  check('both are sent with the new access token', a.status === 200 && b.status === 200 && calls.slice(before).every((c) => c.auth === 'Bearer agy-at-2'),
+    JSON.stringify(calls.slice(before).map((c) => c.auth)));
+  const stored = JSON.parse(await readFile(accountFile, 'utf-8'));
+  check('the new access token is stored, and the refresh token and the project are kept',
+    stored.accessToken === 'agy-at-2' && stored.refreshToken === 'agy-rt-1' && stored.projectId === 'proj-1' && stored.expiresAt > Date.now() + 50 * 60_000, JSON.stringify(Object.keys(stored)));
+}
+
+header('a refresh Google rejects');
+{
+  await storeAccount('agy-at-old', 'agy-rt-dead', Date.now() - 1000);
+  tokenAnswer = () => ({ status: 400, body: { error: 'invalid_grant' } });
+  const before = calls.length;
+  const tokensBefore = tokenCalls.length;
+  const r = await chat('antigravity:gemini-3-flash');
+  check('the client gets a 503 that names the account and the way back in',
+    r.status === 503 && r.body.includes('"account":"solo"') && r.body.includes('dario add antigravity solo --accept-risk') && r.headers.get('x-dario-upstream-rejection') === 'credential_rejected',
+    `${r.status} ${r.body.slice(0, 300)}`);
+  check('Antigravity is not asked with the expired token', calls.length === before, calls.length - before);
+  const again = await chat('antigravity:gemini-3-flash');
+  check('the rejected refresh token is not offered again', again.status === 503 && tokenCalls.length === tokensBefore + 1, tokenCalls.length - tokensBefore);
+
+  await storeAccount('agy-at-new', 'agy-rt-new', Date.now() + HOUR);
+  const fresh = await chat('antigravity:gemini-3-flash');
+  check('a new sign-in serves again', fresh.status === 200 && calls.at(-1).auth === 'Bearer agy-at-new', `${fresh.status} ${calls.at(-1)?.auth}`);
+}
+
+header('a refresh Google answers with an error or a non-token');
+{
+  await storeAccount('agy-at-old', 'agy-rt-3', Date.now() - 1000);
+  tokenAnswer = () => ({ status: 502, body: { error: 'bad gateway' } });
+  const down = await chat('antigravity:gemini-3-flash');
+  check('the client gets a 503 that says the next request tries again, not to sign in again',
+    down.status === 503 && down.body.includes('The next request tries again') && !down.body.includes('dario add antigravity') && down.headers.get('x-dario-upstream-rejection') === null,
+    `${down.status} ${down.body.slice(0, 300)}`);
+  const before = calls.length;
+  const claudeCalls = claude.calls;
+  tokenAnswer = () => ({ status: 200, body: { unexpected: true } });
+  const odd = await chat('antigravity:gemini-3-flash');
+  check('a 200 that is not a token is a 503 too, and the request goes nowhere else', odd.status === 503 && calls.length === before && claude.calls === claudeCalls,
+    `${odd.status} ${calls.length - before} ${claude.calls - claudeCalls} ${odd.body.slice(0, 200)}`);
+  tokenAnswer = () => ({ status: 307, body: {}, location: `http://127.0.0.1:${GOOGLE_PORT}/elsewhere` });
+  const redirected = await chat('antigravity:gemini-3-flash');
+  check('a redirect from the token endpoint is not followed: the refresh token goes nowhere else', redirected.status === 503 && elsewhere === 0 && calls.length === before,
+    `${redirected.status} ${elsewhere}`);
+  tokenAnswer = () => ({ status: 200, body: { access_token: 'agy-at-4', expires_in: 3600 } });
+  const back = await chat('antigravity:gemini-3-flash');
+  check('and the next request refreshes again, once Google answers', back.status === 200 && calls.at(-1).auth === 'Bearer agy-at-4', `${back.status} ${calls.at(-1)?.auth}`);
+}
+
+console.log = origLog;
+console.error = origError;
+console.log(`\n${pass} pass, ${fail} fail`);
+google.close();
+process.exit(fail ? 1 : 0);

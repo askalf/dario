@@ -64,6 +64,9 @@ import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startA
 import { describeCodexWindow, type CodexUsageView } from './codex-usage.js';
 import { listGrokAccountAliases, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias } from './grok-accounts.js';
 import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
+import { listAntigravityAccountAliases, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias } from './antigravity-accounts.js';
+import { startAntigravitySignIn, exchangeAntigravityCode, ANTIGRAVITY_CLIENT_ID } from './antigravity-oauth.js';
+import { loadAntigravityProject } from './antigravity-backend.js';
 import { listBackends, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
@@ -2075,6 +2078,159 @@ async function grok() {
   process.exit(1);
 }
 
+/** What `dario antigravity add` prints before anything else, and all it prints without --accept-risk. */
+const ANTIGRAVITY_WARNING = [
+  '',
+  '  ==================================================================',
+  '   WARNING: THIS BREAKS GOOGLE\'S ANTIGRAVITY TERMS',
+  '  ==================================================================',
+  '',
+  '   Google\'s terms for Antigravity prohibit, by name, using an',
+  '   Antigravity sign-in in other software, and using Antigravity as',
+  '   a model proxy for another tool. This command does both.',
+  '',
+  '   Google suspends accounts for it. Expect to lose Antigravity on',
+  '   the account you sign in with. Do not sign in with an account',
+  '   you cannot afford to have suspended.',
+  '',
+  '   dario presents itself to Google as the Antigravity app. Google',
+  '   has not approved that, and it can stop working at any time.',
+  '',
+  '   A Gemini API key reaches Google\'s models through',
+  '   `dario backend add` and breaks no terms.',
+  '',
+  '   Read docs/antigravity.md first.',
+  '',
+];
+
+/**
+ * Antigravity accounts: list, add, remove. Google's terms prohibit this use,
+ * so `add` prints ANTIGRAVITY_WARNING and goes no further without
+ * --accept-risk. Sign-in is a Google OAuth URL whose redirect is pasted back,
+ * as with `dario codex add`. Served on /v1/chat/completions under the
+ * `antigravity:` model prefix.
+ */
+async function antigravity() {
+  const sub = args[1];
+
+  if (!sub || sub === 'list') {
+    const aliases = await listAntigravityAccountAliases();
+    console.log('');
+    console.log('  dario — Antigravity accounts');
+    console.log('  ────────────────────────────');
+    console.log('');
+    if (aliases.length === 0) {
+      console.log('  No Antigravity accounts.');
+      console.log('');
+      return;
+    }
+    const now = Date.now();
+    for (const [i, alias] of aliases.entries()) {
+      const a = await loadAntigravityAccount(alias);
+      const mins = a ? Math.floor(Math.max(0, a.expiresAt - now) / 60000) : 0;
+      const state = !a ? 'unreadable' : mins > 0 ? `token expires in ${mins}m` : 'token expired (refreshed on the next request)';
+      console.log(`    ${alias.padEnd(20)} ${state}${i === 0 ? '   (serves requests)' : ''}`);
+    }
+    console.log('');
+    console.log('  Google\'s terms prohibit serving these through dario; see docs/antigravity.md.');
+    console.log('');
+    return;
+  }
+
+  if (sub === 'add') {
+    // The name is the first word after `add` that is not a flag, so --accept-risk can come before or after it.
+    const alias = args.slice(2).find((a) => !a.startsWith('-'));
+    if (!alias || !isValidAntigravityAlias(alias)) {
+      console.error('');
+      console.error('  Usage: dario antigravity add <alias> --accept-risk   (letters, numbers, dot, underscore, dash)');
+      console.error('');
+      process.exit(1);
+    }
+    for (const line of ANTIGRAVITY_WARNING) console.error(line);
+    if (!args.includes('--accept-risk')) {
+      console.error('   Nothing was done. To go ahead anyway:');
+      console.error(`     dario add antigravity ${alias} --accept-risk`);
+      console.error('');
+      process.exit(1);
+    }
+    // Google's token endpoint wants the Antigravity app's OAuth client secret. dario does not ship it.
+    const clientSecret = process.env.DARIO_ANTIGRAVITY_CLIENT_SECRET ?? '';
+    if (!clientSecret) {
+      console.error('[dario] The sign-in needs the Antigravity app\'s OAuth client secret, which dario does not ship.');
+      console.error('        Set DARIO_ANTIGRAVITY_CLIENT_SECRET to it and run this again; see docs/antigravity.md.');
+      process.exit(1);
+    }
+    if ((await listAntigravityAccountAliases()).includes(alias)) {
+      console.error(`[dario] Antigravity account "${alias}" already exists. Remove it first with \`dario antigravity remove ${alias}\`.`);
+      process.exit(1);
+    }
+    const { authorizeUrl, codeVerifier, state } = startAntigravitySignIn();
+    console.log('  Open this URL and sign in with the Google account that has Antigravity.');
+    console.log('  The browser will land on a localhost page that does not load;');
+    console.log('  that is expected. Copy the whole address bar and paste it here:');
+    console.log('');
+    console.log(`  ${authorizeUrl}`);
+    console.log('');
+    const pasted = await readLineFromStdin('  Redirect URL (or code): ');
+    const { code, state: pastedState } = parseCodexManualPaste(pasted);
+    if (!code) {
+      console.error('[dario] No code found in what you pasted.');
+      process.exit(1);
+    }
+    // The state ties the paste to the URL printed above. A bare code carries none and cannot be checked.
+    if (pastedState !== null && pastedState !== state) {
+      console.error('[dario] The pasted redirect does not match this sign-in (state mismatch).');
+      console.error(`        Start over with \`dario add antigravity ${alias} --accept-risk\` and paste the URL from that browser tab.`);
+      process.exit(1);
+    }
+    try {
+      const tokens = await exchangeAntigravityCode(code, codeVerifier, clientSecret);
+      const projectId = await loadAntigravityProject(tokens.accessToken);
+      if (!projectId) {
+        console.error('[dario] Google has not set this account up for Antigravity yet. Open the Antigravity app once');
+        console.error('        with this account, then run this command again. Nothing was stored.');
+        process.exit(1);
+      }
+      await addAntigravityAccount(alias, tokens, projectId, ANTIGRAVITY_CLIENT_ID, clientSecret);
+      console.log('');
+      console.log(`  Added Antigravity account "${alias}".`);
+      const [serving] = await listAntigravityAccountAliases();
+      if (serving === alias) {
+        console.log('  A running proxy serves it from the next request: put antigravity: before');
+        console.log('  the model name on /v1/chat/completions, as in antigravity:gemini-3-flash.');
+      } else {
+        console.log(`  Requests keep using "${serving}", the first account by name.`);
+      }
+      console.log('');
+    } catch (err) {
+      console.error(`[dario] Failed to add Antigravity account: ${(err as Error).message}`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (sub === 'remove' || sub === 'rm') {
+    const alias = args[2];
+    if (!alias) {
+      console.error('');
+      console.error('  Usage: dario antigravity remove <alias>');
+      console.error('');
+      process.exit(1);
+    }
+    if (await removeAntigravityAccount(alias)) {
+      console.log(`[dario] Antigravity account "${alias}" removed.`);
+    } else {
+      console.error(`[dario] No Antigravity account "${alias}" found.`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  console.error(`[dario] Unknown antigravity subcommand: ${sub}`);
+  console.error('Usage: dario antigravity [list|add <alias> --accept-risk|remove <alias>]');
+  process.exit(1);
+}
+
 async function backend() {
   const sub = args[1];
 
@@ -2294,6 +2450,16 @@ export const FULL_HELP = `
                              grok-* models on /v1/chat/completions.
     dario grok list          List Grok-subscription accounts.
     dario grok remove NAME   Remove a Grok-subscription account.
+    dario add antigravity [NAME] --accept-risk
+                             Attach an Antigravity account. Google's terms
+                             prohibit this and Google suspends accounts
+                             for it; without --accept-risk the command
+                             prints the warning and stops. Served under
+                             the antigravity: model prefix on
+                             /v1/chat/completions. See docs/antigravity.md.
+    dario antigravity list   List Antigravity accounts.
+    dario antigravity remove NAME
+                             Remove an Antigravity account.
     dario backend list       List configured OpenAI-compat backends
     dario backend add NAME --key=sk-... [--base-url=...]
                              Add an OpenAI-compat backend (OpenAI, OpenRouter, Groq, etc.)
@@ -3478,6 +3644,12 @@ async function add() {
     args[1] = 'add';
     return grok();
   }
+  if (who === 'antigravity') {
+    // The name defaults to the vendor word here too; a flag in its place is not a name.
+    if (!args.slice(2).some((a) => !a.startsWith('-'))) args.push('antigravity');
+    args[1] = 'add';
+    return antigravity();
+  }
   if (CLAUDE.has(who)) {
     if (args[2]) {
       console.error('');
@@ -3495,6 +3667,8 @@ async function add() {
   console.error('    dario add altman [NAME]   a ChatGPT subscription (Codex backend)');
   console.error('    dario add amodei          a Claude subscription (adds a pool seat)');
   console.error('    dario add grok [NAME]     a Grok subscription (SuperGrok or X Premium)');
+  console.error('    dario add antigravity [NAME] --accept-risk');
+  console.error('                              an Antigravity account, against Google\'s terms (docs/antigravity.md)');
   console.error('');
   console.error('  Aliases: altman = chatgpt/openai/codex/gpt, amodei = claude/anthropic, grok = xai.');
   console.error('');
@@ -3538,6 +3712,7 @@ const commands: Record<string, () => Promise<void>> = {
   add,
   codex,
   grok,
+  antigravity,
   backend,
   shim,
   subagent,
