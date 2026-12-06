@@ -484,7 +484,7 @@ export const OPENAI_PRICING: Record<string, BaseRate> = {
   'gpt-6.1-terra': { input: 1, output: 5, cacheRead: 0.05, cacheCreate: 1.25 },
   'gpt-6-sol': { input: 2, output: 10, cacheRead: 0.2, cacheCreate: 2.5 },
   'gpt-6-luna': { input: 0.1, output: 0.5, cacheRead: 0.01, cacheCreate: 0.125 },
-  'gpt-5.6-sol': { input: 4, output: 20, cacheRead: 0.4, cacheCreate: 5 },
+  'gpt-5.6-sol': { input: 5, output: 30, cacheRead: 0.5, cacheCreate: 6.25 },
   'gpt-5.6-terra': { input: 2, output: 12, cacheRead: 0.2, cacheCreate: 2.5 },
   'gpt-5.6-luna': { input: 0.2, output: 1.2, cacheRead: 0.02, cacheCreate: 0.25 },
   'gpt-5.5': { input: 5, output: 30, cacheRead: 0.5, cacheCreate: 5 },
