@@ -65,38 +65,41 @@ function validRetryAfter(value: string): boolean {
   return !Number.isNaN(at) && new Date(at).toUTCString() === value;
 }
 
-// As much of an error body as is read for its message.
+// The longest error body a message is taken from.
 const ERROR_BODY_LIMIT = 64 * 1024;
 
 /**
- * The start of a response body, `limit` bytes at most. A body that stops part
- * way (the connection closed, the deadline passed) gives what had arrived.
+ * A response body that ends within `limit` bytes. Null when it runs longer or
+ * stops part way (the connection closed, the deadline passed): what arrived of
+ * such a body is not taken for the body, even when it parses.
  */
-async function bodyStart(res: Response, limit: number): Promise<Uint8Array> {
+async function wholeBody(res: Response, limit: number): Promise<Uint8Array | null> {
+  const reader = res.body?.getReader();
+  if (!reader) return new Uint8Array();
   const parts: Uint8Array[] = [];
   let size = 0;
-  const reader = res.body?.getReader();
-  if (reader) {
-    try {
-      while (size < limit) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        parts.push(value);
-        size += value.byteLength;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(parts);
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel().catch(() => undefined);
+        return null;
       }
-    } catch {
-      // What was read is all there is.
+      parts.push(value);
     }
-    await reader.cancel().catch(() => undefined);
+  } catch {
+    return null;
   }
-  return Buffer.concat(parts).subarray(0, limit);
 }
 
 /**
- * The `error.message` of an error body, less `secrets`: '' when the body is
- * not UTF-8 JSON that carries one (a body cut short is not).
+ * The `error.message` of an error body, less `secrets`: '' when there is no
+ * whole body, or it is not UTF-8 JSON that carries one.
  */
-function upstreamErrorMessage(body: Uint8Array, secrets: readonly string[]): string {
+function upstreamErrorMessage(body: Uint8Array | null, secrets: readonly string[]): string {
+  if (body === null) return '';
   try {
     const json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)) as { error?: { message?: unknown } } | null;
     const message = json?.error?.message;
@@ -173,9 +176,10 @@ export async function forwardToAntigravity(
     if (!upstream.ok) {
       // Antigravity's refusal is restated, not passed through: its status, its message less the account's
       // credentials, and a Retry-After that is a delay or a date. No other header or byte of it reaches the client.
-      // The status and Retry-After do not wait on the body: one that cannot be read leaves the message out.
+      // The status and Retry-After do not depend on the body: one that breaks off or runs past the limit
+      // leaves the message out. They are sent once the read of it has ended, which the upstream deadline bounds.
       const retryAfter = upstream.headers.get('retry-after') ?? '';
-      const said = upstreamErrorMessage(await bodyStart(upstream, ERROR_BODY_LIMIT), [account.accessToken, account.refreshToken, account.clientSecret]);
+      const said = upstreamErrorMessage(await wholeBody(upstream, ERROR_BODY_LIMIT), [account.accessToken, account.refreshToken, account.clientSecret]);
       res.writeHead(upstream.status, {
         'Content-Type': 'application/json',
         ...(validRetryAfter(retryAfter) ? { 'Retry-After': retryAfter } : {}),

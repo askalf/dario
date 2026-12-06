@@ -5111,20 +5111,21 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // on /v1/chat/completions, with a Grok account stored and no server-wide --model (which
       // replaces every request's model or forces its provider); otherwise it is left to the
       // routing below, as before.
-      // On /v1/responses the name is read from the body as the client sent it: the translation
-      // above renames a model that comes with reasoning effort, and an alias would then be missed.
-      const grokNameSource = responsesBodyRaw ?? parsedBody;
-      const grokClientModel = grokNameSource !== null && typeof grokNameSource.model === 'string' ? grokNameSource.model : null;
-      const grokNamed = grokClientModel === null ? null : parseGrokModel(grokClientModel);
-      // The Antigravity route's own prefix on the name the client sent. It is binding too, so a name
-      // that carries it is not resolved as an alias for the Grok route: an alias of that very name
-      // whose target is a Grok model would otherwise send an Antigravity-bound conversation to xAI.
-      const antigravityNamedForGrok = grokClientModel === null ? null : parseAntigravityModel(grokClientModel);
-      const grokTarget = grokClientModel === null || grokNamed?.prefixed
-        ? grokNamed
-        : antigravityNamedForGrok !== null
-          ? null
-          : parseGrokModel(applyModelAlias(grokClientModel, modelAliases) ?? grokClientModel);
+      // On /v1/responses two names are looked at: the one the client sent, and the one the
+      // translation above made of it (a model sent with reasoning effort is renamed), which is
+      // the name the routing below resolves aliases against. A binding target under either
+      // stops the request here.
+      const grokNames = [...new Set([responsesBodyRaw?.model, parsedBody?.model].filter((m): m is string => typeof m === 'string'))];
+      const grokTargetOf = (name: string): { model: string; prefixed: boolean } | null => {
+        const named = parseGrokModel(name);
+        if (named?.prefixed) return named;
+        // The Antigravity route's own prefix is binding too, so a name that carries it is not
+        // resolved as an alias for the Grok route: an alias of that very name whose target is a
+        // Grok model would otherwise send an Antigravity-bound conversation to xAI.
+        return parseAntigravityModel(name) !== null ? null : parseGrokModel(applyModelAlias(name, modelAliases) ?? name);
+      };
+      const grokTargets = grokNames.map(grokTargetOf);
+      const grokTarget = grokTargets.find((t) => t?.prefixed) ?? grokTargets[0] ?? null;
       if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
         // The 503s this block answers itself, in the shape a chat completions client reads.
         const grokUnavailable = (message: string, extraHeaders: Record<string, string> = {}, account?: string): void => {
@@ -5228,12 +5229,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // on the name the client sent or on the target of a --model-alias; no bare model name goes
       // there. Decided here for the reasons the Grok block above gives: a request this block takes
       // is answered in it, so a prefixed request reaches no other provider.
-      // As in the Grok block: on /v1/responses the name is read from the body as the client sent it.
-      const antigravityNameSource = responsesBodyRaw ?? parsedBody;
-      const antigravityClientModel = antigravityNameSource !== null && typeof antigravityNameSource.model === 'string' ? antigravityNameSource.model : null;
-      const antigravityModel = antigravityClientModel === null
-        ? null
-        : parseAntigravityModel(antigravityClientModel) ?? parseAntigravityModel(applyModelAlias(antigravityClientModel, modelAliases) ?? antigravityClientModel);
+      // As in the Grok block, on /v1/responses both names are looked at: the one the client sent and
+      // the one the translation made of it, and the prefix under either is binding.
+      const antigravityModel = [...new Set([responsesBodyRaw?.model, parsedBody?.model].filter((m): m is string => typeof m === 'string'))]
+        .map((name) => parseAntigravityModel(name) ?? parseAntigravityModel(applyModelAlias(name, modelAliases) ?? name))
+        .find((model) => model !== null) ?? null;
       if (parsedBody !== null && antigravityModel !== null) {
         requestCount++;
         const refuse = (status: number, message: string, type: string, code: string, extra: Record<string, string> = {}): void => {
