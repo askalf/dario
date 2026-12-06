@@ -210,9 +210,9 @@ export interface WeeklyWindow {
 
 /**
  * The 7-day reset held in the snapshot (dario#2000), apart from
- * `rateLimitWindow`, which is the representative claim's reset. It does not
- * say which reading `util7d` came from: `updateRateLimits` can keep it from an
- * earlier one.
+ * `rateLimitWindow`, which is the representative claim's reset.
+ * `updateRateLimits` can keep `reset7d` from an earlier reading while `util7d`
+ * comes from the incoming one, so the two are not always from one response.
  * Milliseconds, like `rateLimitWindow`.
  */
 export function weeklyWindow(rl: RateLimitSnapshot, now: number): WeeklyWindow {
