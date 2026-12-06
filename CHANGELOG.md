@@ -13,6 +13,11 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.25.8] - 2026-12-06
+
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.337.** It is 6525 characters; the bundle held a 6202-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+
 - **`GET /accounts` and `GET /admin/accounts` say when each seat's weekly window resets (#2000).** Each seat now carries `reset7dAt` / `reset7dInMs` (`reset_7d_at` / `reset_7d_in_ms` on the admin API), from the `anthropic-ratelimit-unified-7d-reset` header of its responses. The only reset reported until now was the representative window's, on most responses the five-hour one. The new fields are the weekly reset held in the seat's current reading, and both are `null` when it holds none. The reset and the `util7d` beside it are not always from the same response.
 
 ## [6.25.7] - 2026-12-04
