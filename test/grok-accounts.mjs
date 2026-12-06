@@ -406,6 +406,31 @@ header('the store');
   check('a lock whose handle fails to close is held and then removed like any other',
     removedPastClose === true && (await readdir(dirname(fileOf('race')))).join(',') === '', `${removedPastClose} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
 
+  // The lock is had after a wait, the account is gone by then (another process removed it), so nothing
+  // is refreshed or written; and the lock then cannot be removed (unlink fails for the lock alone).
+  await addGrokAccount('race', pair('gone', Date.now() - 1000));
+  await writeFile(lockOf('race'), '');
+  let goneAsks = 0;
+  globalThis.fetch = async () => { goneAsks++; return new Response('{}', { status: 500 }); };
+  const waiting = getFreshGrokAccount(Date.now(), 3000).then(() => null, (e) => e);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await unlink(fileOf('race'));
+  const realUnlink = fsPromises.unlink;
+  fsPromises.unlink = (path, ...rest) => (String(path).endsWith('.lock')
+    ? Promise.reject(Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }))
+    : realUnlink(path, ...rest));
+  syncBuiltinESMExports();
+  await rm(lockOf('race'));
+  const goneButStuck = await waiting;
+  globalThis.fetch = realFetch;
+  fsPromises.unlink = realUnlink;
+  syncBuiltinESMExports();
+  await rm(lockOf('race'));
+  check('a lock that cannot be removed after a wait that found the account gone claims no refresh and no stored sign-in',
+    goneButStuck instanceof GrokCredentialsUnavailableError && goneButStuck.lockPath === lockOf('race') && goneButStuck.message.includes('no refresh was made')
+    && !goneButStuck.message.includes('stored it') && goneButStuck.message.includes('race.json.lock') && goneButStuck.message.includes('delete that file')
+    && goneAsks === 0, `${goneButStuck?.message ?? goneButStuck} ${goneAsks}`);
+
   // A write of the account that was stopped before its rename left the tokens in a temporary file.
   const leftover = (alias, hex) => `${fileOf(alias)}.${hex}.tmp`;
   const inStore = async () => (await readdir(dirname(fileOf('race')))).sort().join(',');
