@@ -142,10 +142,23 @@ header('refreshGrokAccessToken');
   const before = Date.now();
   check('an answer with no refresh token keeps the one that was sent', kept.accessToken === 'at-3' && kept.refreshToken === 'rt-1');
   check('an answer with no expires_in is taken to last an hour', Math.abs(kept.expiresAt - before - 3_600_000) < 5000, kept.expiresAt - before);
-  script([json(200, { access_token: 'at-4', expires_in: 1e308 })]);
-  const huge = await refreshGrokAccessToken('rt-1');
-  check('an expires_in whose milliseconds are not a finite number is taken to last an hour too, so the expiry is a time a record can hold',
-    Number.isFinite(huge.expiresAt) && Math.abs(huge.expiresAt - Date.now() - 3_600_000) < 5000, String(huge.expiresAt));
+  // A lifetime that is not a JSON number, is not positive, or is longer than a timer can wait: none is
+  // converted or taken, and the token pair that came with it is. `{"toString":1}` is one `Number()` throws on.
+  const lifetimes = [];
+  for (const expires_in of [1e308, 2_147_484, true, [1], { toString: 1 }, '60', -5, 0, null]) {
+    script([json(200, { access_token: 'at-4', expires_in })]);
+    const got = await refreshGrokAccessToken('rt-1').then((t) => t, (e) => e);
+    lifetimes.push(got?.accessToken === 'at-4' && got.refreshToken === 'rt-1' ? Math.round((got.expiresAt - Date.now()) / 1000) : String(got?.message ?? got));
+  }
+  check('an expires_in that is not a JSON number, is not positive, or is more than a timer can wait is taken as an hour, and the tokens with it are kept',
+    lifetimes.every((s) => typeof s === 'number' && Math.abs(s - 3600) <= 5), JSON.stringify(lifetimes));
+  script([json(200, { access_token: 'at-5', expires_in: 2_147_483 })]);
+  const longest = await refreshGrokAccessToken('rt-1');
+  check('the longest lifetime a timer can wait is taken as sent', Math.abs(longest.expiresAt - Date.now() - 2_147_483_000) < 5000, String(longest.expiresAt));
+  script([json(200, { device_code: 'dev-3', user_code: 'WXYZ', verification_uri: 'https://example.test/device', interval: 3_000_000, expires_in: [900] })]);
+  const odd = await requestGrokDeviceCode();
+  check('a poll interval longer than a timer can wait, and a device code lifetime that is not a number, fall back to 5 s and 300 s',
+    odd.intervalSeconds === 5 && odd.expiresInSeconds === 300, JSON.stringify(odd));
 
   script([json(400, { error: 'invalid_grant' })]);
   check('a rejected refresh throws GrokRefreshError with the status',
