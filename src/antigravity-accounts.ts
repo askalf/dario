@@ -11,8 +11,9 @@
  * guarantee: an add creates the file and fails if the name exists, so it never
  * overwrites one; a removal unlinks it; a refresh writes through a handle
  * opened on the existing file, so it never recreates one already unlinked. A
- * request in this process joins a refresh that is out before it reads the
- * file; a reader in another process can still catch a record part-written.
+ * read in this process, and the refresh that may follow it, is one operation
+ * at a time, so none overlaps that write; a reader in another process can
+ * still catch a record part-written.
  */
 import { open, readFile, mkdir, unlink, readdir } from 'node:fs/promises';
 import { join, basename } from 'node:path';
@@ -143,8 +144,13 @@ export class AntigravityCredentialsUnavailableError extends Error {
 /** Refresh this long before the access token expires. Google's access tokens last an hour. */
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
-/** One refresh at a time per account: a second request waits for the first one's result. */
-const refreshing = new Map<string, Promise<AntigravityAccountCredentials | null>>();
+/**
+ * One read of an account at a time in this process, with the refresh that may
+ * follow it: a request that arrives while one is out waits for its result. A
+ * refresh writes the file in place, so a read alongside it could catch part
+ * of a record.
+ */
+const serving = new Map<string, Promise<AntigravityAccountCredentials | null>>();
 /**
  * The refresh token Google last rejected for an account, and the status it
  * answered. This process does not offer it again; a new sign-in stores another.
@@ -215,20 +221,19 @@ async function refreshAntigravityAccount(creds: AntigravityAccountCredentials): 
 export async function getFreshAntigravityAccount(now: number = Date.now()): Promise<AntigravityAccountCredentials | null> {
   const [alias] = await listAntigravityAccountAliases();
   if (!alias) return null;
-  // A refresh that is out is joined before the file is read: it writes in place, so a read now
-  // could catch part of its record.
-  const out = refreshing.get(alias);
-  if (out) return out;
+  let out = serving.get(alias);
+  if (!out) {
+    out = readAndRefresh(alias, now).finally(() => { serving.delete(alias); });
+    serving.set(alias, out);
+  }
+  return out;
+}
+
+async function readAndRefresh(alias: string, now: number): Promise<AntigravityAccountCredentials | null> {
   const creds = await loadAntigravityAccount(alias);
   if (!creds) return null;
   if (now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
   const rejected = rejectedRefresh.get(alias);
   if (rejected?.refreshToken === creds.refreshToken) throw new AntigravityCredentialsUnavailableError(alias, rejected.status);
-  // The file read above can let another request start a refresh first; that one is joined too.
-  let pending = refreshing.get(alias);
-  if (!pending) {
-    pending = refreshAntigravityAccount(creds).finally(() => { refreshing.delete(alias); });
-    refreshing.set(alias, pending);
-  }
-  return pending;
+  return refreshAntigravityAccount(creds);
 }
