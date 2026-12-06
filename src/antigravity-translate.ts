@@ -465,8 +465,9 @@ export class AntigravityAnswer {
       const hasCall = call !== undefined && call !== null;
       const text = typeof part.text === 'string' ? part.text : '';
       const hasText = text !== '';
-      // A part is one thing: text, thinking, or a call. One that carries a call beside text, or in a thinking
-      // part, is not read as the text or the thinking with its call left unchecked: the turn is unusable.
+      // A part is one thing: text, thinking, or a call. One that carries a call beside text that is not empty,
+      // or in a thinking part, is not read as the text or the thinking with its call left unchecked: the turn
+      // is unusable. Empty text beside a call is no text: the part is read as the call, and checked as one.
       if (hasCall && (hasText || part.thought === true)) {
         this.unusable = true;
         continue;

@@ -416,13 +416,17 @@ header('an answer');
     {
       const good = { functionCall: { name: 'f', args: { a: 1 } } };
       const turn = (part) => [{ candidates: [{ content: { parts: [good, part] }, finishReason: 'STOP' }] }];
-      check('a part that carries a call beside text, or in a thinking part, is not read as the text or the thinking: a held call before it is released in neither shape',
+      check('a part that carries a call beside text that is not empty, or in a thinking part, is not read as the text or the thinking: a held call before it is released in neither shape',
         none(turn({ text: 'see below', functionCall: { args: { b: 2 } } })) && none(turn({ text: 'see below', functionCall: { name: 'g', args: {} } }))
         && none(turn({ thought: true, text: 'thinking', functionCall: { name: 'g', args: {} } })) && none(turn({ thought: true, functionCall: {} })));
       const plain = new AntigravityAnswer('i', 'm', 1);
       plain.push({ candidates: [{ content: { parts: [{ thought: true, text: 'thinking' }, { text: 'then ', functionCall: null }, good] }, finishReason: 'STOP' }] });
       check('while thinking, text and a call in parts of their own are read as before', plain.finished === true
         && plain.completion().choices[0].message.content === 'then ' && plain.completion().choices[0].message.tool_calls?.length === 1, JSON.stringify(plain.completion()));
+      const empty = new AntigravityAnswer('i', 'm', 1);
+      empty.push({ candidates: [{ content: { parts: [{ text: '', functionCall: { name: 'f', args: { a: 1 } } }] }, finishReason: 'STOP' }] });
+      check('empty text beside a call is no text: the part is read as the call, and a nameless call beside empty text is checked as one',
+        empty.finished === true && empty.completion().choices[0].message.tool_calls?.length === 1 && none(turn({ text: '', functionCall: { args: { b: 2 } } })), JSON.stringify(empty.completion()));
     }
     const pieces = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', partialArgs: [{ jsonPath: '$.path', stringValue: 'a' }], willContinue: true } }] }, finishReason: 'STOP' }] };
     const partial = new AntigravityAnswer('i', 'm', 1);
