@@ -139,6 +139,7 @@ await startProxy({
 await startProxy({
   port: PROXY_PORT_2, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
   pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch, model: 'openai:gpt-4o',
+  modelAliases: { quick: 'grok:grok-4' },
 });
 for (const port of [PROXY_PORT, PROXY_PORT_2]) {
   for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
@@ -264,6 +265,19 @@ header('requests that are not the subscription\'s');
     shadowed.status === 200 && chats.at(-1).model === 'work' && claude.calls === aliasCalls, `${shadowed.status} ${chats.at(-1)?.model} ${claude.calls - aliasCalls}`);
   const aliased = await chat('quick');
   check('an alias whose target carries the prefix is served by the subscription as the bare model', aliased.status === 200 && chats.at(-1).model === 'grok-4', `${aliased.status} ${chats.at(-1)?.model}`);
+  // On /v1/responses the translation renames a model sent with reasoning effort (quick becomes quick:high);
+  // the alias is still read from the name the client sent.
+  const viaResponses = async (port) => {
+    const chatsBefore = chats.length;
+    const claudeBefore = claude.calls;
+    const r = await post('/v1/responses', { model: 'quick', input: 'hi', reasoning: { effort: 'high' } }, ROOT_KEY, {}, port);
+    return r.status === 400 && r.body.includes('/v1/chat/completions only') && chats.length === chatsBefore && claude.calls === claudeBefore
+      ? 'refused' : `${r.status} ${r.body.slice(0, 160)} ${chats.length - chatsBefore} ${claude.calls - claudeBefore}`;
+  };
+  const responsesPlain = await viaResponses(PROXY_PORT);
+  const responsesUnderOverride = await viaResponses(PROXY_PORT_2);
+  check('an alias to grok: sent on /v1/responses with reasoning effort is refused and reaches no provider, with or without a server-wide --model',
+    responsesPlain === 'refused' && responsesUnderOverride === 'refused', `${responsesPlain} | ${responsesUnderOverride}`);
   const afterAliases = chats.length;
   const beforeOverride = claude.calls;
   const overridden = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
