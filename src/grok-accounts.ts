@@ -243,8 +243,8 @@ export class GrokCredentialsUnavailableError extends Error {
    * be used; it is kept beside `lockPath` when a lock could not be removed
    * after a rejection. `release` is set when the lock named by `lockPath` was
    * this refresh's own and could not be removed: 'stored' when new tokens had
-   * been written, 'no refresh' when the lock was had and nothing was left to
-   * refresh, 'not stored' when the refresh had failed. Without it, `lockPath` names a
+   * been written, 'no refresh' when the lock was had and this call wrote nothing
+   * (the record was gone, fresh or unreadable: the message does not say which), 'not stored' when the refresh had failed. Without it, `lockPath` names a
    * lock that was never had. `cause` is 'store' when xAI answered and the new record could not
    * be written, 'lock' when the lock file could not be made and so nothing was
    * asked. The message is the one the client is given, so it names the failure
@@ -256,7 +256,7 @@ export class GrokCredentialsUnavailableError extends Error {
     super(lockPath && release === 'stored'
       ? `Grok account "${alias}" refreshed its sign-in and stored it, but its lock file (${lockName}) could not be removed afterwards. Requests are served from the stored sign-in until one needs a refresh, and that one waits on the lock: delete that file.`
       : lockPath && release === 'no refresh'
-        ? `Grok account "${alias}": no refresh was made (the account was gone, or another process had already refreshed it, when the lock was had), but its lock file (${lockName}) could not be removed afterwards. The next refresh waits on the lock: delete that file.`
+        ? `Grok account "${alias}": this request made no refresh, and its lock file (${lockName}) could not be removed afterwards. The next refresh waits on the lock: delete that file.`
       : lockPath && release === 'not stored'
         ? `${head}: the refresh failed, nothing new was stored, and its lock file (${lockName}) could not be removed afterwards. Delete that file.${status === 400 || status === 401 ? ` xAI also rejected the stored sign-in (${status}), so sign in again after that: \`dario grok remove ${alias}\`, then \`dario add grok ${alias}\`.` : ''}`
       : lockPath
@@ -308,7 +308,7 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
 async function refreshGrokAccount(alias: string, now: number, lockWaitMs: number): Promise<GrokAccountCredentials | null> {
   const path = safeAliasPath(alias);
   if (!path) return null;
-  // Whether this call stored new tokens: the lock's callback also ends well when it found nothing to refresh.
+  // Whether this call stored new tokens: the lock's callback also ends well when it refreshed nothing.
   let published = false;
   try {
     return await withAccountLock(path, lockWaitMs, async () => {
