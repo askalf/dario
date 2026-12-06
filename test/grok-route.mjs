@@ -7,7 +7,8 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, readFile, chmod } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, unlink } from 'node:fs/promises';
+import { chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -318,6 +319,26 @@ header('a refresh xAI rejects');
   await storeGrok('grok-at-new', 'grok-rt-new', Date.now() + 6 * HOUR);
   const fresh = await chat('grok-4');
   check('a new sign-in serves again', fresh.status === 200 && chats.at(-1).auth === 'Bearer grok-at-new', `${fresh.status} ${chats.at(-1)?.auth}`);
+
+  // A rejected refresh whose lock then cannot be removed: the store is made read-only while the
+  // token request is out (where permissions bind: not on Windows, not as root).
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const store = dirname(grokFile);
+    await storeGrok('grok-at-old', 'grok-rt-dead-2', Date.now() - 1000);
+    tokenAnswer = () => { chmodSync(store, 0o500); return { status: 400, body: { error: 'invalid_grant' } }; };
+    let both;
+    try {
+      both = await chat('grok-4');
+    } finally {
+      chmodSync(store, 0o700);
+    }
+    await unlink(`${grokFile}.lock`).catch(() => {});
+    const bj = errorOf(both);
+    check('a rejected refresh whose lock cannot be removed names the lock file and the way back in',
+      both.status === 503 && typeof bj?.error?.message === 'string' && bj.error.message.includes('solo.json.lock')
+      && bj.error.message.includes('dario add grok solo') && bj.error.code === 'credential_rejected',
+      `${both.status} ${both.body.slice(0, 400)}`);
+  }
 }
 
 header('a refresh xAI cannot answer');

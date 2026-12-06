@@ -150,7 +150,8 @@ export async function listGrokAccountAliases(): Promise<string[]> {
 /**
  * A client-supplied model name as it may be written to the operator's log:
  * control characters (C0, DEL, C1, and the line and paragraph separators)
- * escaped as \uXXXX and the result cut at `max` characters.
+ * escaped as \uXXXX. The escaped text is cut at `max` characters, and `...`
+ * follows it when anything was cut, so a cut result is `max + 3` characters.
  */
 export function displayModelName(name: string, max: number = 120): string {
   // eslint-disable-next-line no-control-regex

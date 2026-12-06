@@ -337,6 +337,15 @@ header('the store');
     afterFailure instanceof AccountLockReleaseError && afterFailure.completed === false && afterFailure.message.includes('the write broke') && afterFailure.lockPath === `${relPath}.lock`,
     `${afterFailure?.name} ${afterFailure?.message}`);
   await unlink(`${relPath}.lock`);
+  const { open: realOpen } = await import('node:fs/promises');
+  const closeFails = async (...a) => {
+    const fh = await realOpen(...a);
+    return { close: async () => { await fh.close(); throw Object.assign(new Error('EIO: i/o error, close'), { code: 'EIO' }); } };
+  };
+  let ranUnderLock = false;
+  const closeErr = await withAccountLock(relPath, 200, async () => { ranUnderLock = true; }, unlink, closeFails).then(() => null, (e) => e);
+  check('a lock whose close fails after it was created is removed, and the error thrown without running the operation',
+    closeErr?.code === 'EIO' && !ranUnderLock && !(await stat(`${relPath}.lock`).then(() => true, () => false)), `${closeErr?.code} ${ranUnderLock}`);
   const lockGone = async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); };
   check('a lock already gone at release is not an error', (await withAccountLock(relPath, 200, async () => 'ok', lockGone)) === 'ok');
   await unlink(`${relPath}.lock`);

@@ -5174,7 +5174,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               ? `Sign in again: \`dario grok remove ${err.alias}\`, then \`dario add grok ${err.alias}\`.`
               : 'The next request tries again.';
             const message = err.lockRelease
-              ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) could not be removed after a refresh. Every refresh of this account waits on it until it is deleted.`
+              ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) could not be removed after a refresh. Every refresh of this account waits on it until it is deleted.${rejected ? ` The xAI token endpoint also rejected the stored sign-in (${err.status}). ${retry}` : ''}`
               : err.lockPath
                 ? `Grok account "${err.alias}" cannot refresh its sign-in: its lock file (${err.alias}.json.lock under ~/.dario/grok-accounts) is held by another dario process, or was left by one stopped during a refresh. If no other dario is running, delete that file.`
                 : `Grok account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the xAI token endpoint). ${retry}`;

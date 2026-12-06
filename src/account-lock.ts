@@ -57,18 +57,27 @@ const RETRY_MS = 50;
  * must exist. A lock that cannot be removed afterwards, for any reason but its
  * being gone already, is an AccountLockReleaseError.
  */
-export async function withAccountLock<T>(path: string, waitMs: number, fn: () => Promise<T>, unlinkFile: typeof unlink = unlink): Promise<T> {
+export async function withAccountLock<T>(path: string, waitMs: number, fn: () => Promise<T>, unlinkFile: typeof unlink = unlink, openFile: typeof open = open): Promise<T> {
   const lock = `${path}.lock`;
   const deadline = Date.now() + waitMs;
   for (;;) {
+    let fh: FileHandle;
     try {
-      await (await open(lock, 'wx', 0o600)).close();
-      break;
+      fh = await openFile(lock, 'wx', 0o600);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       if (Date.now() >= deadline) throw new AccountLockedError(lock);
       await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+      continue;
     }
+    // Once created, the lock is this call's: a failure to close it removes it before the error is thrown.
+    try {
+      await fh.close();
+    } catch (closeError) {
+      await release(lock, unlinkFile, false, closeError);
+      throw closeError;
+    }
+    break;
   }
   let result: T;
   try {
