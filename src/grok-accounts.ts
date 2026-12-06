@@ -14,7 +14,7 @@ import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { GrokRefreshError, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
-import { AccountLockedError, withAccountLock, publishAccountFile } from './account-lock.js';
+import { AccountLockedError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
 
 const GROK_ACCOUNTS_DIR = join(homedir(), '.dario', 'grok-accounts');
 
@@ -197,22 +197,25 @@ export async function addGrokAccount(alias: string, tokens: GrokTokens, lockWait
 }
 
 /**
- * Delete the account's file: false when there is none. A refresh that is out
- * holds the lock, so the removal waits for it and then deletes what it stored.
- * Throws AccountLockedError when the lock stays held.
+ * Delete the account's file, and any temporary file an interrupted write of it
+ * left: false when there was no account file. A refresh that is out holds the
+ * lock, so the removal waits for it and then deletes what it stored. Throws
+ * AccountLockedError when the lock stays held, and any file system error other
+ * than the file (or the store's directory) not being there.
  */
 export async function removeGrokAccount(alias: string, lockWaitMs: number = LOCK_WAIT_MS): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  try {
-    return await withAccountLock(path, lockWaitMs, async () => {
-      await unlink(path);
-      return true;
-    });
-  } catch (err) {
-    if (err instanceof AccountLockedError) throw err;
-    return false;
-  }
+  const missing = (err: unknown): false => {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  };
+  // ENOENT from the lock itself: there is no store directory, so no account.
+  return withAccountLock(path, lockWaitMs, async () => {
+    const removed = await unlink(path).then(() => true, missing);
+    await removeLeftoverPublishes(path);
+    return removed;
+  }).catch(missing);
 }
 
 /**

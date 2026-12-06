@@ -10,9 +10,9 @@
  * is the operator's to delete (acquireSocketLock in proxy.ts takes the same
  * line).
  */
-import { open, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { open, readdir, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 /** The lock was still held when the wait ran out. */
 export class AccountLockedError extends Error {
@@ -78,4 +78,18 @@ export async function publishAccountFile(path: string, data: string, renameFile:
     const dh = await open(dirname(path), 'r');
     try { await dh.sync(); } finally { await dh.close(); }
   } catch { /* not supported here */ }
+}
+
+/**
+ * Remove the temporary files publishAccountFile left for the account file at
+ * `path` (a process stopped between creating one and the rename leaves it, and
+ * it holds the account's tokens). Call it holding the account's lock: a publish
+ * in progress holds that lock too, so under it every such file is abandoned.
+ */
+export async function removeLeftoverPublishes(path: string): Promise<void> {
+  const dir = dirname(path);
+  const prefix = `${basename(path)}.`;
+  for (const name of await readdir(dir)) {
+    if (name.startsWith(prefix) && /^[0-9a-f]{16}\.tmp$/.test(name.slice(prefix.length))) await unlink(join(dir, name));
+  }
 }

@@ -5,7 +5,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, rename } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, rename, mkdir, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -290,6 +290,29 @@ header('the store');
     refused instanceof GrokCredentialsUnavailableError && refused.status === 400 && refused.lockPath === undefined
     && (await readdir(dirname(fileOf('race')))).join(',') === 'race.json', `${refused?.status} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
   await removeGrokAccount('race');
+
+  // A write of the account that was stopped before its rename left the tokens in a temporary file.
+  const leftover = (alias, hex) => `${fileOf(alias)}.${hex}.tmp`;
+  const inStore = async () => (await readdir(dirname(fileOf('race')))).sort().join(',');
+  await addGrokAccount('race', pair('kept'));
+  await writeFile(leftover('race', '0123456789abcdef'), 'tokens');
+  await writeFile(leftover('racer', '0123456789abcdef'), 'another account\'s');
+  await writeFile(`${fileOf('race')}.tmp`, 'not a publish file');
+  const withLeftover = await removeGrokAccount('race');
+  check('a removal also deletes that account\'s leftover temporary files, and no other entry',
+    withLeftover === true && (await inStore()) === 'race.json.tmp,racer.json.0123456789abcdef.tmp', await inStore());
+  await writeFile(leftover('race', 'fedcba9876543210'), 'tokens');
+  const onlyLeftover = await removeGrokAccount('race');
+  check('with no account file it answers false and still deletes them',
+    onlyLeftover === false && (await inStore()) === 'race.json.tmp,racer.json.0123456789abcdef.tmp', `${onlyLeftover} ${await inStore()}`);
+  await unlink(leftover('racer', '0123456789abcdef'));
+  await unlink(`${fileOf('race')}.tmp`);
+  // An entry that cannot be unlinked (a directory under the account's name) is an error, not "no account".
+  await mkdir(fileOf('blocked'));
+  const blocked = await removeGrokAccount('blocked').then((v) => v, (e) => e);
+  check('a removal that fails for a reason other than a missing file throws, and lets go of the lock',
+    blocked instanceof Error && blocked.code !== 'ENOENT' && (await inStore()) === 'blocked.json', `${blocked?.code ?? blocked} ${await inStore()}`);
+  await rmdir(fileOf('blocked'));
 
   await writeFile(fileOf('aaa'), JSON.stringify({ alias: 'aaa', accessToken: 'x' }));
   check('a file that is not an account record loads as null', (await loadGrokAccount('aaa')) === null);
