@@ -5111,7 +5111,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // on /v1/chat/completions, with a Grok account stored and no server-wide --model (which
       // replaces every request's model or forces its provider); otherwise it is left to the
       // routing below, as before.
-      const grokClientModel = parsedBody !== null && typeof parsedBody.model === 'string' ? parsedBody.model : null;
+      // On /v1/responses the name is read from the body as the client sent it: the translation
+      // above renames a model that comes with reasoning effort, and an alias would then be missed.
+      const grokNameSource = responsesBodyRaw ?? parsedBody;
+      const grokClientModel = grokNameSource !== null && typeof grokNameSource.model === 'string' ? grokNameSource.model : null;
       const grokNamed = grokClientModel === null ? null : parseGrokModel(grokClientModel);
       // The Antigravity route's own prefix on the name the client sent. It is binding too, so a name
       // that carries it is not resolved as an alias for the Grok route: an alias of that very name
