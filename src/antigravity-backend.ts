@@ -53,7 +53,7 @@ export async function loadAntigravityProject(accessToken: string): Promise<strin
     const body = await controlText(res);
     throw new Error(`Antigravity refused the account (${res.status}): ${withoutSecrets(body, [accessToken]).slice(0, 200)}`);
   }
-  const json = await controlJson(res) as { cloudaicompanionProject?: unknown } | null;
+  const json = await controlJson(res, 'the Antigravity project lookup') as { cloudaicompanionProject?: unknown } | null;
   const project = json?.cloudaicompanionProject;
   const id = typeof project === 'string' ? project : (project as { id?: unknown } | null | undefined)?.id;
   return typeof id === 'string' && id.trim() ? id.trim() : null;
@@ -65,6 +65,11 @@ function validRetryAfter(value: string): boolean {
   const at = Date.parse(value);
   return !Number.isNaN(at) && new Date(at).toUTCString() === value;
 }
+
+// The most read of one answer. Everything kept for a turn (a line not yet ended, a parsed event, kept text,
+// held calls, and whatever of an event a kept string keeps alive) is made from the bytes of its response,
+// so this bounds them all, whatever the shape of the events. A real answer is far below it.
+const MAX_ANSWER_BYTES = 32 * 1024 * 1024;
 
 // The longest error body a message is taken from.
 const ERROR_BODY_LIMIT = 64 * 1024;
@@ -199,12 +204,20 @@ export async function forwardToAntigravity(
     };
     if (stream.on) res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', ...baseHeaders });
     const reader = upstream.body?.getReader();
+    let received = 0;
+    let tooLong = false;
     if (reader) {
       try {
         while (!downstreamClosed) {
           const { done, value } = await reader.read();
           timeout.touch();
           if (done) break;
+          received += value.byteLength;
+          if (received > MAX_ANSWER_BYTES) {
+            tooLong = true;
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
           const read = decoded(value);
           if (decoding.failed) {
             await reader.cancel().catch(() => undefined);
@@ -234,8 +247,8 @@ export async function forwardToAntigravity(
       for (const event of events.push(last)) await send(answer.push(event, events.inexact(event)));
       events.end();
     }
-    // A data event that did not parse or was never closed, or bytes that were not UTF-8, leave the answer incomplete, like one that stopped early.
-    const complete = answer.finished && !events.corrupt && !decoding.failed;
+    // A data event that did not parse or was never closed, bytes that were not UTF-8, or an answer past MAX_ANSWER_BYTES leave the answer incomplete, like one that stopped early.
+    const complete = answer.finished && !events.corrupt && !decoding.failed && !tooLong;
 
     if (downstreamClosed) {
       // The client is gone; there is nothing to answer.

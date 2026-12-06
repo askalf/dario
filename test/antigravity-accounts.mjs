@@ -565,8 +565,8 @@ header('control responses are read within a bound');
   const tokenPulls = pulls;
   answerWith(longBody(400, '{"error":"invalid_grant","pad":"'));
   const longExchange = await caught(exchangeAntigravityCode('code', 'verifier', 's'));
-  check('a token answer past the bound is not taken for tokens, and a sign-in refusal past it names the status alone',
-    longTokens.error instanceof Error && longTokens.error.message.includes('without an access token') && tokenPulls < 50
+  check('a 200 token answer past the bound is an error that names the status, not an answer without tokens; a sign-in refusal past it names the status alone',
+    longTokens.error instanceof Error && longTokens.error.message.includes('the Google token endpoint answered (200) with more than 64 KiB') && !longTokens.error.message.includes('without an access token') && tokenPulls < 50
     && longExchange.error instanceof Error && longExchange.error.message === 'Google refused the sign-in code (400)' && pulls < 50,
     `${longTokens.error?.message} ${tokenPulls} | ${longExchange.error?.message} ${pulls}`);
 
@@ -575,9 +575,10 @@ header('control responses are read within a bound');
   const lookupPulls = pulls;
   answerWith(longBody(200, '{"cloudaicompanionProject":"proj-long","pad":"'));
   const longProject = await caught(loadAntigravityProject('at'));
-  check('the project lookup is read within the bound too: a refusal past it carries no body text, and an answer past it names no project',
+  check('the project lookup is read within the bound too: a refusal past it carries no body text, and a 200 past it is an error that names the status, not an account with no project',
     longLookup.error instanceof Error && longLookup.error.message === 'Antigravity refused the account (403): ' && lookupPulls < 50
-    && longProject.value === null && pulls < 50, `${longLookup.error?.message} ${lookupPulls} | ${JSON.stringify(longProject.value)} ${pulls}`);
+    && longProject.error instanceof Error && longProject.error.message.includes('the Antigravity project lookup answered (200) with more than 64 KiB') && pulls < 50,
+    `${longLookup.error?.message} ${lookupPulls} | ${longProject.error?.message} ${JSON.stringify(longProject.value)} ${pulls}`);
   globalThis.fetch = realFetch;
 }
 

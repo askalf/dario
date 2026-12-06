@@ -98,9 +98,18 @@ export async function controlText(res: Response): Promise<string> {
   return body === null ? '' : Buffer.from(body).toString('utf8');
 }
 
-/** A small control response as JSON: null when there is no such text, or it does not parse. */
-export async function controlJson(res: Response): Promise<unknown> {
-  try { return JSON.parse(await controlText(res)); } catch { return null; }
+/**
+ * A small control response as JSON: null when its text does not parse. Throws,
+ * naming `what` and the HTTP status, when the answer runs past
+ * CONTROL_BODY_LIMIT or stops part way: such an answer is not read as one that
+ * holds nothing.
+ */
+export async function controlJson(res: Response, what: string): Promise<unknown> {
+  const body = await wholeBody(res, CONTROL_BODY_LIMIT);
+  if (body === null) {
+    throw new Error(`${what} answered (${res.status}) with more than ${CONTROL_BODY_LIMIT / 1024} KiB, or its answer stopped part way; nothing of it was taken`);
+  }
+  try { return JSON.parse(Buffer.from(body).toString('utf8')); } catch { return null; }
 }
 
 // A redirect is an error: a code, the client secret or a refresh token is not sent on to another address.
@@ -116,7 +125,7 @@ function postForm(form: Record<string, string>): Promise<Response> {
 
 /** The token pair in a token endpoint answer. A refresh answer carries no refresh token, so the one sent is kept. */
 async function parseTokens(res: Response, sentRefreshToken: string | null): Promise<AntigravityTokens> {
-  const json = await controlJson(res) as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null;
+  const json = await controlJson(res, 'the Google token endpoint') as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null;
   const refreshToken = typeof json?.refresh_token === 'string' && json.refresh_token ? json.refresh_token : sentRefreshToken;
   if (typeof json?.access_token !== 'string' || !json.access_token || !refreshToken) {
     throw new Error('the Google token endpoint answered without an access token and a refresh token');

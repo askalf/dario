@@ -39,6 +39,7 @@ const event = (response) => `data: ${JSON.stringify({ response })}\n\n`;
 let endlessChunks = 0;
 let manyCallsSent = 0;
 let keepalivesSent = 0;
+let bigEventsSent = 0;
 const text = (t, more = {}) => ({ candidates: [{ content: { role: 'model', parts: [{ text: t }] }, ...more }] });
 const google = createServer((req, res) => {
   let raw = '';
@@ -123,6 +124,18 @@ const google = createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       if (sent.model === 'agy-cut') {
         res.end(event(text('half an ans')));
+        return;
+      }
+      if (sent.model === 'agy-bigthoughts') {
+        // Whole events with a mebibyte of thinking, which is left out, beside a few characters of text and a
+        // small call, which are kept; no finish. For as long as the proxy keeps reading.
+        const one = event({ candidates: [{ content: { parts: [{ thought: true, text: 't'.repeat(1024 * 1024) }, { text: 'ok ' }, { functionCall: { name: 'read', args: { path: 'a' } } }] } }] });
+        bigEventsSent = 0;
+        while (bigEventsSent < 200 && !res.destroyed) {
+          await new Promise((resolve) => res.write(one, () => resolve()));
+          bigEventsSent++;
+        }
+        if (!res.destroyed) res.end();
         return;
       }
       if (sent.model === 'agy-sseerror') {
@@ -370,6 +383,15 @@ header('a stored account serves /v1/chat/completions under the prefix');
     many.status === 502 && many.body.includes('upstream_incomplete') && manyWhole >= 1024 && manyWhole < 20000
     && manyStream.status === 200 && !manyStream.body.includes('tool_calls') && !manyStream.body.includes('[DONE]') && manyCallsSent >= 1024 && manyCallsSent < 20000,
     `${many.status} ${many.body.slice(0, 200)} ${manyWhole} | ${manyStream.status} ${manyCallsSent}`);
+  const big = await chat('antigravity:agy-bigthoughts', readTool);
+  await sleep(200);
+  const bigWhole = bigEventsSent;
+  const bigStream = await chat('antigravity:agy-bigthoughts', { ...readTool, stream: true });
+  await sleep(200);
+  check('an answer is read up to a bound on its bytes: large left-out fields beside small kept ones are cut off at 32 MiB in both shapes, with no call released',
+    big.status === 502 && big.body.includes('upstream_incomplete') && !big.body.includes('tool_calls') && bigWhole >= 30 && bigWhole < 200
+    && bigStream.status === 200 && !bigStream.body.includes('tool_calls') && !bigStream.body.includes('[DONE]') && bigEventsSent >= 30 && bigEventsSent < 200,
+    `${big.status} ${big.body.slice(0, 200)} ${bigWhole} | ${bigStream.status} ${bigEventsSent}`);
   const endless = await chat('antigravity:agy-endless');
   await sleep(200);
   check('an event that never ends is cut off: the answer is a 502, and the upstream is let go before it has sent it all',
