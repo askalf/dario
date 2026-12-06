@@ -106,14 +106,60 @@ header('dario proxy --model');
 
 header('the store');
 {
-  const { getFreshGrokAccount, loadGrokAccount, isValidGrokAlias, isGrokModel } = await import('../dist/grok-accounts.js');
+  const { getFreshGrokAccount, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias, parseGrokModel } = await import('../dist/grok-accounts.js');
   const one = await getFreshGrokAccount();
   check('the serving account is the first by name', one?.alias === 'work' && one.accessToken === 'grok-at-1', one?.alias);
+  check('alias guard', isValidGrokAlias('work.2') && !isValidGrokAlias('../x') && !isValidGrokAlias('') && !isValidGrokAlias('a/b'));
+  const same = (v, model, prefixed) => v !== null && v.model === model && v.prefixed === prefixed;
+  check('parseGrokModel takes grok-* names and grok: or xai: prefixes, and nothing else',
+    same(parseGrokModel('grok-4'), 'grok-4', false) && same(parseGrokModel('Grok-code-fast-1'), 'Grok-code-fast-1', false)
+    && same(parseGrokModel('grok:any-name:high'), 'any-name:high', true) && same(parseGrokModel('XAI:grok-4'), 'grok-4', true)
+    && [parseGrokModel('grok'), parseGrokModel('grok:'), parseGrokModel('gpt-4o'), parseGrokModel('xgrok-4'), parseGrokModel('openai:grok-4')].every((v) => v === null));
+
+  const pair = (n, expiresAt = Date.now() + 6 * 3_600_000) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, expiresAt });
+  const taken = await addGrokAccount('work', pair('other')).then(() => null, (e) => e.message);
+  check('an add never replaces a stored account, whoever asks', /already exists/.test(taken ?? '') && (await loadGrokAccount('work')).accessToken === 'grok-at-1', taken);
+
+  // A refresh held open at xAI while the account changes underneath it. `gate` is the barrier:
+  // the token request does not answer until the test has made its change.
+  const realFetch = globalThis.fetch;
+  const heldRefresh = async (change) => {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let asked;
+    const reached = new Promise((r) => { asked = r; });
+    globalThis.fetch = async () => {
+      asked();
+      await gate;
+      return new Response(JSON.stringify({ access_token: 'at-refreshed', refresh_token: 'rt-refreshed', expires_in: 21600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    const pending = getFreshGrokAccount();
+    await reached;
+    await change();
+    release();
+    try { return await pending; } finally { globalThis.fetch = realFetch; }
+  };
+  await removeGrokAccount('work');
+
+  await addGrokAccount('race', pair('stale', Date.now() - 1000));
+  const kept = await heldRefresh(async () => {});
+  check('a refresh nothing interferes with stores the new pair', kept?.accessToken === 'at-refreshed' && (await loadGrokAccount('race')).refreshToken === 'rt-refreshed', JSON.stringify(kept));
+  await removeGrokAccount('race');
+
+  await addGrokAccount('race', pair('stale', Date.now() - 1000));
+  const gone = await heldRefresh(() => removeGrokAccount('race'));
+  check('an account removed while its refresh was out is not brought back', gone === null && (await readFile(fileOf('race'), 'utf-8').catch(() => null)) === null, JSON.stringify(gone));
+
+  await addGrokAccount('race', pair('stale', Date.now() - 1000));
+  const swapped = await heldRefresh(async () => { await removeGrokAccount('race'); await addGrokAccount('race', pair('new')); });
+  check('a sign-in stored under the name while the refresh was out is kept and is the answer',
+    swapped?.accessToken === 'at-new' && (await loadGrokAccount('race')).refreshToken === 'rt-new', JSON.stringify(swapped));
+  await removeGrokAccount('race');
+
   await writeFile(fileOf('aaa'), JSON.stringify({ alias: 'aaa', accessToken: 'x' }));
   check('a file that is not an account record loads as null', (await loadGrokAccount('aaa')) === null);
+  await addGrokAccount('zzz', pair('z'));
   check('and, sorting first, leaves no account to serve', (await getFreshGrokAccount()) === null);
-  check('alias guard', isValidGrokAlias('work.2') && !isValidGrokAlias('../x') && !isValidGrokAlias('') && !isValidGrokAlias('a/b'));
-  check('isGrokModel takes grok-* names only', isGrokModel('grok-4') && isGrokModel('Grok-code-fast-1') && !isGrokModel('grok') && !isGrokModel('gpt-4o') && !isGrokModel('xgrok-4'));
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);

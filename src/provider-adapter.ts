@@ -22,9 +22,8 @@
 
 import { isOpenAIModel } from './openai-backend.js';
 import { isCodexModel } from './codex-backend.js';
-import { isGrokModel } from './grok-accounts.js';
 
-export type ProviderId = 'claude' | 'openai' | 'codex' | 'grok';
+export type ProviderId = 'claude' | 'openai' | 'codex';
 
 /** Inputs the routing decision needs, computed once per request. */
 export interface RouteContext {
@@ -40,8 +39,6 @@ export interface RouteContext {
   hasCodexAccount: boolean;
   /** Model slugs the Codex backend lists for the selected account (discovered, cached). */
   codexModels: readonly string[];
-  /** A Grok subscription account is stored (`dario add grok`). Absent reads as none. */
-  hasGrokAccount?: boolean;
   /** `--pool-fallback=<model>` value, or null when disabled. */
   poolFallbackModel: string | null;
   /** Live pool account count. */
@@ -92,26 +89,8 @@ export const codexAdapter: ProviderAdapter = {
   priority: 200,
   claimsPrimary(ctx: RouteContext): boolean {
     if (!ctx.hasCodexAccount) return false;
-    if (ctx.forcedProvider === 'claude' || ctx.forcedProvider === 'openai' || ctx.forcedProvider === 'grok') return false;
+    if (ctx.forcedProvider === 'claude' || ctx.forcedProvider === 'openai') return false;
     return ctx.forcedProvider === 'codex' || isCodexModel(ctx.model, ctx.codexModels);
-  },
-};
-
-/**
- * Grok subscription adapter. Claims an OpenAI-shape request when a Grok account
- * is stored and the model carries a `grok:` or `xai:` prefix or is named
- * `grok-*`. Ranks above the openai adapter, so a bare `grok-*` name reaches the
- * subscription; `openai:grok-...` still reaches an API-key backend.
- * /v1/chat/completions only: there is no Messages translation on this route.
- */
-export const grokAdapter: ProviderAdapter = {
-  id: 'grok',
-  priority: 150,
-  claimsPrimary(ctx: RouteContext): boolean {
-    if (!ctx.hasGrokAccount) return false;
-    if (!ctx.isOpenAIPath) return false;
-    if (ctx.forcedProvider !== null && ctx.forcedProvider !== 'grok') return false;
-    return ctx.forcedProvider === 'grok' || isGrokModel(ctx.model);
   },
 };
 
@@ -127,7 +106,7 @@ export const openaiAdapter: ProviderAdapter = {
   claimsPrimary(ctx: RouteContext): boolean {
     if (!ctx.hasOpenAIBackend) return false;
     if (!ctx.isOpenAIPath) return false;
-    if (ctx.forcedProvider === 'claude' || ctx.forcedProvider === 'codex' || ctx.forcedProvider === 'grok') return false;
+    if (ctx.forcedProvider === 'claude' || ctx.forcedProvider === 'codex') return false;
     return ctx.forcedProvider === 'openai' || isOpenAIModel(ctx.model);
   },
 };
@@ -146,7 +125,7 @@ export const claudeAdapter: ProviderAdapter = {
   },
 };
 
-export const DEFAULT_ADAPTERS: readonly ProviderAdapter[] = [codexAdapter, grokAdapter, openaiAdapter, claudeAdapter];
+export const DEFAULT_ADAPTERS: readonly ProviderAdapter[] = [codexAdapter, openaiAdapter, claudeAdapter];
 
 /**
  * Resolve the routing decision. Offers the request to adapters in priority

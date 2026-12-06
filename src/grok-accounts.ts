@@ -3,11 +3,15 @@
  *
  * One file per account under ~/.dario/grok-accounts. Requests are served by
  * one account, the first by name; there is no pool yet.
+ *
+ * The three writes are each one step against the file system, with no lock:
+ * an add creates the file and fails if it exists, a removal unlinks it, and a
+ * refresh writes through a handle opened on the existing file (see
+ * commitGrokRefresh).
  */
-import { readFile, mkdir, unlink, readdir } from 'node:fs/promises';
+import { open, readFile, mkdir, unlink, readdir } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
-import { durableWriteFile } from './durable-write.js';
 import { GrokRefreshError, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
 
 const GROK_ACCOUNTS_DIR = join(homedir(), '.dario', 'grok-accounts');
@@ -15,9 +19,15 @@ const GROK_ACCOUNTS_DIR = join(homedir(), '.dario', 'grok-accounts');
 /** Where a Grok subscription is served from. The OAuth token is sent nowhere else. */
 export const GROK_API_BASE_URL = (process.env.DARIO_GROK_BASE_URL || 'https://api.x.ai/v1').replace(/\/+$/, '');
 
-/** A model name the Grok subscription route takes without a prefix. */
-export function isGrokModel(model: string): boolean {
-  return /^grok-/i.test(model);
+/**
+ * A model name bound for the Grok subscription: a `grok:` or `xai:` prefix
+ * with any name after it (`prefixed`, and `model` is that name), or a bare
+ * `grok-*` name. Null for anything else.
+ */
+export function parseGrokModel(name: string): { model: string; prefixed: boolean } | null {
+  const prefixed = /^(?:grok|xai):(.+)$/is.exec(name);
+  if (prefixed) return { model: prefixed[1]!, prefixed: true };
+  return /^grok-/i.test(name) ? { model: name, prefixed: false } : null;
 }
 
 export interface GrokAccountCredentials {
@@ -51,12 +61,10 @@ export async function listGrokAccountAliases(): Promise<string[]> {
   }
 }
 
-/** One stored account, or null when the file is missing or is not an account record. */
-export async function loadGrokAccount(alias: string): Promise<GrokAccountCredentials | null> {
-  const path = safeAliasPath(alias);
-  if (!path) return null;
+/** The account record in `text`, or null when it is not one. */
+function parseRecord(alias: string, text: string): GrokAccountCredentials | null {
   try {
-    const raw = JSON.parse(await readFile(path, 'utf-8')) as Record<string, unknown> | null;
+    const raw = JSON.parse(text) as Record<string, unknown> | null;
     if (typeof raw?.accessToken !== 'string' || !raw.accessToken) return null;
     if (typeof raw.refreshToken !== 'string' || !raw.refreshToken) return null;
     if (typeof raw.expiresAt !== 'number' || !Number.isFinite(raw.expiresAt)) return null;
@@ -66,11 +74,37 @@ export async function loadGrokAccount(alias: string): Promise<GrokAccountCredent
   }
 }
 
-export async function saveGrokAccount(creds: GrokAccountCredentials): Promise<void> {
-  const path = safeAliasPath(creds.alias);
-  if (!path) throw new Error(`invalid Grok account alias: ${creds.alias}`);
+/** One stored account, or null when the file is missing or is not an account record. */
+export async function loadGrokAccount(alias: string): Promise<GrokAccountCredentials | null> {
+  const path = safeAliasPath(alias);
+  if (!path) return null;
+  try {
+    return parseRecord(alias, await readFile(path, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Store the tokens a finished sign-in returned as a new account `alias`.
+ * The file is created, never replaced: when one of that name exists, whoever
+ * made it, this throws and the existing account stands.
+ */
+export async function addGrokAccount(alias: string, tokens: GrokTokens): Promise<GrokAccountCredentials> {
+  const path = safeAliasPath(alias);
+  if (!path) throw new Error(`invalid Grok account alias: ${alias}`);
+  const creds: GrokAccountCredentials = { alias, ...tokens };
   await mkdir(GROK_ACCOUNTS_DIR, { recursive: true, mode: 0o700 });
-  await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
+  const fh = await open(path, 'wx', 0o600).catch((err: NodeJS.ErrnoException) => {
+    throw err.code === 'EEXIST' ? new Error(`Grok account "${alias}" already exists`) : err;
+  });
+  try {
+    await fh.writeFile(JSON.stringify(creds, null, 2));
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  return creds;
 }
 
 export async function removeGrokAccount(alias: string): Promise<boolean> {
@@ -84,16 +118,10 @@ export async function removeGrokAccount(alias: string): Promise<boolean> {
   }
 }
 
-/** Store the tokens a finished sign-in returned as account `alias`. */
-export async function addGrokAccount(alias: string, tokens: GrokTokens): Promise<GrokAccountCredentials> {
-  const creds: GrokAccountCredentials = { alias, ...tokens };
-  await saveGrokAccount(creds);
-  return creds;
-}
-
 /**
  * The stored account cannot serve: its refresh was rejected (`status` 400 or
- * 401: sign in again) or could not be made (5xx, or 0 for no response).
+ * 401: sign in again) or could not be made or stored (the status xAI
+ * answered, or 0 for anything else).
  */
 export class GrokCredentialsUnavailableError extends Error {
   readonly alias: string;
@@ -119,23 +147,47 @@ const refreshing = new Map<string, Promise<GrokAccountCredentials | null>>();
 const rejectedRefresh = new Map<string, { refreshToken: string; status: number }>();
 
 /**
- * Refresh and store. Null when the account was removed while xAI answered.
- * Every failure is a GrokCredentialsUnavailableError: the status of a refresh
- * xAI answered, 0 for anything else (no response, an answer that is not a
- * token pair, a write that failed).
+ * Store what a refresh returned, and answer with what the account holds
+ * afterwards: null when it has no file.
+ *
+ * The file is opened without creating it, then read and written through that
+ * one handle. So a removed account is not brought back: with no file the open
+ * fails, and a file unlinked after the open takes the write with it. And a
+ * sign-in stored under the name since then is not written over: an add only
+ * creates a file, so it is a different file from the one this handle is on.
+ * When the file no longer holds the sign-in that was refreshed (another
+ * process refreshed it first), it is left as it is and its record is the answer.
+ */
+async function commitGrokRefresh(before: GrokAccountCredentials, tokens: GrokTokens): Promise<GrokAccountCredentials | null> {
+  const path = safeAliasPath(before.alias);
+  if (!path) return null;
+  const fh = await open(path, 'r+').catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!fh) return null;
+  try {
+    const current = parseRecord(before.alias, await fh.readFile('utf-8'));
+    if (!current || current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken) return current;
+    const updated: GrokAccountCredentials = { alias: before.alias, ...tokens };
+    const data = Buffer.from(JSON.stringify(updated, null, 2));
+    await fh.write(data, 0, data.length, 0);
+    await fh.truncate(data.length);
+    await fh.sync();
+    return updated;
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * Refresh and store. Every failure is a GrokCredentialsUnavailableError: the
+ * status of a refresh xAI answered, 0 for anything else (no response, an
+ * answer that is not a token pair, a write that failed).
  */
 async function refreshGrokAccount(creds: GrokAccountCredentials): Promise<GrokAccountCredentials | null> {
   try {
-    const tokens = await refreshGrokAccessToken(creds.refreshToken);
-    // The file may have been removed, or replaced by a new sign-in, while xAI answered. Neither is undone.
-    // The check and the write below are not one step: a removal by another process that lands between
-    // them is written over.
-    const current = await loadGrokAccount(creds.alias);
-    if (!current) return null;
-    if (current.refreshToken !== creds.refreshToken) return current;
-    const updated: GrokAccountCredentials = { alias: creds.alias, ...tokens };
-    await saveGrokAccount(updated);
-    return updated;
+    return await commitGrokRefresh(creds, await refreshGrokAccessToken(creds.refreshToken));
   } catch (err) {
     const status = err instanceof GrokRefreshError ? err.status : 0;
     if (status === 400 || status === 401) rejectedRefresh.set(creds.alias, { refreshToken: creds.refreshToken, status });

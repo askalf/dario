@@ -51,6 +51,11 @@ const xai = createServer((req, res) => {
     if (req.method === 'POST' && req.url === '/v1/chat/completions') {
       const sent = JSON.parse(raw);
       chats.push({ auth: req.headers.authorization, model: sent.model, raw, headers: req.headers });
+      if (sent.model === 'grok-redirect') {
+        res.writeHead(307, { Location: `http://127.0.0.1:${XAI_PORT}/elsewhere` });
+        res.end();
+        return;
+      }
       if (sent.model === 'grok-no-entitlement') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'this plan does not include the model' }));
@@ -80,6 +85,8 @@ const tmpHome = await mkdtemp(join(tmpdir(), 'dario-grok-route-'));
 process.env.HOME = tmpHome; process.env.USERPROFILE = tmpHome;
 process.env.DARIO_API_KEY = ROOT_KEY;
 process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
+process.env.DARIO_ADMIN = '1';
+process.env.DARIO_ADMIN_TOKEN = 'admin-token-for-the-test';
 process.env.DARIO_GROK_BASE_URL = `http://127.0.0.1:${XAI_PORT}/v1`;
 process.env.DARIO_GROK_ISSUER = `http://127.0.0.1:${XAI_PORT}`;
 delete process.env.DARIO_KEYS; delete process.env.DARIO_KEYS_PATH;
@@ -91,16 +98,19 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
   expiresAt: Date.now() + 6 * HOUR, scopes: ['user:inference'], deviceId: 'dev-1', accountUuid: 'uuid-1',
 }));
 const grokFile = join(tmpHome, '.dario', 'grok-accounts', 'solo.json');
+// Written directly, as a file the store did not make: the store itself only creates and refreshes.
 const storeGrok = (accessToken, refreshToken, expiresAt) =>
   writeFile(grokFile, JSON.stringify({ alias: 'solo', accessToken, refreshToken, expiresAt }));
 
-// A named key with a daily budget, made before the proxy starts.
+// Two named keys, made before the proxy starts: one with a daily budget, one allowed a Claude model only.
 const CLI = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli.js');
-const budgeted = await new Promise((resolve) => {
-  const p = spawn(process.execPath, [CLI, 'keys', 'create', 'capped', '--budget=$5/day'], { env: { ...process.env }, cwd: tmpHome });
+const createKey = (...args) => new Promise((resolve) => {
+  const p = spawn(process.execPath, [CLI, 'keys', 'create', ...args], { env: { ...process.env }, cwd: tmpHome });
   let o = ''; p.stdout.on('data', (d) => { o += d; }); p.stderr.on('data', (d) => { o += d; });
   p.on('close', () => resolve((o.match(/dk_[0-9a-f]{48}/) ?? [null])[0]));
 });
+const budgeted = await createKey('capped', '--budget=$5/day');
+const claudeOnly = await createKey('claude-only', '--models=claude-sonnet-5');
 
 const claude = { calls: 0 };
 const anthropicFetch = async (url) => {
@@ -124,10 +134,10 @@ await startProxy({
 });
 for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); } }
 
-const post = async (path, body, key = ROOT_KEY) => {
+const post = async (path, body, key = ROOT_KEY, extraHeaders = {}) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01', 'x-title': 'a private app', 'http-referer': 'https://internal.example' },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01', 'x-title': 'a private app', 'http-referer': 'https://internal.example', ...extraHeaders },
     body: JSON.stringify(body),
   });
   return { status: r.status, headers: r.headers, body: await r.text().catch(() => '') };
@@ -164,9 +174,13 @@ header('a stored account serves /v1/chat/completions');
   check('the body is forwarded byte for byte, a name ending in an effort word included', chats.at(-1).raw === raw, chats.at(-1).raw);
 
   const before = chats.length;
-  const prefixed = await chat('grok:some-future-model');
-  check('a grok: prefix routes any model name there, with the prefix removed',
-    prefixed.status === 200 && chats.length === before + 1 && chats.at(-1).model === 'some-future-model', `${prefixed.status} ${chats.at(-1)?.model}`);
+  const prefixed = await chat('grok:some-future-model-high');
+  check('a grok: prefix routes any model name there, with the prefix removed and the rest of the name kept',
+    prefixed.status === 200 && chats.length === before + 1 && chats.at(-1).model === 'some-future-model-high', `${prefixed.status} ${chats.at(-1)?.model}`);
+  const claudeBefore = claude.calls;
+  const odd = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: 'not a list', extra: { kept: true } });
+  check('a prefixed body goes to xAI and nowhere else whatever its other fields hold, with only the model field changed',
+    chats.at(-1).raw === '{"model":"grok-4","messages":"not a list","extra":{"kept":true}}' && claude.calls === claudeBefore, `${odd.status} ${chats.at(-1)?.raw}`);
   const xaiPrefixed = await chat('xai:grok-code-fast-1');
   check('so does xai:', xaiPrefixed.status === 200 && chats.at(-1).model === 'grok-code-fast-1', `${xaiPrefixed.status} ${chats.at(-1)?.model}`);
 
@@ -174,6 +188,8 @@ header('a stored account serves /v1/chat/completions');
   check('a stream is passed through', stream.status === 200 && stream.headers.get('content-type') === 'text/event-stream' && stream.body.includes('"llo"') && stream.body.includes('[DONE]'),
     `${stream.status} ${stream.body.slice(0, 200)}`);
 
+  const redirected = await chat('grok-redirect');
+  check('a redirect from xAI\'s API is not followed: the conversation goes nowhere else', redirected.status === 502 && elsewhere === 0, `${redirected.status} ${elsewhere}`);
   const refused = await chat('grok-no-entitlement');
   check('xAI\'s own refusal reaches the client with its status and body', refused.status === 403 && refused.body.includes('does not include the model'), `${refused.status} ${refused.body.slice(0, 200)}`);
 }
@@ -182,8 +198,8 @@ header('requests that are not the subscription\'s');
 {
   const before = chats.length;
   const messages = await post('/v1/messages', { model: 'grok-4', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
-  check('/v1/messages with a grok-* model is refused locally, naming the account and the path it serves',
-    messages.status === 400 && messages.body.includes('grok account solo (/v1/chat/completions only)') && chats.length === before,
+  check('/v1/messages with a grok-* model is refused locally, naming the path a Grok account serves',
+    messages.status === 400 && messages.body.includes('a Grok account is served on /v1/chat/completions only') && chats.length === before,
     `${messages.status} ${messages.body.slice(0, 300)}`);
   const claudeCalls = claude.calls;
   const forced = await post('/v1/messages', { model: 'grok:claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
@@ -193,10 +209,16 @@ header('requests that are not the subscription\'s');
   await storeGrok('grok-at-1', 'grok-rt-1', Date.now() - 1000);
   const stale = await post('/v1/messages', { model: 'grok-4', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
   check('a request the route cannot serve does not refresh the sign-in', stale.status === 400 && tokenCalls.length === 0, `${stale.status} ${tokenCalls.length}`);
-  await storeGrok('grok-at-1', 'grok-rt-1', Date.now() + 6 * HOUR);
   const capped = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, budgeted);
   check('a key with a daily budget is refused, since Grok requests are not metered',
     Boolean(budgeted) && capped.status === 403 && capped.body.includes('key_budget_unmetered') && chats.length === before, `${capped.status} ${capped.body.slice(0, 300)}`);
+  const pinned = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY,
+    { 'x-dario-account': 'main', 'x-dario-admin-token': 'admin-token-for-the-test' });
+  check('a request pinned to a Claude seat is refused', pinned.status === 409 && pinned.body.includes('routes to grok') && chats.length === before, `${pinned.status} ${pinned.body.slice(0, 300)}`);
+  check('neither refusal refreshed the expired sign-in', tokenCalls.length === 0, tokenCalls.length);
+  await storeGrok('grok-at-1', 'grok-rt-1', Date.now() + 6 * HOUR);
+  const narrow = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, claudeOnly);
+  check('a key whose allowlist leaves the model out is refused before the route', Boolean(claudeOnly) && narrow.status === 403 && chats.length === before, `${narrow.status} ${narrow.body.slice(0, 300)}`);
   const openai = await chat('openai:grok-4');
   check('an openai: prefix is not sent to the subscription', openai.status === 400 && chats.length === before, `${openai.status} ${chats.length - before}`);
   const calls = claude.calls;

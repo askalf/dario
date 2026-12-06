@@ -136,7 +136,7 @@ export async function forwardToOpenAI(
   securityHeaders: Record<string, string>,
   upstreamTimeoutMs: number,
   verbose: boolean,
-  forwardAppHeaders: boolean = true,
+  subscription: boolean = false,
 ): Promise<void> {
   const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const clientBeta = req.headers['anthropic-beta'];
@@ -152,8 +152,8 @@ export async function forwardToOpenAI(
   // Some openai-compat providers (OpenRouter) want their own custom headers
   // for attribution. If the client sent an x-title or http-referer, forward
   // those through so the upstream provider sees them.
-  // `forwardAppHeaders` false keeps them back: the Grok subscription route sends xAI nothing about the client.
-  for (const h of forwardAppHeaders ? ['x-title', 'http-referer', 'x-openrouter-app'] : []) {
+  // A subscription route (`subscription` true, the Grok account) sends its upstream nothing about the client.
+  for (const h of subscription ? [] : ['x-title', 'http-referer', 'x-openrouter-app']) {
     const v = req.headers[h];
     if (typeof v === 'string') headers[h] = v;
   }
@@ -173,6 +173,8 @@ export async function forwardToOpenAI(
       headers,
       body: body.length > 0 ? new Uint8Array(body) : undefined,
       signal: abort.signal,
+      // A subscription route does not repeat the conversation at an address its upstream redirects to.
+      ...(subscription ? { redirect: 'error' as const } : {}),
     });
 
     const respHeaders: Record<string, string> = {
