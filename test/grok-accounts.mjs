@@ -412,8 +412,15 @@ header('the store');
   await writeFile(lockOf('race'), '');
   let goneAsks = 0;
   globalThis.fetch = async () => { goneAsks++; return new Response('{}', { status: 500 }); };
+  // The account is removed only once the request has read it and reached for the lock.
+  let reachedForLock;
+  const reached = new Promise((resolve) => { reachedForLock = resolve; });
+  const openBefore = fsPromises.open;
+  fsPromises.open = (path, ...rest) => { if (String(path).endsWith('.lock')) reachedForLock(); return openBefore(path, ...rest); };
+  syncBuiltinESMExports();
   const waiting = getFreshGrokAccount(Date.now(), 3000).then(() => null, (e) => e);
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await reached;
+  fsPromises.open = openBefore;
   await unlink(fileOf('race'));
   const realUnlink = fsPromises.unlink;
   fsPromises.unlink = (path, ...rest) => (String(path).endsWith('.lock')
@@ -426,9 +433,9 @@ header('the store');
   fsPromises.unlink = realUnlink;
   syncBuiltinESMExports();
   await rm(lockOf('race'));
-  check('a lock that cannot be removed after a wait that found the account gone claims no refresh and no stored sign-in',
-    goneButStuck instanceof GrokCredentialsUnavailableError && goneButStuck.lockPath === lockOf('race') && goneButStuck.message.includes('no refresh was made')
-    && !goneButStuck.message.includes('stored it') && goneButStuck.message.includes('race.json.lock') && goneButStuck.message.includes('delete that file')
+  check('a lock that cannot be removed after a wait that found the account gone says this request made no refresh, and gives no reason or stored sign-in',
+    goneButStuck instanceof GrokCredentialsUnavailableError && goneButStuck.lockPath === lockOf('race') && goneButStuck.message.includes('this request made no refresh')
+    && !goneButStuck.message.includes('stored it') && !goneButStuck.message.includes('gone') && !goneButStuck.message.includes('another process') && goneButStuck.message.includes('race.json.lock') && goneButStuck.message.includes('delete that file')
     && goneAsks === 0, `${goneButStuck?.message ?? goneButStuck} ${goneAsks}`);
 
   // A write of the account that was stopped before its rename left the tokens in a temporary file.
