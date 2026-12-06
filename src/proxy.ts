@@ -5095,14 +5095,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // on /v1/chat/completions, with a Grok account stored and no server-wide --model (which
       // replaces every request's model or forces its provider); otherwise it is left to the
       // routing below, as before.
-      // On /v1/responses the name is read from the body as the client sent it: the translation
-      // above renames a model that comes with reasoning effort, and an alias would then be missed.
-      const grokNameSource = responsesBodyRaw ?? parsedBody;
-      const grokClientModel = grokNameSource !== null && typeof grokNameSource.model === 'string' ? grokNameSource.model : null;
-      const grokNamed = grokClientModel === null ? null : parseGrokModel(grokClientModel);
-      const grokTarget = grokClientModel === null || grokNamed?.prefixed
-        ? grokNamed
-        : parseGrokModel(applyModelAlias(grokClientModel, modelAliases) ?? grokClientModel);
+      // On /v1/responses two names are looked at: the one the client sent, and the one the
+      // translation above made of it (a model sent with reasoning effort is renamed), which is
+      // the name the routing below resolves aliases against. A binding target under either
+      // stops the request here.
+      const grokNames = [...new Set([responsesBodyRaw?.model, parsedBody?.model].filter((m): m is string => typeof m === 'string'))];
+      const grokTargetOf = (name: string): { model: string; prefixed: boolean } | null => {
+        const named = parseGrokModel(name);
+        return named?.prefixed ? named : parseGrokModel(applyModelAlias(name, modelAliases) ?? name);
+      };
+      const grokTargets = grokNames.map(grokTargetOf);
+      const grokTarget = grokTargets.find((t) => t?.prefixed) ?? grokTargets[0] ?? null;
       if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
         // The 503s this block answers itself, in the shape a chat completions client reads.
         const grokUnavailable = (message: string, extraHeaders: Record<string, string> = {}, account?: string): void => {
