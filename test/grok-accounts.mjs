@@ -182,6 +182,8 @@ header('the store');
   check('and after an operation that failed, one that carries both failures',
     afterFailed instanceof AccountLockReleaseError && afterFailed.completed === false && afterFailed.message.includes('the write failed') && afterFailed.message.includes(heldLock), `${afterFailed?.name} ${afterFailed?.message}`);
   await rm(heldLock, { recursive: true });
+  const goneAtRelease = await withAccountLock(fileOf('held'), 200, async () => { await unlink(heldLock); return 'done'; }).then((v) => v, (e) => e);
+  check('a lock already gone when it is released is not an error: the operation\'s value comes back', goneAtRelease === 'done', `${goneAtRelease?.name ?? goneAtRelease}`);
   const ownError = await withAccountLock(fileOf('held'), 200, async () => { throw new Error('the write failed'); }).then(() => null, (e) => e);
   check('an operation that fails with its lock removed throws its own error',
     ownError?.message === 'the write failed' && !(ownError instanceof AccountLockReleaseError) && (await stat(heldLock).then(() => true, () => false)) === false, `${ownError?.name} ${ownError?.message}`);
@@ -302,7 +304,7 @@ header('the store');
   await writeFile(lockOf('race'), '');
   const locked = await getFreshGrokAccount(Date.now(), 200).then(() => null, (e) => e);
   check('a lock that stays held fails the refresh with the lock named, without asking xAI or touching the file',
-    locked instanceof GrokCredentialsUnavailableError && locked.lockPath === lockOf('race') && tokenAsks === 0 && (await loadGrokAccount('race')).refreshToken === 'rt-stale',
+    locked instanceof GrokCredentialsUnavailableError && locked.lockPath === lockOf('race') && locked.message.includes('still held when the wait for it ran out') && locked.message.includes('race.json.lock') && tokenAsks === 0 && (await loadGrokAccount('race')).refreshToken === 'rt-stale',
     `${locked?.name} ${locked?.lockPath} ${tokenAsks}`);
   const lockedRemove = await removeGrokAccount('race', 200).then(() => null, (e) => e);
   const lockedAdd = await addGrokAccount('race', pair('other'), 200).then(() => null, (e) => e);
@@ -319,6 +321,22 @@ header('the store');
     && (await readdir(dirname(fileOf('race')))).join(',') === 'race.json', `${refused?.status} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
   await removeGrokAccount('race');
 
+  // The refresh finishes and stores its tokens, and the lock then cannot be removed: the 503 says so,
+  // which is not what a lock someone else holds is told.
+  await addGrokAccount('race', pair('old', Date.now() - 1000));
+  globalThis.fetch = async () => {
+    await unlink(lockOf('race')); await mkdir(lockOf('race')); await writeFile(join(lockOf('race'), 'x'), '');
+    return new Response(JSON.stringify({ access_token: 'at-fresh', refresh_token: 'rt-fresh', expires_in: 21600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const storedButStuck = await getFreshGrokAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  await rm(lockOf('race'), { recursive: true });
+  check('a refresh that stored its tokens and then could not remove its lock says the sign-in is stored and names the lock',
+    storedButStuck instanceof GrokCredentialsUnavailableError && storedButStuck.lockPath === lockOf('race') && storedButStuck.message.includes('refreshed its sign-in and stored it')
+    && storedButStuck.message.includes('race.json.lock') && storedButStuck.message.includes('delete that file') && !storedButStuck.message.includes('still held')
+    && (await loadGrokAccount('race')).accessToken === 'at-fresh', `${storedButStuck?.message}`);
+  await removeGrokAccount('race');
+
   // xAI rejects the refresh and the lock then cannot be removed (the stub swaps it for a
   // directory that is not empty): the request reports the lock, and the rejection is kept.
   await addGrokAccount('race', pair('dead', Date.now() - 1000));
@@ -333,7 +351,8 @@ header('the store');
   const afterCleared = await getFreshGrokAccount().then(() => null, (e) => e);
   globalThis.fetch = realFetch;
   check('a rejected refresh whose lock cannot be removed reports the lock and the rejection, and once it is cleared the rejected token is not offered again',
-    stuck instanceof GrokCredentialsUnavailableError && stuck.lockPath === lockOf('race') && stuck.status === 400 && stuck.message.includes('delete that file')
+    stuck instanceof GrokCredentialsUnavailableError && stuck.lockPath === lockOf('race') && stuck.status === 400 && stuck.message.includes('Delete that file')
+    && stuck.message.includes('nothing new was stored') && stuck.message.includes('could not be removed afterwards') && stuck.message.includes('race.json.lock')
     && stuck.message.includes('sign in again after that') && afterCleared instanceof GrokCredentialsUnavailableError
     && afterCleared.status === 400 && afterCleared.lockPath === undefined && rejectedAsks === 1, `${stuck?.lockPath} ${afterCleared?.status} ${afterCleared?.lockPath} ${rejectedAsks}`);
   await removeGrokAccount('race');
