@@ -460,16 +460,25 @@ export class AntigravityAnswer {
     // Calls are held to the end, so the text of the event keeps its place before them.
     let streamed = '';
     for (const part of late ? [] : parts) {
-      if (!isObject(part) || part.thought === true) continue;
+      if (!isObject(part)) continue;
       const call = part.functionCall;
-      if (typeof part.text === 'string' && part.text !== '') {
+      const hasCall = call !== undefined && call !== null;
+      const hasText = typeof part.text === 'string' && part.text !== '';
+      // A part is one thing: text, thinking, or a call. One that carries a call beside text, or in a thinking
+      // part, is not read as the text or the thinking with its call left unchecked: the turn is unusable.
+      if (hasCall && (hasText || part.thought === true)) {
+        this.unusable = true;
+        continue;
+      }
+      if (part.thought === true) continue;
+      if (hasText) {
         if (this.keepText) {
           if (!this.keep(part.text.length + TEXT_PIECE_COST)) return out;
           this.text += part.text;
         } else {
           streamed += part.text;
         }
-      } else if (call !== undefined && call !== null) {
+      } else if (hasCall) {
         // A whole call is handed on as it was sent or not at all. One with no name is not dropped from among
         // the turn's calls; arguments that were sent and are not an object are not swapped for none,
         // which a tool with optional parameters would run; and a call from an event with a number

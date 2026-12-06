@@ -194,7 +194,7 @@ header('reading an event stream');
     // Reads that shrink by one each time, then one large read: the pieces before it are merged in one join.
     const ladder = new SseData();
     ladder.push('data: {"t":"');
-    for (let n = 300; n > 0; n--) ladder.push('l'.repeat(n));
+    for (let n = 300; n > 0; n--) ladder.push('l'.repeat(n));   // 45,150 characters in all
     const rungs = ladder.pieces.length;
     ladder.push('L'.repeat(60000));
     const afterLarge = ladder.pieces.length;
@@ -202,8 +202,8 @@ header('reading an event stream');
     const crSplit = new SseData();
     const parts = [...crSplit.push('data: {"a":1}\r'), ...crSplit.push('\n\r'), ...crSplit.push('\ndata: {"b":2}\r\n\r\n')];
     check('a line that arrives one character at a time, or in reads that shrink and then one large one, is held in a few merged pieces and read whole at its end; a CRLF split between reads is still one line end',
-      most <= 20 && whole.length === 1 && whole[0].t.length === 50000 && drip.pieces.length === 0 && !drip.corrupt
-      && rungs <= 20 && afterLarge === 1 && laddered.length === 1 && laddered[0].t.length === 45150 + 60000
+      most <= 20 && whole.length === 1 && whole[0].t === 'd'.repeat(50000) && drip.pieces.length === 0 && !drip.corrupt
+      && rungs <= 20 && afterLarge === 1 && laddered.length === 1 && laddered[0].t === 'l'.repeat(45150) + 'L'.repeat(60000)
       && same(parts, [{ a: 1 }, { b: 2 }]) && !crSplit.corrupt, `${most} ${rungs} ${afterLarge} ${whole.length} ${JSON.stringify(parts)}`);
   }
   for (const [nl, label] of [['\n', 'LF'], ['\r\n', 'CRLF'], ['\r', 'CR']]) {
@@ -412,6 +412,17 @@ header('an answer');
         tinyWhole.index === 0 && tinyWhole.answer.finished === false && tinyWhole.answer.completion().choices[0].message.tool_calls === undefined
         && tinyStream.answer.finished === false && !JSON.stringify(tinyStream.answer.close(false)).includes('tool_calls')
         && zeroWhole.answer.finished === true && zeroWhole.answer.completion().choices[0].message.tool_calls?.length === 1, JSON.stringify(tinyWhole.answer.completion()));
+    }
+    {
+      const good = { functionCall: { name: 'f', args: { a: 1 } } };
+      const turn = (part) => [{ candidates: [{ content: { parts: [good, part] }, finishReason: 'STOP' }] }];
+      check('a part that carries a call beside text, or in a thinking part, is not read as the text or the thinking: a held call before it is released in neither shape',
+        none(turn({ text: 'see below', functionCall: { args: { b: 2 } } })) && none(turn({ text: 'see below', functionCall: { name: 'g', args: {} } }))
+        && none(turn({ thought: true, text: 'thinking', functionCall: { name: 'g', args: {} } })) && none(turn({ thought: true, functionCall: {} })));
+      const plain = new AntigravityAnswer('i', 'm', 1);
+      plain.push({ candidates: [{ content: { parts: [{ thought: true, text: 'thinking' }, { text: 'then ', functionCall: null }, good] }, finishReason: 'STOP' }] });
+      check('while thinking, text and a call in parts of their own are read as before', plain.finished === true
+        && plain.completion().choices[0].message.content === 'then ' && plain.completion().choices[0].message.tool_calls?.length === 1, JSON.stringify(plain.completion()));
     }
     const pieces = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', partialArgs: [{ jsonPath: '$.path', stringValue: 'a' }], willContinue: true } }] }, finishReason: 'STOP' }] };
     const partial = new AntigravityAnswer('i', 'm', 1);
