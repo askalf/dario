@@ -142,6 +142,10 @@ header('refreshGrokAccessToken');
   const before = Date.now();
   check('an answer with no refresh token keeps the one that was sent', kept.accessToken === 'at-3' && kept.refreshToken === 'rt-1');
   check('an answer with no expires_in is taken to last an hour', Math.abs(kept.expiresAt - before - 3_600_000) < 5000, kept.expiresAt - before);
+  script([json(200, { access_token: 'at-4', expires_in: 1e308 })]);
+  const huge = await refreshGrokAccessToken('rt-1');
+  check('an expires_in whose milliseconds are not a finite number is taken to last an hour too, so the expiry is a time a record can hold',
+    Number.isFinite(huge.expiresAt) && Math.abs(huge.expiresAt - Date.now() - 3_600_000) < 5000, String(huge.expiresAt));
 
   script([json(400, { error: 'invalid_grant' })]);
   check('a rejected refresh throws GrokRefreshError with the status',
