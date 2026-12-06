@@ -24,6 +24,7 @@ const CLI = join(here, '..', 'dist', 'cli.js');
 const PORT = await freePort();
 let polls = 0;
 let deny = false;
+let malformedDevice = false;
 const stub = createServer((req, res) => {
   let raw = '';
   req.on('data', (d) => { raw += d; });
@@ -32,6 +33,7 @@ const stub = createServer((req, res) => {
     const send = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
     if (req.url === '/oauth2/device/code') {
       polls = 0;
+      if (malformedDevice) { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"device_code": SENTINEL-DEVICE-CODE, "user_code"'); }
       return send(200, { device_code: 'dev-1', user_code: 'ABCD-EFGH', verification_uri: 'https://example.test/device', interval: 0.05, expires_in: 30 });
     }
     if (req.url === '/oauth2/token' && form.device_code === 'dev-1') {
@@ -85,6 +87,12 @@ header('dario add grok');
   const denied = await runCli(['grok', 'add', 'denied']);
   deny = false;
   check('a sign-in refused in the browser stores nothing', denied.code === 1 && denied.out.includes('refused') && !(await readFile(fileOf('denied'), 'utf-8').catch(() => null)), denied.out);
+  malformedDevice = true;
+  const malformed = await runCli(['grok', 'add', 'malformed']);
+  malformedDevice = false;
+  check('a device-code answer that is not JSON is reported in fixed words, with none of the answer',
+    malformed.code === 1 && malformed.out.includes('missing device_code, user_code or verification_uri') && !malformed.out.includes('SENTINEL')
+    && !(await readFile(fileOf('malformed'), 'utf-8').catch(() => null)), malformed.out);
 }
 
 header('dario grok list and remove');
@@ -362,7 +370,21 @@ header('the store');
   check('a lock that cannot be made says that, asks xAI nothing, and does not say a refreshed sign-in was lost',
     noLock instanceof GrokCredentialsUnavailableError && noLock.lockPath === undefined && noLock.message.includes('lock file could not be made')
     && !noLock.message.includes('could not be written') && lockAsks === 0, `${noLock?.message} ${lockAsks}`);
-  await removeGrokAccount('race');
+  // The lock file is made and closing its handle fails: the lock is held all the same, and removed after.
+  fsPromises.open = async (path, ...rest) => {
+    const handle = await realOpen(path, ...rest);
+    if (String(path).endsWith('.lock')) {
+      const close = handle.close.bind(handle);
+      handle.close = async () => { await close(); throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }); };
+    }
+    return handle;
+  };
+  syncBuiltinESMExports();
+  const removedPastClose = await removeGrokAccount('race').then((r) => r, (e) => e);
+  fsPromises.open = realOpen;
+  syncBuiltinESMExports();
+  check('a lock whose handle fails to close is held and then removed like any other',
+    removedPastClose === true && (await readdir(dirname(fileOf('race')))).join(',') === '', `${removedPastClose} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
 
   // A write of the account that was stopped before its rename left the tokens in a temporary file.
   const leftover = (alias, hex) => `${fileOf(alias)}.${hex}.tmp`;
