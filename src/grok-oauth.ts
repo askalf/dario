@@ -103,11 +103,12 @@ export async function requestGrokDeviceCode(): Promise<GrokDeviceCode> {
     const body = await res.text().catch(() => '');
     throw new Error(`Grok device code request failed (${res.status}${oauthErrorCode(body) && `, ${oauthErrorCode(body)}`})`);
   }
-  const json = await res.json() as Record<string, unknown>;
-  const deviceCode = typeof json.device_code === 'string' ? json.device_code : '';
-  const userCode = typeof json.user_code === 'string' ? json.user_code : '';
-  const complete = typeof json.verification_uri_complete === 'string' ? json.verification_uri_complete : '';
-  const plain = typeof json.verification_uri === 'string' ? json.verification_uri : '';
+  // A body that is not JSON reads as one with nothing in it: the parser's own message can quote the body.
+  const json = await res.json().catch(() => null) as Record<string, unknown> | null;
+  const deviceCode = typeof json?.device_code === 'string' ? json?.device_code : '';
+  const userCode = typeof json?.user_code === 'string' ? json?.user_code : '';
+  const complete = typeof json?.verification_uri_complete === 'string' ? json?.verification_uri_complete : '';
+  const plain = typeof json?.verification_uri === 'string' ? json?.verification_uri : '';
   if (!deviceCode || !userCode || !(complete || plain)) {
     throw new Error('Grok device code response is missing device_code, user_code or verification_uri');
   }
@@ -115,8 +116,8 @@ export async function requestGrokDeviceCode(): Promise<GrokDeviceCode> {
     deviceCode,
     userCode,
     verificationUrl: complete || plain,
-    intervalSeconds: positiveSeconds(json.interval, 5),
-    expiresInSeconds: positiveSeconds(json.expires_in, 300),
+    intervalSeconds: positiveSeconds(json?.interval, 5),
+    expiresInSeconds: positiveSeconds(json?.expires_in, 300),
   };
 }
 
@@ -169,5 +170,5 @@ export async function refreshGrokAccessToken(refreshToken: string): Promise<Grok
     const body = await res.text().catch(() => '');
     throw new GrokRefreshError(res.status, oauthErrorCode(body));
   }
-  return parseTokens(await res.json() as TokenResponse, refreshToken);
+  return parseTokens(await res.json().catch(() => null) as TokenResponse | null, refreshToken);
 }

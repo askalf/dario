@@ -52,7 +52,8 @@ export async function withAccountLock<T>(path: string, waitMs: number, fn: () =>
   const deadline = Date.now() + waitMs;
   for (;;) {
     try {
-      await (await open(lock, 'wx', 0o600)).close();
+      // The lock is held once the file exists: a close that fails does not undo that.
+      await (await open(lock, 'wx', 0o600)).close().catch(() => undefined);
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
