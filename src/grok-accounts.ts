@@ -137,8 +137,13 @@ export class GrokCredentialsUnavailableError extends Error {
 /** Refresh this long before the access token expires. */
 const REFRESH_BUFFER_MS = 30 * 60 * 1000;
 
-/** One refresh at a time per account: a second request waits for the first one's result. */
-const refreshing = new Map<string, Promise<GrokAccountCredentials | null>>();
+/**
+ * One read of an account at a time in this process, with the refresh that may
+ * follow it: a request that arrives while one is out waits for its result. A
+ * refresh writes the file in place, so a read alongside it could catch part
+ * of a record.
+ */
+const serving = new Map<string, Promise<GrokAccountCredentials | null>>();
 /**
  * The refresh token xAI last rejected for an account, and the status it
  * answered. This process does not offer it again; a new sign-in stores another.
@@ -211,20 +216,19 @@ async function refreshGrokAccount(creds: GrokAccountCredentials): Promise<GrokAc
 export async function getFreshGrokAccount(now: number = Date.now()): Promise<GrokAccountCredentials | null> {
   const [alias] = await listGrokAccountAliases();
   if (!alias) return null;
-  // A refresh that is out is joined before the file is read: it writes in place, so a read now
-  // could catch part of its record.
-  const out = refreshing.get(alias);
-  if (out) return out;
+  let out = serving.get(alias);
+  if (!out) {
+    out = readAndRefresh(alias, now).finally(() => { serving.delete(alias); });
+    serving.set(alias, out);
+  }
+  return out;
+}
+
+async function readAndRefresh(alias: string, now: number): Promise<GrokAccountCredentials | null> {
   const creds = await loadGrokAccount(alias);
   if (!creds) return null;
   if (now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
   const rejected = rejectedRefresh.get(alias);
   if (rejected?.refreshToken === creds.refreshToken) throw new GrokCredentialsUnavailableError(alias, rejected.status);
-  // The file read above can let another request start a refresh first; that one is joined too.
-  let pending = refreshing.get(alias);
-  if (!pending) {
-    pending = refreshGrokAccount(creds).finally(() => { refreshing.delete(alias); });
-    refreshing.set(alias, pending);
-  }
-  return pending;
+  return refreshGrokAccount(creds);
 }

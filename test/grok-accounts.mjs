@@ -147,6 +147,18 @@ header('the store');
   check('a refresh nothing interferes with stores the new pair', kept?.accessToken === 'at-refreshed' && (await loadGrokAccount('race')).refreshToken === 'rt-refreshed', JSON.stringify(kept));
   await removeGrokAccount('race');
 
+  // Two requests at once: one read of the file and one refresh, shared.
+  await addGrokAccount('race', pair('stale', Date.now() - 1000));
+  let asks = 0;
+  globalThis.fetch = async () => {
+    asks++;
+    return new Response(JSON.stringify({ access_token: 'at-refreshed', refresh_token: 'rt-refreshed', expires_in: 21600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const together = await Promise.all([getFreshGrokAccount(), getFreshGrokAccount()]).finally(() => { globalThis.fetch = realFetch; });
+  check('two requests that arrive together share one read and one refresh',
+    asks === 1 && together[0] === together[1] && together[0]?.accessToken === 'at-refreshed', `${asks} ${JSON.stringify(together[0])}`);
+  await removeGrokAccount('race');
+
   // A second request while the refresh is out. The file is left as a reader could catch it
   // part-written; the request must wait for the refresh, not read that.
   await addGrokAccount('race', pair('stale', Date.now() - 1000));
