@@ -130,10 +130,13 @@ function postForm(form: Record<string, string>): Promise<Response> {
 /** The token pair in a token endpoint answer. A refresh token in the answer is the one taken; Google's refresh answer carries none, and the one sent is then kept. */
 async function parseTokens(res: Response, sentRefreshToken: string | null): Promise<AntigravityTokens> {
   const json = await controlJson(res, 'the Google token endpoint') as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null;
-  // A refresh token in the answer is held to the token rule too (`isAccessToken`: printable ASCII with no
-  // space in it). One that is not would not come back as it was sent: a lone surrogate written as a JSON
-  // escape parses, and the form encoding of the next refresh changes it. It is refused here, so it is
-  // neither stored over the token that works nor passed over as if the answer had carried none.
+  // A refresh token in the answer is held to dario's token rule too (`isAccessToken`: printable ASCII with
+  // no space in it). Among what the rule refuses is a lone surrogate written as a JSON escape: it parses,
+  // and the form encoding of the next refresh would replace it, so the token sent back would not be the
+  // one issued. (A space the rule refuses as well, though form encoding carries it unchanged.) A refresh
+  // token the rule refuses fails the answer: it is not stored over the token that works, and it is not
+  // passed over. Only an answer with no refresh token (the member missing, null or an empty string) keeps
+  // the one that was sent.
   const answered = json?.refresh_token;
   if (answered !== undefined && answered !== null && answered !== '' && !isAccessToken(answered)) {
     throw new Error('the Google token endpoint answered with a refresh token that is not printable ASCII with no space in it');

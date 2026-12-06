@@ -267,9 +267,9 @@ header('the store');
     await removeAntigravityAccount('huge');
   }
   {
-    // A new refresh token that would not come back as it was sent: a byte that is not UTF-8 (not read with
-    // U+FFFD in its place), a lone surrogate written as a JSON escape (it parses; form encoding changes it),
-    // a space, and a value that is not text.
+    // A new refresh token the token rule refuses: a byte that is not UTF-8 (not read with U+FFFD in its
+    // place), a lone surrogate written as a JSON escape (it parses; form encoding would replace it), a
+    // space, and a value that is not text.
     await addAntigravityAccount('bytes', pair('stale', Date.now() - 1000), 'proj-bytes', CLIENT, SECRET);
     const before = await readFile(fileOf('bytes'), 'utf-8');
     const head = '{"access_token":"at-new","expires_in":3600,"refresh_token":';
