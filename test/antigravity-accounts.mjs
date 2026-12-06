@@ -260,10 +260,12 @@ header('the store');
   await removeAntigravityAccount('race');
 
   // A link whose target is gone is still an entry of that name: an add must not replace it.
-  const linked = await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => true, () => false);
-  const overLink = linked ? await addAntigravityAccount('linked', pair('linked'), 'proj-linked', CLIENT, SECRET).then(() => null, (e) => e.message) : 'already exists (links cannot be made here)';
-  check('an add does not replace a link whose target is gone', /already exists/.test(overLink ?? ''), overLink);
-  if (linked) await unlink(fileOf('linked'));
+  // Where the platform lets this test make a link (not on Windows without the privilege).
+  if (await symlink(join(tmpHome, 'no-such-target.json'), fileOf('linked')).then(() => true, () => false)) {
+    const overLink = await addAntigravityAccount('linked', pair('linked'), 'proj-linked', CLIENT, SECRET).then(() => null, (e) => e.message);
+    check('an add does not replace a link whose target is gone', /already exists/.test(overLink ?? ''), overLink);
+    await unlink(fileOf('linked'));
+  }
 
   // A removal, and a removal followed by a new sign-in, made while a refresh is out. Both take
   // the account's lock, which the refresh holds until it has stored its result.
