@@ -11,7 +11,8 @@
  * guarantee: an add creates the file and fails if the name exists, so it never
  * overwrites one; a removal unlinks it; a refresh writes through a handle
  * opened on the existing file, so it never recreates one already unlinked. A
- * reader can still catch a record part-written between those steps.
+ * request in this process joins a refresh that is out before it reads the
+ * file; a reader in another process can still catch a record part-written.
  */
 import { open, readFile, mkdir, unlink, readdir } from 'node:fs/promises';
 import { join, basename } from 'node:path';
@@ -214,11 +215,16 @@ async function refreshAntigravityAccount(creds: AntigravityAccountCredentials): 
 export async function getFreshAntigravityAccount(now: number = Date.now()): Promise<AntigravityAccountCredentials | null> {
   const [alias] = await listAntigravityAccountAliases();
   if (!alias) return null;
+  // A refresh that is out is joined before the file is read: it writes in place, so a read now
+  // could catch part of its record.
+  const out = refreshing.get(alias);
+  if (out) return out;
   const creds = await loadAntigravityAccount(alias);
   if (!creds) return null;
   if (now < creds.expiresAt - REFRESH_BUFFER_MS) return creds;
   const rejected = rejectedRefresh.get(alias);
   if (rejected?.refreshToken === creds.refreshToken) throw new AntigravityCredentialsUnavailableError(alias, rejected.status);
+  // The file read above can let another request start a refresh first; that one is joined too.
   let pending = refreshing.get(alias);
   if (!pending) {
     pending = refreshAntigravityAccount(creds).finally(() => { refreshing.delete(alias); });

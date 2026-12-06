@@ -5223,9 +5223,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           refuse(403, `key "${requestAuth.key.name}" has a daily budget, and Antigravity requests are not metered; use a key without a budget for the Antigravity route`, 'permission_error', 'key_budget_unmetered');
           return;
         }
-        // One of dario's own replays carries the key's model list with it; the model that would
-        // go to Google is held to that list like every other send.
-        if (fallbackWireRefused(() => antigravityModel)) return;
+        // One of dario's own replays (a continuation leg, the family fallback's re-send) comes in
+        // under the root key, so the budget check above cannot see the key the client used. This
+        // route takes no failover, so a replay is refused here whatever it carries.
+        if (requestDepth > 0 || req.headers[FAMILY_FALLBACK_LEG_HEADER] !== undefined) {
+          refuse(429, 'dario does not replay a request onto the Antigravity account.', 'rate_limit_error', 'fallback_not_allowed');
+          return;
+        }
         let antigravityRequest: Record<string, unknown>;
         try {
           antigravityRequest = chatToAntigravityRequest(parsedBody);

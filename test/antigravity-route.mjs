@@ -277,8 +277,12 @@ header('requests that are not the account\'s');
   check('a request pinned to a Claude seat is refused', pinned.status === 409 && pinned.body.includes('routes to antigravity') && calls.length === before, `${pinned.status} ${pinned.body.slice(0, 300)}`);
   const narrow = await ask(claudeOnly);
   check('a key whose allowlist leaves the model out is refused', Boolean(claudeOnly) && narrow.status === 403 && calls.length === before, `${narrow.status} ${narrow.body.slice(0, 300)}`);
-  const replay = await ask(ROOT_KEY, { 'x-dario-family-fallback-leg': '1', 'x-dario-key-models': 'claude-sonnet-5' });
-  check('a replay that carries a key\'s model list is held to it', replay.status === 429 && replay.body.includes('fallback_not_allowed') && calls.length === before, `${replay.status} ${replay.body.slice(0, 200)}`);
+  // dario's own replays come in under the root key, which has no budget for the route to refuse.
+  const replay = await ask(ROOT_KEY, { 'x-dario-family-fallback-leg': '1' });
+  check('a family-fallback re-send is refused on this route, with no key model list to leave the model out',
+    replay.status === 429 && replay.body.includes('fallback_not_allowed') && calls.length === before, `${replay.status} ${replay.body.slice(0, 200)}`);
+  const resumed = await ask(ROOT_KEY, { 'x-dario-continuation': '1' });
+  check('and so is a continuation leg', resumed.status === 429 && resumed.body.includes('fallback_not_allowed') && calls.length === before, `${resumed.status} ${resumed.body.slice(0, 200)}`);
   const image = await post('/v1/chat/completions', { model: 'antigravity:gemini-3-flash', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://x.test/a.png' } }] }] });
   check('none of these refusals, nor one for a request the translation cannot carry, refreshed the expired sign-in',
     image.status === 400 && tokenCalls.length === 0 && calls.length === before, `${image.status} ${tokenCalls.length}`);

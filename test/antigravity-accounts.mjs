@@ -231,6 +231,21 @@ header('the store');
     kept?.accessToken === 'at-refreshed' && after.accessToken === 'at-refreshed' && after.refreshToken === 'rt-stale' && after.projectId === 'proj-race' && after.clientSecret === SECRET && after.clientId === CLIENT, JSON.stringify(kept));
   await removeAntigravityAccount('race');
 
+  // A second request while the refresh is out. The file is left as a reader could catch it
+  // part-written; the request must wait for the refresh, not read that.
+  await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  let second = 'waiting';
+  let waited = false;
+  const first = await heldRefresh(async () => {
+    await writeFile(fileOf('race'), '{"alias":"race","accessTok');
+    getFreshAntigravityAccount().then((v) => { second = v; }, (e) => { second = e; });
+    await new Promise((r) => setTimeout(r, 100));
+    waited = second === 'waiting';
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  check('a request that arrives while a refresh is out waits for its result and does not read the file', waited && second === first, `${waited} ${JSON.stringify(second)} ${JSON.stringify(first)}`);
+  await removeAntigravityAccount('race');
+
   await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
   const gone = await heldRefresh(() => removeAntigravityAccount('race'));
   check('an account removed while its refresh was out is not brought back', gone === null && (await readFile(fileOf('race'), 'utf-8').catch(() => null)) === null, JSON.stringify(gone));
