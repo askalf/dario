@@ -53,7 +53,7 @@ The name after the prefix is sent to Antigravity as it is. Which names it accept
 - **An account Antigravity has not set up.** If Google has assigned the account no project, nothing is stored; open the Antigravity app once with that account and sign in again.
 - **`GET /v1/models`.** Antigravity's models are not listed; name the model yourself.
 - **More than one account.** Requests use one account, the first by name. There is no pool, no failover to or from the other plans, and no usage reading. A request dario replays on its own (a mid-stream continuation, a family fallback) is refused on this route with `429`.
-- **Keys with a daily budget.** Antigravity requests are not written to the ledger, so a named key that has a budget is refused on this route with `403`.
+- **Keys with a daily budget.** Antigravity requests are not written to the ledger, so a named key that has a budget is refused on this route with `403`. (One already over its budget for the day gets the usual `429` first.)
 - **A server-wide `--model`.** `dario proxy --model=antigravity:...` is refused at startup; name the model in the request.
 - **Shadow compare.** `x-dario-compare` is not applied to a request the Antigravity account serves.
 - **The startup login check and `/health`.** An Antigravity account does not count for either.

@@ -37,12 +37,14 @@ const stub = createServer((req, res) => {
       tokenCalls.push(form);
       if (form.grant_type === 'authorization_code' && form.code === 'good-code') { lastExchange = form; return send(200, { access_token: 'agy-at-1', refresh_token: 'agy-rt-1', expires_in: 3600 }); }
       if (form.grant_type === 'authorization_code' && form.code === 'echo-code') return send(400, { error: 'invalid_grant', error_description: `client_secret=${form.client_secret}&code=${form.code}` });
+      if (form.grant_type === 'authorization_code' && form.code === 'newline-token') return send(200, { access_token: 'agy-at\nSENTINEL', refresh_token: 'agy-rt-1', expires_in: 3600 });
       if (form.grant_type === 'authorization_code' && form.code === 'no-refresh') return send(200, { access_token: 'agy-at-1', expires_in: 3600 });
       return send(400, { error: 'invalid_grant' });
     }
     if (req.method === 'POST' && req.url === '/v1internal:loadCodeAssist') {
       projectCalls.push({ auth: req.headers.authorization, agent: req.headers['user-agent'], body: raw });
       const a = projectAnswer();
+      if (a.drop) return req.socket.destroy();
       return send(a.status, a.body);
     }
     send(404, {});
@@ -161,6 +163,16 @@ header('dario add antigravity --accept-risk');
   check('a refusal that repeats the access token is shown without it',
     echoedToken.code === 1 && echoedToken.out.includes('Antigravity refused the account (403)') && echoedToken.out.includes('no access for Bearer [REDACTED]')
     && !echoedToken.out.includes('agy-at-1') && (await stored('echoedtoken')) === null, echoedToken.out);
+  projectAnswer = () => ({ drop: true });
+  const dropped = await runCli(['antigravity', 'add', 'dropped', '--accept-risk'], 'good-code');
+  check('a project lookup that gets no answer is reported in fixed words',
+    dropped.code === 1 && dropped.out.includes('Antigravity gave no answer to the project lookup') && !dropped.out.includes('agy-at-1') && (await stored('dropped')) === null, dropped.out);
+  projectAnswer = () => ({ status: 200, body: { cloudaicompanionProject: 'proj-abc' } });
+  const lookupsBefore = projectCalls.length;
+  const unsendable = await runCli(['antigravity', 'add', 'unsendable', '--accept-risk'], 'newline-token');
+  check('an access token that cannot be sent in a header is refused in fixed words, before any request carries it',
+    unsendable.code === 1 && unsendable.out.includes('an access token that cannot be sent in a header') && !unsendable.out.includes('SENTINEL')
+    && projectCalls.length === lookupsBefore && (await stored('unsendable')) === null, unsendable.out);
   projectAnswer = () => ({ status: 200, body: { cloudaicompanionProject: 'proj-abc' } });
 
   const bad = await runCli(['antigravity', 'add', '../escape', '--accept-risk']);
@@ -394,8 +406,9 @@ header('the store');
   await rm(lockOf('race'), { recursive: true });
   const afterCleared = await getFreshAntigravityAccount().then(() => null, (e) => e);
   globalThis.fetch = realFetch;
-  check('a rejected refresh whose lock cannot be removed reports the lock, and once it is cleared the rejected token is not offered again',
-    stuck instanceof AntigravityCredentialsUnavailableError && stuck.lockPath === lockOf('race') && afterCleared instanceof AntigravityCredentialsUnavailableError
+  check('a rejected refresh whose lock cannot be removed reports the lock and the rejection, and once it is cleared the rejected token is not offered again',
+    stuck instanceof AntigravityCredentialsUnavailableError && stuck.lockPath === lockOf('race') && stuck.status === 400 && stuck.message.includes('delete that file')
+    && stuck.message.includes('sign in again after that') && afterCleared instanceof AntigravityCredentialsUnavailableError
     && afterCleared.status === 400 && afterCleared.lockPath === undefined && rejectedAsks === 1, `${stuck?.lockPath} ${afterCleared?.status} ${afterCleared?.lockPath} ${rejectedAsks}`);
   await removeAntigravityAccount('race');
 

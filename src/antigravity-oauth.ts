@@ -81,6 +81,9 @@ async function parseTokens(res: Response, sentRefreshToken: string | null): Prom
   if (typeof json?.access_token !== 'string' || !json.access_token || !refreshToken) {
     throw new Error('the Google token endpoint answered without an access token and a refresh token');
   }
+  // A token with a space, a control character or a byte past ASCII is refused here, in fixed words:
+  // fetch would refuse the header later, and its message quotes the value.
+  if (!/^[\x21-\x7e]+$/.test(json.access_token)) throw new Error('the Google token endpoint answered with an access token that cannot be sent in a header');
   const seconds = typeof json.expires_in === 'number' && json.expires_in > 0 ? json.expires_in : 3600;
   return { accessToken: json.access_token, refreshToken, expiresAt: Date.now() + seconds * 1000 };
 }

@@ -77,6 +77,17 @@ const google = createServer((req, res) => {
         res.end(JSON.stringify({ error: { code: 401, message: `invalid credentials: ${req.headers.authorization}`, status: 'UNAUTHENTICATED' } }));
         return;
       }
+      if (sent.model === 'agy-headers') {
+        // The credential repeated in the headers of the error, and a body that is not JSON.
+        res.writeHead(429, { 'Content-Type': `text/plain; note="${req.headers.authorization}"`, 'Retry-After': req.headers.authorization, 'X-Echo': req.headers.authorization });
+        res.end('slow down');
+        return;
+      }
+      if (sent.model === 'agy-latin1') {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=iso-8859-1', 'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT' });
+        res.end(Buffer.from('{"error":{"message":"quota d\u00e9pass\u00e9"}}', 'latin1'));
+        return;
+      }
       if (sent.model === 'agy-quota') {
         res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '30' });
         res.end(JSON.stringify({ error: { code: 429, message: 'quota exhausted for this account', status: 'RESOURCE_EXHAUSTED' } }));
@@ -249,13 +260,25 @@ header('a stored account serves /v1/chat/completions under the prefix');
   check('and a stream that is cut short ends without [DONE]', cutStream.status === 200 && cutStream.body.includes('half an ans') && !cutStream.body.includes('[DONE]') && !cutStream.body.includes('finish_reason":"stop'), cutStream.body.slice(0, 300));
 
   const quota = await chat('antigravity:agy-quota');
-  check('Antigravity\'s own refusal reaches the client with its status, body and Retry-After',
-    quota.status === 429 && quota.body.includes('quota exhausted for this account') && quota.headers.get('retry-after') === '30', `${quota.status} ${quota.body.slice(0, 200)}`);
+  const quotaError = JSON.parse(quota.body).error;
+  check('Antigravity\'s own refusal reaches the client restated: its status, its message in the chat error shape, and Retry-After',
+    quota.status === 429 && quotaError?.message === 'quota exhausted for this account' && quotaError.type === 'upstream_error' && quotaError.code === 'upstream_refused'
+    && quota.headers.get('content-type') === 'application/json' && quota.headers.get('retry-after') === '30', `${quota.status} ${quota.body.slice(0, 200)}`);
   const echoedAuth = await chat('antigravity:agy-echo');
   const sentToken = (calls.at(-1)?.auth ?? '').slice('Bearer '.length);
   check('an Antigravity error that repeats the account\'s access token reaches the client without it',
     echoedAuth.status === 401 && sentToken !== '' && echoedAuth.body.includes('invalid credentials: Bearer [REDACTED]') && !echoedAuth.body.includes(sentToken),
     `${echoedAuth.status} ${echoedAuth.body.includes(sentToken)}`);
+  const echoedHeaders = await chat('antigravity:agy-headers');
+  const headerToken = (calls.at(-1)?.auth ?? '').slice('Bearer '.length);
+  check('an error whose headers repeat the access token reaches the client with none of them, and a body that is not JSON as the status alone',
+    echoedHeaders.status === 429 && headerToken !== '' && ![...echoedHeaders.headers].some(([, v]) => v.includes(headerToken)) && echoedHeaders.headers.get('retry-after') === null
+    && echoedHeaders.headers.get('content-type') === 'application/json' && JSON.parse(echoedHeaders.body).error.message === 'Antigravity answered 429',
+    `${echoedHeaders.status} ${JSON.stringify([...echoedHeaders.headers])} ${echoedHeaders.body}`);
+  const latin1 = await chat('antigravity:agy-latin1');
+  check('an error body that is not UTF-8 is not re-encoded: the client gets the status alone, as JSON, and a Retry-After that is a date',
+    latin1.status === 500 && JSON.parse(latin1.body).error.message === 'Antigravity answered 500' && latin1.headers.get('content-type') === 'application/json'
+    && latin1.headers.get('retry-after') === 'Wed, 21 Oct 2026 07:28:00 GMT', `${latin1.status} ${latin1.body} ${latin1.headers.get('retry-after')}`);
   const redirected = await chat('antigravity:agy-redirect');
   check('a redirect from Antigravity is not followed: the conversation goes nowhere else', redirected.status === 502 && elsewhere === 0, `${redirected.status} ${elsewhere}`);
 

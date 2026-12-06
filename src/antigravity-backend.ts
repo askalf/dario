@@ -44,6 +44,9 @@ export async function loadAntigravityProject(accessToken: string): Promise<strin
     body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }),
     redirect: 'error',
     signal: AbortSignal.timeout(30_000),
+  }).catch(() => {
+    // In fixed words: the request carries the access token, and a transport error's own message is not ours to vouch for.
+    throw new Error('Antigravity gave no answer to the project lookup (a network error or a timeout)');
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -53,6 +56,23 @@ export async function loadAntigravityProject(accessToken: string): Promise<strin
   const project = json?.cloudaicompanionProject;
   const id = typeof project === 'string' ? project : (project as { id?: unknown } | null | undefined)?.id;
   return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
+// A Retry-After that is a delay in seconds or an HTTP date; anything else is not passed on.
+const RETRY_AFTER = /^(?:\d{1,9}|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT)$/;
+
+/**
+ * The `error.message` of an error body, less `secrets`: '' when the body is
+ * not UTF-8 JSON that carries one.
+ */
+function upstreamErrorMessage(body: ArrayBuffer, secrets: readonly string[]): string {
+  try {
+    const json = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)) as { error?: { message?: unknown } } | null;
+    const message = json?.error?.message;
+    return typeof message === 'string' ? withoutSecrets(message, secrets).slice(0, 1000) : '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -75,8 +95,8 @@ function sessionId(account: string, request: Record<string, unknown>): string {
  * end. An answer Antigravity cuts short (the stream ends before it gives a
  * finish reason) is not passed off as complete: a stream ends without
  * `[DONE]`, a non-stream request gets 502. An error status from Antigravity
- * reaches the client with its body, less any credential of the account's
- * that the body repeats.
+ * reaches the client restated: the status, the body's `error.message` less
+ * any credential of the account's, and a Retry-After that is a delay or a date.
  */
 export async function forwardToAntigravity(
   res: ServerResponse,
@@ -120,13 +140,16 @@ export async function forwardToAntigravity(
 
     const baseHeaders = { 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders };
     if (!upstream.ok) {
-      const retryAfter = upstream.headers.get('retry-after');
+      // Antigravity's refusal is restated, not passed through: its status, its message less the account's
+      // credentials, and a Retry-After that is a delay or a date. No other header or byte of it reaches the client.
+      const retryAfter = upstream.headers.get('retry-after') ?? '';
+      const said = upstreamErrorMessage(await upstream.arrayBuffer(), [account.accessToken, account.refreshToken, account.clientSecret]);
       res.writeHead(upstream.status, {
-        'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
-        ...(retryAfter ? { 'Retry-After': retryAfter } : {}),
+        'Content-Type': 'application/json',
+        ...(RETRY_AFTER.test(retryAfter) ? { 'Retry-After': retryAfter } : {}),
         ...baseHeaders,
       });
-      res.end(withoutSecrets(await upstream.text(), [account.accessToken, account.refreshToken, account.clientSecret]));
+      res.end(JSON.stringify({ error: { message: said || `Antigravity answered ${upstream.status}`, type: 'upstream_error', param: null, code: 'upstream_refused' } }));
       return;
     }
 
@@ -185,7 +208,7 @@ export async function forwardToAntigravity(
     }
   } catch (err) {
     // The detail is logged here only; the client gets a generic 502.
-    const detail = err instanceof Error ? err.message : String(err);
+    const detail = withoutSecrets(err instanceof Error ? err.message : String(err), [account.accessToken, account.refreshToken, account.clientSecret]);
     if (verbose) console.error(`[dario] antigravity (${account.alias}) error: ${detail}`);
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders });
