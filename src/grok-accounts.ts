@@ -21,11 +21,11 @@ export const GROK_API_BASE_URL = (process.env.DARIO_GROK_BASE_URL || 'https://ap
 
 /**
  * A model name bound for the Grok subscription: a `grok:` or `xai:` prefix
- * with any name after it (`prefixed`, and `model` is that name), or a bare
- * `grok-*` name. Null for anything else.
+ * (`prefixed`, and `model` is whatever follows it, which may be empty), or a
+ * bare `grok-*` name. Null for anything else.
  */
 export function parseGrokModel(name: string): { model: string; prefixed: boolean } | null {
-  const prefixed = /^(?:grok|xai):(.+)$/is.exec(name);
+  const prefixed = /^(?:grok|xai):(.*)$/is.exec(name);
   if (prefixed) return { model: prefixed[1]!, prefixed: true };
   return /^grok-/i.test(name) ? { model: name, prefixed: false } : null;
 }
@@ -156,7 +156,10 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
  * sign-in stored under the name since then is not written over: an add only
  * creates a file, so it is a different file from the one this handle is on.
  * When the file no longer holds the sign-in that was refreshed (another
- * process refreshed it first), it is left as it is and its record is the answer.
+ * process stored its own refresh before this one opened the file), it is left
+ * as it is and its record is the answer. Two processes that reach this point
+ * for one sign-in at the same moment are not kept apart: both write, and the
+ * later write stands.
  */
 async function commitGrokRefresh(before: GrokAccountCredentials, tokens: GrokTokens): Promise<GrokAccountCredentials | null> {
   const path = safeAliasPath(before.alias);
@@ -171,7 +174,10 @@ async function commitGrokRefresh(before: GrokAccountCredentials, tokens: GrokTok
     if (!current || current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken) return current;
     const updated: GrokAccountCredentials = { alias: before.alias, ...tokens };
     const data = Buffer.from(JSON.stringify(updated, null, 2));
-    await fh.write(data, 0, data.length, 0);
+    // A write may take fewer bytes than it was given; the file is cut to length only once all are in.
+    for (let done = 0; done < data.length;) {
+      done += (await fh.write(data, done, data.length - done, done)).bytesWritten;
+    }
     await fh.truncate(data.length);
     await fh.sync();
     return updated;

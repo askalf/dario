@@ -114,7 +114,8 @@ header('the store');
   check('parseGrokModel takes grok-* names and grok: or xai: prefixes, and nothing else',
     same(parseGrokModel('grok-4'), 'grok-4', false) && same(parseGrokModel('Grok-code-fast-1'), 'Grok-code-fast-1', false)
     && same(parseGrokModel('grok:any-name:high'), 'any-name:high', true) && same(parseGrokModel('XAI:grok-4'), 'grok-4', true)
-    && [parseGrokModel('grok'), parseGrokModel('grok:'), parseGrokModel('gpt-4o'), parseGrokModel('xgrok-4'), parseGrokModel('openai:grok-4')].every((v) => v === null));
+    && same(parseGrokModel('grok:'), '', true)
+    && [parseGrokModel('grok'), parseGrokModel('gpt-4o'), parseGrokModel('xgrok-4'), parseGrokModel('openai:grok-4')].every((v) => v === null));
 
   const pair = (n, expiresAt = Date.now() + 6 * 3_600_000) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, expiresAt });
   const taken = await addGrokAccount('work', pair('other')).then(() => null, (e) => e.message);

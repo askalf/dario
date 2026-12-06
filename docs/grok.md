@@ -28,7 +28,8 @@ curl http://localhost:3456/v1/chat/completions \
 - **`GET /v1/models`.** Grok models are not listed; name the model yourself.
 - **More than one account.** Requests use one account, the first by name. There is no pool, no failover to or from the other plans, and no usage reading.
 - **Keys with a daily budget.** Grok requests are not written to the ledger, so a named key that has a budget is refused on this route with `403`.
-- **A server-wide `--model`.** `dario proxy --model=grok:...` is refused at startup; name the model in the request.
+- **A server-wide `--model`.** `dario proxy --model=grok:...` is refused at startup; name the model in the request. Under any other `--model`, a bare `grok-*` name is left to that override, and a `grok:` or `xai:` prefix still goes to the subscription.
+- **Two proxies on one account file.** Refreshes are not coordinated between processes that share `~/.dario`.
 - **Plans the API refuses.** If xAI answers `403` for your plan or for a model, dario passes that answer through.
 
 ## Which client this is

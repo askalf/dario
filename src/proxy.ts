@@ -5079,19 +5079,26 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // A Grok subscription (grok-accounts.ts). Decided here, ahead of shadow compare and of
       // the other providers' routing, and outside their try block: a request this block takes
       // is answered in it, and a `grok:` or `xai:` prefix is binding, so a prefixed request
-      // reaches no other provider. A bare `grok-*` name is taken only on /v1/chat/completions
-      // with a Grok account stored; otherwise it is left to the routing below, as before.
-      const grokTarget = parsedBody !== null && typeof parsedBody.model === 'string'
-        ? parseGrokModel(applyModelAlias(parsedBody.model, modelAliases) ?? parsedBody.model)
-        : null;
-      if (parsedBody !== null && grokTarget && (grokTarget.prefixed || isOpenAI)) {
+      // reaches no other provider. The prefix is read from the name the client sent, before any
+      // --model-alias, and from an alias's target after it. A bare `grok-*` name is taken only
+      // on /v1/chat/completions, with a Grok account stored and no server-wide --model (which
+      // replaces every request's model or forces its provider); otherwise it is left to the
+      // routing below, as before.
+      const grokClientModel = parsedBody !== null && typeof parsedBody.model === 'string' ? parsedBody.model : null;
+      const grokNamed = grokClientModel === null ? null : parseGrokModel(grokClientModel);
+      const grokTarget = grokClientModel === null || grokNamed?.prefixed
+        ? grokNamed
+        : parseGrokModel(applyModelAlias(grokClientModel, modelAliases) ?? grokClientModel);
+      if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
         const grokStored = isOpenAI && (await listGrokAccountAliases()).length > 0;
-        if (grokTarget.prefixed && !grokStored) {
+        if (grokTarget.prefixed && (!grokStored || grokTarget.model === '')) {
           requestCount++;
-          const message = isOpenAI
-            ? 'a grok: or xai: prefix needs a Grok account, and none is stored; run `dario add grok`'
-            : 'a grok: or xai: prefix is served on /v1/chat/completions only';
-          res.writeHead(400, { ...JSON_HEADERS, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+          const message = !isOpenAI
+            ? 'a grok: or xai: prefix is served on /v1/chat/completions only'
+            : grokTarget.model === ''
+              ? 'a grok: or xai: prefix needs a model name after it'
+              : 'a grok: or xai: prefix needs a Grok account, and none is stored; run `dario add grok`';
+          res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
           res.end(JSON.stringify(isOpenAI
             ? { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }
             : { type: 'error', error: { type: 'invalid_request_error', message } }));
@@ -5101,7 +5108,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           requestCount++;
           // The refusals that need nothing from xAI come first, so none of them refreshes the sign-in.
           if (pinnedAccount) {
-            res.writeHead(409, JSON_HEADERS);
+            res.writeHead(409, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
             res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `${SEAT_PIN_HEADER} names a Claude pool seat, but this request routes to grok; drop the header or ask for a Claude model` } }));
             return;
           }
@@ -5112,6 +5119,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.end(JSON.stringify({ error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }));
             return;
           }
+          // One of dario's own replays carries the key's model list with it; the model that would
+          // go to xAI is held to that list like every other send.
+          if (fallbackWireRefused(() => grokTarget.model)) return;
           let grokCreds: GrokAccountCredentials | null;
           try {
             grokCreds = await getFreshGrokAccount();
@@ -5120,7 +5130,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             console.log(`[dario] #${requestCount} grok account ${err.alias} credentials unavailable — 503`);
             // 400 and 401 mean xAI refused the stored sign-in; anything else may clear, and the next request asks again.
             const rejected = err.status === 400 || err.status === 401;
-            res.writeHead(503, rejected ? { ...JSON_HEADERS, 'x-dario-upstream-rejection': 'credential_rejected' } : JSON_HEADERS);
+            res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...(rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}) });
             res.end(JSON.stringify({
               error: `Grok account "${err.alias}" cannot refresh its sign-in (${err.status || 'no response'} from the xAI token endpoint). `
                 + (rejected
@@ -5132,7 +5142,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           }
           if (!grokCreds) {
             // Stored a moment ago and gone now, or the first file by name is not an account record.
-            res.writeHead(503, JSON_HEADERS);
+            res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
             res.end(JSON.stringify({ error: 'The stored Grok account could not be read; see `dario grok list`.' }));
             return;
           }

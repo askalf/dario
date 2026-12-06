@@ -23,6 +23,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const XAI_PORT = await freePort();
 const PROXY_PORT = await freePort();
+const PROXY_PORT_2 = await freePort();
 const ROOT_KEY = 'root-secret-for-the-test';
 
 // The xAI stub. Records each chat completion (bearer, model, path) and each token request.
@@ -131,13 +132,24 @@ const { startProxy } = await import('../dist/proxy.js');
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
   pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch,
+  modelAliases: { 'grok:work': 'claude-sonnet-5', quick: 'grok:grok-4' },
 });
-for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); } }
+// A second proxy with a server-wide --model.
+await startProxy({
+  port: PROXY_PORT_2, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
+  pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch, model: 'openai:gpt-4o',
+});
+for (const port of [PROXY_PORT, PROXY_PORT_2]) {
+  for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
+}
 
-const post = async (path, body, key = ROOT_KEY, extraHeaders = {}) => {
-  const r = await fetch(`http://127.0.0.1:${PROXY_PORT}${path}`, {
+const post = async (path, body, key = ROOT_KEY, extraHeaders = {}, port = PROXY_PORT) => {
+  const r = await fetch(`http://127.0.0.1:${port}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01', 'x-title': 'a private app', 'http-referer': 'https://internal.example', ...extraHeaders },
+    headers: {
+      'content-type': 'application/json', authorization: `Bearer ${key}`, 'anthropic-version': '2023-06-01',
+      'x-title': 'a private app', 'http-referer': 'https://internal.example', 'x-openrouter-app': 'a private app', ...extraHeaders,
+    },
     body: JSON.stringify(body),
   });
   return { status: r.status, headers: r.headers, body: await r.text().catch(() => '') };
@@ -166,8 +178,9 @@ header('a stored account serves /v1/chat/completions');
   check('the answer and xAI\'s rate-limit header come back unchanged',
     r.body.includes('from grok') && r.headers.get('x-ratelimit-remaining-requests') === '41', r.body.slice(0, 200));
   check('no token request was made for a token that is not near expiry', tokenCalls.length === 0, tokenCalls.length);
-  check('the app headers the client sent are not sent on to xAI', sent.headers['x-title'] === undefined && sent.headers['http-referer'] === undefined,
-    `${sent.headers['x-title']} ${sent.headers['http-referer']}`);
+  check('the app headers the client sent are not sent on to xAI',
+    sent.headers['x-title'] === undefined && sent.headers['http-referer'] === undefined && sent.headers['x-openrouter-app'] === undefined,
+    `${sent.headers['x-title']} ${sent.headers['http-referer']} ${sent.headers['x-openrouter-app']}`);
 
   const raw = '{"model":"grok-test-high",  "messages":[{"role":"user","content":"spacing kept"}]}';
   await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` }, body: raw });
@@ -219,11 +232,28 @@ header('requests that are not the subscription\'s');
   await storeGrok('grok-at-1', 'grok-rt-1', Date.now() + 6 * HOUR);
   const narrow = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, claudeOnly);
   check('a key whose allowlist leaves the model out is refused before the route', Boolean(claudeOnly) && narrow.status === 403 && chats.length === before, `${narrow.status} ${narrow.body.slice(0, 300)}`);
+  const empty = await chat('grok:');
+  check('a prefix with no model after it is refused locally', empty.status === 400 && empty.body.includes('needs a model name') && chats.length === before, `${empty.status} ${empty.body.slice(0, 200)}`);
+  const aliasCalls = claude.calls;
+  const shadowed = await chat('grok:work', { max_tokens: 16 });
+  check('a prefix the client sent is binding even when an alias has that very name: it goes to xAI, not to the alias\'s target',
+    shadowed.status === 200 && chats.at(-1).model === 'work' && claude.calls === aliasCalls, `${shadowed.status} ${chats.at(-1)?.model} ${claude.calls - aliasCalls}`);
+  const aliased = await chat('quick');
+  check('an alias whose target carries the prefix is served by the subscription as the bare model', aliased.status === 200 && chats.at(-1).model === 'grok-4', `${aliased.status} ${chats.at(-1)?.model}`);
+  const afterAliases = chats.length;
+  const overridden = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
+  check('under a server-wide --model a bare grok-* name is left to that override, not taken by the subscription', chats.length === afterAliases, `${overridden.status} ${chats.length - afterAliases}`);
+  const forcedUnder = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY, {}, PROXY_PORT_2);
+  check('while a prefix is still binding there', forcedUnder.status === 200 && chats.length === afterAliases + 1 && chats.at(-1).model === 'grok-4', `${forcedUnder.status} ${chats.length - afterAliases}`);
+  const replay = await post('/v1/chat/completions', { model: 'grok-4', messages: [{ role: 'user', content: 'hi' }] }, ROOT_KEY,
+    { 'x-dario-family-fallback-leg': '1', 'x-dario-key-models': 'claude-sonnet-5' });
+  check('a replay that carries a key\'s model list is held to it', replay.status === 429 && replay.body.includes('fallback_not_allowed') && chats.length === afterAliases + 1,
+    `${replay.status} ${replay.body.slice(0, 200)}`);
   const openai = await chat('openai:grok-4');
-  check('an openai: prefix is not sent to the subscription', openai.status === 400 && chats.length === before, `${openai.status} ${chats.length - before}`);
+  check('an openai: prefix is not sent to the subscription', openai.status === 400 && chats.length === afterAliases + 1, `${openai.status} ${chats.length - afterAliases}`);
   const calls = claude.calls;
   const claudeChat = await chat('claude-sonnet-5', { max_tokens: 16 });
-  check('a Claude model still goes to the Claude seat', claude.calls === calls + 1 && chats.length === before, `${claudeChat.status} ${claude.calls - calls} ${chats.length - before}`);
+  check('a Claude model still goes to the Claude seat', claude.calls === calls + 1 && chats.length === afterAliases + 1, `${claudeChat.status} ${claude.calls - calls} ${chats.length - afterAliases}`);
 }
 
 header('an access token near expiry');
