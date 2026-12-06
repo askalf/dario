@@ -117,7 +117,15 @@ header('pollGrokDeviceToken');
 
   script([json(200, { access_token: 'at-1' })]);
   check('a success with no refresh token is an error that quotes nothing of the answer',
-    await pollGrokDeviceToken(device, clock()).then(() => false, (e) => e.message === 'The xAI token endpoint answered without an access token and a refresh token'));
+    await pollGrokDeviceToken(device, clock()).then(() => false, (e) => e.message === 'The xAI token endpoint answered without a usable access token and a refresh token'));
+
+  const unsendable = [];
+  for (const token of ['at-1\nTOKEN-MARK', 'at-1 TOKEN-MARK', 'at-1\u00e9TOKEN-MARK', '']) {
+    script([json(200, { access_token: token, refresh_token: 'rt-1' })]);
+    unsendable.push(await pollGrokDeviceToken(device, clock()).then(() => 'taken', (e) => e.message));
+  }
+  check('an access token with a line break, a space or a character outside ASCII is not taken, and the error quotes nothing of it',
+    unsendable.every((m) => m === 'The xAI token endpoint answered without a usable access token and a refresh token'), JSON.stringify(unsendable));
 }
 
 header('refreshGrokAccessToken');

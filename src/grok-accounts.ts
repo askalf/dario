@@ -13,7 +13,7 @@
 import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
 import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { GrokRefreshError, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
+import { GrokRefreshError, isAccessToken, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
 import { AccountLockedError, AccountLockReleaseError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
 
 const GROK_ACCOUNTS_DIR = join(homedir(), '.dario', 'grok-accounts');
@@ -152,7 +152,7 @@ export async function listGrokAccountAliases(): Promise<string[]> {
 function parseRecord(alias: string, text: string): GrokAccountCredentials | null {
   try {
     const raw = JSON.parse(text) as Record<string, unknown> | null;
-    if (typeof raw?.accessToken !== 'string' || !raw.accessToken) return null;
+    if (typeof raw?.accessToken !== 'string' || !isAccessToken(raw.accessToken)) return null;
     if (typeof raw.refreshToken !== 'string' || !raw.refreshToken) return null;
     if (typeof raw.expiresAt !== 'number' || !Number.isFinite(raw.expiresAt)) return null;
     return { alias, accessToken: raw.accessToken, refreshToken: raw.refreshToken, expiresAt: raw.expiresAt };

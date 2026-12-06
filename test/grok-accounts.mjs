@@ -190,6 +190,15 @@ header('the store');
 
   const pair = (n, expiresAt = Date.now() + 6 * 3_600_000) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, expiresAt });
   const taken = await addGrokAccount('work', pair('other')).then(() => null, (e) => e.message);
+  {
+    // A stored access token that could not be sent in a header: the file is not an account record.
+    await writeFile(fileOf('newline'), JSON.stringify({ ...pair('x'), accessToken: 'at-x\nTOKEN-MARK' }));
+    const withBreak = await loadGrokAccount('newline');
+    await writeFile(fileOf('newline'), JSON.stringify(pair('x')));
+    const whole = await loadGrokAccount('newline');
+    await unlink(fileOf('newline'));
+    check('a stored access token with a line break in it is not read as an account; the same record with a sendable one is', withBreak === null && whole?.accessToken === 'at-x', JSON.stringify(withBreak));
+  }
   check('an add never replaces a stored account, whoever asks', /already exists/.test(taken ?? '') && (await loadGrokAccount('work')).accessToken === 'grok-at-1', taken);
 
   // A link whose target is gone is still an entry of that name: an add must not replace it.

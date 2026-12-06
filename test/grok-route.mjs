@@ -397,6 +397,12 @@ header('a record that cannot be read');
   check('a request is answered 503 whose error.message points at `dario grok list`, and goes to no provider',
     bad.status === 503 && badError?.type === 'server_error' && typeof badError.message === 'string' && badError.message.includes('dario grok list')
     && chats.length === before && claude.calls === calls, `${bad.status} ${bad.body.slice(0, 300)} ${chats.length - before} ${claude.calls - calls}`);
+  // A record whose access token could not be sent in a header is not one either, and nothing of it is answered.
+  await writeFile(grokFile, JSON.stringify({ accessToken: 'grok-at\nTOKEN-MARK', refreshToken: 'grok-rt-x', expiresAt: Date.now() + 6 * HOUR }));
+  const broken = await chat('grok-4');
+  check('a stored access token with a line break in it is answered the same 503, with nothing of the token, and goes to no provider',
+    broken.status === 503 && JSON.parse(broken.body).error?.message?.includes('dario grok list') && !broken.body.includes('TOKEN-MARK')
+    && chats.length === before && claude.calls === calls, `${broken.status} ${broken.body.slice(0, 300)}`);
   await storeGrok('grok-at-6', 'grok-rt-6', Date.now() + 6 * HOUR);
   const back = await chat('grok-4');
   check('and the route serves again once the record is whole', back.status === 200 && chats.at(-1).auth === 'Bearer grok-at-6', `${back.status} ${chats.at(-1)?.auth}`);
