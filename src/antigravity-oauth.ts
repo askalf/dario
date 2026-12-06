@@ -12,6 +12,7 @@
  */
 import { randomBytes, createHash } from 'node:crypto';
 import { oauthErrorCode } from './redact.js';
+import { isAccessToken } from './grok-oauth.js';
 
 // The public id of the client the Antigravity app signs in with. Google's
 // token endpoint also wants that client's secret; dario does not ship it. The
@@ -123,17 +124,20 @@ function postForm(form: Record<string, string>): Promise<Response> {
   });
 }
 
-/** The token pair in a token endpoint answer. A refresh answer carries no refresh token, so the one sent is kept. */
+/** The token pair in a token endpoint answer. A refresh token in the answer is the one taken; Google's refresh answer carries none, and the one sent is then kept. */
 async function parseTokens(res: Response, sentRefreshToken: string | null): Promise<AntigravityTokens> {
   const json = await controlJson(res, 'the Google token endpoint') as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown } | null;
   const refreshToken = typeof json?.refresh_token === 'string' && json.refresh_token ? json.refresh_token : sentRefreshToken;
   if (typeof json?.access_token !== 'string' || !json.access_token || !refreshToken) {
     throw new Error('the Google token endpoint answered without an access token and a refresh token');
   }
-  // A token with a space, a control character or a byte past ASCII is refused here, in fixed words:
-  // fetch would refuse the header later, and its message quotes the value.
-  if (!/^[\x21-\x7e]+$/.test(json.access_token)) throw new Error('the Google token endpoint answered with an access token that cannot be sent in a header');
-  const seconds = typeof json.expires_in === 'number' && json.expires_in > 0 ? json.expires_in : 3600;
+  // dario's own token rule (`isAccessToken`: printable ASCII with no space in it), refused here in fixed
+  // words. Among what it refuses is a line break, on which fetch would throw later with a message that
+  // can quote the value.
+  if (!isAccessToken(json.access_token)) throw new Error('the Google token endpoint answered with an access token that is not printable ASCII with no space in it');
+  // A lifetime so large that its milliseconds are not a finite number is taken as an hour, like one that
+  // is missing: a time worked out from `1e308` seconds is Infinity, which a stored record cannot hold.
+  const seconds = typeof json.expires_in === 'number' && json.expires_in > 0 && Number.isFinite(json.expires_in * 1000) ? json.expires_in : 3600;
   return { accessToken: json.access_token, refreshToken, expiresAt: Date.now() + seconds * 1000 };
 }
 

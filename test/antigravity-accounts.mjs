@@ -170,8 +170,8 @@ header('dario add antigravity --accept-risk');
   projectAnswer = () => ({ status: 200, body: { cloudaicompanionProject: 'proj-abc' } });
   const lookupsBefore = projectCalls.length;
   const unsendable = await runCli(['antigravity', 'add', 'unsendable', '--accept-risk'], 'newline-token');
-  check('an access token that cannot be sent in a header is refused in fixed words, before any request carries it',
-    unsendable.code === 1 && unsendable.out.includes('an access token that cannot be sent in a header') && !unsendable.out.includes('SENTINEL')
+  check('an access token with a line break in it is refused in fixed words, before any request carries it',
+    unsendable.code === 1 && unsendable.out.includes('an access token that is not printable ASCII with no space in it') && !unsendable.out.includes('SENTINEL')
     && projectCalls.length === lookupsBefore && (await stored('unsendable')) === null, unsendable.out);
   projectAnswer = () => ({ status: 200, body: { cloudaicompanionProject: 'proj-abc' } });
 
@@ -255,6 +255,17 @@ header('the store');
   check('a refresh nothing interferes with stores the new access token, and keeps the refresh token and the project',
     kept?.accessToken === 'at-refreshed' && after.accessToken === 'at-refreshed' && after.refreshToken === 'rt-stale' && after.projectId === 'proj-race' && after.clientSecret === SECRET && after.clientId === CLIENT, JSON.stringify(kept));
   await removeAntigravityAccount('race');
+  {
+    // A lifetime whose milliseconds are not a finite number: the record the refresh stores must still load.
+    await addAntigravityAccount('huge', pair('stale', Date.now() - 1000), 'proj-huge', CLIENT, SECRET);
+    globalThis.fetch = async () => new Response('{"access_token":"at-huge","expires_in":1e308}', { status: 200, headers: { 'content-type': 'application/json' } });
+    let got;
+    try { got = await getFreshAntigravityAccount(); } finally { globalThis.fetch = realFetch; }
+    const stored = await loadAntigravityAccount('huge');
+    check('a refresh answered with an expires_in too large to give a finite time stores a record that still loads, good for an hour',
+      got?.accessToken === 'at-huge' && stored?.accessToken === 'at-huge' && stored.refreshToken === 'rt-stale' && Math.abs(stored.expiresAt - Date.now() - 3_600_000) < 5000, JSON.stringify(stored));
+    await removeAntigravityAccount('huge');
+  }
 
   // Two requests at once: one read of the file and one refresh, shared.
   await addAntigravityAccount('race', pair('stale', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
@@ -508,6 +519,15 @@ header('the store');
   check('a record with no project is not an account record', (await loadAntigravityAccount('aaa')) === null);
   await writeFile(fileOf('bbb'), JSON.stringify({ alias: 'bbb', accessToken: 'x', refreshToken: 'y', expiresAt: Date.now() + 3_600_000, projectId: 'p', clientSecret: 's' }));
   check('a record with no client id is not an account record either', (await loadAntigravityAccount('bbb')) === null);
+  {
+    const record = (accessToken) => JSON.stringify({ alias: 'ccc', accessToken, refreshToken: 'y', expiresAt: Date.now() + 3_600_000, projectId: 'p', clientId: 'c', clientSecret: 's' });
+    await writeFile(fileOf('ccc'), record('x\nSENTINEL'));
+    const withBreak = await loadAntigravityAccount('ccc');
+    await writeFile(fileOf('ccc'), record('x'));
+    const whole = await loadAntigravityAccount('ccc');
+    await unlink(fileOf('ccc'));
+    check('a stored access token with a line break in it is not an account record; the same record with a token dario takes is', withBreak === null && whole?.accessToken === 'x', JSON.stringify(withBreak));
+  }
   await addAntigravityAccount('zzz', pair('z'), 'proj-z', CLIENT, SECRET);
   check('and, sorting first, leaves no account to serve', (await getFreshAntigravityAccount()) === null);
 

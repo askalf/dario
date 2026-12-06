@@ -18,6 +18,7 @@ import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { AntigravityRefreshError, refreshAntigravityAccessToken, type AntigravityTokens } from './antigravity-oauth.js';
 import { AccountLockedError, AccountLockReleaseError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
+import { isAccessToken } from './grok-oauth.js';
 
 const ANTIGRAVITY_ACCOUNTS_DIR = join(homedir(), '.dario', 'antigravity-accounts');
 
@@ -74,7 +75,7 @@ export async function listAntigravityAccountAliases(): Promise<string[]> {
 function parseRecord(alias: string, text: string): AntigravityAccountCredentials | null {
   try {
     const raw = JSON.parse(text) as Record<string, unknown> | null;
-    if (typeof raw?.accessToken !== 'string' || !raw.accessToken) return null;
+    if (typeof raw?.accessToken !== 'string' || !isAccessToken(raw.accessToken)) return null;
     if (typeof raw.refreshToken !== 'string' || !raw.refreshToken) return null;
     if (typeof raw.expiresAt !== 'number' || !Number.isFinite(raw.expiresAt)) return null;
     if (typeof raw.projectId !== 'string' || !raw.projectId) return null;
