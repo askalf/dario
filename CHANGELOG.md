@@ -13,7 +13,7 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
-- **`GET /accounts` and `GET /admin/accounts` say when each seat's weekly window resets (#2000).** Each seat now carries `reset7dAt` / `reset7dInMs` (`reset_7d_at` / `reset_7d_in_ms` on the admin API), from the `anthropic-ratelimit-unified-7d-reset` header of its responses. The only reset reported until now was the representative window's, on most responses the five-hour one. The new fields are the weekly reset the seat's responses last stated, and both are `null` when the seat's reading holds none. A reading that states no weekly reset keeps the one already known, so the reset can be older than the `util7d` beside it.
+- **`GET /accounts` and `GET /admin/accounts` say when each seat's weekly window resets (#2000).** Each seat now carries `reset7dAt` / `reset7dInMs` (`reset_7d_at` / `reset_7d_in_ms` on the admin API), from the `anthropic-ratelimit-unified-7d-reset` header of its responses. The only reset reported until now was the representative window's, on most responses the five-hour one. The new fields are the weekly reset held in the seat's current reading, and both are `null` when it holds none. The reset and the `util7d` beside it are not always from the same response.
 
 ## [6.25.7] - 2026-12-04
 

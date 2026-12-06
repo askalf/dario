@@ -114,7 +114,7 @@ with `last_observed_at` / `util_age_ms` (how old that reading is;
 it does not tick while a seat is parked), `reset_at` / `reset_in_ms` (when
 the window it was measured against rolls — for a `rejected` seat, when the
 rejection lifts), `reset_7d_at` / `reset_7d_in_ms` (the seven-day reset
-the seat's responses last stated, `null` when its reading holds none), representative `claim` (e.g. `five_hour`), routing
+held in the seat's current reading, `null` when it holds none), representative `claim` (e.g. `five_hour`), routing
 `status`, `request_count` (requests served), `rejected_count` /
 `last_rejected_at` (429s answered — a 429 serves nothing, so it is not a
 request), `organization_id` (the organization the token belongs to, learned

@@ -209,10 +209,10 @@ export interface WeeklyWindow {
 }
 
 /**
- * The seat's 7-day reset as its responses last stated it (dario#2000), apart
- * from `rateLimitWindow`, which is the representative claim's reset. It is the
- * last known deadline only: `updateRateLimits` keeps it across readings that
- * state none, so it does not say which reading `util7d` came from.
+ * The 7-day reset held in the snapshot (dario#2000), apart from
+ * `rateLimitWindow`, which is the representative claim's reset. It does not
+ * say which reading `util7d` came from: `updateRateLimits` can keep it from an
+ * earlier one.
  * Milliseconds, like `rateLimitWindow`.
  */
 export function weeklyWindow(rl: RateLimitSnapshot, now: number): WeeklyWindow {
