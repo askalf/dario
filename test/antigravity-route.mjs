@@ -77,6 +77,12 @@ const google = createServer((req, res) => {
         res.end(JSON.stringify({ error: { code: 401, message: `invalid credentials: ${req.headers.authorization}`, status: 'UNAUTHENTICATED' } }));
         return;
       }
+      if (sent.model === 'agy-retrytoken') {
+        // The access token alone as the Retry-After: for a token of digits, that reads as a delay.
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': req.headers.authorization.slice('Bearer '.length) });
+        res.end(JSON.stringify({ error: { message: 'slow down' } }));
+        return;
+      }
       if (sent.model === 'agy-headers') {
         // The credential repeated in the headers of the error, and a body that is not JSON.
         res.writeHead(429, { 'Content-Type': `text/plain; note="${req.headers.authorization}"`, 'Retry-After': req.headers.authorization, 'X-Echo': req.headers.authorization });
@@ -567,6 +573,27 @@ header('an alias on /v1/responses');
     plain === 'refused' && underOverride === 'refused', `${plain} | ${underOverride}`);
   const renamedAlias = await viaResponses(PROXY_PORT_2, 'fast');
   check('and so is one whose alias is written under the renamed name (fast:high), which only the translated name matches', renamedAlias === 'refused', renamedAlias);
+}
+
+header('a Retry-After that is a credential');
+{
+  const direct = async (accessToken) => {
+    const got = { status: 0, headers: {}, body: '' };
+    const res = Object.assign(new EventEmitter(), {
+      destroyed: false, headersSent: false,
+      writeHead(status, headers) { this.headersSent = true; got.status = status; got.headers = headers; }, write(s) { got.body += s; return true; }, end(s) { got.body += s ?? ''; },
+    });
+    await forwardToAntigravity(
+      res, { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }, 'agy-retrytoken', { on: false, includeUsage: false },
+      { alias: 'digits', accessToken, refreshToken: 'agy-rt-digits', expiresAt: Date.now() + 3_600_000, projectId: 'proj-digits', clientId: 'client-digits', clientSecret: 'secret-digits' },
+      '*', {}, 5000, false,
+    );
+    return got;
+  };
+  const echoed = await direct('1234567');
+  check('an access token of digits echoed as the Retry-After does not reach the client as a delay',
+    echoed.status === 429 && !Object.keys(echoed.headers).some((h) => h.toLowerCase() === 'retry-after') && !JSON.stringify(echoed.headers).includes('1234567')
+    && JSON.parse(echoed.body).error.message === 'slow down', `${echoed.status} ${JSON.stringify(echoed.headers)} ${echoed.body}`);
 }
 
 header('a client that stays connected and never drains');

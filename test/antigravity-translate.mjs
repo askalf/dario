@@ -215,6 +215,32 @@ header('an answer');
   check('a blocked prompt is a finished, filtered, empty answer',
     blocked.finished && same(blocked.completion().choices[0], { index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' })
     && same(blocked.close(false)[0].choices[0].delta, { role: 'assistant', content: '' }), JSON.stringify(blocked.completion()));
+  {
+    const cutCall = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: { a: 1 } } }] }, finishReason: 'MAX_TOKENS' }] };
+    const thenStop = { candidates: [{ finishReason: 'STOP' }] };
+    const twice = new AntigravityAnswer('i', 'm', 1);
+    twice.push(cutCall);
+    twice.push(thenStop);
+    const twiceStream = new AntigravityAnswer('i', 'm', 1, false);
+    twiceStream.push(cutCall);
+    twiceStream.push(thenStop);
+    check('a STOP that follows MAX_TOKENS does not replace it: the cut-short call is released in neither shape',
+      twice.finished === false && twice.completion().choices[0].message.tool_calls === undefined && twice.completion().choices[0].finish_reason === 'length'
+      && twiceStream.finished === false && !JSON.stringify(twiceStream.close(false)).includes('tool_calls'), JSON.stringify(twice.completion()));
+    const same = new AntigravityAnswer('i', 'm', 1);
+    same.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: { a: 1 } } }] }, finishReason: 'STOP' }] });
+    same.push(thenStop);
+    check('while the same finish said twice leaves the turn whole',
+      same.finished === true && same.completion().choices[0].message.tool_calls?.[0]?.function.arguments === '{"a":1}', JSON.stringify(same.completion()));
+    const pieces = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', partialArgs: [{ jsonPath: '$.path', stringValue: 'a' }], willContinue: true } }] }, finishReason: 'STOP' }] };
+    const partial = new AntigravityAnswer('i', 'm', 1);
+    partial.push(pieces);
+    const partialStream = new AntigravityAnswer('i', 'm', 1, false);
+    partialStream.push(pieces);
+    check('a call that comes in pieces is not released with empty arguments, in either shape',
+      partial.finished === false && partial.completion().choices[0].message.tool_calls === undefined
+      && partialStream.finished === false && !JSON.stringify(partialStream.close(false)).includes('tool_calls'), JSON.stringify(partial.completion()));
+  }
   const badArgs = new AntigravityAnswer('i', 'm', 1);
   badArgs.push({ candidates: [{ content: { parts: [{ functionCall: { name: 'f', args: 'everything' } }] }, finishReason: 'STOP' }] });
   const badArgsStream = new AntigravityAnswer('i', 'm', 1, false);

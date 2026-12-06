@@ -376,7 +376,7 @@ header('the store');
   await writeFile(lockOf('race'), '');
   const locked = await getFreshAntigravityAccount(Date.now(), 200).then(() => null, (e) => e);
   check('a lock that stays held fails the refresh with the lock named, without asking Google or touching the file',
-    locked instanceof AntigravityCredentialsUnavailableError && locked.lockPath === lockOf('race') && tokenAsks === 0 && (await loadAntigravityAccount('race')).refreshToken === 'rt-stale',
+    locked instanceof AntigravityCredentialsUnavailableError && locked.lockPath === lockOf('race') && locked.message.includes('still held when the wait for it ran out') && locked.message.includes('race.json.lock') && tokenAsks === 0 && (await loadAntigravityAccount('race')).refreshToken === 'rt-stale',
     `${locked?.name} ${locked?.lockPath} ${tokenAsks}`);
   const lockedRemove = await removeAntigravityAccount('race', 200).then(() => null, (e) => e);
   const lockedAdd = await addAntigravityAccount('race', pair('other'), 'proj-other', CLIENT, SECRET, 200).then(() => null, (e) => e);
@@ -393,6 +393,22 @@ header('the store');
     && (await readdir(dirname(fileOf('race')))).join(',') === 'race.json', `${refused?.status} ${(await readdir(dirname(fileOf('race')))).join(',')}`);
   await removeAntigravityAccount('race');
 
+  // The refresh finishes and stores its tokens, and the lock then cannot be removed: the 503 says so,
+  // which is not what a lock someone else holds is told.
+  await addAntigravityAccount('race', pair('dead', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  globalThis.fetch = async () => {
+    await unlink(lockOf('race')); await mkdir(lockOf('race')); await writeFile(join(lockOf('race'), 'x'), '');
+    return new Response(JSON.stringify({ access_token: 'at-fresh', refresh_token: 'rt-fresh', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const storedButStuck = await getFreshAntigravityAccount().then(() => null, (e) => e);
+  globalThis.fetch = realFetch;
+  await rm(lockOf('race'), { recursive: true });
+  check('a refresh that stored its tokens and then could not remove its lock says the sign-in is stored and names the lock',
+    storedButStuck instanceof AntigravityCredentialsUnavailableError && storedButStuck.lockPath === lockOf('race') && storedButStuck.message.includes('refreshed its sign-in and stored it')
+    && storedButStuck.message.includes('race.json.lock') && storedButStuck.message.includes('delete that file') && !storedButStuck.message.includes('still held')
+    && (await loadAntigravityAccount('race')).accessToken === 'at-fresh', `${storedButStuck?.message}`);
+  await removeAntigravityAccount('race');
+
   // Google rejects the refresh and the lock then cannot be removed (the stub swaps it for a
   // directory that is not empty): the request reports the lock, and the rejection is kept.
   await addAntigravityAccount('race', pair('dead', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
@@ -407,7 +423,8 @@ header('the store');
   const afterCleared = await getFreshAntigravityAccount().then(() => null, (e) => e);
   globalThis.fetch = realFetch;
   check('a rejected refresh whose lock cannot be removed reports the lock and the rejection, and once it is cleared the rejected token is not offered again',
-    stuck instanceof AntigravityCredentialsUnavailableError && stuck.lockPath === lockOf('race') && stuck.status === 400 && stuck.message.includes('delete that file')
+    stuck instanceof AntigravityCredentialsUnavailableError && stuck.lockPath === lockOf('race') && stuck.status === 400 && stuck.message.includes('Delete that file')
+    && stuck.message.includes('nothing new was stored') && stuck.message.includes('could not be removed afterwards') && stuck.message.includes('race.json.lock')
     && stuck.message.includes('sign in again after that') && afterCleared instanceof AntigravityCredentialsUnavailableError
     && afterCleared.status === 400 && afterCleared.lockPath === undefined && rejectedAsks === 1, `${stuck?.lockPath} ${afterCleared?.status} ${afterCleared?.lockPath} ${rejectedAsks}`);
   await removeAntigravityAccount('race');
@@ -446,6 +463,31 @@ header('the store');
     noLock instanceof AntigravityCredentialsUnavailableError && noLock.lockPath === undefined && noLock.message.includes('lock file could not be made')
     && !noLock.message.includes('could not be written') && lockAsks === 0, `${noLock?.message} ${lockAsks}`);
   await removeAntigravityAccount('race');
+
+  // The lock is had after a wait, the account is gone by then (another process removed it), so nothing
+  // is refreshed or written; and the lock then cannot be removed (unlink fails for the lock alone).
+  await addAntigravityAccount('race', pair('gone', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+  await writeFile(lockOf('race'), '');
+  let goneAsks = 0;
+  globalThis.fetch = async () => { goneAsks++; return new Response('{}', { status: 500 }); };
+  const waiting = getFreshAntigravityAccount(Date.now(), 3000).then(() => null, (e) => e);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await unlink(fileOf('race'));
+  const realUnlink = fsPromises.unlink;
+  fsPromises.unlink = (path, ...rest) => (String(path).endsWith('.lock')
+    ? Promise.reject(Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' }))
+    : realUnlink(path, ...rest));
+  syncBuiltinESMExports();
+  await rm(lockOf('race'));
+  const goneButStuck = await waiting;
+  globalThis.fetch = realFetch;
+  fsPromises.unlink = realUnlink;
+  syncBuiltinESMExports();
+  await rm(lockOf('race'));
+  check('a lock that cannot be removed after a wait that found the account gone claims no refresh and no stored sign-in',
+    goneButStuck instanceof AntigravityCredentialsUnavailableError && goneButStuck.lockPath === lockOf('race') && goneButStuck.message.includes('no refresh was made')
+    && !goneButStuck.message.includes('stored it') && goneButStuck.message.includes('race.json.lock') && goneButStuck.message.includes('delete that file')
+    && goneAsks === 0, `${goneButStuck?.message ?? goneButStuck} ${goneAsks}`);
 
   await addAntigravityAccount('soon', pair('soon', Date.now() + 10 * 60_000), 'proj-soon', CLIENT, SECRET);
   let asked = 0;

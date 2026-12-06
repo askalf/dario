@@ -178,11 +178,13 @@ export async function forwardToAntigravity(
       // credentials, and a Retry-After that is a delay or a date. No other header or byte of it reaches the client.
       // The status and Retry-After do not depend on the body: one that breaks off or runs past the limit
       // leaves the message out. They are sent once the read of it has ended, which the upstream deadline bounds.
+      // A Retry-After that holds one of the account's credentials is left out, however much it looks like a delay.
+      const secrets = [account.accessToken, account.refreshToken, account.clientSecret];
       const retryAfter = upstream.headers.get('retry-after') ?? '';
-      const said = upstreamErrorMessage(await wholeBody(upstream, ERROR_BODY_LIMIT), [account.accessToken, account.refreshToken, account.clientSecret]);
+      const said = upstreamErrorMessage(await wholeBody(upstream, ERROR_BODY_LIMIT), secrets);
       res.writeHead(upstream.status, {
         'Content-Type': 'application/json',
-        ...(validRetryAfter(retryAfter) ? { 'Retry-After': retryAfter } : {}),
+        ...(validRetryAfter(retryAfter) && withoutSecrets(retryAfter, secrets) === retryAfter ? { 'Retry-After': retryAfter } : {}),
         ...baseHeaders,
       });
       res.end(JSON.stringify({ error: { message: said || `Antigravity answered ${upstream.status}`, type: 'upstream_error', param: null, code: 'upstream_refused' } }));

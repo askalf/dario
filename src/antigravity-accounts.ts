@@ -166,15 +166,26 @@ export class AntigravityCredentialsUnavailableError extends Error {
   /**
    * `status` is the token endpoint's answer, 0 when there was none that could
    * be used; it is kept beside `lockPath` when a lock could not be removed
-   * after a rejection. `cause` is 'store' when Google answered and the new record could
+   * after a rejection. `release` is set when the lock named by `lockPath` was
+   * this refresh's own and could not be removed: 'stored' when new tokens had
+   * been written, 'no refresh' when the lock was had and nothing was left to
+   * refresh, 'not stored' when the refresh had failed. Without it, `lockPath` names a
+   * lock that was never had. `cause` is 'store' when Google answered and the new record could
    * not be written, 'lock' when the lock file could not be made and so nothing
    * was asked. The message is the one the client is given, so it names the
    * failure that happened and no other.
    */
-  constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' | 'lock' = 'token') {
+  constructor(alias: string, status: number, lockPath?: string, cause: 'token' | 'store' | 'lock' = 'token', release?: 'stored' | 'not stored' | 'no refresh') {
     const head = `Antigravity account "${alias}" cannot refresh its sign-in`;
-    super(lockPath
-      ? `${head}: its lock file (${alias}.json.lock under ~/.dario/antigravity-accounts) is held by another dario process, or was left by one that stopped during a refresh or could not remove it. If no other dario is running, delete that file.${status === 400 || status === 401 ? ` Google also rejected the stored sign-in (${status}), so sign in again after that: \`dario antigravity remove ${alias}\`, then \`dario add antigravity ${alias} --accept-risk\`.` : ''}`
+    const lockName = `${alias}.json.lock under ~/.dario/antigravity-accounts`;
+    super(lockPath && release === 'stored'
+      ? `Antigravity account "${alias}" refreshed its sign-in and stored it, but its lock file (${lockName}) could not be removed afterwards. Requests are served from the stored sign-in until one needs a refresh, and that one waits on the lock: delete that file.`
+      : lockPath && release === 'no refresh'
+        ? `Antigravity account "${alias}": no refresh was made (the account was gone, or another process had already refreshed it, when the lock was had), but its lock file (${lockName}) could not be removed afterwards. The next refresh waits on the lock: delete that file.`
+      : lockPath && release === 'not stored'
+        ? `${head}: the refresh failed, nothing new was stored, and its lock file (${lockName}) could not be removed afterwards. Delete that file.${status === 400 || status === 401 ? ` Google also rejected the stored sign-in (${status}), so sign in again after that: \`dario antigravity remove ${alias}\`, then \`dario add antigravity ${alias} --accept-risk\`.` : ''}`
+      : lockPath
+        ? `${head}: its lock file (${lockName}) was still held when the wait for it ran out, so no refresh was tried. Another dario process holds it, or one that stopped during a refresh or could not remove it left it there. If no other dario is running, delete that file.`
       : cause === 'store'
         ? `${head}: the refreshed sign-in could not be written to ~/.dario/antigravity-accounts. The next request tries again.`
         : cause === 'lock'
@@ -224,6 +235,8 @@ const rejectedRefresh = new Map<string, { refreshToken: string; status: number }
 async function refreshAntigravityAccount(alias: string, now: number, lockWaitMs: number): Promise<AntigravityAccountCredentials | null> {
   const path = safeAliasPath(alias);
   if (!path) return null;
+  // Whether this call stored new tokens: the lock's callback also ends well when it found nothing to refresh.
+  let published = false;
   try {
     return await withAccountLock(path, lockWaitMs, async () => {
       const creds = await loadAntigravityAccount(alias);
@@ -240,6 +253,7 @@ async function refreshAntigravityAccount(alias: string, now: number, lockWaitMs:
       await publishAccountFile(path, JSON.stringify(updated, null, 2)).catch(() => {
         throw new AntigravityCredentialsUnavailableError(alias, 0, undefined, 'store');
       });
+      published = true;
       return updated;
     });
   } catch (err) {
@@ -248,7 +262,7 @@ async function refreshAntigravityAccount(alias: string, now: number, lockWaitMs:
     if (err instanceof AccountLockReleaseError) {
       // A rejection that came before the lock could not be removed is reported with it: deleting the lock does not bring the sign-in back.
       const refused = err.operation instanceof AntigravityCredentialsUnavailableError ? err.operation.status : 0;
-      throw new AntigravityCredentialsUnavailableError(alias, refused, err.lockPath);
+      throw new AntigravityCredentialsUnavailableError(alias, refused, err.lockPath, 'token', err.completed ? (published ? 'stored' : 'no refresh') : 'not stored');
     }
     // What is left is a lock that could not be made: nothing was asked of Google.
     throw new AntigravityCredentialsUnavailableError(alias, 0, undefined, 'lock');

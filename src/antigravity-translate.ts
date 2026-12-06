@@ -311,7 +311,7 @@ export class AntigravityAnswer {
   private readonly toolCalls: ChatToolCall[] = [];
   private upstreamFinish: string | null = null;
   // Set when Antigravity ends with an outcome that is not a usable answer (an unusable function call),
-  // sends a function call that cannot be handed on as it was sent, or sends content after its finish.
+  // sends a function call that cannot be handed on as it was sent, sends content after its finish, or finishes twice with different outcomes.
   private unusable = false;
   private usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null = null;
   private started = false;
@@ -345,12 +345,15 @@ export class AntigravityAnswer {
         out.push(this.chunk(this.started ? { content: part.text } : { role: 'assistant', content: part.text }, null));
         this.started = true;
       } else if (call !== undefined && call !== null) {
-        // A call is handed on as it was sent or not at all. One with no name is not dropped from among
+        // A whole call is handed on as it was sent or not at all. One with no name is not dropped from among
         // the turn's calls; arguments that were sent and are not an object are not swapped for none,
         // which a tool with optional parameters would run; and a call from an event with a number
         // JavaScript does not keep exactly could carry changed arguments. In each case the turn is
         // unusable, and no call of it is released.
-        if (!isObject(call) || typeof call.name !== 'string' || !call.name || (call.args !== undefined && !isObject(call.args)) || inexact) {
+        // A call that comes in pieces (`partialArgs`, `willContinue`) is not a whole call with no
+        // arguments: pieces are not put together here, so it is not handed on either.
+        if (!isObject(call) || typeof call.name !== 'string' || !call.name || (call.args !== undefined && !isObject(call.args)) || inexact
+          || call.partialArgs !== undefined || call.willContinue === true) {
           this.unusable = true;
           continue;
         }
@@ -363,12 +366,17 @@ export class AntigravityAnswer {
         });
       }
     }
-    if (isObject(candidate) && typeof candidate.finishReason === 'string' && candidate.finishReason) {
-      this.upstreamFinish = candidate.finishReason;
-      if (UNUSABLE.has(candidate.finishReason)) this.unusable = true;
+    // The first finish is the turn's outcome. A different one after it does not replace it (a STOP
+    // after MAX_TOKENS would release a call that was cut short): the turn is unusable.
+    const finish = isObject(candidate) && typeof candidate.finishReason === 'string' && candidate.finishReason
+      ? candidate.finishReason
+      // A prompt Google blocks is answered with no candidate at all.
+      : isObject(response.promptFeedback) && typeof response.promptFeedback.blockReason === 'string' ? 'SAFETY' : null;
+    if (finish !== null) {
+      if (this.upstreamFinish === null) this.upstreamFinish = finish;
+      else if (finish !== this.upstreamFinish) this.unusable = true;
+      if (UNUSABLE.has(finish)) this.unusable = true;
     }
-    // A prompt Google blocks is answered with no candidate at all.
-    if (isObject(response.promptFeedback) && typeof response.promptFeedback.blockReason === 'string') this.upstreamFinish = 'SAFETY';
     const u = response.usageMetadata;
     if (isObject(u) && typeof u.promptTokenCount === 'number') {
       const answer = (typeof u.candidatesTokenCount === 'number' ? u.candidatesTokenCount : 0) + (typeof u.thoughtsTokenCount === 'number' ? u.thoughtsTokenCount : 0);
