@@ -1,0 +1,43 @@
+# A Grok subscription
+
+dario can serve `grok-*` models from a SuperGrok or X Premium subscription, the way it serves `gpt-*` models from a ChatGPT plan.
+
+```bash
+dario add grok          # prints a URL and a short code; approve it in any browser
+dario proxy
+```
+
+Then name a Grok model on the OpenAI endpoint:
+
+```bash
+curl http://localhost:3456/v1/chat/completions \
+  -H "Authorization: Bearer dario" -H "Content-Type: application/json" \
+  -d '{"model":"grok-4","messages":[{"role":"user","content":"hello"}]}'
+```
+
+## What it does
+
+- **Sign-in.** `dario add grok [NAME]` runs xAI's device-code sign-in: dario prints a URL and a code, you approve it in a browser on any device, and dario stores the tokens in `~/.dario/grok-accounts/NAME.json` (owner-only). Nothing is pasted back. `dario grok list` shows what is stored and `dario grok remove NAME` deletes it.
+- **Routing.** A `/v1/chat/completions` request whose model is named `grok-*`, or carries a `grok:` or `xai:` prefix, goes to `https://api.x.ai/v1/chat/completions` with your subscription's access token. The body is forwarded as you sent it, minus the prefix, and the answer comes back unchanged, streams included.
+- **Refresh.** The access token is refreshed half an hour before it expires. If xAI rejects the refresh, requests answer `503` and name the account; sign in again with `dario grok remove NAME`, then `dario add grok NAME`.
+
+## What it does not do yet
+
+- **`/v1/messages`.** A Grok model on the Anthropic endpoint is refused with `400`. There is no Messages translation on this route, so Claude Code and the Anthropic SDKs cannot use it.
+- **`GET /v1/models`.** Grok models are not listed; name the model yourself.
+- **More than one account.** Requests use one account, the first by name. There is no pool, no failover to or from the other plans, and no usage reading.
+- **Plans the API refuses.** If xAI answers `403` for your plan or for a model, dario passes that answer through.
+
+## Which client this is
+
+xAI announced this sign-in for [OpenCode](https://x.ai/news/grok-opencode) and [Kilo Code](https://x.ai/news/grok-kilocode). dario is not one of the tools xAI named. It uses the same public sign-in client those tools ship, and it names itself to xAI: `referrer=dario` at sign-in, `dario/<version>` as its User-Agent there. It does not copy another tool's name or headers.
+
+Whether this use fits your subscription's terms is for you and xAI to decide. xAI can change or close this sign-in at any time; if it does, an API key still works: `dario backend add xai --key=... --base-url=https://api.x.ai/v1`, then `openai:grok-4`.
+
+## Settings
+
+| Variable | Default | Notes |
+|---|---|---|
+| `DARIO_GROK_BASE_URL` | `https://api.x.ai/v1` | where requests are sent |
+| `DARIO_GROK_ISSUER` | `https://auth.x.ai` | the sign-in host: `/oauth2/device/code` and `/oauth2/token` under it |
+| `DARIO_GROK_CLIENT_ID` | the Grok CLI's public client id | the OAuth client used at sign-in and refresh |

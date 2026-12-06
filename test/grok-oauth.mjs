@@ -1,0 +1,130 @@
+// Unit tests for the Grok subscription sign-in (grok-oauth.ts): the device-code
+// request, the token poll and the refresh. Global fetch is replaced; no network.
+
+import {
+  requestGrokDeviceCode,
+  pollGrokDeviceToken,
+  refreshGrokAccessToken,
+  GrokRefreshError,
+  GROK_CLIENT_ID,
+  GROK_DEVICE_CODE_URL,
+  GROK_TOKEN_URL,
+  GROK_SCOPE,
+} from '../dist/grok-oauth.js';
+
+let pass = 0, fail = 0;
+function check(label, cond, detail) {
+  if (cond) { console.log(`  OK ${label}`); pass++; }
+  else { console.log(`  FAIL ${label}${detail !== undefined ? ' :: ' + String(detail).slice(0, 400) : ''}`); fail++; }
+}
+const header = (n) => console.log(`\n=== ${n} ===`);
+
+const originalFetch = globalThis.fetch;
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+/** Replace fetch with a queue of answers; returns the calls it saw. */
+function script(answers) {
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), headers: init.headers, form: Object.fromEntries(new URLSearchParams(String(init.body))) });
+    const next = answers.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  };
+  return calls;
+}
+const device = { deviceCode: 'dev-1', userCode: 'ABCD-EFGH', verificationUrl: 'https://example.test/device', intervalSeconds: 5, expiresInSeconds: 600 };
+/** A clock the injected sleep advances, so a poll loop never waits. */
+function clock() {
+  let t = 1_000_000;
+  const slept = [];
+  return { now: () => t, sleep: async (ms) => { slept.push(ms); t += ms; }, slept };
+}
+
+header('requestGrokDeviceCode');
+{
+  const calls = script([json(200, {
+    device_code: 'dev-1', user_code: 'ABCD-EFGH', verification_uri: 'https://example.test/device',
+    verification_uri_complete: 'https://example.test/device?user_code=ABCD-EFGH', interval: 7, expires_in: 900,
+  })]);
+  const d = await requestGrokDeviceCode();
+  check('posts to the device-code endpoint', calls.length === 1 && calls[0].url === GROK_DEVICE_CODE_URL, calls[0]?.url);
+  check('sends the client id, the scope and dario as referrer',
+    calls[0].form.client_id === GROK_CLIENT_ID && calls[0].form.scope === GROK_SCOPE && calls[0].form.referrer === 'dario', JSON.stringify(calls[0].form));
+  check('names dario in the User-Agent', /^dario\//.test(calls[0].headers['User-Agent']), calls[0].headers['User-Agent']);
+  check('returns the codes, the complete URL, and xAI\'s interval and lifetime',
+    d.deviceCode === 'dev-1' && d.userCode === 'ABCD-EFGH' && d.verificationUrl.endsWith('user_code=ABCD-EFGH') && d.intervalSeconds === 7 && d.expiresInSeconds === 900,
+    JSON.stringify(d));
+
+  script([json(200, { device_code: 'dev-2', user_code: 'WXYZ', verification_uri: 'https://example.test/device', interval: 'NaN' })]);
+  const plain = await requestGrokDeviceCode();
+  check('falls back to the plain URL, a 5 s interval and a 300 s lifetime',
+    plain.verificationUrl === 'https://example.test/device' && plain.intervalSeconds === 5 && plain.expiresInSeconds === 300, JSON.stringify(plain));
+
+  script([json(200, { user_code: 'WXYZ', verification_uri: 'https://example.test/device' })]);
+  check('a response with no device code is an error', await requestGrokDeviceCode().then(() => false, (e) => /missing/.test(e.message)));
+
+  script([json(403, { error: 'forbidden' })]);
+  check('a refused request is an error that carries the status', await requestGrokDeviceCode().then(() => false, (e) => /\(403\)/.test(e.message)));
+}
+
+header('pollGrokDeviceToken');
+{
+  const c = clock();
+  const calls = script([
+    json(400, { error: 'authorization_pending' }),
+    json(400, { error: 'slow_down' }),
+    json(200, { access_token: 'at-1', refresh_token: 'rt-1', expires_in: 21600 }),
+  ]);
+  const before = Date.now();
+  const tokens = await pollGrokDeviceToken(device, c);
+  check('polls the token endpoint with the device grant',
+    calls.length === 3 && calls.every((x) => x.url === GROK_TOKEN_URL && x.form.device_code === 'dev-1' && x.form.client_id === GROK_CLIENT_ID
+      && x.form.grant_type === 'urn:ietf:params:oauth:grant-type:device_code'), JSON.stringify(calls.map((x) => x.form)));
+  check('waits the interval before each poll, 5 s longer after slow_down', JSON.stringify(c.slept) === '[5000,5000,10000]', JSON.stringify(c.slept));
+  check('returns the tokens with an expiry from expires_in',
+    tokens.accessToken === 'at-1' && tokens.refreshToken === 'rt-1' && Math.abs(tokens.expiresAt - before - 21_600_000) < 5000, JSON.stringify(tokens));
+
+  for (const error of ['access_denied', 'authorization_denied']) {
+    script([json(400, { error })]);
+    check(`${error} ends the poll as refused`, await pollGrokDeviceToken(device, clock()).then(() => false, (e) => /refused/.test(e.message)));
+  }
+  script([json(400, { error: 'expired_token' })]);
+  check('expired_token ends the poll as expired', await pollGrokDeviceToken(device, clock()).then(() => false, (e) => /expired/.test(e.message)));
+
+  const pending = script(Array.from({ length: 200 }, () => json(400, { error: 'authorization_pending' })));
+  check('a code nobody approves stops at its lifetime', await pollGrokDeviceToken(device, clock()).then(() => false, (e) => /expired/.test(e.message)));
+  check('and polled no more often than the interval allows', pending.length === 120, pending.length);
+
+  script([json(500, { error: 'server_error' })]);
+  check('any other error ends the poll with the status', await pollGrokDeviceToken(device, clock()).then(() => false, (e) => /\(500\)/.test(e.message)));
+
+  script([json(200, { access_token: 'at-1' })]);
+  check('a success with no refresh token is an error', await pollGrokDeviceToken(device, clock()).then(() => false, (e) => /missing required fields/.test(e.message)));
+}
+
+header('refreshGrokAccessToken');
+{
+  const calls = script([json(200, { access_token: 'at-2', refresh_token: 'rt-2', expires_in: 3600 })]);
+  const rotated = await refreshGrokAccessToken('rt-1');
+  check('posts the refresh grant with the client id',
+    calls[0].url === GROK_TOKEN_URL && calls[0].form.grant_type === 'refresh_token' && calls[0].form.refresh_token === 'rt-1' && calls[0].form.client_id === GROK_CLIENT_ID,
+    JSON.stringify(calls[0].form));
+  check('returns the new pair', rotated.accessToken === 'at-2' && rotated.refreshToken === 'rt-2');
+
+  script([json(200, { access_token: 'at-3' })]);
+  const kept = await refreshGrokAccessToken('rt-1');
+  const before = Date.now();
+  check('an answer with no refresh token keeps the one that was sent', kept.accessToken === 'at-3' && kept.refreshToken === 'rt-1');
+  check('an answer with no expires_in is taken to last an hour', Math.abs(kept.expiresAt - before - 3_600_000) < 5000, kept.expiresAt - before);
+
+  script([json(400, { error: 'invalid_grant' })]);
+  check('a rejected refresh throws GrokRefreshError with the status',
+    await refreshGrokAccessToken('rt-1').then(() => false, (e) => e instanceof GrokRefreshError && e.status === 400));
+  script([new Error('socket hang up')]);
+  check('no response throws GrokRefreshError with status 0',
+    await refreshGrokAccessToken('rt-1').then(() => false, (e) => e instanceof GrokRefreshError && e.status === 0));
+}
+
+globalThis.fetch = originalFetch;
+console.log(`\n${pass} pass, ${fail} fail`);
+process.exit(fail ? 1 : 0);

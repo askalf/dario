@@ -61,6 +61,17 @@ const CASES = [
   ['fallback armed but empty pool → no fallback (503s)', { isOpenAIPath: true, model: 'claude-opus-4-8', hasOpenAIBackend: true, poolFallbackModel: 'gpt-4o-mini', poolSize: 0 }, 'claude', null],
   ['fallback armed but no backend → no fallback', { isOpenAIPath: true, model: 'claude-opus-4-8', hasOpenAIBackend: false, poolFallbackModel: 'gpt-4o-mini', poolSize: 2 }, 'claude', null],
   ['fallback + gpt model on chat path → openai primary (no fallback needed)', { isOpenAIPath: true, model: 'gpt-4o', hasOpenAIBackend: true, poolFallbackModel: 'gpt-4o-mini', poolSize: 2 }, 'openai', null],
+
+  ['chat path, grok model, grok account → grok', { isOpenAIPath: true, model: 'grok-4', hasGrokAccount: true }, 'grok', null],
+  ['chat path, grok model, NO grok account → claude', { isOpenAIPath: true, model: 'grok-4' }, 'claude', null],
+  ['anthropic path, grok model, grok account → claude (chat path only)', { model: 'grok-4', hasGrokAccount: true }, 'claude', null],
+  ['forced grok, any model, grok account → grok', { isOpenAIPath: true, model: 'some-model', forcedProvider: 'grok', hasGrokAccount: true }, 'grok', null],
+  ['forced grok w/ gpt model + backend, grok account → grok (not the backend)', { isOpenAIPath: true, model: 'gpt-4o', forcedProvider: 'grok', hasGrokAccount: true, hasOpenAIBackend: true }, 'grok', null],
+  ['forced grok w/ a codex-listed model + codex account → grok (not codex)', { isOpenAIPath: true, model: 'gpt-6-sol', forcedProvider: 'grok', hasGrokAccount: true, hasCodexAccount: true, codexModels: ['gpt-6-sol'] }, 'grok', null],
+  ['forced grok w/ gpt model + backend, NO grok account → claude (not the backend)', { isOpenAIPath: true, model: 'gpt-4o', forcedProvider: 'grok', hasOpenAIBackend: true }, 'claude', null],
+  ['forced openai w/ grok model + backend + grok account → openai', { isOpenAIPath: true, model: 'grok-4', forcedProvider: 'openai', hasOpenAIBackend: true, hasGrokAccount: true }, 'openai', null],
+  ['forced claude w/ grok model + grok account → claude', { isOpenAIPath: true, model: 'grok-4', forcedProvider: 'claude', hasGrokAccount: true }, 'claude', null],
+  ['chat path, claude model, grok account → claude', { isOpenAIPath: true, model: 'claude-opus-4-8', hasGrokAccount: true }, 'claude', null],
 ];
 
 header('route() reproduces the routing decision');

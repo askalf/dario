@@ -1,0 +1,168 @@
+/**
+ * xAI Grok OAuth primitives: the device-code sign-in for a Grok subscription
+ * (SuperGrok or X Premium) and the token refresh.
+ *
+ * Standalone, like codex-oauth.ts. The client id is the Grok CLI's public one,
+ * the value OpenCode and Kilo Code (the two tools xAI announced a subscription
+ * sign-in for) carry in their own source. dario names itself in `referrer` and
+ * in its User-Agent, as they do.
+ *
+ * Device code only (RFC 8628). The browser flow needs a loopback callback on
+ * the machine the browser runs on, and dario usually runs somewhere else.
+ */
+import { darioVersion } from './version.js';
+
+const ISSUER = (process.env.DARIO_GROK_ISSUER || 'https://auth.x.ai').replace(/\/+$/, '');
+export const GROK_CLIENT_ID = process.env.DARIO_GROK_CLIENT_ID || 'b1a00492-073a-47ea-816f-4c329264a828';
+export const GROK_DEVICE_CODE_URL = `${ISSUER}/oauth2/device/code`;
+export const GROK_TOKEN_URL = `${ISSUER}/oauth2/token`;
+export const GROK_SCOPE = 'openid profile email offline_access grok-cli:access api:access';
+const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
+
+export interface GrokTokens {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+}
+
+export interface GrokDeviceCode {
+  deviceCode: string;
+  userCode: string;
+  /** Where the person approves the sign-in: the complete URL when xAI gives one, else the plain one. */
+  verificationUrl: string;
+  /** Seconds between polls, as xAI asked. */
+  intervalSeconds: number;
+  /** Seconds until the device code lapses. */
+  expiresInSeconds: number;
+}
+
+/**
+ * A refresh the token endpoint rejected. `status` tells a dead grant (400 or
+ * 401: asking again never helps) from an outage (5xx, or 0 when no response
+ * arrived: it may clear on its own).
+ */
+export class GrokRefreshError extends Error {
+  readonly status: number;
+  constructor(status: number, bodySnippet: string) {
+    super(`Grok token refresh failed (${status}): ${bodySnippet}`);
+    this.name = 'GrokRefreshError';
+    this.status = status;
+  }
+}
+
+function formHeaders(): Record<string, string> {
+  return {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Accept: 'application/json',
+    'User-Agent': `dario/${darioVersion()}`,
+  };
+}
+
+/** A count of seconds from xAI, or `fallback` when it is missing, not a number, or not positive. */
+function positiveSeconds(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+interface TokenResponse {
+  access_token?: unknown;
+  refresh_token?: unknown;
+  expires_in?: unknown;
+}
+
+/**
+ * Tokens from a token response. A refresh may answer without a new refresh
+ * token; the one that was sent (`currentRefresh`) then stays in use. With no
+ * `expires_in` the access token is taken to last an hour.
+ */
+function parseTokens(json: TokenResponse | null, currentRefresh?: string): GrokTokens {
+  const access = typeof json?.access_token === 'string' ? json.access_token : '';
+  const refresh = typeof json?.refresh_token === 'string' && json.refresh_token ? json.refresh_token : currentRefresh ?? '';
+  if (!access || !refresh) {
+    throw new Error(`Grok token response missing required fields: ${JSON.stringify(Object.keys(json ?? {}))}`);
+  }
+  return { accessToken: access, refreshToken: refresh, expiresAt: Date.now() + positiveSeconds(json?.expires_in, 3600) * 1000 };
+}
+
+/** Ask xAI for a device code. The person approves it at `verificationUrl`. */
+export async function requestGrokDeviceCode(): Promise<GrokDeviceCode> {
+  const res = await fetch(GROK_DEVICE_CODE_URL, {
+    method: 'POST',
+    headers: formHeaders(),
+    body: new URLSearchParams({ client_id: GROK_CLIENT_ID, scope: GROK_SCOPE, referrer: 'dario' }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Grok device code request failed (${res.status}): ${body.slice(0, 200)}`);
+  }
+  const json = await res.json() as Record<string, unknown>;
+  const deviceCode = typeof json.device_code === 'string' ? json.device_code : '';
+  const userCode = typeof json.user_code === 'string' ? json.user_code : '';
+  const complete = typeof json.verification_uri_complete === 'string' ? json.verification_uri_complete : '';
+  const plain = typeof json.verification_uri === 'string' ? json.verification_uri : '';
+  if (!deviceCode || !userCode || !(complete || plain)) {
+    throw new Error('Grok device code response is missing device_code, user_code or verification_uri');
+  }
+  return {
+    deviceCode,
+    userCode,
+    verificationUrl: complete || plain,
+    intervalSeconds: positiveSeconds(json.interval, 5),
+    expiresInSeconds: positiveSeconds(json.expires_in, 300),
+  };
+}
+
+/**
+ * Poll the token endpoint until the person approves the device code, refuses
+ * it, or it lapses. `sleep` and `now` are injectable so a test does not wait.
+ */
+export async function pollGrokDeviceToken(
+  device: GrokDeviceCode,
+  deps: { sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
+): Promise<GrokTokens> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = deps.now ?? (() => Date.now());
+  const deadline = now() + device.expiresInSeconds * 1000;
+  let intervalMs = device.intervalSeconds * 1000;
+  while (now() < deadline) {
+    await sleep(intervalMs);
+    const res = await fetch(GROK_TOKEN_URL, {
+      method: 'POST',
+      headers: formHeaders(),
+      body: new URLSearchParams({ grant_type: DEVICE_CODE_GRANT, client_id: GROK_CLIENT_ID, device_code: device.deviceCode }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await res.text().catch(() => '');
+    let json: Record<string, unknown> | null = null;
+    try { json = JSON.parse(text) as Record<string, unknown>; } catch { /* not JSON: handled below */ }
+    if (res.ok) return parseTokens(json);
+    const error = typeof json?.error === 'string' ? json.error : '';
+    if (error === 'authorization_pending') continue;
+    if (error === 'slow_down') { intervalMs += 5000; continue; }
+    if (error === 'access_denied' || error === 'authorization_denied') throw new Error('The Grok sign-in was refused in the browser.');
+    if (error === 'expired_token') break;
+    throw new Error(`Grok device token exchange failed (${res.status}): ${text.slice(0, 200)}`);
+  }
+  throw new Error('The Grok sign-in code expired before it was approved. Run the command again.');
+}
+
+/** Refresh an access token. Throws GrokRefreshError when the endpoint answers anything but 2xx. */
+export async function refreshGrokAccessToken(refreshToken: string): Promise<GrokTokens> {
+  let res: Response;
+  try {
+    res = await fetch(GROK_TOKEN_URL, {
+      method: 'POST',
+      headers: formHeaders(),
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: GROK_CLIENT_ID }),
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (err) {
+    throw new GrokRefreshError(0, err instanceof Error ? err.message.slice(0, 200) : 'no response');
+  }
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new GrokRefreshError(res.status, body.slice(0, 200));
+  }
+  return parseTokens(await res.json() as TokenResponse, refreshToken);
+}

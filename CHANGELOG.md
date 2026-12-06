@@ -13,6 +13,8 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+- **A Grok subscription can serve `grok-*` models.** `dario add grok [NAME]` signs in to a SuperGrok or X Premium account with xAI's device-code flow (approve a short code in a browser) and stores it under `~/.dario/grok-accounts`. A `/v1/chat/completions` request naming a `grok-*` model, or a `grok:` or `xai:` prefix, is then sent to `api.x.ai` with that account's token and answered unchanged; before, it was refused as a model no provider lists. `dario grok list` and `dario grok remove NAME` manage the accounts. `/v1/messages` does not serve Grok models, they are not in `GET /v1/models`, and one account serves at a time. See [docs/grok.md](docs/grok.md). Addresses #1959.
+
 ## [6.25.7] - 2026-12-04
 
 - **Claude Code 2.1.337 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.336.

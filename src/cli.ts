@@ -62,6 +62,8 @@ import { removeAccountEverywhere, type SharedRemovalResult } from './account-syn
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
 import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
 import { describeCodexWindow, type CodexUsageView } from './codex-usage.js';
+import { listGrokAccountAliases, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias } from './grok-accounts.js';
+import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
 import { listBackends, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
@@ -1979,6 +1981,95 @@ async function codex() {
   process.exit(1);
 }
 
+/**
+ * Grok subscription accounts (SuperGrok or X Premium): list, add, remove.
+ * Sign-in is xAI's device-code flow: approve a short code in a browser on any
+ * device, with no redirect to paste back. Served on /v1/chat/completions.
+ */
+async function grok() {
+  const sub = args[1];
+
+  if (!sub || sub === 'list') {
+    const aliases = await listGrokAccountAliases();
+    console.log('');
+    console.log('  dario — Grok accounts');
+    console.log('  ─────────────────────');
+    console.log('');
+    if (aliases.length === 0) {
+      console.log('  No Grok accounts yet.');
+      console.log('    dario add grok');
+      console.log('');
+      return;
+    }
+    const now = Date.now();
+    for (const [i, alias] of aliases.entries()) {
+      const a = await loadGrokAccount(alias);
+      const mins = a ? Math.floor(Math.max(0, a.expiresAt - now) / 60000) : 0;
+      const state = !a ? 'unreadable' : mins > 0 ? `token expires in ${mins}m` : 'token expired (refreshed on the next request)';
+      console.log(`    ${alias.padEnd(20)} ${state}${i === 0 ? '   (serves requests)' : ''}`);
+    }
+    console.log('');
+    return;
+  }
+
+  if (sub === 'add') {
+    const alias = args[2];
+    if (!alias || !isValidGrokAlias(alias)) {
+      console.error('');
+      console.error('  Usage: dario grok add <alias>   (letters, numbers, dot, underscore, dash)');
+      console.error('');
+      process.exit(1);
+    }
+    if ((await listGrokAccountAliases()).includes(alias)) {
+      console.error(`[dario] Grok account "${alias}" already exists. Remove it first with \`dario grok remove ${alias}\`.`);
+      process.exit(1);
+    }
+    try {
+      const device = await requestGrokDeviceCode();
+      console.log('');
+      console.log('  Open this URL on any device and sign in with the account that holds');
+      console.log('  your SuperGrok or X Premium subscription:');
+      console.log('');
+      console.log(`  ${device.verificationUrl}`);
+      console.log('');
+      console.log(`  Code: ${device.userCode}`);
+      console.log('');
+      console.log('  Waiting for approval...');
+      await addGrokAccount(alias, await pollGrokDeviceToken(device));
+      console.log('');
+      console.log(`  Added Grok account "${alias}".`);
+      console.log('  A running proxy serves it from the next request: name a grok-* model');
+      console.log('  on /v1/chat/completions.');
+      console.log('');
+    } catch (err) {
+      console.error(`[dario] Failed to add Grok account: ${(err as Error).message}`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (sub === 'remove' || sub === 'rm') {
+    const alias = args[2];
+    if (!alias) {
+      console.error('');
+      console.error('  Usage: dario grok remove <alias>');
+      console.error('');
+      process.exit(1);
+    }
+    if (await removeGrokAccount(alias)) {
+      console.log(`[dario] Grok account "${alias}" removed.`);
+    } else {
+      console.error(`[dario] No Grok account "${alias}" found.`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  console.error(`[dario] Unknown grok subcommand: ${sub}`);
+  console.error('Usage: dario grok [list|add <alias>|remove <alias>]');
+  process.exit(1);
+}
+
 async function backend() {
   const sub = args[1];
 
@@ -2193,6 +2284,11 @@ export const FULL_HELP = `
     dario add altman [NAME]  Attach a ChatGPT subscription — the same thing
                              as 'dario codex add', named by whose plan it is.
                              'dario add amodei' attaches a Claude account.
+    dario add grok [NAME]    Attach a Grok subscription (SuperGrok or X
+                             Premium): approve a code in a browser. Serves
+                             grok-* models on /v1/chat/completions.
+    dario grok list          List Grok-subscription accounts.
+    dario grok remove NAME   Remove a Grok-subscription account.
     dario backend list       List configured OpenAI-compat backends
     dario backend add NAME --key=sk-... [--base-url=...]
                              Add an OpenAI-compat backend (OpenAI, OpenRouter, Groq, etc.)
@@ -3364,12 +3460,18 @@ async function add() {
   const who = (args[1] ?? '').toLowerCase();
   const CODEX = new Set(['altman', 'chatgpt', 'openai', 'codex', 'gpt']);
   const CLAUDE = new Set(['amodei', 'claude', 'anthropic']);
+  const GROK = new Set(['grok', 'xai']);
 
   if (CODEX.has(who)) {
     // Reshape argv into the `codex add [NAME]` form and reuse that one path.
     args[2] = args[2] ?? who;
     args[1] = 'add';
     return codex();
+  }
+  if (GROK.has(who)) {
+    args[2] = args[2] ?? 'grok';
+    args[1] = 'add';
+    return grok();
   }
   if (CLAUDE.has(who)) {
     if (args[2]) {
@@ -3387,8 +3489,9 @@ async function add() {
   console.error('');
   console.error('    dario add altman [NAME]   a ChatGPT subscription (Codex backend)');
   console.error('    dario add amodei          a Claude subscription (adds a pool seat)');
+  console.error('    dario add grok [NAME]     a Grok subscription (SuperGrok or X Premium)');
   console.error('');
-  console.error('  Aliases: altman = chatgpt/openai/codex/gpt, amodei = claude/anthropic.');
+  console.error('  Aliases: altman = chatgpt/openai/codex/gpt, amodei = claude/anthropic, grok = xai.');
   console.error('');
   process.exit(1);
 }
@@ -3429,6 +3532,7 @@ const commands: Record<string, () => Promise<void>> = {
   keys,
   add,
   codex,
+  grok,
   backend,
   shim,
   subagent,
