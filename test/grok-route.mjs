@@ -7,7 +7,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -129,7 +129,7 @@ const anthropicFetch = async (url) => {
 
 const origLog = console.log;
 console.log = (...a) => { const s = a.map(String).join(' '); if (/^\s*(OK|FAIL) |^\n?===/.test(s)) origLog(...a); };
-const { startProxy } = await import('../dist/proxy.js');
+const { startProxy, modelForLog } = await import('../dist/proxy.js');
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
   pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, fetchImpl: anthropicFetch,
@@ -305,8 +305,10 @@ header('a refresh xAI rejects');
   const before = chats.length;
   const tokensBefore = tokenCalls.length;
   const r = await chat('grok-4');
-  check('the client gets a 503 that names the account and the way back in',
-    r.status === 503 && r.body.includes('"account":"solo"') && r.body.includes('dario add grok solo') && r.headers.get('x-dario-upstream-rejection') === 'credential_rejected',
+  const refusedBody = JSON.parse(r.body);
+  check('the client gets a 503 whose error.message names the account and the way back in',
+    r.status === 503 && refusedBody.account === 'solo' && refusedBody.error.type === 'server_error' && refusedBody.error.code === 'grok_account_unavailable'
+    && refusedBody.error.message.includes('"solo"') && refusedBody.error.message.includes('dario add grok solo') && r.headers.get('x-dario-upstream-rejection') === 'credential_rejected',
     `${r.status} ${r.body.slice(0, 300)}`);
   check('xAI is not asked with the expired token', chats.length === before, chats.length - before);
   const again = await chat('grok-4');
@@ -322,8 +324,9 @@ header('a refresh xAI cannot answer');
   await storeGrok('grok-at-old', 'grok-rt-3', Date.now() - 1000);
   tokenAnswer = () => ({ status: 502, body: { error: 'bad gateway' } });
   const down = await chat('grok-4');
-  check('the client gets a 503 that says the next request tries again, not to sign in again',
-    down.status === 503 && down.body.includes('The next request tries again') && !down.body.includes('dario add grok') && down.headers.get('x-dario-upstream-rejection') === null,
+  const downMessage = JSON.parse(down.body).error?.message ?? '';
+  check('the client gets a 503 whose error.message says the next request tries again, not to sign in again',
+    down.status === 503 && downMessage.includes('The next request tries again') && !downMessage.includes('dario add grok') && down.headers.get('x-dario-upstream-rejection') === null,
     `${down.status} ${down.body.slice(0, 300)}`);
   const before = chats.length;
   const calls = claude.calls;
@@ -340,6 +343,32 @@ header('a refresh xAI cannot answer');
   check('and the next request refreshes again, once xAI answers', back.status === 200 && chats.at(-1).auth === 'Bearer grok-at-4', `${back.status} ${chats.at(-1)?.auth}`);
   const stored = JSON.parse(await readFile(grokFile, 'utf-8'));
   check('an answer with no new refresh token keeps the stored one', stored.refreshToken === 'grok-rt-3', stored.refreshToken);
+}
+
+header('a store that cannot be listed');
+{
+  // A file where the store's directory should be: the listing fails with something other than "not there".
+  const storeDir = dirname(grokFile);
+  await rename(storeDir, `${storeDir}.aside`);
+  await writeFile(storeDir, 'not a directory');
+  const before = chats.length;
+  const calls = claude.calls;
+  const bare = await chat('grok-4');
+  await unlink(storeDir);
+  await rename(`${storeDir}.aside`, storeDir);
+  const bareError = JSON.parse(bare.body).error;
+  check('a bare grok-* request is answered 503 with the reason in error.message, and goes to no provider',
+    bare.status === 503 && bareError?.type === 'server_error' && bareError.message.includes('could not be read') && chats.length === before && claude.calls === calls,
+    `${bare.status} ${bare.body.slice(0, 300)} ${chats.length - before} ${claude.calls - calls}`);
+  const back = await chat('grok-4');
+  check('and the route serves again once the store can be listed', back.status === 200, back.status);
+}
+
+header('a model name in the log');
+{
+  check('control characters and bytes outside ASCII are shown as ?, so a name cannot forge a line or drive the terminal',
+    modelForLog('grok-4\n[dario] forged\x1b[2J\u009b\u2028é') === 'grok-4?[dario] forged?[2J???');
+  check('a long name is cut at 120 characters', modelForLog('g'.repeat(500)) === `${'g'.repeat(120)}...` && modelForLog('grok-4') === 'grok-4');
 }
 
 console.log = origLog;

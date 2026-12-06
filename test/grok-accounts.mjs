@@ -5,7 +5,7 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, rename, mkdir, rmdir } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, stat, unlink, readdir, symlink, rename, mkdir, rmdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -107,7 +107,8 @@ header('dario proxy --model');
 header('the store');
 {
   const { getFreshGrokAccount, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias, parseGrokModel, withModelName, modelValueSpan, GrokCredentialsUnavailableError } = await import('../dist/grok-accounts.js');
-  const { AccountLockedError } = await import('../dist/account-lock.js');
+  const { AccountLockedError, AccountLockReleaseError, withAccountLock } = await import('../dist/account-lock.js');
+  const { listGrokAccountAliases } = await import('../dist/grok-accounts.js');
   const one = await getFreshGrokAccount();
   check('the serving account is the first by name', one?.alias === 'work' && one.accessToken === 'grok-at-1', one?.alias);
   check('alias guard', isValidGrokAlias('work.2') && !isValidGrokAlias('../x') && !isValidGrokAlias('') && !isValidGrokAlias('a/b'));
@@ -160,6 +161,21 @@ header('the store');
     && (process.platform === 'win32' || ((await stat(live)).mode & 0o777) === 0o600), `${tmpUsed} ${await ofPublished()}`);
   await unlink(live);
   await unlink(`${live}.tmp`);
+
+  // A lock that cannot be removed: the operation under it swaps it for a directory that is not empty.
+  const heldLock = `${fileOf('held')}.lock`;
+  const jam = async () => { await unlink(heldLock); await mkdir(heldLock); await writeFile(join(heldLock, 'x'), ''); };
+  const afterDone = await withAccountLock(fileOf('held'), 200, async () => { await jam(); return 'done'; }).then(() => null, (e) => e);
+  check('a lock that cannot be removed after its operation finished is an error that names it and says the operation finished',
+    afterDone instanceof AccountLockReleaseError && afterDone.lockPath === heldLock && afterDone.completed === true && afterDone.message.includes('finished'), `${afterDone?.name} ${afterDone?.message}`);
+  await rm(heldLock, { recursive: true });
+  const afterFailed = await withAccountLock(fileOf('held'), 200, async () => { await jam(); throw new Error('the write failed'); }).then(() => null, (e) => e);
+  check('and after an operation that failed, one that carries both failures',
+    afterFailed instanceof AccountLockReleaseError && afterFailed.completed === false && afterFailed.message.includes('the write failed') && afterFailed.message.includes(heldLock), `${afterFailed?.name} ${afterFailed?.message}`);
+  await rm(heldLock, { recursive: true });
+  const ownError = await withAccountLock(fileOf('held'), 200, async () => { throw new Error('the write failed'); }).then(() => null, (e) => e);
+  check('an operation that fails with its lock removed throws its own error',
+    ownError?.message === 'the write failed' && !(ownError instanceof AccountLockReleaseError) && (await stat(heldLock).then(() => true, () => false)) === false, `${ownError?.name} ${ownError?.message}`);
 
   const pair = (n, expiresAt = Date.now() + 6 * 3_600_000) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, expiresAt });
   const taken = await addGrokAccount('work', pair('other')).then(() => null, (e) => e.message);
@@ -327,6 +343,23 @@ header('the store');
   check('a file that is not an account record loads as null', (await loadGrokAccount('aaa')) === null);
   await addGrokAccount('zzz', pair('z'));
   check('and, sorting first, leaves no account to serve', (await getFreshGrokAccount()) === null);
+
+  // A store that cannot be listed (a file where its directory should be) is an error, not an
+  // empty store; a store that is not there is an empty one.
+  const storeDir = dirname(fileOf('x'));
+  await rename(storeDir, `${storeDir}.aside`);
+  const absent = await listGrokAccountAliases().then((v) => v, (e) => e);
+  await writeFile(storeDir, 'not a directory');
+  const unlistable = await listGrokAccountAliases().then(() => null, (e) => e);
+  const unservable = await getFreshGrokAccount().then(() => null, (e) => e);
+  const listed = await runCli(['grok', 'list']);
+  await unlink(storeDir);
+  await rename(`${storeDir}.aside`, storeDir);
+  check('with no store directory the list is empty', Array.isArray(absent) && absent.length === 0, String(absent));
+  check('a store that cannot be listed throws, from the listing and from the account read',
+    unlistable instanceof Error && unlistable.code !== 'ENOENT' && unservable instanceof Error && unservable.code === unlistable.code, `${unlistable?.code} ${unservable?.code}`);
+  check('and `dario grok list` reports it and exits 1, not "no accounts"',
+    listed.code === 1 && listed.out.includes('could not be read') && !listed.out.includes('No Grok accounts yet'), `${listed.code} ${listed.out.slice(0, 200)}`);
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);
