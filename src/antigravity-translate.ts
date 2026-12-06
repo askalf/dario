@@ -418,7 +418,10 @@ export class AntigravityAnswer {
     const candidates: unknown[] = Array.isArray(response.candidates) ? response.candidates : [];
     const first: unknown = candidates[0];
     const sent = (v: unknown): boolean => v !== undefined && v !== null;
-    if (candidates.length > 1 || (isObject(first) && sent(first.index) && first.index !== 0) || sent(response.error) || (isObject(event) && sent(event.error))) {
+    // An index is only known to be 0 when the event's numbers were kept exactly: `1e-400` parses as 0, so
+    // an index that was sent in an event with an inexact number is not taken for the candidate asked for,
+    // on a finish-only event as on any other.
+    if (candidates.length > 1 || (isObject(first) && sent(first.index) && (first.index !== 0 || inexact)) || sent(response.error) || (isObject(event) && sent(event.error))) {
       this.unusable = true;
       return out;
     }

@@ -369,6 +369,27 @@ header('an answer');
     check('one-character parts across many events reach the bound by their count, long before by their characters, and no call is released',
       tiny.overflow === true && tinyEvents < 40 && tiny.finished === false && tiny.failed === true
       && tiny.completion().choices[0].message.tool_calls === undefined && tiny.completion().choices[0].message.content === '', `${tinyEvents}`);
+    {
+      // Through the wire parser: a held call for candidate 0, then a finish-only event whose index is not 0 on
+      // the wire and parses as 0.
+      const wire = 'data: {"candidates":[{"index":0,"content":{"parts":[{"functionCall":{"name":"f","args":{"a":1}}}]}}]}\n\n'
+        + 'data: {"candidates":[{"index":1e-400,"finishReason":"STOP"}]}\n\n';
+      const exact = wire.replace('1e-400', '0');
+      const through = (text, keepText) => {
+        const reader = new SseData();
+        const answer = new AntigravityAnswer('i', 'm', 1, keepText);
+        const events = reader.push(text);
+        for (const e of events) answer.push(e, reader.inexact(e));
+        return { answer, index: events[1].candidates[0].index };
+      };
+      const tinyWhole = through(wire, true);
+      const tinyStream = through(wire, false);
+      const zeroWhole = through(exact, true);
+      check('a finish whose candidate index is not 0 on the wire but parses as 0 does not release the held call, in either shape; an index that is 0 on the wire does',
+        tinyWhole.index === 0 && tinyWhole.answer.finished === false && tinyWhole.answer.completion().choices[0].message.tool_calls === undefined
+        && tinyStream.answer.finished === false && !JSON.stringify(tinyStream.answer.close(false)).includes('tool_calls')
+        && zeroWhole.answer.finished === true && zeroWhole.answer.completion().choices[0].message.tool_calls?.length === 1, JSON.stringify(tinyWhole.answer.completion()));
+    }
     const pieces = { candidates: [{ content: { parts: [{ functionCall: { name: 'f', partialArgs: [{ jsonPath: '$.path', stringValue: 'a' }], willContinue: true } }] }, finishReason: 'STOP' }] };
     const partial = new AntigravityAnswer('i', 'm', 1);
     partial.push(pieces);
