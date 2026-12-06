@@ -83,15 +83,25 @@ interface TokenResponse {
 }
 
 /**
+ * Whether `value` is an access token that can be sent: printable ASCII with no space in it. `fetch`
+ * refuses other text as a header value, and its error can quote the value, which the forwarder prints
+ * under `--verbose`. So other text is not taken as a token, from the token endpoint or from a stored record.
+ */
+export function isAccessToken(value: unknown): value is string {
+  return typeof value === 'string' && /^[\x21-\x7e]+$/.test(value);
+}
+
+/**
  * Tokens from a token response. A refresh may answer without a new refresh
  * token; the one that was sent (`currentRefresh`) then stays in use. With no
  * `expires_in` the access token is taken to last an hour.
  */
 function parseTokens(json: TokenResponse | null, currentRefresh?: string): GrokTokens {
-  const access = typeof json?.access_token === 'string' ? json.access_token : '';
+  const sent = json?.access_token;
+  const access = isAccessToken(sent) ? sent : '';
   const refresh = typeof json?.refresh_token === 'string' && json.refresh_token ? json.refresh_token : currentRefresh ?? '';
   if (!access || !refresh) {
-    throw new Error('The xAI token endpoint answered without an access token and a refresh token');
+    throw new Error('The xAI token endpoint answered without a usable access token and a refresh token');
   }
   return { accessToken: access, refreshToken: refresh, expiresAt: Date.now() + positiveSeconds(json?.expires_in, 3600) * 1000 };
 }
