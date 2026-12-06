@@ -232,6 +232,37 @@ header('a pinned seat is resolved once, whatever it can load');
   check('nothing left the machine', outbound.length === 0, outbound.join(', '));
 }
 
+header('a pinned seat is routed on its list as loaded, not on the copy cached before');
+{
+  const DROPPED = 'gpt-alpha-dropped';
+  const realNow = Date.now;
+  backend.clearCodexModelCache();
+  accounts._resetCodexPoolForTest();
+  // alpha's cached list is past its lifetime and holds a model alpha has dropped since
+  CATALOGS.alpha = [BASE, DROPPED];
+  Date.now = () => realNow() - 11 * 60_000;
+  await backend.getCodexModelSlugs(seat('alpha', SIX_HOURS));
+  Date.now = realNow;
+  CATALOGS.alpha = [BASE];
+  check('the cached copy still holds the dropped model', backend.peekCodexModelSlugs('alpha')?.includes(DROPPED) === true);
+  process.env.DARIO_CODEX_ACCOUNT = 'alpha';
+  let backendBefore = state.apiKeyBackendHits;
+  state.seen.length = 0;
+  const dropped = await askChat(DROPPED);
+  check('alpha is not sent a model its refreshed list no longer has', state.seen.length === 0, JSON.stringify(state.seen));
+  check('the request is routed as a model no seat lists', state.apiKeyBackendHits === backendBefore + 1, `${dropped.status} ${dropped.body.slice(0, 160)}`);
+  // a peer's cached list still counts: bravo cannot be asked, and the model only it lists stays on the subscription
+  await backend.getCodexModelSlugs(seat('bravo', SIX_HOURS));
+  backendBefore = state.apiKeyBackendHits;
+  state.seen.length = 0;
+  const peers = await askChat(BRAVO_ONLY);
+  check('a model only a peer lists stays on the subscription under the pin',
+    state.apiKeyBackendHits === backendBefore && state.seen.length === 1 && state.seen[0].alias === 'alpha',
+    `${peers.status} ${JSON.stringify(state.seen)} ${state.apiKeyBackendHits - backendBefore}`);
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  check('no seat is left held or in flight', idleEverywhere(), loads());
+}
+
 codexStub.close();
 await rm(tmpHome, { recursive: true, force: true });
 console.log(`\n${pass} pass, ${fail} fail`);

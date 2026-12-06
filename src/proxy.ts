@@ -355,6 +355,7 @@ interface UnownedCodexFollowUp {
   seat: CodexAccountCredentials | null;
   miss: string | null;
   catalog: readonly string[];
+  aliases: readonly string[];
 }
 
 function configuredCodexCatalog(aliases: readonly string[]): readonly string[] {
@@ -370,11 +371,11 @@ async function resolveUnownedCodexFollowUp(previousResponseId: string): Promise<
     const anySeat = await selectCodexAccount(undefined, { byLoad: false });
     if (anySeat) catalog = (await loadCodexSeatOnce(anySeat)).models;
   }
-  if (seat) return { seat, miss: null, catalog };
+  if (seat) return { seat, miss: null, catalog, aliases };
   const miss = pinned
     ? `dario does not know which ChatGPT account issued previous_response_id ${previousResponseId}, and DARIO_CODEX_ACCOUNT names "${pinned}", which is not configured. Send the full input instead, or set DARIO_CODEX_ACCOUNT to the issuing account.`
     : `dario does not know which ChatGPT account issued previous_response_id ${previousResponseId} (it was served before a restart, or is older than the last 2000 responses), and no other account can look it up. Send the full input instead, or set DARIO_CODEX_ACCOUNT to the issuing account.`;
-  return { seat: null, miss, catalog };
+  return { seat: null, miss, catalog, aliases };
 }
 
 function codexStickyKeyForBody(body: Buffer): string | null {
@@ -5469,7 +5470,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             modelFit: (alias: string) => codexModelFit(requestedModel, peekCodexModelSlugs(alias)),
           };
           let codexSeatToLoad: CodexAccountCredentials | null = null;
-          let codexRoutingCatalog: readonly string[] | null = null;
+          // Set when the request is routed on every configured seat's list and sent to one seat.
+          let codexRoutingAliases: readonly string[] | null = null;
           let codexDestinationModels: readonly string[] = [];
           let codexBlocked: BlockedCodexModel | null = null;
           // A follow-up to a response a ChatGPT account issued goes to that account unless the
@@ -5492,7 +5494,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           } else if (codexFollowUpId && await hasAnyCodexAccount()) {
             const unowned = await resolveUnownedCodexFollowUp(codexFollowUpId);
-            codexRoutingCatalog = unowned.catalog;
+            codexRoutingAliases = unowned.aliases;
             codexModels = unowned.catalog;
             if (unowned.seat) {
               codexClaim = claimCodexSeat(unowned.seat);
@@ -5502,7 +5504,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           } else if (await hasAnyCodexAccount()) {
             if (process.env.DARIO_CODEX_ACCOUNT) {
-              codexRoutingCatalog = configuredCodexCatalog(await listCodexAccountAliases());
+              codexRoutingAliases = await listCodexAccountAliases();
               codexClaim = await claimCodexAccount(process.env.DARIO_CODEX_ACCOUNT);
               codexSeatToLoad = codexClaim?.account ?? null;
             } else {
@@ -5532,7 +5534,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             });
             codexCreds = load.creds;
             codexDestinationModels = load.models;
-            codexModels = codexRoutingCatalog ? [...new Set([...codexRoutingCatalog, ...load.models])] : load.models;
+            // The seat just loaded speaks for itself: its list as loaded stands in for its cached
+            // one, which can be an expired copy that still holds a model the seat no longer lists.
+            // Every other seat is read from its cache, askable or not.
+            const destination = codexSeatToLoad.alias;
+            codexModels = codexRoutingAliases
+              ? [...new Set([...configuredCodexCatalog(codexRoutingAliases.filter((alias) => alias !== destination)), ...load.models])]
+              : load.models;
             codexUnavailable = load.unavailable;
           }
           const codexRouteModel = codexWireModel(requestedModel, codexModels).model;
@@ -5699,6 +5707,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // the peer pickers never return a seat already in it.
             let served = false;
             let codexSeatLeftDeclined: string | null = null;
+            // The effort a ChatGPT seat reads off the name, kept for the Claude half of the chain.
+            // A seat reads it off only when it lists the base and not the name as written, so this
+            // is the reading of the seat the request was for (the cooling one when none is asked)
+            // or of a peer that took the retry. It is not passed to any seat: each seat is sent
+            // its own reading, and a seat that lists the suffixed name gets no effort from it.
+            let codexReadEffort = codexWireModel(requestedModel, codexBlocked?.models ?? codexDestinationModels).effort;
             if (codexAvailable) {
               const codexTried = new Set<string>();
               let codexSeat: CodexAccountCredentials | null = codexCreds;
@@ -5773,6 +5787,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   }
                   codexSeat = loaded.creds;
                   wire = codexWireModel(requestedModel, loaded.models);
+                  codexReadEffort ??= wire.effort;
                   console.log(`[dario] codex seat ${declined} declined — retrying this request on ${peer.alias}`);
                   rebindCodexSticky(codexStickyKey, declined, peer.alias);
                 }
@@ -5813,8 +5828,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // naming `claude:opus:high` on the request is. Selection parsed the
             // suffix and then dropped it, so the rebuilt Claude request carried
             // the pool default instead (dario#1161). A chain entry with no
-            // suffix leaves whatever the request itself asked for.
-            if (claudeTarget?.effort) requestEffort = claudeTarget.effort;
+            // suffix leaves whatever the request itself asked for: an effort
+            // already read from the name above, else a Responses client's
+            // separate `reasoning.effort` (the swap above replaced the name whose
+            // suffix carried it), else the suffix a ChatGPT seat read off.
+            const translatedEffort = responsesEffortSuffix !== null ? parseEffortSuffix(`${requestedModel}${responsesEffortSuffix}`).effort : undefined;
+            requestEffort = claudeTarget?.effort ?? requestEffort ?? translatedEffort ?? codexReadEffort;
             console.log(`[dario] #${requestCount} codex unavailable -> claude pool as ${claudeTargetModel}${claudeTarget?.effort ? ` (effort: ${claudeTarget.effort})` : ''}`);
             // Copy so the type matches the ArrayBuffer-backed buffer this
             // handler threads through (Buffer.concat's), as the other in-place

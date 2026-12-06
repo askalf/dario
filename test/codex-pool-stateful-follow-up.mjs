@@ -25,7 +25,7 @@ const DELTA_ONLY = 'gpt-delta-only';
 const SUFFIXED = 'gpt-suffix';
 const CATALOG_SLUG = { delta: DELTA_ONLY, echo: SUFFIXED, foxtrot: `${SUFFIXED}:high` };
 
-const state = { rateLimit: new Set(), unauthorized: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0, duringRefresh: null };
+const state = { rateLimit: new Set(), retryAfter: '120', unauthorized: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0, duringRefresh: null };
 const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
 
 const codexStub = createServer((req, res) => {
@@ -65,7 +65,7 @@ const codexStub = createServer((req, res) => {
         return;
       }
       if (state.rateLimit.has(alias)) {
-        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '120' });
+        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': state.retryAfter });
         res.end(JSON.stringify({ error: { message: 'rate limited', type: 'rate_limit_error' } }));
         return;
       }
@@ -122,14 +122,15 @@ const outbound = refuseOutboundFetch({ claudeModels: ['claude-sonnet-5'] });
 const { startProxy } = await import('../dist/proxy.js');
 const accounts = await import('../dist/codex-accounts.js');
 
-const claude = { messages: 0 };
-const anthropicFetch = async (url) => {
+const claude = { messages: 0, effort: null };
+const anthropicFetch = async (url, init) => {
   if (String(url).includes('/v1/models')) {
     return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-5', type: 'model' }] }), {
       status: 200, headers: { 'content-type': 'application/json' },
     });
   }
   claude.messages++;
+  try { claude.effort = JSON.parse(Buffer.from(init?.body ?? '{}').toString()).output_config?.effort ?? null; } catch { claude.effort = null; }
   return new Response(JSON.stringify({ error: { message: 'claude fallback reached' } }), {
     status: 500, headers: { 'content-type': 'application/json' },
   });
@@ -179,6 +180,46 @@ header('the Claude fallback is armed for an ordinary request');
   check('every seat declined, then Claude was asked', claude.messages === 1 && state.seen.length === SEATS.length,
     `${claude.messages} ${state.seen.map((s) => s.alias).join(',')}`);
   state.rateLimit.clear();
+  accounts._resetCodexPoolForTest();
+}
+
+header('the effort the client asked for goes with a request the Claude fallback takes');
+{
+  const chat = (model) => fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: `probe ${Math.random()}` }] }),
+  }).then((r) => r.text());
+  const cases = [
+    ['a suffix on a Responses model', () => ask({ model: `${SLUG}:low` })],
+    ['a separate reasoning.effort', () => ask({ model: SLUG, effort: 'low' })],
+    ['a suffix on a chat completions model', () => chat(`${SLUG}:low`)],
+  ];
+  // every seat declines with nothing to wait for, so no cool-down outlives a case
+  for (const alias of SEATS) state.rateLimit.add(alias);
+  state.retryAfter = '0';
+  for (const [label, send] of cases) {
+    state.seen.length = 0;
+    claude.effort = null;
+    const before = claude.messages;
+    await send();
+    check(`${label}: every seat was asked for ${SLUG} and declined`,
+      state.seen.length === SEATS.length && state.seen.every((s) => s.model === SLUG), JSON.stringify(state.seen));
+    check(`${label}: Claude was asked at low`, claude.messages === before + 1 && claude.effort === 'low', `${claude.messages - before} ${claude.effort}`);
+  }
+  state.rateLimit.clear();
+  state.retryAfter = '120';
+  // every seat still cooling from an earlier request: none is asked, and Claude gets the same effort
+  for (const alias of SEATS) accounts.noteCodexDecline(alias, 120_000);
+  for (const [label, send] of cases) {
+    state.seen.length = 0;
+    claude.effort = null;
+    const before = claude.messages;
+    await send();
+    check(`${label}: with every seat cooling, no seat is asked and Claude is asked at low`,
+      state.seen.length === 0 && claude.messages === before + 1 && claude.effort === 'low',
+      `${state.seen.map((s) => s.alias).join(',')} ${claude.messages - before} ${claude.effort}`);
+  }
   accounts._resetCodexPoolForTest();
 }
 
