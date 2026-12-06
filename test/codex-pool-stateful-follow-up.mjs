@@ -23,7 +23,8 @@ const SLUG = 'gpt-target';
 const SEATS = ['alpha', 'bravo', 'charlie'];
 const DELTA_ONLY = 'gpt-delta-only';
 const SUFFIXED = 'gpt-suffix';
-const CATALOG_SLUG = { delta: DELTA_ONLY, echo: SUFFIXED, foxtrot: `${SUFFIXED}:high` };
+const COOL = 'gpt-cool';
+const CATALOG_SLUG = { delta: DELTA_ONLY, echo: SUFFIXED, foxtrot: `${SUFFIXED}:high`, hotel: `${COOL}:low`, india: COOL };
 
 const state = { rateLimit: new Set(), retryAfter: '120', unauthorized: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0, duringRefresh: null };
 const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
@@ -220,6 +221,35 @@ header('the effort the client asked for goes with a request the Claude fallback 
       state.seen.length === 0 && claude.messages === before + 1 && claude.effort === 'low',
       `${state.seen.map((s) => s.alias).join(',')} ${claude.messages - before} ${claude.effort}`);
   }
+  accounts._resetCodexPoolForTest();
+}
+
+header('with no seat asked, the effort is read on the list of the cooling seat the request was for');
+{
+  // hotel lists the suffixed name as a slug of its own, india lists the base: two readings of one name
+  const pair = ['hotel', 'india'];
+  for (const alias of pair) await writeFile(join(codexDir, `${alias}.json`), JSON.stringify(seat(alias)));
+  accounts.resetCodexPresenceCache();
+  for (const alias of pair) {
+    process.env.DARIO_CODEX_ACCOUNT = alias;
+    await ask({ model: CATALOG_SLUG[alias] });
+  }
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  for (const [soonest, later, expected] of [['india', 'hotel', 'low'], ['hotel', 'india', 'not low']]) {
+    accounts._resetCodexPoolForTest();
+    accounts.noteCodexDecline(soonest, 60_000);
+    accounts.noteCodexDecline(later, 120_000);
+    state.seen.length = 0;
+    claude.effort = null;
+    const before = claude.messages;
+    await ask({ model: `${COOL}:low` });
+    check(`${soonest} recovers first: no seat is asked and Claude is asked once`, state.seen.length === 0 && claude.messages === before + 1,
+      `${state.seen.map((s) => s.alias).join(',')} ${claude.messages - before}`);
+    check(`${soonest} recovers first: Claude's effort is ${expected}, as ${soonest} reads the name`,
+      expected === 'low' ? claude.effort === 'low' : claude.effort !== 'low', claude.effort);
+  }
+  for (const alias of pair) await unlink(join(codexDir, `${alias}.json`));
+  accounts.resetCodexPresenceCache();
   accounts._resetCodexPoolForTest();
 }
 

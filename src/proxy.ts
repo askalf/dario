@@ -261,6 +261,8 @@ async function loadCodexSeatOnce(seat: CodexAccountCredentials): Promise<CodexSe
 interface CoolingCodexSeat {
   alias: string;
   retryAfterMs: number;
+  /** This seat's own list: how it reads the name is not how another listing seat reads it. */
+  models: readonly string[];
 }
 
 interface BlockedCodexModel {
@@ -330,7 +332,7 @@ async function resolveUnpinnedCodexSeat(
         if (failure) {
           fittingFailure ??= { creds: null, models, unavailable: new CodexCredentialsUnavailableError(seat.alias, failure) };
         } else if (retryAfterMs > 0 && (!cooling || retryAfterMs < cooling.retryAfterMs)) {
-          cooling = { alias: seat.alias, retryAfterMs };
+          cooling = { alias: seat.alias, retryAfterMs, models };
         }
       }
     }
@@ -5709,10 +5711,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             let codexSeatLeftDeclined: string | null = null;
             // The effort a ChatGPT seat reads off the name, kept for the Claude half of the chain.
             // A seat reads it off only when it lists the base and not the name as written, so this
-            // is the reading of the seat the request was for (the cooling one when none is asked)
-            // or of a peer that took the retry. It is not passed to any seat: each seat is sent
-            // its own reading, and a seat that lists the suffixed name gets no effort from it.
-            let codexReadEffort = codexWireModel(requestedModel, codexBlocked?.models ?? codexDestinationModels).effort;
+            // is the reading of one seat's own list: the seat the request was for, or the cooling
+            // seat the answer would name when none is asked, or a peer that took the retry. It is
+            // not passed to any seat: each seat is sent its own reading, and a seat that lists the
+            // suffixed name gets no effort from it.
+            let codexReadEffort = codexWireModel(requestedModel, codexCooling?.models ?? codexDestinationModels).effort;
             if (codexAvailable) {
               const codexTried = new Set<string>();
               let codexSeat: CodexAccountCredentials | null = codexCreds;
