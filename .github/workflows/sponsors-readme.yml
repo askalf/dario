@@ -32,7 +32,7 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@6d0c908fbf4f75202ac0c19f0efd7dc8442e3aa8 # main 2026-12-04, askalf/ci#291
+      - uses: askalf/ci/actions/checkout-with-retry@98fcd109276f182dc135112ed6db29642b9b7f57 # main 2026-12-07, askalf/ci#293
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -71,7 +71,7 @@ jobs:
       # block is derived state, so the PR carries no-changelog.
       - name: Open or refresh the PR
         if: steps.sync.outputs.changed == 'true'
-        uses: askalf/ci/actions/drift-report@6d0c908fbf4f75202ac0c19f0efd7dc8442e3aa8 # main 2026-12-04, askalf/ci#291
+        uses: askalf/ci/actions/drift-report@98fcd109276f182dc135112ed6db29642b9b7f57 # main 2026-12-07, askalf/ci#293
         with:
           label: no-changelog
           label-color: EDEDED
