@@ -49,7 +49,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@6d0c908fbf4f75202ac0c19f0efd7dc8442e3aa8 # main 2026-12-04, askalf/ci#291
+      - uses: askalf/ci/actions/checkout-with-retry@98fcd109276f182dc135112ed6db29642b9b7f57 # main 2026-12-07, askalf/ci#293
 
       - name: Run dario doctor drift check
         id: check
@@ -98,7 +98,7 @@ jobs:
       # closed on the first clean run. Exit 2 (doctor could not run) touches nothing.
       - name: Report
         if: steps.check.outputs.exit_code == '1' || steps.check.outputs.exit_code == '0'
-        uses: askalf/ci/actions/drift-report@6d0c908fbf4f75202ac0c19f0efd7dc8442e3aa8 # main 2026-12-04, askalf/ci#291
+        uses: askalf/ci/actions/drift-report@98fcd109276f182dc135112ed6db29642b9b7f57 # main 2026-12-07, askalf/ci#293
         with:
           label: dario-doctor-drift
           label-color: D93F0B
