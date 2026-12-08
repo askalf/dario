@@ -1342,6 +1342,10 @@ interface ProxyOptions {
    * `DARIO_POOL_HEADROOM_FLOOR` / config `pool.headroomFloor`.
    */
   poolHeadroomFloor?: string | number;
+  /** Overrides the shared floor for the five-hour window. */
+  poolHeadroomFloor5h?: string | number;
+  /** Overrides the shared floor for the weekly window and its per-model buckets. */
+  poolHeadroomFloor7d?: string | number;
   /**
    * Share rate-limit readings and sticky bindings with other instances
    * through the refresh-lock service (pool-sync.ts). Needs
@@ -2286,10 +2290,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const accountsList = await loadAllAccounts();
   const poolStrategy = resolvePoolStrategy(opts.poolStrategy);
   const poolHeadroomFloor = resolvePoolHeadroomFloor(opts.poolHeadroomFloor);
-  const poolHeadroomFloorExplicit = parsePoolHeadroomFloor(opts.poolHeadroomFloor) !== null;
-  const pool = new AccountPool(poolStrategy, poolHeadroomFloorExplicit ? poolHeadroomFloor : undefined);
-  if (poolHeadroomFloorExplicit) {
-    console.log(`[dario] Pool headroom floor: ${Math.round(poolHeadroomFloor * 100)}% — a seat at or below it is left alone: sticky sessions rebind off it, new conversations skip it`);
+  const overrides = {
+    fiveHour: parsePoolHeadroomFloor(opts.poolHeadroomFloor5h ?? process.env.DARIO_POOL_HEADROOM_FLOOR_5H) ?? undefined,
+    sevenDay: parsePoolHeadroomFloor(opts.poolHeadroomFloor7d ?? process.env.DARIO_POOL_HEADROOM_FLOOR_7D) ?? undefined,
+  };
+  const explicitFloor = parsePoolHeadroomFloor(opts.poolHeadroomFloor) !== null
+    || overrides.fiveHour !== undefined || overrides.sevenDay !== undefined;
+  const pool = new AccountPool(poolStrategy, explicitFloor ? poolHeadroomFloor : undefined, overrides);
+  if (pool.hardHeadroomFloor) {
+    const { fiveHour, sevenDay } = pool.headroomFloors;
+    console.log(`[dario] Pool headroom floors: 5h ${Math.round(fiveHour * 1000) / 10}%, 7d ${Math.round(sevenDay * 1000) / 10}%. Sticky sessions rebind and new conversations skip seats at or below either floor.`);
   }
 
   // Two aliases that are one account (same OAuth account uuid) are one
@@ -2353,10 +2363,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   }
   // Always named, the default included: a deployment that overrides the
   // default should be visible at a glance, and one that does not should say so.
-  console.log(`  Pool strategy: ${describePoolStrategy(poolStrategy, pool.headroomFloor)}`);
+  console.log(`  Pool strategy: ${describePoolStrategy(poolStrategy, pool.headroomFloor, pool.headroomFloors)}`);
   // ChatGPT seats: same strategy and floor. Each seat is read from
   // /wham/usage (no model call) at most once per DARIO_CODEX_USAGE_POLL_MS.
-  setCodexRouting({ strategy: poolStrategy, floor: pool.headroomFloor });
+  setCodexRouting({ strategy: poolStrategy, floor: pool.headroomFloor, overrides });
   const codexUsagePollMs = resolveCodexUsagePollMs(process.env['DARIO_CODEX_USAGE_POLL_MS']);
   let codexUsageTimer: NodeJS.Timeout | null = null;
   if (codexUsagePollMs > 0) {
@@ -3927,7 +3937,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // The routing the running process uses — the only surface that can
         // report a --pool-strategy flag (doctor and `accounts list` read env
         // and config). null with no pool.
-        pool: pool.size > 0 ? { strategy: pool.strategy, headroomFloor: pool.headroomFloor, accounts: pool.size } : null,
+        pool: pool.size > 0 ? {
+          strategy: pool.strategy,
+          headroomFloor: pool.headroomFloor,
+          headroomFloor5h: pool.headroomFloors.fiveHour,
+          headroomFloor7d: pool.headroomFloors.sevenDay,
+          accounts: pool.size,
+        } : null,
       }));
       return;
     }

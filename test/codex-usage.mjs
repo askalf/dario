@@ -160,6 +160,32 @@ header('order: the pool strategy over readings');
   check('a seat at or under the floor goes last in every strategy', order('fill-first').endsWith(',alpha') && order('expiring-first').endsWith(',alpha') && order('headroom').endsWith(',alpha'), `${order('fill-first')} | ${order('expiring-first')} | ${order('headroom')}`);
 }
 
+header('order: per-window floors use the reported duration');
+{
+  usage._resetCodexUsageForTest();
+  const seats = [{ alias: 'alpha' }, { alias: 'bravo' }];
+  const short = { usedPercent: 89, windowMinutes: 300, resetAt: NOW + 3_600_000 };
+  const long = { usedPercent: 80, windowMinutes: 10080, resetAt: NOW + 86_400_000 };
+  const record = (alias, primary, secondary) =>
+    usage.recordCodexUsage(alias, { primary, secondary, limitReached: null, observedAt: NOW, source: 'headers' });
+  record('alpha', long, short);
+  record('bravo', short, { ...long, usedPercent: 79 });
+  const routing = { strategy: 'fill-first', floor: 0.05, overrides: { fiveHour: 0.1, sevenDay: 0.2 } };
+  check('the seat at its weekly floor comes last even with the weekly window in primary',
+    accounts.orderCodexSeats(seats, NOW, routing)[0].alias === 'bravo');
+  check('the weekly floor stops applying when that reading rolls over',
+    accounts.orderCodexSeats(seats, long.resetAt, routing)[0].alias === 'alpha');
+
+  usage._resetCodexUsageForTest();
+  const roomy = { usedPercent: 10, windowMinutes: 10080, resetAt: NOW + 86_400_000 };
+  record('alpha', { ...short, usedPercent: 90 }, roomy);
+  record('bravo', { ...short, usedPercent: 50 }, roomy);
+  check('a seat with 10% five-hour headroom keeps its place under the shared 5% floor',
+    accounts.orderCodexSeats(seats, NOW, { strategy: 'fill-first', floor: 0.05 })[0].alias === 'alpha');
+  check('the same seat comes last when the five-hour override is 10%',
+    accounts.orderCodexSeats(seats, NOW, { strategy: 'fill-first', floor: 0.05, overrides: { fiveHour: 0.1 } })[0].alias === 'bravo');
+}
+
 // ---------------------------------------------------------------------------
 header('selectCodexAccount: new conversations follow headroom, bound ones stay put');
 // ---------------------------------------------------------------------------

@@ -29,6 +29,8 @@ process.env.HOME = tmpHome; process.env.USERPROFILE = tmpHome;
 delete process.env.DARIO_API_KEY;
 delete process.env.DARIO_HOST;
 delete process.env.DARIO_POOL_HEADROOM_FLOOR;
+delete process.env.DARIO_POOL_HEADROOM_FLOOR_5H;
+delete process.env.DARIO_POOL_HEADROOM_FLOOR_7D;
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const configPath = join(tmpHome, '.dario', 'config.json');
 await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
@@ -120,6 +122,20 @@ header('startup: an invalid or empty flag refuses to start');
   check('empty flag stops before the host guard', !empty.err.includes('Refusing to start proxy'));
 }
 
+header('startup: window flags validate and shadow the same window environment');
+{
+  const env = { DARIO_POOL_HEADROOM_FLOOR_5H: '95%' };
+  const invalid = await runProxy({}, ['--pool-headroom-floor-7d=95%']);
+  check('invalid weekly flag is rejected before starting', invalid.code === 1
+    && invalid.err.includes('Invalid --pool-headroom-floor-7d') && !reachedHostGuard(invalid), invalid.err);
+  const warning = await runProxy(env, ['--pool-headroom-floor=10%']);
+  check('invalid window env falls back to the shared floor', reachedHostGuard(warning)
+    && floorWarnings(warning)[0]?.includes('Using the shared 10% floor.'), warning.err);
+  const override = await runProxy(env, ['--pool-headroom-floor-5h=5%']);
+  check('valid window flag shadows invalid env', reachedHostGuard(override)
+    && floorWarnings(override).length === 0, override.err);
+}
+
 // doctor: a configured account puts runChecks on the Pool routing path.
 await writeFile(join(tmpHome, '.dario', 'accounts', 'only.json'), JSON.stringify({
   alias: 'only',
@@ -181,6 +197,14 @@ header('doctor: valid and unset values produce no row');
   check('valid config: no Pool headroom floor row', valid.floor.length === 0, JSON.stringify(valid.floor));
 }
 
+header('doctor: independent env and config overrides share the legacy fallback');
+{
+  await writeFile(configPath, JSON.stringify({ pool: { headroomFloor: 0.1, headroomFloor5h: 0.15, headroomFloor7d: 0.25 } }));
+  process.env.DARIO_POOL_HEADROOM_FLOOR_7D = '20%';
+  const { routing } = await floorRow();
+  check('doctor shows effective floors from config and env', routing?.detail.includes('5h 15% / 7d 20%'), routing?.detail);
+  delete process.env.DARIO_POOL_HEADROOM_FLOOR_7D;
+}
 delete process.env.DARIO_POOL_HEADROOM_FLOOR;
 await rm(tmpHome, { recursive: true, force: true }).catch(() => {});
 console.log(`\n${pass} passed, ${fail} failed`);

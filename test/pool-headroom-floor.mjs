@@ -292,6 +292,33 @@ header('a seat below the floor on two windows parks until the later reset');
   check('after the 7d reset, a 5h reading with no reset is probed', pool.select()?.alias === 'only');
 }
 
+header('independent 5h and 7d floors');
+{
+  const pool = new AccountPool('fill-first', 0.05, { fiveHour: 0.1, sevenDay: 0.2 });
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const shortReset = (now + 60_000) / 1000;
+  const longReset = (now + 120_000) / 1000;
+  addAccount(pool, 'alpha', { util5h: 0.89, util7d: 0.79 });
+  addAccount(pool, 'beta', { util5h: 0.89, util7d: 0.8 });
+  check('both windows above their own floor are eligible', pool.selectSticky('session')?.alias === 'alpha');
+  pool.updateRateLimits('alpha', { ...EMPTY_SNAPSHOT, util5h: 0.9, util7d: 0.79,
+    claim: 'five_hour', reset: shortReset, updatedAt: now });
+  pool.updateRateLimits('beta', { ...EMPTY_SNAPSHOT, util5h: 0.89, util7d: 0.8,
+    claim: 'seven_day', reset: longReset, reset7d: longReset, updatedAt: now });
+  check('either window at its threshold parks the seat and breaks affinity', pool.selectSticky('session') === null);
+  check('the pool reports the earliest available seat', pool.parkedUntil(now) === shortReset * 1000);
+  pool.updateRateLimits('alpha', { ...EMPTY_SNAPSHOT, util5h: 0.9, util7d: 0.8,
+    claim: 'five_hour', reset: shortReset, reset7d: longReset, updatedAt: now + 1 });
+  check('both binding windows keep a seat parked until the later reset', pool.parkedUntil(now) === longReset * 1000);
+
+  const weekly = new AccountPool('headroom', undefined, { sevenDay: 0.2 });
+  addAccount(weekly, 'weekly');
+  weekly.updateRateLimits('weekly', { ...EMPTY_SNAPSHOT, util5h: 0.95, util7d: 0.1,
+    perModel7d: { sonnet: 0.8 }, claim: 'seven_day_sonnet', reset: longReset, updatedAt: now });
+  check('weekly model utilization uses the 7d floor', weekly.parkedUntil(now, 'sonnet') === longReset * 1000);
+  check('the 5h window inherits the default floor', weekly.select()?.alias === 'weekly');
+}
+
 header('headroomFloorProblem');
 {
   check('unset and empty are not problems', headroomFloorProblem(undefined) === null && headroomFloorProblem(null) === null && headroomFloorProblem('  ') === null);

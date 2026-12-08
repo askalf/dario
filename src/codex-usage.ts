@@ -9,6 +9,7 @@
  * codex-backend can both import it without a cycle.
  */
 
+import type { PoolHeadroomFloors } from './pool.js';
 import { clampTimerMs } from './timer-ms.js';
 
 export interface CodexUsageWindow {
@@ -491,12 +492,36 @@ export function codexHeadroom(alias: string, now: number = Date.now(), grant?: s
  * says neither.
  */
 export function usageHeadroom(u: CodexUsage, now: number = Date.now()): number | null {
-  const windows = [u.primary, u.secondary].filter((w): w is CodexUsageWindow => w !== null);
-  const rolled = windows.length > 0 && windows.every((w) => w.resetAt !== null && w.resetAt <= now);
-  if (u.limitReached && !rolled) return 0;
-  const used = windows.map((w) => effectiveUsed(w, now)).filter((x): x is number => x !== null);
+  if (activeLimitReached(u, now)) return 0;
+  const used = [u.primary, u.secondary].map((w) => effectiveUsed(w, now)).filter((x): x is number => x !== null);
   if (used.length === 0) return null;
   return (100 - Math.max(...used)) / 100;
+}
+
+/** The limit flag stands until every window it could refer to has rolled; with no window at all it stands. */
+function activeLimitReached(usage: CodexUsage, now: number): boolean {
+  const windows = [usage.primary, usage.secondary].filter((w): w is CodexUsageWindow => w !== null);
+  const rolled = windows.length > 0 && windows.every((w) => w.resetAt !== null && w.resetAt <= now);
+  return Boolean(usage.limitReached) && !rolled;
+}
+
+/** Check each reported duration against its floor, on the reading of the login named (`grant`). Unknown durations use the shared floor. */
+export function codexAboveHeadroomFloor(
+  alias: string,
+  now: number,
+  floor: number,
+  overrides: Partial<PoolHeadroomFloors> = {},
+  grant?: string | null,
+): boolean {
+  const usage = readingFor(alias, grant);
+  if (!usage) return 1 > floor;
+  if (activeLimitReached(usage, now)) return false;
+  return [usage.primary, usage.secondary].every((w) => {
+    if (!w) return true;
+    const windowFloor = w.windowMinutes === 300 ? overrides.fiveHour
+      : w.windowMinutes === 10080 ? overrides.sevenDay : undefined;
+    return (100 - (effectiveUsed(w, now) ?? 0)) / 100 > (windowFloor ?? floor);
+  });
 }
 
 /**
