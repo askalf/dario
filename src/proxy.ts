@@ -4823,8 +4823,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
        */
       const sameModelTarget = (): ContinuationTarget | null => {
         const m = parseClientBody()?.model;
-        return typeof m === 'string' && m.length > 0 ? { model: m, label: `${m} (same model)` } : null;
+        return typeof m === 'string' && m.length > 0 ? { model: m, label: `${m} (same model)`, ...storedThreadLeg() } : null;
       };
+      /**
+       * What a resume's target carries when this request may belong to a stored
+       * thread. The resume is a new request: it says itself what it resumes, so
+       * any ChatGPT seat it reaches (the continuation target below, or the
+       * same-model resume's own fallback from a spent Claude pool) is picked
+       * under this request's key.
+       */
+      const storedThreadLeg = (): { headers?: Record<string, string> } =>
+        storedThreadRequests.has(req) ? { headers: { [STORED_THREAD_LEG_HEADER]: '1' } } : {};
       const loopbackHeaders = (): Record<string, string> => {
         const h: Record<string, string> = {};
         if (apiKey) h['x-api-key'] = apiKey;
@@ -4975,9 +4984,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         return {
           model: `codex:${pick.model}${pick.effort ? `:${pick.effort}` : ''}`,
           label: `${pick.model} (codex ${creds.alias})`,
-          // The resume is a new request: it says itself that it resumes a
-          // stored thread's request, so it is picked under the key used above.
-          ...(storedThreadRequests.has(req) ? { headers: { [STORED_THREAD_LEG_HEADER]: '1' } } : {}),
+          ...storedThreadLeg(),
         };
       };
 

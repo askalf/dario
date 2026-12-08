@@ -714,7 +714,7 @@ export interface ContinuationTarget {
   model: string;
   /** Human-readable, for the log line and the SSE comment. */
   label: string;
-  /** Extra headers for the loopback request to this target. The continuation's own headers win. */
+  /** Extra headers for the loopback request to this target, names in lower case. The request's own headers are written after them. */
   headers?: Record<string, string>;
 }
 
@@ -875,7 +875,7 @@ export class MidstreamGuard {
       r.onBeforeResume?.();
       const res = await fetchImpl(`${r.loopbackBase}${path}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', ...target.headers, [CONTINUATION_HEADER]: String((this.o.depth ?? 0) + 1), [CONTINUATION_OF_HEADER]: String(this.o.requestNo), ...r.loopbackHeaders },
+        headers: { ...target.headers, 'content-type': 'application/json', [CONTINUATION_HEADER]: String((this.o.depth ?? 0) + 1), [CONTINUATION_OF_HEADER]: String(this.o.requestNo), ...r.loopbackHeaders },
         body: JSON.stringify(body),
         signal: abort.signal,
       });

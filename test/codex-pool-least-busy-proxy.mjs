@@ -127,7 +127,8 @@ const anthropicFetch = async (url) => {
   // What the ChatGPT seats hold while a Claude request is upstream.
   state.loadsAtClaude = loads();
   // One plan entry per Claude request (the stream-resume section): `die`
-  // streams part of an answer and drops it, `refuse` answers 502.
+  // streams part of an answer and drops it, `refuse` answers 502, `spent`
+  // answers the 429 of a pool with nothing left.
   const mode = state.claudePlan.shift();
   if (mode === 'die') return new Response(dyingClaudeStream(), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   if (mode === 'refuse') {
@@ -135,7 +136,7 @@ const anthropicFetch = async (url) => {
       status: 502, headers: { 'content-type': 'application/json' },
     });
   }
-  if (state.claudeExhausted) {
+  if (state.claudeExhausted || mode === 'spent') {
     return new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }), {
       status: 429,
       headers: {
@@ -377,6 +378,17 @@ header('the resume of a stored request whose Claude stream died is picked from t
   state.seen.length = 0;
   await askResponses({ model: 'claude-sonnet-5', store: false }, text);
   check('a stateless request resumed the same way stays with its conversation', servedBy() === 'bravo' && state.claudePlan.length === 0, `${servedBy()} plan left ${state.claudePlan.length}`);
+  // The resume on the same model can itself be turned away by a spent Claude
+  // pool and fall back to a ChatGPT seat. That is the stored request's resume too.
+  const other = `thread ${Math.random()}`;
+  state.seen.length = 0;
+  await askResponses({ store: false }, other);
+  check('another stateless conversation is placed on the less busy seat', servedBy() === 'bravo', servedBy());
+  state.claudePlan = ['die', 'spent'];
+  state.seen.length = 0;
+  const viaFallback = await askResponses({ model: 'claude-sonnet-5' }, other);
+  check('a stored request whose same-model resume falls back from a spent Claude pool is finished by the first seat in the order',
+    viaFallback === 200 && servedBy() === 'alpha' && state.claudePlan.length === 0, `${viaFallback} ${servedBy()} plan left ${state.claudePlan.length}`);
   idle('alpha');
   check('no seat is held afterwards', await noneHeld(), loads());
 }
