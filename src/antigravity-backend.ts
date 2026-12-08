@@ -52,7 +52,9 @@ export async function loadAntigravityProject(accessToken: string): Promise<strin
   if (!res.ok) {
     // The decoded error.message is redacted, not the raw text: a token quoted with JSON escapes
     // would not match the token in the raw body, and would be printed in a form that decodes back to it.
-    const said = upstreamErrorMessage(await wholeBody(res, CONTROL_BODY_LIMIT), [accessToken]);
+    // The CLI prints this message. Decoding turned an escaped line break or other control character
+    // into the character itself, so each is replaced by a space and the refusal stays one line.
+    const said = upstreamErrorMessage(await wholeBody(res, CONTROL_BODY_LIMIT), [accessToken]).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
     throw new Error(`Antigravity refused the account (${res.status}): ${said.slice(0, 200)}`);
   }
   const json = await controlJson(res, 'the Antigravity project lookup') as { cloudaicompanionProject?: unknown } | null;
