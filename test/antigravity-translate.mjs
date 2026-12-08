@@ -465,13 +465,13 @@ header('an answer');
     check('which numbers are kept exactly',
       ['9007199254740993', '-9007199254740993', '0.12345678901234567890', '1e999', '1e-999', '[1,{"a":123456789012345678}]'].every((j) => hasInexactNumber(j) === true)
       && ['0', '-0', '1.0', '0.1', '1e5', '1.5E-7', '9007199254740992', '123456789012345680', '"9007199254740993"', '{"a\\"1":"\\\\","b":2}', '1e21', '0e999'].every((j) => hasInexactNumber(j) === false));
-    const zeros = `0.${'0'.repeat(200000)}1`;
-    const started = Date.now();
     // A quote that never closes, with many escaped quotes after it: the walk is one pass, and what it finds is what the pattern it replaced found.
     const unclosed = '"' + '\\"'.repeat(200000);
     check('a text whose string never ends is read in one pass: a number after the quotes is still found, and a line break after a backslash ends that walk only',
       hasInexactNumber(unclosed + ' 9007199254740993') === true && hasInexactNumber(unclosed + ' 12') === false
       && hasInexactNumber('"\\\n"9007199254740993"') === false && hasInexactNumber('"\\\n" "x" 9007199254740993') === true);
+    const zeros = `0.${'0'.repeat(200000)}1`;
+    const started = Date.now();
     const zerosInexact = hasInexactNumber(`{"a":${zeros}}`) && hasInexactNumber(`{"a":1${'0'.repeat(200000)}1}`) && !hasInexactNumber(`{"a":1.5${'0'.repeat(200000)}}`);
     check('a number with a long run of zeros is judged in time that grows with its length, not its square',
       zerosInexact && Date.now() - started < 2000, `${zerosInexact} ${Date.now() - started} ms`);

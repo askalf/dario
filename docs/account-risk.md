@@ -20,7 +20,7 @@ Everything above is about Claude. A Grok account added with `dario add grok` is 
 
 ## Antigravity accounts
 
-This one is not a grey area. Google's terms for Antigravity prohibit, by name, using an Antigravity sign-in in other software and using Antigravity as a model proxy for another tool, and Google suspends accounts for it. An account added with `dario add antigravity --accept-risk` does both, and dario presents itself to Google as the Antigravity app to do it. Expect to lose Antigravity on that account. The command stops at a warning unless you pass the flag, and a Gemini API key reaches the same models with no terms problem. Read [antigravity.md](antigravity.md) before you use it.
+This one is not a grey area. Google's terms for Antigravity prohibit, by name, using an Antigravity sign-in in other software and using Antigravity as a model proxy for another tool, and Google suspends accounts for it. An account added with `dario add antigravity --accept-risk` does both, and dario presents itself to Google as the Antigravity app to do it. Expect to lose Antigravity on that account. The command stops at a warning unless you pass the flag, and a Gemini API key reaches the Gemini models Google offers through that API with no terms problem. It does not reach the other models an Antigravity account lists, the Claude ones among them. Read [antigravity.md](antigravity.md) before you use it.
 
 ## Claude Desktop's third-party inference mode
 
