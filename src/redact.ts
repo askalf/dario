@@ -60,3 +60,11 @@ export function oauthErrorCode(body: string): string {
     return '';
   }
 }
+
+/**
+ * `text` with every occurrence of each of `secrets` replaced. For an
+ * upstream's own error text, which may repeat what was sent to it.
+ */
+export function withoutSecrets(text: string, secrets: readonly string[]): string {
+  return secrets.reduce((out, secret) => (secret ? out.split(secret).join('[REDACTED]') : out), text);
+}

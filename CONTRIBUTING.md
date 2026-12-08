@@ -1,6 +1,6 @@
 # Contributing to dario
 
-PRs welcome. The codebase is ~48k lines across 97 TypeScript files and stays dependency-free at runtime.
+PRs welcome. The codebase is ~50k lines across 101 TypeScript files and stays dependency-free at runtime.
 
 ## Setup
 
@@ -15,7 +15,7 @@ npm run dev   # runs with tsx, no build needed
 
 | File | Purpose |
 |------|---------|
-| `src/proxy.ts` | HTTP proxy server, request dispatch, rate governor, billing tag, account-pool routing (the one credential path since v5.0 — pool-as-primitive), OpenAI-compat backend routing, SSE streaming forwarder |
+| `src/proxy.ts` | HTTP proxy server, request dispatch, rate governor, billing tag, account-pool routing (the Claude credential path since v5.0 — pool-as-primitive; subscriptions add their own stores), OpenAI-compat backend routing, SSE streaming forwarder |
 | `src/cc-template.ts` | CC request template engine, forward tool mapping (`translateArgs`), reverse tool mapping (`translateBack`), `reverseMapResponse` for non-streaming responses, `createStreamingReverseMapper` for SSE streaming tool_use blocks, framework/orchestration scrubbing |
 | `src/cc-template-data.json` | CC request template data (25 tools, 25KB system prompt) |
 | `src/cc-oauth-detect.ts` | Auto-detect OAuth config from the installed Claude Code binary (v3.4.3+), anchored on `BASE_API_URL:"https://api.anthropic.com"` |
