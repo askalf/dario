@@ -832,9 +832,11 @@ export interface CodexPick {
  *
  * `beforeLoad` is for a request that must get the seat it would have had if
  * load had never moved a conversation: where load has moved this
- * conversation's binding, the pick is the seat the order gave it (or, with
- * that seat cooling or gone, the first seat in the order that is not cooling)
- * and the moved binding is left as it is.
+ * conversation's binding, the pick is the seat the order gave it, and the
+ * moved binding is left as it is. With that seat cooling or gone, the pick is
+ * the first seat in the order that is not cooling, and that seat is
+ * remembered in its place: a binding to a cooling seat moves the same way, so
+ * the next such request stays on the seat this one was given.
  */
 export async function pickCodexAccount(
   preferredAlias?: string,
@@ -853,8 +855,11 @@ export async function pickCodexAccount(
   const before = key && opts?.beforeLoad ? codexBeforeLoad.get(key) : undefined;
   if (before !== undefined) {
     const seat = codexCooldowns.isCooled(before) ? undefined : byAlias.find((c) => c.alias === before);
-    const account = seat ?? orderCodexSeats(byAlias).find((c) => !codexCooldowns.isCooled(c.alias));
-    return account ? { account, fromOrder: false, binding: null } : null;
+    if (seat) return { account: seat, fromOrder: false, binding: null };
+    const free = orderCodexSeats(byAlias).find((c) => !codexCooldowns.isCooled(c.alias));
+    if (!free) return null;
+    codexBeforeLoad.set(key!, free.alias);
+    return { account: free, fromOrder: false, binding: null };
   }
   if (key) {
     const bound = codexSticky.get(key);

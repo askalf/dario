@@ -317,6 +317,17 @@ header('a request that asks for the seat before load gets the one the order gave
   const cooled = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
   check('with that seat cooling it gets the first seat in the order that is not', cooled.account.alias === 'bravo', cooled.account.alias);
   check('and still leaves the binding alone', codexStickyAliasFor('conv') === 'bravo');
+  // alpha recovers: the thread stays on the seat that served it while alpha cooled.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 61_000;
+  try {
+    const recovered = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
+    check('once the first seat recovers, the next such request stays on the replacement', recovered.account.alias === 'bravo', recovered.account.alias);
+    const other = await pickCodexAccount(undefined, { stickyKey: 'elsewhere', beforeLoad: true });
+    check('while a new conversation is given the recovered seat again', other.account.alias === 'alpha', other.account.alias);
+  } finally {
+    Date.now = realNow;
+  }
 
   // A failover moves the conversation: from there the binding is what it would be without load.
   rebindCodexSticky('conv', 'charlie');

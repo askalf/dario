@@ -675,6 +675,10 @@ const backgroundListReads = new Map<string, { startedAt: number; running: Promis
 function readCodexModelsInBackground(creds: CodexAccountCredentials, now: number): void {
   const last = backgroundListReads.get(creds.alias);
   if (last && (last.running || now - last.startedAt < MODEL_CACHE_ERROR_TTL_MS)) return;
+  // A record that no longer spaces anything is dropped, so a seat since removed does not stay here.
+  for (const [alias, r] of backgroundListReads) {
+    if (!r.running && now - r.startedAt >= MODEL_CACHE_ERROR_TTL_MS) backgroundListReads.delete(alias);
+  }
   const entry: { startedAt: number; running: Promise<void> | null } = { startedAt: now, running: null };
   entry.running = getFreshCodexAccount(creds)
     .then((fresh) => readCodexModelSlugs(fresh, fetch, false))
