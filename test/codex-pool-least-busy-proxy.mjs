@@ -378,6 +378,16 @@ header('the resume of a stored request whose Claude stream died is picked from t
   state.seen.length = 0;
   await askResponses({ model: 'claude-sonnet-5', store: false }, text);
   check('a stateless request resumed the same way stays with its conversation', servedBy() === 'bravo' && state.claudePlan.length === 0, `${servedBy()} plan left ${state.claudePlan.length}`);
+  // The mark counts on a resume only. A client's own request that sends it is
+  // picked as it would be without it.
+  state.seen.length = 0;
+  const marked = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-dario-stored-thread-leg': '1' },
+    body: JSON.stringify({ model: MODEL, stream: true, store: false, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }] }),
+  });
+  await marked.text().catch(() => '');
+  check('a request that is not a resume gains nothing by sending the mark', marked.status === 200 && servedBy() === 'bravo', `${marked.status} ${servedBy()}`);
   // The resume on the same model can itself be turned away by a spent Claude
   // pool and fall back to a ChatGPT seat. That is the stored request's resume too.
   const other = `thread ${Math.random()}`;
