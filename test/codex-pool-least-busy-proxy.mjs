@@ -29,7 +29,7 @@ const CATALOGS = {
   charlie: [MODEL, 'gpt-charlie-only'],
 };
 
-const state = { seen: [], catalogReads: [], refreshes: 0, responses: 0, delayMs: 0 };
+const state = { seen: [], catalogReads: [], refreshes: 0, responses: 0, delayMs: 0, claudePlan: [] };
 const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
 
 const codexStub = createServer(async (req, res) => {
@@ -103,6 +103,21 @@ const accounts = await import('../dist/codex-accounts.js');
 const backend = await import('../dist/codex-backend.js');
 const usage = await import('../dist/codex-usage.js');
 
+// A Claude answer that streams part of its text and then drops the connection.
+const sse = (type, obj) => `event: ${type}\ndata: ${JSON.stringify({ type, ...obj })}\n\n`;
+const PARTIAL = 'The three-way handshake exists because both sides must prove they can send and receive before either trusts a byte. Client sends SYN with its sequence num';
+const dyingClaudeStream = () => new ReadableStream({
+  async start(c) {
+    const enc = new TextEncoder();
+    const put = (s) => c.enqueue(enc.encode(s));
+    put(sse('message_start', { message: { id: 'msg_claude', type: 'message', role: 'assistant', model: 'claude-sonnet-5', content: [], stop_reason: null, usage: { input_tokens: 12, output_tokens: 1 } } }));
+    put(sse('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }));
+    for (const t of PARTIAL.match(/.{1,8}/gs)) { put(sse('content_block_delta', { index: 0, delta: { type: 'text_delta', text: t } })); await sleep(2); }
+    await sleep(20);   // error() discards what is still queued: let the reader drain first
+    c.error(new Error('read ECONNRESET'));
+  },
+});
+
 const anthropicFetch = async (url) => {
   if (String(url).includes('/v1/models')) {
     return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-5', type: 'model' }] }), {
@@ -111,6 +126,15 @@ const anthropicFetch = async (url) => {
   }
   // What the ChatGPT seats hold while a Claude request is upstream.
   state.loadsAtClaude = loads();
+  // One plan entry per Claude request (the stream-resume section): `die`
+  // streams part of an answer and drops it, `refuse` answers 502.
+  const mode = state.claudePlan.shift();
+  if (mode === 'die') return new Response(dyingClaudeStream(), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  if (mode === 'refuse') {
+    return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'down' } }), {
+      status: 502, headers: { 'content-type': 'application/json' },
+    });
+  }
   if (state.claudeExhausted) {
     return new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }), {
       status: 429,
@@ -333,6 +357,28 @@ header('a load-chosen seat whose credentials cannot be refreshed gives the reque
   idle('alpha');
   check('no seat is held afterwards', await noneHeld(), loads());
   await writeSeat('bravo');
+}
+
+header('the resume of a stored request whose Claude stream died is picked from the stored binding too');
+{
+  const text = `thread ${Math.random()}`;
+  busy('alpha');
+  state.seen.length = 0;
+  await askResponses({ store: false }, text);
+  check('a stateless request is placed on the less busy seat', servedBy() === 'bravo', servedBy());
+  // Claude streams part of the answer and drops it, then refuses the resume
+  // on the same model, so the answer is finished by a ChatGPT seat.
+  state.claudePlan = ['die', 'refuse'];
+  state.seen.length = 0;
+  const status = await askResponses({ model: 'claude-sonnet-5' }, text);
+  check('a stored request with the same opening is finished by one ChatGPT seat', status === 200 && state.seen.length === 1 && state.claudePlan.length === 0, `${status} ${servedBy()} plan left ${state.claudePlan.length}`);
+  check('the first seat in the order, not the seat load gave the stateless conversation', servedBy() === 'alpha', servedBy());
+  state.claudePlan = ['die', 'refuse'];
+  state.seen.length = 0;
+  await askResponses({ model: 'claude-sonnet-5', store: false }, text);
+  check('a stateless request resumed the same way stays with its conversation', servedBy() === 'bravo' && state.claudePlan.length === 0, `${servedBy()} plan left ${state.claudePlan.length}`);
+  idle('alpha');
+  check('no seat is held afterwards', await noneHeld(), loads());
 }
 
 header('a stored request that falls back from an exhausted Claude pool is picked from its own binding');
