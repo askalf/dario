@@ -484,6 +484,8 @@ interface ModelCacheEntry {
   slugs: readonly string[];
   fetchedAt: number;
   ttlMs: number;
+  /** The login whose read this is (codexGrantKey). An alias added again holds another login, and this list is not its. */
+  grant: string;
 }
 
 const modelCache = new Map<string, ModelCacheEntry>();
@@ -491,6 +493,7 @@ const modelCache = new Map<string, ModelCacheEntry>();
 /** Test seam — drop the discovery cache. */
 export function clearCodexModelCache(): void {
   modelCache.clear();
+  pendingModelReads.clear();
   backgroundListReads.clear();
 }
 
@@ -602,20 +605,52 @@ export function peekCodexModelSlugs(alias: string): readonly string[] | null {
   return hit ? hit.slugs : null;
 }
 
-/**
- * The cached list for an alias only while getCodexModelSlugs would return it
- * as it is: read from the backend, not kept after a failed read, and inside
- * its lifetime. Null otherwise.
- */
-function peekFreshCodexModelSlugs(alias: string, now: number): readonly string[] | null {
-  const hit = modelCache.get(alias);
-  return hit && hit.ttlMs === MODEL_CACHE_TTL_MS && now - hit.fetchedAt < hit.ttlMs ? hit.slugs : null;
+/** alias and login -> the read of that login's list now running. */
+const pendingModelReads = new Map<string, Promise<readonly string[]>>();
+
+export async function getCodexModelSlugs(
+  creds: CodexAccountCredentials,
+  fetchImpl: typeof fetch = fetch,
+): Promise<readonly string[]> {
+  const grant = codexGrantKey(creds);
+  const cached = modelCache.get(creds.alias);
+  // A list another login read under this alias (the seat was signed in again) is not this login's.
+  const hit = cached && cached.grant === grant ? cached : undefined;
+  if (hit && Date.now() - hit.fetchedAt < hit.ttlMs) return hit.slugs;
+  // One read per login at a time. A second caller, a background read included,
+  // takes the answer of the read already running: two reads of one seat could
+  // otherwise finish out of order, and a late failure would replace the list
+  // the other had just stored.
+  const pendingKey = `${creds.alias} ${grant}`;
+  const running = pendingModelReads.get(pendingKey);
+  if (running) return running;
+  const read = (async (): Promise<readonly string[]> => {
+    try {
+      const slugs = await fetchCodexModels(creds, fetchImpl);
+      modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_TTL_MS, grant });
+      return slugs;
+    } catch {
+      const slugs = hit?.slugs ?? [];
+      modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_ERROR_TTL_MS, grant });
+      return slugs;
+    }
+  })();
+  pendingModelReads.set(pendingKey, read);
+  try {
+    return await read;
+  } finally {
+    if (pendingModelReads.get(pendingKey) === read) pendingModelReads.delete(pendingKey);
+  }
 }
 
-/** alias -> the background read of its list now running, and when the last one started. */
+/** alias -> when a background read of its list last started, and that read while it runs. */
 const backgroundListReads = new Map<string, { startedAt: number; running: Promise<void> | null }>();
 
-/** Read a seat's list without making any request wait for it. At most one read per seat at a time, and none within a failed read's lifetime of the last. */
+/**
+ * Read a seat's list without making any request wait for it. At most one
+ * started per seat within a failed read's lifetime, so a seat whose list
+ * cannot be read is not asked on every request.
+ */
 function readCodexModelsInBackground(creds: CodexAccountCredentials, now: number): void {
   const last = backgroundListReads.get(creds.alias);
   if (last && (last.running || now - last.startedAt < MODEL_CACHE_ERROR_TTL_MS)) return;
@@ -633,41 +668,29 @@ export async function _codexBackgroundListReadsSettled(): Promise<void> {
 }
 
 /**
- * Whether a request is routed the same way on either seat: both lists are
- * fresh and name the same models. Routing reads only the picked seat's list,
- * so two seats with the same list give every request the same route, the same
- * wire name and the same fallback.
+ * Whether a request routed on `models` can be forwarded to `seat` unchanged:
+ * the seat's own list names the same models. Routing reads one seat's list, so
+ * a seat with that same list gives the request the same route, the same wire
+ * name and the same fallback.
  *
- * A list that is not fresh answers false and is read in the background, so the
- * request in hand never waits on it and a later one can be placed by load.
+ * Only a list read from the backend by the login the seat holds now, and still
+ * inside its lifetime, counts. Anything else (never read, past its lifetime,
+ * kept after a failed read, read by a login since replaced under the alias)
+ * answers false and is read in the background, so the request in hand never
+ * waits on it and a later one can use the seat.
  */
-export function interchangeableCodexSeats(a: CodexAccountCredentials, b: CodexAccountCredentials): boolean {
+export function codexSeatHasSameModels(seat: CodexAccountCredentials, models: readonly string[]): boolean {
   const now = Date.now();
-  const la = peekFreshCodexModelSlugs(a.alias, now);
-  const lb = peekFreshCodexModelSlugs(b.alias, now);
-  if (!la) readCodexModelsInBackground(a, now);
-  if (!lb) readCodexModelsInBackground(b, now);
-  if (!la || !lb) return false;
-  const names = new Set(la.map((s) => s.toLowerCase()));
-  const others = new Set(lb.map((s) => s.toLowerCase()));
-  return names.size === others.size && [...names].every((s) => others.has(s));
-}
-
-export async function getCodexModelSlugs(
-  creds: CodexAccountCredentials,
-  fetchImpl: typeof fetch = fetch,
-): Promise<readonly string[]> {
-  const hit = modelCache.get(creds.alias);
-  if (hit && Date.now() - hit.fetchedAt < hit.ttlMs) return hit.slugs;
-  try {
-    const slugs = await fetchCodexModels(creds, fetchImpl);
-    modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_TTL_MS });
-    return slugs;
-  } catch {
-    const slugs = hit?.slugs ?? [];
-    modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_ERROR_TTL_MS });
-    return slugs;
+  const hit = modelCache.get(seat.alias);
+  const fresh = hit !== undefined && hit.ttlMs === MODEL_CACHE_TTL_MS && now - hit.fetchedAt < hit.ttlMs
+    && hit.grant === codexGrantKey(seat);
+  if (!hit || !fresh) {
+    readCodexModelsInBackground(seat, now);
+    return false;
   }
+  const names = new Set(models.map((m) => m.toLowerCase()));
+  const own = new Set(hit.slugs.map((m) => m.toLowerCase()));
+  return names.size === own.size && [...names].every((m) => own.has(m));
 }
 
 /**

@@ -81,9 +81,11 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
 const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
 await mkdir(seatsDir, { recursive: true });
 const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+const GRANTED_AT = Date.now() - 86_400_000;
 const seat = (alias, expiresAt = SIX_HOURS) => ({
   alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt,
-  idToken: idTokenFor(`acct-${alias}`), grantedAt: Date.now() - 86_400_000,
+  // One sign-in time for every write of a seat: a later one would make it another login.
+  idToken: idTokenFor(`acct-${alias}`), grantedAt: GRANTED_AT,
 });
 const writeSeat = (alias, expiresAt) => writeFile(join(seatsDir, `${alias}.json`), JSON.stringify(seat(alias, expiresAt)));
 for (const alias of SEATS) await writeSeat(alias);
@@ -160,7 +162,9 @@ header('a proxy that has read no model list picks by the order, and reads the li
   check('the request is served', status === 200, status);
   check('by the first seat in the order, though it is the busy one', servedBy() === 'alpha', servedBy());
   await backend._codexBackgroundListReadsSettled();
-  check('the other seats\' lists were read in the background', ['bravo', 'charlie'].every((a) => state.catalogReads.includes(a)), state.catalogReads.join(','));
+  const readsOf = (a) => state.catalogReads.filter((r) => r === a).length;
+  check('the other seats\' lists were read in the background, once each', readsOf('bravo') === 1 && readsOf('charlie') === 1, state.catalogReads.join(','));
+  check('the routed seat\'s list was read once, by the request itself', readsOf('alpha') === 1, state.catalogReads.join(','));
   idle('alpha');
 }
 
@@ -232,14 +236,21 @@ header('a /v1/responses request that may belong to a stored thread keeps the pic
   idle('alpha');
 }
 
-header('a request that is never forwarded to a seat leaves no hold');
+header('a request routed to Claude takes no ChatGPT seat and moves no conversation');
 {
-  const status = await askChat('claude-sonnet-5');
-  check('a Claude request is not answered by a ChatGPT seat', status !== 200, status);
-  check('no seat is held', await noneHeld(), loads());
+  const text = `conversation ${Math.random()}`;
+  busy('alpha');
+  state.seen.length = 0;
+  const status = await askChat('claude-sonnet-5', text);
+  check('a Claude request is not answered by a ChatGPT seat', status !== 200 && state.seen.length === 0, `${status} ${servedBy()}`);
+  check('and holds none', loads() === 'alpha=1 bravo=0 charlie=0', loads());
+  await askChat(MODEL, text);
+  check('the conversation is still where the order put it, not on the less busy seat', servedBy() === 'alpha', servedBy());
+  idle('alpha');
+  check('no seat is held afterwards', await noneHeld(), loads());
 }
 
-header('a load-chosen seat whose credentials cannot be refreshed gives way to the first seat in the order');
+header('a load-chosen seat whose credentials cannot be refreshed gives the request back to the seat it was routed on');
 {
   await writeSeat('bravo', Date.now() - 60_000);
   state.seen.length = 0;
@@ -248,7 +259,7 @@ header('a load-chosen seat whose credentials cannot be refreshed gives way to th
   const status = await askChat();
   check('bravo was chosen and its refresh failed', state.refreshes > refreshesBefore, state.refreshes - refreshesBefore);
   check('the request is served all the same', status === 200, status);
-  check('by alpha, the seat it would have had without load', servedBy() === 'alpha', servedBy());
+  check('by alpha, the seat it was routed on', servedBy() === 'alpha', servedBy());
   idle('alpha');
   check('no seat is held afterwards', await noneHeld(), loads());
   await writeSeat('bravo');
