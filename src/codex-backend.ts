@@ -643,28 +643,29 @@ export async function getCodexModelSlugs(
   }
 }
 
-/** alias -> when a background read of its list last started, and that read while it runs. */
-const backgroundListReads = new Map<string, { startedAt: number; running: Promise<void> | null }>();
+/** alias -> the background read of its list now running. */
+const backgroundListReads = new Map<string, Promise<void>>();
 
 /**
- * Read a seat's list without making any request wait for it. At most one
- * started per seat within a failed read's lifetime, so a seat whose list
- * cannot be read is not asked on every request.
+ * Read a seat's list without making any request wait for it, one read at a
+ * time per seat. A seat that cannot be read is not asked on every request:
+ * getCodexModelSlugs keeps a failed read for MODEL_CACHE_ERROR_TTL_MS, and
+ * getFreshCodexAccount remembers a refresh that failed.
  */
-function readCodexModelsInBackground(creds: CodexAccountCredentials, now: number): void {
-  const last = backgroundListReads.get(creds.alias);
-  if (last && (last.running || now - last.startedAt < MODEL_CACHE_ERROR_TTL_MS)) return;
-  const entry: { startedAt: number; running: Promise<void> | null } = { startedAt: now, running: null };
-  entry.running = getFreshCodexAccount(creds)
+function readCodexModelsInBackground(creds: CodexAccountCredentials): void {
+  if (backgroundListReads.has(creds.alias)) return;
+  const read: Promise<void> = getFreshCodexAccount(creds)
     .then((fresh) => getCodexModelSlugs(fresh))
     .then(() => undefined, () => undefined)
-    .finally(() => { entry.running = null; });
-  backgroundListReads.set(creds.alias, entry);
+    .finally(() => {
+      if (backgroundListReads.get(creds.alias) === read) backgroundListReads.delete(creds.alias);
+    });
+  backgroundListReads.set(creds.alias, read);
 }
 
 /** Test seam: resolves when no background list read is running. */
 export async function _codexBackgroundListReadsSettled(): Promise<void> {
-  await Promise.all([...backgroundListReads.values()].map((r) => r.running));
+  await Promise.all([...backgroundListReads.values()]);
 }
 
 /**
@@ -685,7 +686,7 @@ export function codexSeatHasSameModels(seat: CodexAccountCredentials, models: re
   const fresh = hit !== undefined && hit.ttlMs === MODEL_CACHE_TTL_MS && now - hit.fetchedAt < hit.ttlMs
     && hit.grant === codexGrantKey(seat);
   if (!hit || !fresh) {
-    readCodexModelsInBackground(seat, now);
+    readCodexModelsInBackground(seat);
     return false;
   }
   const names = new Set(models.map((m) => m.toLowerCase()));

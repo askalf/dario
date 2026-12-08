@@ -90,13 +90,10 @@ header('a list read by a login since replaced under the alias does not stand in'
   const readded = seat('bravo', 2_000);
   const before = readsOf('bravo');
   check('the same alias holding a later login does not', codexSeatHasSameModels(readded, ROUTED) === false);
-  await later(MINUTE + 1000, async () => {
-    check('nor a minute on, when the list is asked for again', codexSeatHasSameModels(readded, ROUTED) === false);
-    await _codexBackgroundListReadsSettled();
-    check('the later login read its own list, though the old one was inside its lifetime', readsOf('bravo') === before + 1, reads.join(','));
-    check('and stands in on it', codexSeatHasSameModels(readded, ROUTED) === true);
-    check('the login it replaced no longer does', codexSeatHasSameModels(seat('bravo', 1_000), ROUTED) === false);
-  });
+  await _codexBackgroundListReadsSettled();
+  check('the later login read its own list, though the old one was inside its lifetime', readsOf('bravo') === before + 1, reads.join(','));
+  check('and stands in on it', codexSeatHasSameModels(readded, ROUTED) === true);
+  check('the login it replaced no longer does', codexSeatHasSameModels(seat('bravo', 1_000), ROUTED) === false);
   await _codexBackgroundListReadsSettled();
 }
 
@@ -115,7 +112,7 @@ header('a list past its lifetime says no and is read again');
   });
 }
 
-header('a list that could not be read says no, and is not asked for again for a minute');
+header('a list that could not be read says no, and the backend is not asked for it again for a minute');
 {
   check('a seat whose list was never read does not stand in', codexSeatHasSameModels(seat('delta'), ROUTED) === false);
   await _codexBackgroundListReadsSettled();
