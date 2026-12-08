@@ -13,6 +13,8 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.28.0] - 2026-12-08
+
 - **Set separate pool headroom floors for the five-hour and seven-day windows.** `--pool-headroom-floor-5h` and `--pool-headroom-floor-7d` override the shared `--pool-headroom-floor` independently. Both overrides also have env and config equivalents. Claude seats park as they do under the shared floor, with each window compared against its own floor. ChatGPT seat ordering uses the floor for each reported window duration.
 
 ## [6.27.0] - 2026-12-08
