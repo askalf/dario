@@ -13,7 +13,7 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
-- **Set separate pool headroom floors for the five-hour and seven-day windows.** `--pool-headroom-floor-5h` and `--pool-headroom-floor-7d` override the shared `--pool-headroom-floor` independently. Both overrides also have env and config equivalents. Claude seats park until the last known reset among the windows holding them below their floors. ChatGPT seat ordering uses the floor for each reported window duration.
+- **Set separate pool headroom floors for the five-hour and seven-day windows.** `--pool-headroom-floor-5h` and `--pool-headroom-floor-7d` override the shared `--pool-headroom-floor` independently. Both overrides also have env and config equivalents. Claude seats park until the last known reset among the windows holding them below their floors. The five-hour reset is known only when the response names the five-hour window as its representative claim; a seat held below a floor with no known reset is not parked, and one request can go to it to refresh the reading when no seat is above its floors. ChatGPT seat ordering uses the floor for each reported window duration.
 
 ## [6.26.0] - 2026-12-08
 
