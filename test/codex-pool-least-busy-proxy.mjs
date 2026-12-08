@@ -388,6 +388,22 @@ header('the resume of a stored request whose Claude stream died is picked from t
   });
   await marked.text().catch(() => '');
   check('a request that is not a resume gains nothing by sending the mark', marked.status === 200 && servedBy() === 'bravo', `${marked.status} ${servedBy()}`);
+  // Load does not swap a marked resume's seat even when its key has no
+  // binding (the one its target was picked on can be gone when it arrives).
+  const resumeOf = async (headers) => {
+    state.seen.length = 0;
+    const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-dario-continuation': '1', ...headers },
+      body: JSON.stringify({ model: MODEL, stream: true, store: false, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `thread ${Math.random()}` }] }] }),
+    });
+    await r.text().catch(() => '');
+    return `${r.status} ${servedBy()}`;
+  };
+  const unmarked = await resumeOf({});
+  check('the resume of a stateless request with a new opening is placed on the less busy seat', unmarked === '200 bravo', unmarked);
+  const markedResume = await resumeOf({ 'x-dario-stored-thread-leg': '1' });
+  check('a marked resume with a new opening keeps the first seat in the order', markedResume === '200 alpha', markedResume);
   // The resume on the same model can itself be turned away by a spent Claude
   // pool and fall back to a ChatGPT seat. That is the stored request's resume too.
   const other = `thread ${Math.random()}`;
