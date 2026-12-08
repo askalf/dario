@@ -276,6 +276,19 @@ header('a stored thread that opens like a conversation load moved keeps to the s
   state.seen.length = 0;
   await askResponses({ store: false }, text);
   check('and the stateless conversation is still on the seat load gave it', servedBy() === 'bravo', servedBy());
+
+  // The stateless conversation's seat cools while another seat leads the order: it moves there,
+  // and the stored thread is not moved with it.
+  accounts.noteCodexDecline('bravo', 60_000);
+  headroom('charlie', 1);
+  state.seen.length = 0;
+  await askResponses({ store: false }, text);
+  check('the stateless conversation moves to the seat that now leads the order', servedBy() === 'charlie', servedBy());
+  state.seen.length = 0;
+  status = await askResponses({ previous_response_id: stored }, text);
+  check('a continuation with the same opening still reaches the seat that issued the response', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
+  accounts.clearCodexDecline('bravo');
+  headroom('charlie', 50);
   idle('alpha');
 }
 

@@ -300,45 +300,6 @@ header('a chosen seat that goes under the floor before it is settled on is not u
   codexInFlightEnd('alpha');
 }
 
-header('a request that asks for the seat before load gets the one the order gave, not the one load moved the conversation to');
-{
-  _resetCodexPoolForTest();
-  codexInFlightStart('alpha');
-  const moved = await place({ stickyKey: 'conv', standsIn: any });
-  moved.claim.release();
-  check('load moved the conversation to bravo', codexStickyAliasFor('conv') === 'bravo');
-  const before = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
-  check('the seat before load is alpha', before.account.alias === 'alpha' && before.binding === null, before.account.alias);
-  check('and asking leaves the conversation on bravo', codexStickyAliasFor('conv') === 'bravo');
-  const follower = await pickCodexAccount(undefined, { stickyKey: 'conv' });
-  check('a request that does not ask still follows the conversation', follower.account.alias === 'bravo' && !follower.fromOrder);
-
-  noteCodexDecline('alpha', 60_000);
-  const cooled = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
-  check('with that seat cooling it gets the first seat in the order that is not', cooled.account.alias === 'bravo', cooled.account.alias);
-  check('and still leaves the binding alone', codexStickyAliasFor('conv') === 'bravo');
-  // alpha recovers: the thread stays on the seat that served it while alpha cooled.
-  const realNow = Date.now;
-  Date.now = () => realNow() + 61_000;
-  try {
-    const recovered = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
-    check('once the first seat recovers, the next such request stays on the replacement', recovered.account.alias === 'bravo', recovered.account.alias);
-    const other = await pickCodexAccount(undefined, { stickyKey: 'elsewhere', beforeLoad: true });
-    check('while a new conversation is given the recovered seat again', other.account.alias === 'alpha', other.account.alias);
-  } finally {
-    Date.now = realNow;
-  }
-
-  // A failover moves the conversation: from there the binding is what it would be without load.
-  rebindCodexSticky('conv', 'charlie');
-  const after = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
-  check('after a failover moved the conversation, it follows the binding like any request', after.account.alias === 'charlie', after.account.alias);
-
-  const fresh = await pickCodexAccount(undefined, { stickyKey: 'other', beforeLoad: true });
-  check('a conversation load never moved is picked as any other', fresh.fromOrder === true && codexStickyAliasFor('other') === fresh.account.alias);
-  codexInFlightEnd('alpha');
-}
-
 header('load never picks a cooling seat, and never leaves a routed seat that is cooling or under the floor');
 {
   _resetCodexPoolForTest();

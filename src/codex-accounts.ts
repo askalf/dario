@@ -721,14 +721,6 @@ const codexSticky = new Map<string, string>();
  * put one conversation on two seats. Holds keys of codexSticky only.
  */
 const codexUnsharedBindings = new Map<string, symbol>();
-/**
- * conversation sticky key -> the seat the order gave it, for a conversation
- * whose binding load has moved to another seat (settle). A request that may
- * belong to a stored thread is picked from this and not from the moved
- * binding, so it gets the seat it would have had if load had not been read.
- * Dropped when anything else binds the key. Holds keys of codexSticky only.
- */
-const codexBeforeLoad = new Map<string, string>();
 const CODEX_STICKY_MAX = 500;
 
 /** Record that `alias` declined, for as long as the upstream asked. */
@@ -750,7 +742,6 @@ export function codexCooldownRemainingMs(alias: string): number {
 export function _resetCodexPoolForTest(): void {
   codexSticky.clear();
   codexUnsharedBindings.clear();
-  codexBeforeLoad.clear();
   codexInFlight.clear();
   codexHolds.clear();
   // A fresh instance rather than clearing per alias: the previous version
@@ -773,14 +764,11 @@ function bindCodexSticky(key: string, alias: string): void {
     if (oldest !== undefined) {
       codexSticky.delete(oldest);
       codexUnsharedBindings.delete(oldest);
-      codexBeforeLoad.delete(oldest);
     }
   }
   codexSticky.set(key, alias);
-  // Bound by this call, so no longer the binding an earlier pick marked,
-  // nor one that load moved (settle records that after it binds).
+  // Bound by this call, so no longer the binding an earlier pick marked.
   codexUnsharedBindings.delete(key);
-  codexBeforeLoad.delete(key);
 }
 
 /**
@@ -827,20 +815,10 @@ export interface CodexPick {
   binding: symbol | null;
 }
 
-/**
- * selectCodexAccount, also saying which step gave the seat.
- *
- * `beforeLoad` is for a request that must get the seat it would have had if
- * load had never moved a conversation: where load has moved this
- * conversation's binding, the pick is the seat the order gave it, and the
- * moved binding is left as it is. With that seat cooling or gone, the pick is
- * the first seat in the order that is not cooling, and that seat is
- * remembered in its place: a binding to a cooling seat moves the same way, so
- * the next such request stays on the seat this one was given.
- */
+/** selectCodexAccount, also saying which step gave the seat. */
 export async function pickCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null; beforeLoad?: boolean },
+  opts?: { stickyKey?: string | null },
 ): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
@@ -852,15 +830,6 @@ export async function pickCodexAccount(
   const byAlias = [...all].sort((a, b) => a.alias.localeCompare(b.alias));
 
   const key = opts?.stickyKey ?? null;
-  const before = key && opts?.beforeLoad ? codexBeforeLoad.get(key) : undefined;
-  if (before !== undefined) {
-    const seat = codexCooldowns.isCooled(before) ? undefined : byAlias.find((c) => c.alias === before);
-    if (seat) return { account: seat, fromOrder: false, binding: null };
-    const free = orderCodexSeats(byAlias).find((c) => !codexCooldowns.isCooled(c.alias));
-    if (!free) return null;
-    codexBeforeLoad.set(key!, free.alias);
-    return { account: free, fromOrder: false, binding: null };
-  }
   if (key) {
     const bound = codexSticky.get(key);
     if (bound && !codexCooldowns.isCooled(bound)) {
@@ -871,7 +840,6 @@ export async function pickCodexAccount(
       // fresh pick rather than failing the request.
       if (hit) return { account: hit, fromOrder: false, binding: null };
       codexSticky.delete(key);
-      codexBeforeLoad.delete(key);
     }
   }
 
@@ -951,10 +919,7 @@ export async function claimCodexSeat(
       if (codexCooldowns.isCooled(claim.account.alias) || !ownsBinding()) return false;
       // A reading taken while the seat's credentials were loading may have put it under the floor.
       if (!codexSeatAboveFloor(loaded ?? claim.account, Date.now())) return false;
-      if (key) {
-        bindCodexSticky(key, claim.account.alias);
-        codexBeforeLoad.set(key, routed.alias);
-      }
+      if (key) bindCodexSticky(key, claim.account.alias);
       return true;
     },
     backToRouted: () => {

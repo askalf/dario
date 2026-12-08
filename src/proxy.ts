@@ -5573,25 +5573,27 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // seat holding its prompt-cache prefix (caught in review of #1288).
           // `parsedBody` is the object the invalid-body guard already parsed,
           // so this costs no second JSON.parse.
-          const codexStickyKey = parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null;
+          // A `/v1/responses` request that may belong to a stored thread: one
+          // that names `previous_response_id`, and one that does not set
+          // `store: false` and so may be named by a later request. Load has no
+          // say in its seat: it is not placed by load, and it keeps bindings
+          // of its own (the `stored:` key below), so it never follows a
+          // conversation with the same opening that load moved, and nothing
+          // that later happens to that conversation's binding moves it.
+          const mayJoinStoredThread = isResponses && responsesBodyRaw !== null
+            && (responsesBodyRaw.previous_response_id != null || responsesBodyRaw.store !== false);
+          const openingKey = parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null;
+          const codexStickyKey = openingKey && mayJoinStoredThread ? `stored:${openingKey}` : openingKey;
           // Whether the seat below came from the strategy order, for a new
           // conversation, and not from a pin or a binding. Only such a seat may
           // be swapped for a less busy one when the request forwards.
           let codexFromOrder = false;
           let codexBinding: symbol | null = null;
-          // A `/v1/responses` request that may belong to a stored thread: one
-          // that names `previous_response_id`, and one that does not set
-          // `store: false` and so may be named by a later request. Load has no
-          // say in its seat. It is neither placed by load nor picked from a
-          // binding load moved, so a thread's turns are picked as they were
-          // before load was read.
-          const mayJoinStoredThread = isResponses && responsesBodyRaw !== null
-            && (responsesBodyRaw.previous_response_id != null || responsesBodyRaw.store !== false);
           if (await hasAnyCodexAccount()) {
             // With every seat cooling there is no free seat, but the request is
             // still the subscription's: routed on the seat that recovers first,
             // the codex branch below defers it or answers 429 with a retry-after.
-            const codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey, beforeLoad: mayJoinStoredThread });
+            const codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey });
             codexFromOrder = codexPick?.fromOrder ?? false;
             codexBinding = codexPick?.binding ?? null;
             const stored = codexPick?.account ?? await soonestCodexSeat();
