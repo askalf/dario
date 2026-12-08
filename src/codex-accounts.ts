@@ -624,6 +624,15 @@ export function orderCodexSeats<T extends { alias: string; idToken?: string; gra
   }
   return [...over.sort(byHeadroom), ...under];
 }
+/**
+ * Whether load may move a request off the seat the strategy picked. Not under
+ * fill-first or expiring-first: each names the one seat to spend before the
+ * others, and sharing requests out by load would spend the others with it.
+ */
+function codexStrategySharesLoad(): boolean {
+  const { strategy } = currentCodexRouting();
+  return strategy !== 'fill-first' && strategy !== 'expiring-first';
+}
 let codexCooldowns = new ProviderCooldowns();
 
 /** Requests being forwarded to each seat right now. */
@@ -906,7 +915,7 @@ export async function claimCodexSeat(
     key === null || (opts?.binding != null && codexUnsharedBindings.get(key) === opts.binding);
   let chosen = routed;
   // A routed seat with no load keeps the request: no seat can be less busy.
-  if (opts?.standsIn && ownsBinding() && !codexCooldowns.isCooled(routed.alias) && codexSeatLoad(routed.alias) > 0) {
+  if (opts?.standsIn && codexStrategySharesLoad() && ownsBinding() && !codexCooldowns.isCooled(routed.alias) && codexSeatLoad(routed.alias) > 0) {
     const askable = orderCodexSeats(await loadAllCodexAccounts()).filter((c) => !codexCooldowns.isCooled(c.alias));
     chosen = leastBusyCodexSeat(routed, askable, opts.standsIn);
   }

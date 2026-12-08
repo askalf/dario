@@ -108,6 +108,29 @@ header('a burst of new conversations spreads over the seats that stand in, above
   check('every hold is dropped', loads() === 'alpha=0 bravo=0 charlie=0 drained=0', loads());
 }
 
+header('a strategy that names the seat to spend first keeps its seat, however busy');
+{
+  const { DEFAULT_POOL_HEADROOM_FLOOR: floor } = await import('../dist/pool.js');
+  for (const strategy of ['fill-first', 'expiring-first']) {
+    _resetCodexPoolForTest();
+    accounts.setCodexRouting({ strategy, floor });
+    // One conversation is being served on alpha; bravo and charlie are idle and stand in.
+    codexInFlightStart('alpha');
+    const { pick, claim } = await place({ standsIn: any });
+    check(`${strategy}: a second conversation is routed on the first seat in its order`, pick.account.alias === 'alpha', pick.account.alias);
+    check(`${strategy}: and is forwarded there, not on an idle seat`, claim.account.alias === 'alpha', claim.account.alias);
+    claim.release();
+    codexInFlightEnd('alpha');
+  }
+  _resetCodexPoolForTest();
+  accounts.setCodexRouting({ strategy: 'headroom', floor });
+  codexInFlightStart('alpha');
+  const { claim } = await place({ standsIn: any });
+  check('headroom: the same second conversation goes to the idle seat', claim.account.alias === 'bravo', claim.account.alias);
+  claim.release();
+  codexInFlightEnd('alpha');
+}
+
 header('an idle pool asks nothing and forwards to the routed seat');
 {
   _resetCodexPoolForTest();
