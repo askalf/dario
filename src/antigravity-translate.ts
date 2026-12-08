@@ -31,12 +31,46 @@ function decimalOf(token: string): string {
  * come back out of JSON.stringify with the value it was written with: an
  * integer past 2^53, more digits than a double carries, an exponent out of
  * range. Strings are stepped over, so digits inside one are not read as a number.
+ *
+ * The text is walked once by index. One pattern for "a string or a number" would,
+ * on a text with a quote that never closes, try again from every quote after it:
+ * time that grows with the square of the length. Here a walk from a quote that
+ * ends without a closing quote (at the end of the text, or at a backslash with no
+ * character it can take) marks every quote up to that point as an ordinary
+ * character: each was stepped over as an escaped one, so a walk from it would step
+ * the same way to the same end.
  */
 export function hasInexactNumber(json: string): boolean {
-  for (const [token] of json.matchAll(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
-    if (token.startsWith('"')) continue;
-    const kept = Number(token);
-    if (!Number.isFinite(kept) || decimalOf(token) !== decimalOf(String(kept))) return true;
+  const number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  let noStringBefore = 0;
+  let i = 0;
+  while (i < json.length) {
+    const c = json.charCodeAt(i);
+    if (c === 34 && i >= noStringBefore) {
+      let j = i + 1;
+      let closed = false;
+      while (j < json.length) {
+        const at = json.charCodeAt(j);
+        if (at === 34) { closed = true; break; }
+        if (at !== 92) { j++; continue; }
+        // A backslash takes the next character with it, unless there is none or it is a line break.
+        const taken = j + 1 < json.length ? json.charCodeAt(j + 1) : 10;
+        if (taken === 10 || taken === 13 || taken === 0x2028 || taken === 0x2029) break;
+        j += 2;
+      }
+      if (closed) { i = j + 1; continue; }
+      noStringBefore = j;
+    } else if (c === 45 || (c >= 48 && c <= 57)) {
+      number.lastIndex = i;
+      const token = number.exec(json)?.[0];
+      if (token !== undefined) {
+        const kept = Number(token);
+        if (!Number.isFinite(kept) || decimalOf(token) !== decimalOf(String(kept))) return true;
+        i += token.length;
+        continue;
+      }
+    }
+    i++;
   }
   return false;
 }

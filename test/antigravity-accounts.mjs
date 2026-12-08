@@ -584,7 +584,7 @@ header('the store');
     const whole = await loadAntigravityAccount('ccc');
     await unlink(fileOf('ccc'));
     check('a stored access token with a line break in it is not an account record; the same record with a token dario takes is', withBreak === null && whole?.accessToken === 'x', JSON.stringify(withBreak));
-    await writeFile(fileOf('ccc'), JSON.stringify({ alias: 'ccc', accessToken: 'x', expiresAt: Date.now() + 3_600_000, projectId: 'p', clientId: 'c', clientSecret: 's' }).replace('{', '{"refreshToken":"rt-\\ud800x",'));
+    await writeFile(fileOf('ccc'), '{"refreshToken":"rt-\\ud800x",' + JSON.stringify({ alias: 'ccc', accessToken: 'x', expiresAt: Date.now() + 3_600_000, projectId: 'p', clientId: 'c', clientSecret: 's' }).slice(1));
     const surrogate = await loadAntigravityAccount('ccc');
     await unlink(fileOf('ccc'));
     check('a stored refresh token with a lone surrogate in it is not an account record', surrogate === null, JSON.stringify(surrogate));
