@@ -674,6 +674,12 @@ export function codexSeatLoad(alias: string, now: number = Date.now()): number {
   return (codexInFlight.get(alias) ?? 0) + liveCodexHolds(alias, now);
 }
 
+/** Whether a seat is above the headroom floor the strategy order is built with. */
+function codexSeatAboveFloor(seat: CodexAccountCredentials, now: number): boolean {
+  const routing = currentCodexRouting();
+  return codexAboveHeadroomFloor(seat.alias, now, routing.floor, routing.overrides, codexGrantKey(seat));
+}
+
 /**
  * The seat a new conversation forwards to when load may choose it.
  *
@@ -690,14 +696,11 @@ function leastBusyCodexSeat(
   standsIn: (seat: CodexAccountCredentials) => boolean,
   now: number = Date.now(),
 ): CodexAccountCredentials {
-  const routing = currentCodexRouting();
-  const aboveFloor = (s: CodexAccountCredentials): boolean =>
-    codexAboveHeadroomFloor(s.alias, now, routing.floor, routing.overrides, codexGrantKey(s));
-  if (!aboveFloor(first)) return first;
+  if (!codexSeatAboveFloor(first, now)) return first;
   let best = first;
   let bestLoad = codexSeatLoad(first.alias, now);
   for (const seat of others) {
-    if (seat.alias === first.alias || !aboveFloor(seat)) continue;
+    if (seat.alias === first.alias || !codexSeatAboveFloor(seat, now)) continue;
     const load = codexSeatLoad(seat.alias, now);
     // Asked only of a seat that would win on load, so an idle pool asks nothing.
     if (load < bestLoad && standsIn(seat)) {
@@ -718,6 +721,14 @@ const codexSticky = new Map<string, string>();
  * put one conversation on two seats. Holds keys of codexSticky only.
  */
 const codexUnsharedBindings = new Map<string, symbol>();
+/**
+ * conversation sticky key -> the seat the order gave it, for a conversation
+ * whose binding load has moved to another seat (settle). A request that may
+ * belong to a stored thread is picked from this and not from the moved
+ * binding, so it gets the seat it would have had if load had not been read.
+ * Dropped when anything else binds the key. Holds keys of codexSticky only.
+ */
+const codexBeforeLoad = new Map<string, string>();
 const CODEX_STICKY_MAX = 500;
 
 /** Record that `alias` declined, for as long as the upstream asked. */
@@ -739,6 +750,7 @@ export function codexCooldownRemainingMs(alias: string): number {
 export function _resetCodexPoolForTest(): void {
   codexSticky.clear();
   codexUnsharedBindings.clear();
+  codexBeforeLoad.clear();
   codexInFlight.clear();
   codexHolds.clear();
   // A fresh instance rather than clearing per alias: the previous version
@@ -761,11 +773,14 @@ function bindCodexSticky(key: string, alias: string): void {
     if (oldest !== undefined) {
       codexSticky.delete(oldest);
       codexUnsharedBindings.delete(oldest);
+      codexBeforeLoad.delete(oldest);
     }
   }
   codexSticky.set(key, alias);
-  // Bound by this call, so no longer the binding an earlier pick marked.
+  // Bound by this call, so no longer the binding an earlier pick marked,
+  // nor one that load moved (settle records that after it binds).
   codexUnsharedBindings.delete(key);
+  codexBeforeLoad.delete(key);
 }
 
 /**
@@ -812,10 +827,18 @@ export interface CodexPick {
   binding: symbol | null;
 }
 
-/** selectCodexAccount, also saying which step gave the seat. */
+/**
+ * selectCodexAccount, also saying which step gave the seat.
+ *
+ * `beforeLoad` is for a request that must get the seat it would have had if
+ * load had never moved a conversation: where load has moved this
+ * conversation's binding, the pick is the seat the order gave it (or, with
+ * that seat cooling or gone, the first seat in the order that is not cooling)
+ * and the moved binding is left as it is.
+ */
 export async function pickCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null },
+  opts?: { stickyKey?: string | null; beforeLoad?: boolean },
 ): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
@@ -827,6 +850,12 @@ export async function pickCodexAccount(
   const byAlias = [...all].sort((a, b) => a.alias.localeCompare(b.alias));
 
   const key = opts?.stickyKey ?? null;
+  const before = key && opts?.beforeLoad ? codexBeforeLoad.get(key) : undefined;
+  if (before !== undefined) {
+    const seat = codexCooldowns.isCooled(before) ? undefined : byAlias.find((c) => c.alias === before);
+    const account = seat ?? orderCodexSeats(byAlias).find((c) => !codexCooldowns.isCooled(c.alias));
+    return account ? { account, fromOrder: false, binding: null } : null;
+  }
   if (key) {
     const bound = codexSticky.get(key);
     if (bound && !codexCooldowns.isCooled(bound)) {
@@ -837,6 +866,7 @@ export async function pickCodexAccount(
       // fresh pick rather than failing the request.
       if (hit) return { account: hit, fromOrder: false, binding: null };
       codexSticky.delete(key);
+      codexBeforeLoad.delete(key);
     }
   }
 
@@ -859,12 +889,14 @@ export interface CodexSeatClaim {
   release(): void;
   /**
    * Make a seat load chose the request's seat for good: its conversation is
-   * bound to it from here. False, with nothing changed, when the seat has
-   * started cooling or the conversation's binding is no longer this request's
-   * alone; the caller then goes back to the routed seat. True, with nothing to
-   * do, when the request has the routed seat.
+   * bound to it from here. `loaded` is the seat's credentials as they were
+   * loaded for the forward. False, with nothing changed, when the seat has
+   * started cooling or has gone under the headroom floor, or the
+   * conversation's binding is no longer this request's alone; the caller then
+   * goes back to the routed seat. True, with nothing to do, when the request
+   * has the routed seat.
    */
-  settle(): boolean;
+  settle(loaded?: CodexAccountCredentials): boolean;
   /**
    * Give a seat load chose back for the seat the request was routed on, moving
    * the hold with it. The request then forwards to the seat it would have had
@@ -909,10 +941,15 @@ export async function claimCodexSeat(
   const claim: CodexSeatClaim = {
     account: chosen,
     release: () => drop(),
-    settle: () => {
+    settle: (loaded) => {
       if (claim.account.alias === routed.alias) return true;
       if (codexCooldowns.isCooled(claim.account.alias) || !ownsBinding()) return false;
-      if (key) bindCodexSticky(key, claim.account.alias);
+      // A reading taken while the seat's credentials were loading may have put it under the floor.
+      if (!codexSeatAboveFloor(loaded ?? claim.account, Date.now())) return false;
+      if (key) {
+        bindCodexSticky(key, claim.account.alias);
+        codexBeforeLoad.set(key, routed.alias);
+      }
       return true;
     },
     backToRouted: () => {

@@ -605,12 +605,23 @@ export function peekCodexModelSlugs(alias: string): readonly string[] | null {
   return hit ? hit.slugs : null;
 }
 
-/** alias and login -> the read of that login's list now running. */
-const pendingModelReads = new Map<string, Promise<readonly string[]>>();
+/**
+ * alias and login -> the read of that login's list now running. `forRequest`
+ * is false while only a background read wants the answer.
+ */
+const pendingModelReads = new Map<string, { read: Promise<readonly string[]>; forRequest: boolean }>();
 
 export async function getCodexModelSlugs(
   creds: CodexAccountCredentials,
   fetchImpl: typeof fetch = fetch,
+): Promise<readonly string[]> {
+  return readCodexModelSlugs(creds, fetchImpl, true);
+}
+
+async function readCodexModelSlugs(
+  creds: CodexAccountCredentials,
+  fetchImpl: typeof fetch,
+  forRequest: boolean,
 ): Promise<readonly string[]> {
   const grant = codexGrantKey(creds);
   const cached = modelCache.get(creds.alias);
@@ -623,49 +634,58 @@ export async function getCodexModelSlugs(
   // the other had just stored.
   const pendingKey = `${creds.alias} ${grant}`;
   const running = pendingModelReads.get(pendingKey);
-  if (running) return running;
-  const read = (async (): Promise<readonly string[]> => {
+  if (running) {
+    if (forRequest) running.forRequest = true;
+    return running.read;
+  }
+  const pending = { read: Promise.resolve<readonly string[]>([]), forRequest };
+  pending.read = (async (): Promise<readonly string[]> => {
     try {
       const slugs = await fetchCodexModels(creds, fetchImpl);
       modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_TTL_MS, grant });
       return slugs;
     } catch {
+      // A failed background read of a login with no list leaves it unread. An
+      // empty list in the cache would tell the failover scan the seat serves
+      // nothing, where a seat whose list is unknown gets a try.
+      if (!pending.forRequest && !hit) return [];
       const slugs = hit?.slugs ?? [];
       modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_ERROR_TTL_MS, grant });
       return slugs;
     }
   })();
-  pendingModelReads.set(pendingKey, read);
+  pendingModelReads.set(pendingKey, pending);
   try {
-    return await read;
+    return await pending.read;
   } finally {
-    if (pendingModelReads.get(pendingKey) === read) pendingModelReads.delete(pendingKey);
+    if (pendingModelReads.get(pendingKey) === pending) pendingModelReads.delete(pendingKey);
   }
 }
 
-/** alias -> the background read of its list now running. */
-const backgroundListReads = new Map<string, Promise<void>>();
+/** alias -> when a background read of its list last started, and that read while it runs. */
+const backgroundListReads = new Map<string, { startedAt: number; running: Promise<void> | null }>();
 
 /**
- * Read a seat's list without making any request wait for it, one read at a
- * time per seat. A seat that cannot be read is not asked on every request:
- * getCodexModelSlugs keeps a failed read for MODEL_CACHE_ERROR_TTL_MS, and
- * getFreshCodexAccount remembers a refresh that failed.
+ * Read a seat's list without making any request wait for it. One read at a
+ * time per seat, and none started within MODEL_CACHE_ERROR_TTL_MS of the last
+ * start: a failed background read stores nothing (readCodexModelSlugs), so
+ * without the spacing a seat whose list cannot be read would be asked on
+ * every request.
  */
-function readCodexModelsInBackground(creds: CodexAccountCredentials): void {
-  if (backgroundListReads.has(creds.alias)) return;
-  const read: Promise<void> = getFreshCodexAccount(creds)
-    .then((fresh) => getCodexModelSlugs(fresh))
+function readCodexModelsInBackground(creds: CodexAccountCredentials, now: number): void {
+  const last = backgroundListReads.get(creds.alias);
+  if (last && (last.running || now - last.startedAt < MODEL_CACHE_ERROR_TTL_MS)) return;
+  const entry: { startedAt: number; running: Promise<void> | null } = { startedAt: now, running: null };
+  entry.running = getFreshCodexAccount(creds)
+    .then((fresh) => readCodexModelSlugs(fresh, fetch, false))
     .then(() => undefined, () => undefined)
-    .finally(() => {
-      if (backgroundListReads.get(creds.alias) === read) backgroundListReads.delete(creds.alias);
-    });
-  backgroundListReads.set(creds.alias, read);
+    .finally(() => { entry.running = null; });
+  backgroundListReads.set(creds.alias, entry);
 }
 
 /** Test seam: resolves when no background list read is running. */
 export async function _codexBackgroundListReadsSettled(): Promise<void> {
-  await Promise.all([...backgroundListReads.values()]);
+  await Promise.all([...backgroundListReads.values()].map((r) => r.running));
 }
 
 /**
@@ -686,7 +706,7 @@ export function codexSeatHasSameModels(seat: CodexAccountCredentials, models: re
   const fresh = hit !== undefined && hit.ttlMs === MODEL_CACHE_TTL_MS && now - hit.fetchedAt < hit.ttlMs
     && hit.grant === codexGrantKey(seat);
   if (!hit || !fresh) {
-    readCodexModelsInBackground(seat);
+    readCodexModelsInBackground(seat, now);
     return false;
   }
   const names = new Set(models.map((m) => m.toLowerCase()));

@@ -52,8 +52,15 @@ const codexStub = createServer(async (req, res) => {
     req.on('end', async () => {
       const body = JSON.parse(raw || '{}');
       state.seen.push({ alias, previous: body.previous_response_id ?? null });
+      // A stored response belongs to the account that issued it: no other seat can continue it.
+      if (body.previous_response_id && !String(body.previous_response_id).startsWith(`resp_${alias}_`)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `Previous response ${body.previous_response_id} not found.`, type: 'invalid_request_error' } }));
+        return;
+      }
       if (state.delayMs) await sleep(state.delayMs);
       const id = `resp_${alias}_${++state.responses}`;
+      state.lastId = id;
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(`data: {"type":"response.created","response":{"id":"${id}"}}\n\n`);
       res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
@@ -102,6 +109,8 @@ const anthropicFetch = async (url) => {
       status: 200, headers: { 'content-type': 'application/json' },
     });
   }
+  // What the ChatGPT seats hold while a Claude request is upstream.
+  state.loadsAtClaude = loads();
   return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'the test serves no Claude request' } }), {
     status: 500, headers: { 'content-type': 'application/json' },
   });
@@ -142,13 +151,13 @@ const askChat = async (model = MODEL, text = `conversation ${Math.random()}`) =>
   await r.text().catch(() => '');
   return r.status;
 };
-const askResponses = async (extra = {}) => {
+const askResponses = async (extra = {}, text = `thread ${Math.random()}`) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       model: MODEL, stream: true, ...extra,
-      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `thread ${Math.random()}` }] }],
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
     }),
   });
   await r.text().catch(() => '');
@@ -250,14 +259,36 @@ header('a /v1/responses request that may belong to a stored thread keeps the pic
   idle('alpha');
 }
 
+header('a stored thread that opens like a conversation load moved keeps to the seat the order gives');
+{
+  const text = `thread ${Math.random()}`;
+  busy('alpha');
+  state.seen.length = 0;
+  await askResponses({ store: false }, text);
+  check('a stateless request is placed on the less busy seat', servedBy() === 'bravo', servedBy());
+  state.seen.length = 0;
+  let status = await askResponses({}, text);
+  check('a stored request with the same opening goes to the first seat in the order', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
+  const stored = state.lastId;
+  state.seen.length = 0;
+  status = await askResponses({ previous_response_id: stored });
+  check('its follow-up reaches the seat that issued the response', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()} ${stored}`);
+  state.seen.length = 0;
+  await askResponses({ store: false }, text);
+  check('and the stateless conversation is still on the seat load gave it', servedBy() === 'bravo', servedBy());
+  idle('alpha');
+}
+
 header('a request routed to Claude takes no ChatGPT seat and moves no conversation');
 {
   const text = `conversation ${Math.random()}`;
   busy('alpha');
   state.seen.length = 0;
+  state.loadsAtClaude = null;
   const status = await askChat('claude-sonnet-5', text);
   check('a Claude request is not answered by a ChatGPT seat', status !== 200 && state.seen.length === 0, `${status} ${servedBy()}`);
-  check('and holds none', loads() === 'alpha=1 bravo=0 charlie=0', loads());
+  check('it held none while it was upstream', state.loadsAtClaude === 'alpha=1 bravo=0 charlie=0', state.loadsAtClaude);
+  check('and holds none afterwards', loads() === 'alpha=1 bravo=0 charlie=0', loads());
   await askChat(MODEL, text);
   check('the conversation is still where the order put it, not on the less busy seat', servedBy() === 'alpha', servedBy());
   idle('alpha');

@@ -91,9 +91,14 @@ header('a list read by a login since replaced under the alias does not stand in'
   const before = readsOf('bravo');
   check('the same alias holding a later login does not', codexSeatHasSameModels(readded, ROUTED) === false);
   await _codexBackgroundListReadsSettled();
-  check('the later login read its own list, though the old one was inside its lifetime', readsOf('bravo') === before + 1, reads.join(','));
-  check('and stands in on it', codexSeatHasSameModels(readded, ROUTED) === true);
-  check('the login it replaced no longer does', codexSeatHasSameModels(seat('bravo', 1_000), ROUTED) === false);
+  check('no background read starts within a minute of the last one', readsOf('bravo') === before, reads.join(','));
+  await later(MINUTE + 1000, async () => {
+    check('a minute on it still does not', codexSeatHasSameModels(readded, ROUTED) === false);
+    await _codexBackgroundListReadsSettled();
+    check('the later login read its own list, though the old one was inside its lifetime', readsOf('bravo') === before + 1, reads.join(','));
+    check('and stands in on it', codexSeatHasSameModels(readded, ROUTED) === true);
+    check('the login it replaced no longer does', codexSeatHasSameModels(seat('bravo', 1_000), ROUTED) === false);
+  });
   await _codexBackgroundListReadsSettled();
 }
 
@@ -117,6 +122,7 @@ header('a list that could not be read says no, and the backend is not asked for 
   check('a seat whose list was never read does not stand in', codexSeatHasSameModels(seat('delta'), ROUTED) === false);
   await _codexBackgroundListReadsSettled();
   check('its list was asked for once', readsOf('delta') === 1, reads.join(','));
+  check('the failed background read leaves the seat unread, not listing nothing', peekCodexModelSlugs('delta') === null, JSON.stringify(peekCodexModelSlugs('delta')));
   check('the failed read leaves it out', codexSeatHasSameModels(seat('delta'), ROUTED) === false);
   await _codexBackgroundListReadsSettled();
   check('and starts no new read inside a minute', readsOf('delta') === 1, reads.join(','));
@@ -125,6 +131,36 @@ header('a list that could not be read says no, and the backend is not asked for 
     await _codexBackgroundListReadsSettled();
     check('and its list is asked for once more', readsOf('delta') === 2, reads.join(','));
   });
+}
+
+header('a request that reads the list itself keeps a failed read, as before');
+{
+  clearCodexModelCache();
+  const slugs = await getCodexModelSlugs(seat('delta'));
+  check('the request gets an empty list', slugs.length === 0);
+  check('and the failure is kept', peekCodexModelSlugs('delta')?.length === 0, JSON.stringify(peekCodexModelSlugs('delta')));
+  const before = readsOf('delta');
+  await getCodexModelSlugs(seat('delta'));
+  check('so the next request does not ask the backend again', readsOf('delta') === before, reads.join(','));
+}
+
+header('a request that joins a background read keeps its failure too');
+{
+  clearCodexModelCache();
+  await _codexBackgroundListReadsSettled();
+  let open;
+  gate = { alias: 'delta', open: new Promise((r) => { open = r; }) };
+  codexSeatHasSameModels(seat('delta'), ROUTED);
+  // Let the background read reach the backend before the request asks.
+  await new Promise((r) => setTimeout(r, 30));
+  const before = readsOf('delta');
+  const joined = getCodexModelSlugs(seat('delta'));
+  open();
+  gate = null;
+  check('the request gets an empty list', (await joined).length === 0);
+  await _codexBackgroundListReadsSettled();
+  check('from the read already running', readsOf('delta') === before, reads.join(','));
+  check('and the failure is kept for the next request', peekCodexModelSlugs('delta')?.length === 0, JSON.stringify(peekCodexModelSlugs('delta')));
 }
 
 header('a list kept from before a failed read is not treated as fresh');

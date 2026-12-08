@@ -5579,11 +5579,19 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // be swapped for a less busy one when the request forwards.
           let codexFromOrder = false;
           let codexBinding: symbol | null = null;
+          // A `/v1/responses` request that may belong to a stored thread: one
+          // that names `previous_response_id`, and one that does not set
+          // `store: false` and so may be named by a later request. Load has no
+          // say in its seat. It is neither placed by load nor picked from a
+          // binding load moved, so a thread's turns are picked as they were
+          // before load was read.
+          const mayJoinStoredThread = isResponses && responsesBodyRaw !== null
+            && (responsesBodyRaw.previous_response_id != null || responsesBodyRaw.store !== false);
           if (await hasAnyCodexAccount()) {
             // With every seat cooling there is no free seat, but the request is
             // still the subscription's: routed on the seat that recovers first,
             // the codex branch below defers it or answers 429 with a retry-after.
-            const codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey });
+            const codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey, beforeLoad: mayJoinStoredThread });
             codexFromOrder = codexPick?.fromOrder ?? false;
             codexBinding = codexPick?.binding ?? null;
             const stored = codexPick?.account ?? await soonestCodexSeat();
@@ -5767,13 +5775,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               // list, exactly as it was before load was read; all that is left
               // to choose is which seat it is forwarded to. A new conversation
               // goes to the least busy seat whose own list is that same list.
-              // A `/v1/responses` request that may belong to a stored thread is
-              // left where the order put it: one that names
-              // `previous_response_id`, and one that does not set
-              // `store: false` and so may be named by a later request. A
-              // thread's turns are then picked by one rule, as before.
-              const mayJoinStoredThread = isResponses && responsesBodyRaw !== null
-                && (responsesBodyRaw.previous_response_id != null || responsesBodyRaw.store !== false);
+              // A request that may belong to a stored thread is left where its
+              // pick put it (mayJoinStoredThread above).
               codexClaim = await claimCodexSeat(codexCreds, {
                 stickyKey: codexStickyKey,
                 binding: codexBinding,
@@ -5783,11 +5786,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               if (codexClaim.account.alias !== codexCreds.alias) {
                 // The chosen seat's credentials are loaded now, which can take a
                 // refresh. If they cannot be loaded, or meanwhile its list
-                // stopped being the routed one, it started cooling, or another
-                // request of this conversation was given the routed seat, the
-                // request keeps the seat it was routed on, already loaded above.
+                // stopped being the routed one, it started cooling or went
+                // under the headroom floor, or another request of this
+                // conversation was given the routed seat, the request keeps the
+                // seat it was routed on, already loaded above.
                 const chosen = await getFreshCodexAccount(codexClaim.account).catch(() => null);
-                if (chosen && codexSeatHasSameModels(chosen, codexModels) && codexClaim.settle()) {
+                if (chosen && codexSeatHasSameModels(chosen, codexModels) && codexClaim.settle(chosen)) {
                   codexSeat = chosen;
                   if (verbose) console.log(`[dario] #${codexReq} codex seat ${codexCreds.alias} is busier: forwarding to ${chosen.alias}, which lists the same models`);
                 } else {

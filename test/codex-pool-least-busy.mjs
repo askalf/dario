@@ -283,6 +283,51 @@ header('a chosen seat that starts cooling before it is settled on is not used');
   codexInFlightEnd('alpha');
 }
 
+header('a chosen seat that goes under the floor before it is settled on is not used');
+{
+  _resetCodexPoolForTest();
+  codexInFlightStart('alpha');
+  const pick = await pickCodexAccount(undefined, { stickyKey: 'conv' });
+  const claim = await claimFor(pick, { stickyKey: 'conv', standsIn: any });
+  check('load chose bravo', claim.account.alias === 'bravo', claim.account.alias);
+  // An answer on bravo while its credentials load: no 429, so it is not cooling, but it has no headroom left.
+  used('bravo', 100);
+  check('it cannot be settled on', claim.settle(claim.account) === false);
+  check('and the conversation stays on the routed seat', codexStickyAliasFor('conv') === 'alpha');
+  used('bravo', 40);
+  check('with headroom again it can', claim.settle(claim.account) === true && codexStickyAliasFor('conv') === 'bravo');
+  claim.release();
+  codexInFlightEnd('alpha');
+}
+
+header('a request that asks for the seat before load gets the one the order gave, not the one load moved the conversation to');
+{
+  _resetCodexPoolForTest();
+  codexInFlightStart('alpha');
+  const moved = await place({ stickyKey: 'conv', standsIn: any });
+  moved.claim.release();
+  check('load moved the conversation to bravo', codexStickyAliasFor('conv') === 'bravo');
+  const before = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
+  check('the seat before load is alpha', before.account.alias === 'alpha' && before.binding === null, before.account.alias);
+  check('and asking leaves the conversation on bravo', codexStickyAliasFor('conv') === 'bravo');
+  const follower = await pickCodexAccount(undefined, { stickyKey: 'conv' });
+  check('a request that does not ask still follows the conversation', follower.account.alias === 'bravo' && !follower.fromOrder);
+
+  noteCodexDecline('alpha', 60_000);
+  const cooled = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
+  check('with that seat cooling it gets the first seat in the order that is not', cooled.account.alias === 'bravo', cooled.account.alias);
+  check('and still leaves the binding alone', codexStickyAliasFor('conv') === 'bravo');
+
+  // A failover moves the conversation: from there the binding is what it would be without load.
+  rebindCodexSticky('conv', 'charlie');
+  const after = await pickCodexAccount(undefined, { stickyKey: 'conv', beforeLoad: true });
+  check('after a failover moved the conversation, it follows the binding like any request', after.account.alias === 'charlie', after.account.alias);
+
+  const fresh = await pickCodexAccount(undefined, { stickyKey: 'other', beforeLoad: true });
+  check('a conversation load never moved is picked as any other', fresh.fromOrder === true && codexStickyAliasFor('other') === fresh.account.alias);
+  codexInFlightEnd('alpha');
+}
+
 header('load never picks a cooling seat, and never leaves a routed seat that is cooling or under the floor');
 {
   _resetCodexPoolForTest();
