@@ -5578,12 +5578,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // conversation, and not from a pin or a binding. Only such a seat may
           // be swapped for a less busy one when the request forwards.
           let codexFromOrder = false;
+          let codexBinding: symbol | null = null;
           if (await hasAnyCodexAccount()) {
             // With every seat cooling there is no free seat, but the request is
             // still the subscription's: routed on the seat that recovers first,
             // the codex branch below defers it or answers 429 with a retry-after.
             const codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey });
             codexFromOrder = codexPick?.fromOrder ?? false;
+            codexBinding = codexPick?.binding ?? null;
             const stored = codexPick?.account ?? await soonestCodexSeat();
             if (stored) {
               try {
@@ -5774,16 +5776,18 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 && (responsesBodyRaw.previous_response_id != null || responsesBodyRaw.store !== false);
               codexClaim = await claimCodexSeat(codexCreds, {
                 stickyKey: codexStickyKey,
+                binding: codexBinding,
                 standsIn: codexFromOrder && !mayJoinStoredThread ? (seat) => codexSeatHasSameModels(seat, codexModels) : undefined,
               });
               let codexSeat: CodexAccountCredentials | null = codexCreds;
               if (codexClaim.account.alias !== codexCreds.alias) {
                 // The chosen seat's credentials are loaded now, which can take a
-                // refresh. If they cannot be loaded, or its list stopped being
-                // the routed one meanwhile, the request keeps the seat it was
-                // routed on, already loaded above.
+                // refresh. If they cannot be loaded, or meanwhile its list
+                // stopped being the routed one, it started cooling, or another
+                // request of this conversation was given the routed seat, the
+                // request keeps the seat it was routed on, already loaded above.
                 const chosen = await getFreshCodexAccount(codexClaim.account).catch(() => null);
-                if (chosen && codexSeatHasSameModels(chosen, codexModels)) {
+                if (chosen && codexSeatHasSameModels(chosen, codexModels) && codexClaim.settle()) {
                   codexSeat = chosen;
                   if (verbose) console.log(`[dario] #${codexReq} codex seat ${codexCreds.alias} is busier: forwarding to ${chosen.alias}, which lists the same models`);
                 } else {

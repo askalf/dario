@@ -90,8 +90,6 @@ header('a list read by a login since replaced under the alias does not stand in'
   const readded = seat('bravo', 2_000);
   const before = readsOf('bravo');
   check('the same alias holding a later login does not', codexSeatHasSameModels(readded, ROUTED) === false);
-  // The background read is of the seat as stored, so the later login is stored first.
-  await writeFile(join(accountsDir, 'bravo.json'), JSON.stringify(readded));
   await later(MINUTE + 1000, async () => {
     check('nor a minute on, when the list is asked for again', codexSeatHasSameModels(readded, ROUTED) === false);
     await _codexBackgroundListReadsSettled();
@@ -100,7 +98,6 @@ header('a list read by a login since replaced under the alias does not stand in'
     check('the login it replaced no longer does', codexSeatHasSameModels(seat('bravo', 1_000), ROUTED) === false);
   });
   await _codexBackgroundListReadsSettled();
-  await writeFile(join(accountsDir, 'bravo.json'), JSON.stringify(seat('bravo')));
 }
 
 header('a list past its lifetime says no and is read again');

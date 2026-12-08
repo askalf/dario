@@ -38,13 +38,16 @@ function header(label) {
 }
 const any = () => true;
 const loads = () => ['alpha', 'bravo', 'charlie', 'drained'].map((a) => `${a}=${codexSeatLoad(a)}`).join(' ');
-// What the proxy does for one request: route on the picked seat, then claim a seat to forward to.
+// What the proxy does for one request: route on the picked seat, claim a seat to forward to, and settle on it.
+const claimFor = (pick, opts = {}) => claimCodexSeat(pick.account, {
+  stickyKey: opts.stickyKey,
+  binding: pick.binding,
+  standsIn: pick.fromOrder ? opts.standsIn : undefined,
+});
 async function place(opts = {}) {
   const pick = await pickCodexAccount(undefined, { stickyKey: opts.stickyKey });
-  const claim = await claimCodexSeat(pick.account, {
-    stickyKey: opts.stickyKey,
-    standsIn: pick.fromOrder ? opts.standsIn : undefined,
-  });
+  const claim = await claimFor(pick, opts);
+  if (!claim.settle()) claim.backToRouted();
   return { pick, claim };
 }
 
@@ -66,8 +69,12 @@ header('the pick says which step gave the seat');
   _resetCodexPoolForTest();
   const fresh = await pickCodexAccount(undefined, { stickyKey: 'conv' });
   check('a new conversation takes the first seat in the order', fresh.account.alias === 'alpha' && fresh.fromOrder === true);
+  check('and the pick marks the binding it made', typeof fresh.binding === 'symbol');
   const bound = await pickCodexAccount(undefined, { stickyKey: 'conv' });
   check('its next turn takes the bound seat, not from the order', bound.account.alias === 'alpha' && bound.fromOrder === false);
+  check('and made no binding', bound.binding === null);
+  const keyless = await pickCodexAccount();
+  check('a request with no conversation is from the order and binds nothing', keyless.fromOrder === true && keyless.binding === null);
   process.env['DARIO_CODEX_ACCOUNT'] = 'charlie';
   const pinned = await pickCodexAccount();
   check('a pinned seat is not from the order', pinned.account.alias === 'charlie' && pinned.fromOrder === false);
@@ -194,34 +201,84 @@ header('a conversation follows the seat load chose and stays there');
   codexInFlightEnd('bravo');
 }
 
-header('a chosen seat is given back for the routed one');
+header('a chosen seat is given back for the routed one, and the conversation never left it');
 {
   _resetCodexPoolForTest();
   codexInFlightStart('alpha');
-  const { claim } = await place({ stickyKey: 'conv', standsIn: any });
+  const pick = await pickCodexAccount(undefined, { stickyKey: 'conv' });
+  const claim = await claimFor(pick, { stickyKey: 'conv', standsIn: any });
   check('load chose bravo', claim.account.alias === 'bravo' && codexSeatLoad('bravo') === 1, loads());
+  check('the conversation is not moved before the seat is settled on', codexStickyAliasFor('conv') === 'alpha');
   claim.backToRouted();
   check('the claim is the routed seat again', claim.account.alias === 'alpha');
   check('the hold moved with it', codexSeatLoad('bravo') === 0 && codexSeatLoad('alpha') === 2, loads());
-  check('the conversation moved with it', codexStickyAliasFor('conv') === 'alpha');
+  check('the conversation is on the routed seat', codexStickyAliasFor('conv') === 'alpha');
   claim.backToRouted();
   check('giving back twice holds the seat once', codexSeatLoad('alpha') === 2, loads());
+  check('settling on the routed seat has nothing to do', claim.settle() === true && codexStickyAliasFor('conv') === 'alpha');
   claim.release();
   check('release drops the moved hold', codexSeatLoad('alpha') === 1, loads());
   codexInFlightEnd('alpha');
 }
 
-header('neither the swap nor the give-back moves a binding another request has moved');
+header('two requests of one conversation, both picked before either claims, share the routed seat');
+{
+  _resetCodexPoolForTest();
+  codexInFlightStart('alpha');
+  const a = await pickCodexAccount(undefined, { stickyKey: 'conv' });
+  const b = await pickCodexAccount(undefined, { stickyKey: 'conv' });
+  check('both are routed on alpha', a.account.alias === 'alpha' && b.account.alias === 'alpha' && a.fromOrder && !b.fromOrder);
+  const claimA = await claimFor(a, { stickyKey: 'conv', standsIn: any });
+  const claimB = await claimFor(b, { stickyKey: 'conv', standsIn: any });
+  check('the first is not moved to the less busy seat', claimA.account.alias === 'alpha', claimA.account.alias);
+  check('the second keeps the bound seat', claimB.account.alias === 'alpha', claimB.account.alias);
+  check('the conversation is on one seat', codexStickyAliasFor('conv') === 'alpha');
+  claimA.release();
+  claimB.release();
+  codexInFlightEnd('alpha');
+}
+
+header('a request of the conversation picked between the claim and the settle keeps both on the routed seat');
+{
+  _resetCodexPoolForTest();
+  codexInFlightStart('alpha');
+  const a = await pickCodexAccount(undefined, { stickyKey: 'conv' });
+  const claimA = await claimFor(a, { stickyKey: 'conv', standsIn: any });
+  check('load chose bravo for the first', claimA.account.alias === 'bravo', claimA.account.alias);
+  const b = await pickCodexAccount(undefined, { stickyKey: 'conv' });
+  check('the second is given the routed seat', b.account.alias === 'alpha' && !b.fromOrder, b.account.alias);
+  check('so the first cannot settle on bravo', claimA.settle() === false);
+  check('and nothing was moved by trying', codexStickyAliasFor('conv') === 'alpha' && claimA.account.alias === 'bravo');
+  claimA.backToRouted();
+  check('it goes back to the routed seat', claimA.account.alias === 'alpha' && codexSeatLoad('bravo') === 0, loads());
+  claimA.release();
+  codexInFlightEnd('alpha');
+}
+
+header('a conversation whose binding was moved by a failover is not moved again by load');
 {
   _resetCodexPoolForTest();
   codexInFlightStart('alpha');
   const pick = await pickCodexAccount(undefined, { stickyKey: 'conv' });
   rebindCodexSticky('conv', 'charlie');
-  const claim = await claimCodexSeat(pick.account, { stickyKey: 'conv', standsIn: any });
+  const claim = await claimFor(pick, { stickyKey: 'conv', standsIn: any });
+  check('the request keeps the seat it was routed on', claim.account.alias === 'alpha', claim.account.alias);
+  check('the binding the failover made is left alone', codexStickyAliasFor('conv') === 'charlie');
+  claim.release();
+  codexInFlightEnd('alpha');
+}
+
+header('a chosen seat that starts cooling before it is settled on is not used');
+{
+  _resetCodexPoolForTest();
+  codexInFlightStart('alpha');
+  const pick = await pickCodexAccount(undefined, { stickyKey: 'conv' });
+  const claim = await claimFor(pick, { stickyKey: 'conv', standsIn: any });
   check('load chose bravo', claim.account.alias === 'bravo', claim.account.alias);
-  check('the binding the other request made is left alone', codexStickyAliasFor('conv') === 'charlie');
+  noteCodexDecline('bravo', 60_000);
+  check('it cannot be settled on once it cools', claim.settle() === false);
+  check('and the conversation stays on the routed seat', codexStickyAliasFor('conv') === 'alpha');
   claim.backToRouted();
-  check('and left alone on the way back', codexStickyAliasFor('conv') === 'charlie');
   claim.release();
   codexInFlightEnd('alpha');
 }

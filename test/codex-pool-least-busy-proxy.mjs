@@ -217,6 +217,20 @@ header('a conversation stays on the seat load gave it');
   check('both turns are served by bravo, though it was the busiest for the second', servedBy() === 'bravo,bravo', servedBy());
 }
 
+header('requests of one new conversation sent at once are all served by one seat');
+{
+  state.seen.length = 0;
+  const text = `conversation ${Math.random()}`;
+  busy('alpha');
+  state.delayMs = 300;
+  const statuses = await Promise.all([askChat(MODEL, text), askChat(MODEL, text), askChat(MODEL, text)]);
+  state.delayMs = 0;
+  idle('alpha');
+  check('all three are served', statuses.every((s) => s === 200), statuses.join(','));
+  check('by one seat, whichever it is', state.seen.length === 3 && new Set(state.seen.map((s) => s.alias)).size === 1, servedBy());
+  check('no seat is held or in flight afterwards', await noneHeld(), loads());
+}
+
 header('a /v1/responses request that may belong to a stored thread keeps the pick the order gives');
 {
   busy('alpha');
