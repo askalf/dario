@@ -111,6 +111,16 @@ const anthropicFetch = async (url) => {
   }
   // What the ChatGPT seats hold while a Claude request is upstream.
   state.loadsAtClaude = loads();
+  if (state.claudeExhausted) {
+    return new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }), {
+      status: 429,
+      headers: {
+        'content-type': 'application/json',
+        'anthropic-ratelimit-unified-status': 'rejected',
+        'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 300),
+      },
+    });
+  }
   return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'the test serves no Claude request' } }), {
     status: 500, headers: { 'content-type': 'application/json' },
   });
@@ -119,6 +129,8 @@ const anthropicFetch = async (url) => {
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false,
   passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
+  // Where a request goes when the Claude pool turns it away (the last section).
+  poolFallbackModel: MODEL,
 });
 for (let i = 0; i < 50; i++) {
   try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); }
@@ -321,6 +333,24 @@ header('a load-chosen seat whose credentials cannot be refreshed gives the reque
   idle('alpha');
   check('no seat is held afterwards', await noneHeld(), loads());
   await writeSeat('bravo');
+}
+
+header('a stored request that falls back from an exhausted Claude pool is picked from its own binding');
+{
+  const text = `thread ${Math.random()}`;
+  busy('alpha');
+  state.seen.length = 0;
+  await askResponses({ store: false }, text);
+  check('a stateless request is placed on the less busy seat', servedBy() === 'bravo', servedBy());
+  // Claude now turns every request away, so this one reaches the fallback.
+  state.claudeExhausted = true;
+  state.seen.length = 0;
+  const status = await askResponses({ model: 'claude-sonnet-5' }, text);
+  check('a stored request with the same opening, turned away by Claude, is served by one ChatGPT seat', status === 200 && state.seen.length === 1, `${status} ${servedBy()}`);
+  check('the first seat in the order, not the seat load gave the stateless conversation', servedBy() === 'alpha', servedBy());
+  state.claudeExhausted = false;
+  idle('alpha');
+  check('no seat is held afterwards', await noneHeld(), loads());
 }
 
 header('nothing left the machine');

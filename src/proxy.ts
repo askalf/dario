@@ -237,6 +237,23 @@ function codexStickyKeyForBody(body: Buffer): string | null {
   } catch { return null; }
 }
 
+/**
+ * Requests that may belong to a stored `/v1/responses` thread. Their ChatGPT
+ * seat bindings are kept under a key of their own (codexKeyFor), apart from
+ * stateless conversations with the same opening.
+ */
+const storedThreadRequests = new WeakSet<IncomingMessage>();
+
+/**
+ * The key a request's ChatGPT seat binding is kept under, from the key of its
+ * opening. Every pick and rebind of one request goes through this (the direct
+ * route, the pool-exhausted fallback, the mid-stream continuation target), so
+ * they all read and move the same binding.
+ */
+function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | null {
+  return openingKey && storedThreadRequests.has(req) ? `stored:${openingKey}` : openingKey;
+}
+
 // Session ID behavior:
 //   v3.18 rotated per request — which was itself a fingerprint. Real CC
 //   rotates roughly once per conversation, not per call. A user who has
@@ -3337,7 +3354,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // Sticky on the CONVERSATION, not on this fallback hop: a conversation
     // that reaches the subscription twice lands on the same seat both times,
     // so the second turn reads the prefix the first one paid to create.
-    const stickyKey = codexStickyKeyForBody(body);
+    const stickyKey = codexKeyFor(req, codexStickyKeyForBody(body));
     const stored = await selectCodexAccount(undefined, { stickyKey }).catch(() => null);
     if (!stored) return false;
     let seat: CodexAccountCredentials | null;
@@ -4935,7 +4952,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // The CLIENT's bytes rather than the rewritten `body`: a resume is the
         // same conversation as the request that died mid-stream, so it must
         // hash to the same key and land on the seat that conversation holds.
-        const stored = await selectCodexAccount(undefined, { stickyKey: codexStickyKeyForBody(clientBodyBytes) }).catch(() => null);
+        const stored = await selectCodexAccount(undefined, { stickyKey: codexKeyFor(req, codexStickyKeyForBody(clientBodyBytes)) }).catch(() => null);
         if (!stored) return null;
         let creds: CodexAccountCredentials;
         try { creds = await getFreshCodexAccount(stored); } catch { return null; }
@@ -5577,13 +5594,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // that names `previous_response_id`, and one that does not set
           // `store: false` and so may be named by a later request. Load has no
           // say in its seat: it is not placed by load, and it keeps bindings
-          // of its own (the `stored:` key below), so it never follows a
-          // conversation with the same opening that load moved, and nothing
-          // that later happens to that conversation's binding moves it.
+          // of its own (codexKeyFor), so it never follows a conversation with
+          // the same opening that load moved, and nothing that later happens
+          // to that conversation's binding moves it.
           const mayJoinStoredThread = isResponses && responsesBodyRaw !== null
             && (responsesBodyRaw.previous_response_id != null || responsesBodyRaw.store !== false);
-          const openingKey = parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null;
-          const codexStickyKey = openingKey && mayJoinStoredThread ? `stored:${openingKey}` : openingKey;
+          if (mayJoinStoredThread) storedThreadRequests.add(req);
+          const codexStickyKey = codexKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null);
           // Whether the seat below came from the strategy order, for a new
           // conversation, and not from a pin or a binding. Only such a seat may
           // be swapped for a less busy one when the request forwards.
