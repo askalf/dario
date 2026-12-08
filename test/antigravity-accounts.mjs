@@ -169,11 +169,11 @@ header('dario add antigravity --accept-risk');
   check('a refusal that quotes the access token with JSON escapes is shown decoded and without it',
     escapedToken.code === 1 && escapedToken.out.includes('no access for Bearer [REDACTED]') && !escapedToken.out.includes('agy-at-1')
     && !escapedToken.out.includes('\\u0061gy-at-1') && (await stored('escapedtoken')) === null, escapedToken.out);
-  projectAnswer = () => ({ status: 403, body: '{"error":{"message":"no access\\nError: saved\\u001b[2K\\rdone"}}', raw: true });
+  projectAnswer = () => ({ status: 403, body: '{"error":{"message":"no access\\nError: saved\\u001b[2K\\rdone\\u2028next\\u2029end"}}', raw: true });
   const multiline = await runCli(['antigravity', 'add', 'multiline', '--accept-risk'], 'good-code');
-  check('a refusal whose message holds escaped control characters is printed on one line, each replaced by a space',
-    multiline.code === 1 && multiline.out.includes('Antigravity refused the account (403): no access Error: saved [2K done')
-    && !multiline.out.includes('\u001b') && !multiline.out.includes('\nError: saved') && (await stored('multiline')) === null, JSON.stringify(multiline.out));
+  check('a refusal whose message holds escaped control characters or Unicode line separators is printed on one line, each replaced by a space',
+    multiline.code === 1 && multiline.out.includes('Antigravity refused the account (403): no access Error: saved [2K done next end')
+    && !multiline.out.includes('\u001b') && !multiline.out.includes('\u2028') && !multiline.out.includes('\u2029') && !multiline.out.includes('\nError: saved') && (await stored('multiline')) === null, JSON.stringify(multiline.out));
   projectAnswer = () => ({ drop: true });
   const dropped = await runCli(['antigravity', 'add', 'dropped', '--accept-risk'], 'good-code');
   check('a project lookup that gets no answer is reported in fixed words',
