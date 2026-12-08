@@ -38,3 +38,25 @@ export function redactSecrets(s: string): string {
   }
   return out;
 }
+
+const OAUTH_ERROR_CODES = new Set([
+  'invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client', 'unsupported_grant_type', 'invalid_scope',
+  'access_denied', 'authorization_pending', 'slow_down', 'expired_token', 'server_error', 'temporarily_unavailable',
+]);
+
+/**
+ * What an OAuth error response may be quoted as: its `error` code when the
+ * body is JSON and the code is one the OAuth specifications name
+ * (`invalid_grant`), nothing otherwise. Nothing else of the body is quoted,
+ * and no value that only looks like a code: an endpoint or an intermediary
+ * that echoes the submitted form would put a sign-in code, a refresh token or
+ * a client secret there, and cutting the text short does not keep those out.
+ */
+export function oauthErrorCode(body: string): string {
+  try {
+    const error = (JSON.parse(body) as { error?: unknown } | null)?.error;
+    return typeof error === 'string' && OAUTH_ERROR_CODES.has(error) ? error : '';
+  } catch {
+    return '';
+  }
+}

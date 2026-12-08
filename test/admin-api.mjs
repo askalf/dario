@@ -510,6 +510,7 @@ header('GET /admin/accounts — reading age, window reset and rejection count su
     ['parked', {
       util5h: 1.04, util7d: 0.25, lastObservedAt: now - 5_000, utilAgeMs: 5_000,
       resetAt: now + 37 * 60_000, resetInMs: 37 * 60_000,
+      reset7dAt: now + 3 * 86_400_000, reset7dInMs: 3 * 86_400_000,
       claim: 'five_hour', status: 'rejected', requestCount: 0,
       rejectedCount: 1, lastRejectedAt: now - 5_000, consecutiveAuthFailures: 0,
     }],
@@ -525,6 +526,8 @@ header('GET /admin/accounts — reading age, window reset and rejection count su
   const o = json.accounts.find(a => a.alias === 'older');
   check('last_observed_at / util_age_ms merged in (#1032 fields this surface dropped)', p?.last_observed_at === now - 5_000 && p?.util_age_ms === 5_000);
   check('reset_at / reset_in_ms merged in', p?.reset_at === now + 37 * 60_000 && p?.reset_in_ms === 37 * 60_000);
+  check('reset_7d_at / reset_7d_in_ms merged in (#2000)', p?.reset_7d_at === now + 3 * 86_400_000 && p?.reset_7d_in_ms === 3 * 86_400_000);
+  check('absent weekly reset → null, not missing', o !== undefined && 'reset_7d_at' in o && o.reset_7d_at === null && o.reset_7d_in_ms === null);
   check('rejected_count / last_rejected_at merged in', p?.rejected_count === 1 && p?.last_rejected_at === now - 5_000);
   check('request_count is still the served count (0)', p?.request_count === 0);
   check('absent freshness / reset → null, not missing',

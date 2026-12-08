@@ -14,6 +14,10 @@ The most common question about dario, and it deserves a straight answer: **I can
 
 **On policy risk specifically:** Anthropic's position on third-party clients has moved before and can move again. dario is built to surface that fast rather than paper over it; see [the billing split](guardrails.md#the-billing-split-a-contingency-dario-is-built-for) for the contingency already in place and the daily canary watching for it.
 
+## Grok subscriptions
+
+Everything above is about Claude. A Grok account added with `dario add grok` is a separate case with its own provider: dario signs in with the public client xAI's partner tools ship, under its own name, and sends your requests to xAI's API. xAI has not named dario as a supported tool, and how it treats that is xAI's call. The details are in [grok.md](grok.md#which-client-this-is).
+
 ## Claude Desktop's third-party inference mode
 
 Claude Desktop has a third-party inference mode (Developer → Configure Third-Party Inference → Gateway) that sends Messages API requests to a base URL with a static key. It is built for API keys and gateways, not for subscriptions.

@@ -156,6 +156,12 @@ export interface AdminAccountLive {
    */
   resetAt: number | null;
   resetInMs: number | null;
+  /**
+   * When the seat's own 7-day window rolls over, epoch ms and ms-from-now, or
+   * `null` when the snapshot holds no weekly reset (dario#2000).
+   */
+  reset7dAt: number | null;
+  reset7dInMs: number | null;
   claim: string;
   status: string;
   /** none · wait · regrant — the operator's next step (dario#1244). */
@@ -1015,6 +1021,8 @@ export async function handleAdminRequest(
             util_age_ms: l.utilAgeMs ?? null,
             reset_at: l.resetAt ?? null,
             reset_in_ms: l.resetInMs ?? null,
+            reset_7d_at: l.reset7dAt ?? null,
+            reset_7d_in_ms: l.reset7dInMs ?? null,
             ...(l.organizationId ? { organization_id: l.organizationId } : {}),
             shares_window_with: l.sharesWindowWith ?? [],
             same_account_as: l.sameAccountAs ?? l.sharesWindowWith ?? [],
