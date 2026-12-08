@@ -626,8 +626,98 @@ export function orderCodexSeats<T extends { alias: string; idToken?: string; gra
 }
 let codexCooldowns = new ProviderCooldowns();
 
+/** Requests being forwarded to each seat right now. */
+const codexInFlight = new Map<string, number>();
+/**
+ * alias -> hold -> when it lapses. A hold is one request's: placed when the
+ * request is given the seat, dropped when it forwards or ends. It exists
+ * because a burst picks its seats before any of its requests reaches a
+ * forwarder, so in-flight counts alone would send the whole burst to one seat.
+ */
+const codexHolds = new Map<string, Map<symbol, number>>();
+/** A hold nobody dropped lapses after this long, so a lost one cannot keep a seat looking busy. */
+const CODEX_HOLD_MS = 15_000;
+
+function liveCodexHolds(alias: string, now: number): number {
+  const holds = codexHolds.get(alias);
+  if (!holds) return 0;
+  for (const [hold, lapsesAt] of holds) if (lapsesAt <= now) holds.delete(hold);
+  if (holds.size === 0) codexHolds.delete(alias);
+  return holds.size;
+}
+
+/** Hold `alias` for one request. The returned function drops that hold and no other; a second call does nothing. */
+function holdCodexSeat(alias: string, now: number = Date.now()): () => void {
+  const hold = Symbol(alias);
+  const holds = codexHolds.get(alias) ?? new Map<symbol, number>();
+  holds.set(hold, now + CODEX_HOLD_MS);
+  codexHolds.set(alias, holds);
+  return () => {
+    const mine = codexHolds.get(alias);
+    if (mine?.delete(hold) && mine.size === 0) codexHolds.delete(alias);
+  };
+}
+
+/** A forward to `alias` has started. */
+export function codexInFlightStart(alias: string): void {
+  codexInFlight.set(alias, (codexInFlight.get(alias) ?? 0) + 1);
+}
+
+/** A forward to `alias` has ended, however it ended. */
+export function codexInFlightEnd(alias: string): void {
+  const left = (codexInFlight.get(alias) ?? 0) - 1;
+  if (left > 0) codexInFlight.set(alias, left); else codexInFlight.delete(alias);
+}
+
+/** How busy a seat is: requests being forwarded to it, plus requests holding it that have not forwarded yet. */
+export function codexSeatLoad(alias: string, now: number = Date.now()): number {
+  return (codexInFlight.get(alias) ?? 0) + liveCodexHolds(alias, now);
+}
+
+/**
+ * The seat a new conversation forwards to when load may choose it.
+ *
+ * `first` is the seat the request was routed on, the first in the strategy
+ * order. Another seat replaces it only when it is above the headroom floor as
+ * `first` is, is less busy, and `standsIn(seat)` says the request, routed as
+ * it already is, can be forwarded to that seat unchanged. So load decides
+ * WHICH seat serves and never WHAT a request is routed on, and an idle pool
+ * forwards to `first` exactly as it did before load was read.
+ */
+function leastBusyCodexSeat(
+  first: CodexAccountCredentials,
+  others: readonly CodexAccountCredentials[],
+  standsIn: (seat: CodexAccountCredentials) => boolean,
+  now: number = Date.now(),
+): CodexAccountCredentials {
+  const routing = currentCodexRouting();
+  const aboveFloor = (s: CodexAccountCredentials): boolean =>
+    codexAboveHeadroomFloor(s.alias, now, routing.floor, routing.overrides, codexGrantKey(s));
+  if (!aboveFloor(first)) return first;
+  let best = first;
+  let bestLoad = codexSeatLoad(first.alias, now);
+  for (const seat of others) {
+    if (seat.alias === first.alias || !aboveFloor(seat)) continue;
+    const load = codexSeatLoad(seat.alias, now);
+    // Asked only of a seat that would win on load, so an idle pool asks nothing.
+    if (load < bestLoad && standsIn(seat)) {
+      best = seat;
+      bestLoad = load;
+    }
+  }
+  return best;
+}
+
 /** conversation sticky key -> alias. Bounded; swept when it exceeds the cap. */
 const codexSticky = new Map<string, string>();
+/**
+ * conversation sticky key -> the mark of the pick that bound it, for as long
+ * as no other pick has read that binding and nothing has bound the key again.
+ * Only such a binding may move to a seat load chose: once a second request of
+ * the conversation has been given the bound seat, moving the binding would
+ * put one conversation on two seats. Holds keys of codexSticky only.
+ */
+const codexUnsharedBindings = new Map<string, symbol>();
 const CODEX_STICKY_MAX = 500;
 
 /** Record that `alias` declined, for as long as the upstream asked. */
@@ -648,6 +738,9 @@ export function codexCooldownRemainingMs(alias: string): number {
 /** Test seam — forget every cool-down and binding. */
 export function _resetCodexPoolForTest(): void {
   codexSticky.clear();
+  codexUnsharedBindings.clear();
+  codexInFlight.clear();
+  codexHolds.clear();
   // A fresh instance rather than clearing per alias: the previous version
   // emptied the sticky map first and then iterated it, so it cleared nothing
   // and cool-downs leaked between test cases.
@@ -665,9 +758,14 @@ function bindCodexSticky(key: string, alias: string): void {
     // the least recently bound. Losing a binding costs one cache miss, never
     // correctness, so a cheap sweep beats an LRU.
     const oldest = codexSticky.keys().next().value;
-    if (oldest !== undefined) codexSticky.delete(oldest);
+    if (oldest !== undefined) {
+      codexSticky.delete(oldest);
+      codexUnsharedBindings.delete(oldest);
+    }
   }
   codexSticky.set(key, alias);
+  // Bound by this call, so no longer the binding an earlier pick marked.
+  codexUnsharedBindings.delete(key);
 }
 
 /**
@@ -703,10 +801,26 @@ export async function selectCodexAccount(
   preferredAlias?: string,
   opts?: { stickyKey?: string | null },
 ): Promise<CodexAccountCredentials | null> {
+  return (await pickCodexAccount(preferredAlias, opts))?.account ?? null;
+}
+
+/** selectCodexAccount's seat, and whether it came from step 3: a new conversation placed by the order. */
+export interface CodexPick {
+  account: CodexAccountCredentials;
+  fromOrder: boolean;
+  /** The mark of the binding this pick made for its conversation; null when it made none. */
+  binding: symbol | null;
+}
+
+/** selectCodexAccount, also saying which step gave the seat. */
+export async function pickCodexAccount(
+  preferredAlias?: string,
+  opts?: { stickyKey?: string | null },
+): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
     const one = await loadCodexAccount(alias);
-    if (one) return one;
+    if (one) return { account: one, fromOrder: false, binding: null };
   }
   const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
@@ -717,17 +831,98 @@ export async function selectCodexAccount(
     const bound = codexSticky.get(key);
     if (bound && !codexCooldowns.isCooled(bound)) {
       const hit = byAlias.find((c) => c.alias === bound);
+      // A second request now relies on the binding, so it stays where it is.
+      codexUnsharedBindings.delete(key);
       // A binding to a seat that has since been removed falls through to a
       // fresh pick rather than failing the request.
-      if (hit) return hit;
+      if (hit) return { account: hit, fromOrder: false, binding: null };
       codexSticky.delete(key);
     }
   }
 
   const free = orderCodexSeats(byAlias).find((c) => !codexCooldowns.isCooled(c.alias));
   if (!free) return null;
-  if (key) bindCodexSticky(key, free.alias);
-  return free;
+  let binding: symbol | null = null;
+  if (key) {
+    bindCodexSticky(key, free.alias);
+    binding = Symbol(key);
+    codexUnsharedBindings.set(key, binding);
+  }
+  return { account: free, fromOrder: true, binding };
+}
+
+/** A seat held for one request that is about to forward. */
+export interface CodexSeatClaim {
+  /** The seat the request has now. */
+  account: CodexAccountCredentials;
+  /** Drop this request's hold. Safe to call more than once. */
+  release(): void;
+  /**
+   * Make a seat load chose the request's seat for good: its conversation is
+   * bound to it from here. False, with nothing changed, when the seat has
+   * started cooling or the conversation's binding is no longer this request's
+   * alone; the caller then goes back to the routed seat. True, with nothing to
+   * do, when the request has the routed seat.
+   */
+  settle(): boolean;
+  /**
+   * Give a seat load chose back for the seat the request was routed on, moving
+   * the hold with it. The request then forwards to the seat it would have had
+   * if load had not been read. Does nothing when it already has that seat.
+   */
+  backToRouted(): void;
+}
+
+/**
+ * Hold a seat for a request that is routed to the subscription and about to
+ * forward. The seat is `routed`, the one the request was routed on, unless
+ * `standsIn` is given and a less busy seat passes it (leastBusyCodexSeat).
+ *
+ * `standsIn` is for a new conversation only: a caller whose seat came from a
+ * pin or a binding passes none and keeps its seat. A request with a
+ * conversation (`stickyKey`) passes the `binding` its pick made, and is given
+ * another seat only while that binding is its alone. The binding itself moves
+ * at `settle`, not here, so a request of the same conversation picked in
+ * between is still given the routed seat and this one then stays there too.
+ *
+ * Either way the seat is held until `release`, so the next claim counts this
+ * request as load before it reaches a forwarder.
+ */
+export async function claimCodexSeat(
+  routed: CodexAccountCredentials,
+  opts?: {
+    stickyKey?: string | null;
+    binding?: symbol | null;
+    standsIn?: (seat: CodexAccountCredentials) => boolean;
+  },
+): Promise<CodexSeatClaim> {
+  const key = opts?.stickyKey ?? null;
+  const ownsBinding = (): boolean =>
+    key === null || (opts?.binding != null && codexUnsharedBindings.get(key) === opts.binding);
+  let chosen = routed;
+  // A routed seat with no load keeps the request: no seat can be less busy.
+  if (opts?.standsIn && ownsBinding() && !codexCooldowns.isCooled(routed.alias) && codexSeatLoad(routed.alias) > 0) {
+    const askable = orderCodexSeats(await loadAllCodexAccounts()).filter((c) => !codexCooldowns.isCooled(c.alias));
+    chosen = leastBusyCodexSeat(routed, askable, opts.standsIn);
+  }
+  let drop = holdCodexSeat(chosen.alias);
+  const claim: CodexSeatClaim = {
+    account: chosen,
+    release: () => drop(),
+    settle: () => {
+      if (claim.account.alias === routed.alias) return true;
+      if (codexCooldowns.isCooled(claim.account.alias) || !ownsBinding()) return false;
+      if (key) bindCodexSticky(key, claim.account.alias);
+      return true;
+    },
+    backToRouted: () => {
+      if (claim.account.alias === routed.alias) return;
+      drop();
+      drop = holdCodexSeat(routed.alias);
+      claim.account = routed;
+    },
+  };
+  return claim;
 }
 
 /**

@@ -1,0 +1,291 @@
+#!/usr/bin/env node
+// Placement by load, through the proxy. A local stub plays the ChatGPT
+// backend for three seats: alpha and bravo list the same models, charlie
+// lists one more. Nothing leaves the machine.
+import { createServer } from 'node:http';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { freePort } from './helpers/free-port.mjs';
+import { isolateProxyEnv, refuseOutboundFetch } from './helpers/offline-proxy.mjs';
+
+isolateProxyEnv();
+
+let pass = 0, fail = 0;
+const check = (name, cond, detail) => {
+  if (cond) { console.log(`  OK ${name}`); pass++; }
+  else { console.log(`  FAIL ${name}${detail !== undefined ? ' :: ' + detail : ''}`); fail++; }
+};
+const header = (n) => console.log(`\n=== ${n} ===`);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const CODEX_PORT = await freePort();
+const PROXY_PORT = await freePort();
+const MODEL = 'gpt-target';
+const SEATS = ['alpha', 'bravo', 'charlie'];
+const CATALOGS = {
+  alpha: [MODEL],
+  bravo: [MODEL],
+  charlie: [MODEL, 'gpt-charlie-only'],
+};
+
+const state = { seen: [], catalogReads: [], refreshes: 0, responses: 0, delayMs: 0 };
+const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
+
+const codexStub = createServer(async (req, res) => {
+  const alias = bearerAlias(req);
+  if (req.url.startsWith('/oauth/token')) {
+    state.refreshes++;
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'refresh token revoked' }));
+    return;
+  }
+  if (req.url.startsWith('/models')) {
+    state.catalogReads.push(alias);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ models: (CATALOGS[alias] ?? []).map((slug) => ({ slug, visibility: 'list' })) }));
+    return;
+  }
+  if (req.url.startsWith('/responses')) {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', async () => {
+      const body = JSON.parse(raw || '{}');
+      state.seen.push({ alias, previous: body.previous_response_id ?? null });
+      if (state.delayMs) await sleep(state.delayMs);
+      const id = `resp_${alias}_${++state.responses}`;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: {"type":"response.created","response":{"id":"${id}"}}\n\n`);
+      res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
+      res.write(`data: {"type":"response.completed","response":{"id":"${id}","usage":{"input_tokens":1,"output_tokens":1}}}\n\n`);
+      res.end();
+    });
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise((r) => codexStub.listen(CODEX_PORT, '127.0.0.1', r));
+
+const tmpHome = await mkdtemp(join(tmpdir(), 'dario-least-busy-proxy-'));
+process.env.HOME = tmpHome;
+process.env.USERPROFILE = tmpHome;
+process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
+process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${CODEX_PORT}/oauth/token`;
+
+const SIX_HOURS = Date.now() + 6 * 3_600_000;
+await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
+await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify({
+  alias: 'main', accessToken: 'claude-at', refreshToken: 'claude-rt',
+  expiresAt: SIX_HOURS, scopes: ['user:inference'], deviceId: 'dev-1', accountUuid: 'uuid-1',
+}));
+const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
+await mkdir(seatsDir, { recursive: true });
+const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+const GRANTED_AT = Date.now() - 86_400_000;
+const seat = (alias, expiresAt = SIX_HOURS) => ({
+  alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt,
+  // One sign-in time for every write of a seat: a later one would make it another login.
+  idToken: idTokenFor(`acct-${alias}`), grantedAt: GRANTED_AT,
+});
+const writeSeat = (alias, expiresAt) => writeFile(join(seatsDir, `${alias}.json`), JSON.stringify(seat(alias, expiresAt)));
+for (const alias of SEATS) await writeSeat(alias);
+
+const outbound = refuseOutboundFetch();
+const { startProxy } = await import('../dist/proxy.js');
+const accounts = await import('../dist/codex-accounts.js');
+const backend = await import('../dist/codex-backend.js');
+const usage = await import('../dist/codex-usage.js');
+
+const anthropicFetch = async (url) => {
+  if (String(url).includes('/v1/models')) {
+    return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-5', type: 'model' }] }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  }
+  return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'the test serves no Claude request' } }), {
+    status: 500, headers: { 'content-type': 'application/json' },
+  });
+};
+
+await startProxy({
+  port: PROXY_PORT, host: '127.0.0.1', verbose: false,
+  passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
+});
+for (let i = 0; i < 50; i++) {
+  try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); }
+}
+
+// The strategy order is alpha, bravo, charlie.
+const headroom = (alias, usedPercent) => usage.recordCodexUsage(alias, {
+  primary: { usedPercent, windowMinutes: 7 * 24 * 60, resetAt: Date.now() + 5 * 864e5 },
+  secondary: null, limitReached: null, observedAt: Date.now(), source: 'headers',
+});
+headroom('alpha', 10);
+headroom('bravo', 40);
+headroom('charlie', 50);
+
+const busy = (alias, n = 1) => { for (let i = 0; i < n; i++) accounts.codexInFlightStart(alias); };
+const idle = (alias, n = 1) => { for (let i = 0; i < n; i++) accounts.codexInFlightEnd(alias); };
+const loads = () => SEATS.map((a) => `${a}=${accounts.codexSeatLoad(a)}`).join(' ');
+const servedBy = () => state.seen.map((s) => s.alias).join(',');
+const noneHeld = async () => {
+  for (let i = 0; i < 40 && loads() !== 'alpha=0 bravo=0 charlie=0'; i++) await sleep(25);
+  return loads() === 'alpha=0 bravo=0 charlie=0';
+};
+
+const askChat = async (model = MODEL, text = `conversation ${Math.random()}`) => {
+  const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: text }] }),
+  });
+  await r.text().catch(() => '');
+  return r.status;
+};
+const askResponses = async (extra = {}) => {
+  const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: MODEL, stream: true, ...extra,
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `thread ${Math.random()}` }] }],
+    }),
+  });
+  await r.text().catch(() => '');
+  return r.status;
+};
+
+header('a proxy that has read no model list picks by the order, and reads the lists without making the request wait');
+{
+  busy('alpha');
+  const status = await askChat();
+  check('the request is served', status === 200, status);
+  check('by the first seat in the order, though it is the busy one', servedBy() === 'alpha', servedBy());
+  await backend._codexBackgroundListReadsSettled();
+  const readsOf = (a) => state.catalogReads.filter((r) => r === a).length;
+  check('the other seats\' lists were read in the background, once each', readsOf('bravo') === 1 && readsOf('charlie') === 1, state.catalogReads.join(','));
+  check('the routed seat\'s list was read once, by the request itself', readsOf('alpha') === 1, state.catalogReads.join(','));
+  idle('alpha');
+}
+
+header('once the lists are read, a new conversation goes to the less busy seat that lists the same models');
+{
+  state.seen.length = 0;
+  busy('alpha');
+  const status = await askChat();
+  check('the request is served', status === 200, status);
+  check('by bravo, idle and with the same list as alpha', servedBy() === 'bravo', servedBy());
+  idle('alpha');
+}
+
+header('a seat whose list differs takes no request by load, however idle');
+{
+  state.seen.length = 0;
+  busy('alpha');
+  busy('bravo');
+  const status = await askChat();
+  check('the request is served', status === 200, status);
+  check('by alpha: charlie is idle but lists another model, and bravo is no less busy', servedBy() === 'alpha', servedBy());
+  idle('alpha');
+  idle('bravo');
+}
+
+header('a burst of new conversations is shared between the interchangeable seats');
+{
+  check('no seat is held before the burst', await noneHeld(), loads());
+  state.seen.length = 0;
+  state.delayMs = 300;
+  const statuses = await Promise.all([askChat(), askChat(), askChat(), askChat()]);
+  state.delayMs = 0;
+  const count = (a) => state.seen.filter((s) => s.alias === a).length;
+  check('all four are served', statuses.every((s) => s === 200), statuses.join(','));
+  check('two each on alpha and bravo', count('alpha') === 2 && count('bravo') === 2, servedBy());
+  check('none on charlie', count('charlie') === 0, servedBy());
+  check('no seat is held or in flight afterwards', await noneHeld(), loads());
+}
+
+header('a conversation stays on the seat load gave it');
+{
+  state.seen.length = 0;
+  const text = `conversation ${Math.random()}`;
+  busy('alpha');
+  await askChat(MODEL, text);
+  idle('alpha');
+  busy('bravo', 2);
+  await askChat(MODEL, text);
+  idle('bravo', 2);
+  check('both turns are served by bravo, though it was the busiest for the second', servedBy() === 'bravo,bravo', servedBy());
+}
+
+header('requests of one new conversation sent at once are all served by one seat');
+{
+  state.seen.length = 0;
+  const text = `conversation ${Math.random()}`;
+  busy('alpha');
+  state.delayMs = 300;
+  const statuses = await Promise.all([askChat(MODEL, text), askChat(MODEL, text), askChat(MODEL, text)]);
+  state.delayMs = 0;
+  idle('alpha');
+  check('all three are served', statuses.every((s) => s === 200), statuses.join(','));
+  check('by one seat, whichever it is', state.seen.length === 3 && new Set(state.seen.map((s) => s.alias)).size === 1, servedBy());
+  check('no seat is held or in flight afterwards', await noneHeld(), loads());
+}
+
+header('a /v1/responses request that may belong to a stored thread keeps the pick the order gives');
+{
+  busy('alpha');
+  state.seen.length = 0;
+  let status = await askResponses();
+  check('a request that does not set store: false goes to the first seat in the order', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
+  state.seen.length = 0;
+  status = await askResponses({ store: true });
+  check('so does one that sets store: true', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
+  state.seen.length = 0;
+  status = await askResponses({ store: false, previous_response_id: 'resp_alpha_1' });
+  check('so does one that names previous_response_id', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
+  check('and it reached the backend with that id', state.seen[0]?.previous === 'resp_alpha_1', JSON.stringify(state.seen[0]));
+  state.seen.length = 0;
+  status = await askResponses({ store: false });
+  check('one that sets store: false and names no earlier response is placed by load', status === 200 && servedBy() === 'bravo', `${status} ${servedBy()}`);
+  idle('alpha');
+}
+
+header('a request routed to Claude takes no ChatGPT seat and moves no conversation');
+{
+  const text = `conversation ${Math.random()}`;
+  busy('alpha');
+  state.seen.length = 0;
+  const status = await askChat('claude-sonnet-5', text);
+  check('a Claude request is not answered by a ChatGPT seat', status !== 200 && state.seen.length === 0, `${status} ${servedBy()}`);
+  check('and holds none', loads() === 'alpha=1 bravo=0 charlie=0', loads());
+  await askChat(MODEL, text);
+  check('the conversation is still where the order put it, not on the less busy seat', servedBy() === 'alpha', servedBy());
+  idle('alpha');
+  check('no seat is held afterwards', await noneHeld(), loads());
+}
+
+header('a load-chosen seat whose credentials cannot be refreshed gives the request back to the seat it was routed on');
+{
+  await writeSeat('bravo', Date.now() - 60_000);
+  state.seen.length = 0;
+  const refreshesBefore = state.refreshes;
+  busy('alpha');
+  const status = await askChat();
+  check('bravo was chosen and its refresh failed', state.refreshes > refreshesBefore, state.refreshes - refreshesBefore);
+  check('the request is served all the same', status === 200, status);
+  check('by alpha, the seat it was routed on', servedBy() === 'alpha', servedBy());
+  idle('alpha');
+  check('no seat is held afterwards', await noneHeld(), loads());
+  await writeSeat('bravo');
+}
+
+header('nothing left the machine');
+{
+  await backend._codexBackgroundListReadsSettled();
+  check('every request went to the local stub', outbound.length === 0, outbound.join(', '));
+}
+
+codexStub.close();
+await rm(tmpHome, { recursive: true, force: true });
+console.log(`\n${pass} pass, ${fail} fail`);
+process.exit(fail === 0 ? 0 : 1);

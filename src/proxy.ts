@@ -39,7 +39,7 @@ import { loadAllAccounts, loadAccount, saveAccount, refreshAccountToken, adoptSh
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
-import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
+import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import type { ModelAllows, FallbackPolicy } from './claude-model.js';
 import { formatCacheTraceLine } from './cache-trace.js';
 import { effortForCodex, requestNamesEffort, withResponsesEffort } from './effort.js';
@@ -61,7 +61,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   setCodexRouting,
 } from './codex-accounts.js';
@@ -4381,6 +4381,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // budget applied.
     let budgetInflightKey: string | null = null;
     let budgetReserved: KeyBudgetReservation = EMPTY_RESERVATION;
+    // The ChatGPT seat this request holds from when it is about to forward, so
+    // the next request counts it as load; dropped when the forwarder takes
+    // over the count, and in the finally below should it never get there.
+    let codexClaim: CodexSeatClaim | null = null;
     const releaseQueueSlot = (): void => {
       if (!queueSlotHeld) return;
       queueSlotHeld = false;
@@ -5570,11 +5574,19 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // `parsedBody` is the object the invalid-body guard already parsed,
           // so this costs no second JSON.parse.
           const codexStickyKey = parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null;
+          // Whether the seat below came from the strategy order, for a new
+          // conversation, and not from a pin or a binding. Only such a seat may
+          // be swapped for a less busy one when the request forwards.
+          let codexFromOrder = false;
+          let codexBinding: symbol | null = null;
           if (await hasAnyCodexAccount()) {
             // With every seat cooling there is no free seat, but the request is
             // still the subscription's: routed on the seat that recovers first,
             // the codex branch below defers it or answers 429 with a retry-after.
-            const stored = await selectCodexAccount(undefined, { stickyKey: codexStickyKey }) ?? await soonestCodexSeat();
+            const codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey });
+            codexFromOrder = codexPick?.fromOrder ?? false;
+            codexBinding = codexPick?.binding ?? null;
+            const stored = codexPick?.account ?? await soonestCodexSeat();
             if (stored) {
               try {
                 codexCreds = await getFreshCodexAccount(stored);
@@ -5751,7 +5763,37 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             let served = false;
             if (codexAvailable) {
               const codexTried = new Set<string>();
+              // Placement by load. The request is routed by now, on codexCreds'
+              // list, exactly as it was before load was read; all that is left
+              // to choose is which seat it is forwarded to. A new conversation
+              // goes to the least busy seat whose own list is that same list.
+              // A `/v1/responses` request that may belong to a stored thread is
+              // left where the order put it: one that names
+              // `previous_response_id`, and one that does not set
+              // `store: false` and so may be named by a later request. A
+              // thread's turns are then picked by one rule, as before.
+              const mayJoinStoredThread = isResponses && responsesBodyRaw !== null
+                && (responsesBodyRaw.previous_response_id != null || responsesBodyRaw.store !== false);
+              codexClaim = await claimCodexSeat(codexCreds, {
+                stickyKey: codexStickyKey,
+                binding: codexBinding,
+                standsIn: codexFromOrder && !mayJoinStoredThread ? (seat) => codexSeatHasSameModels(seat, codexModels) : undefined,
+              });
               let codexSeat: CodexAccountCredentials | null = codexCreds;
+              if (codexClaim.account.alias !== codexCreds.alias) {
+                // The chosen seat's credentials are loaded now, which can take a
+                // refresh. If they cannot be loaded, or meanwhile its list
+                // stopped being the routed one, it started cooling, or another
+                // request of this conversation was given the routed seat, the
+                // request keeps the seat it was routed on, already loaded above.
+                const chosen = await getFreshCodexAccount(codexClaim.account).catch(() => null);
+                if (chosen && codexSeatHasSameModels(chosen, codexModels) && codexClaim.settle()) {
+                  codexSeat = chosen;
+                  if (verbose) console.log(`[dario] #${codexReq} codex seat ${codexCreds.alias} is busier: forwarding to ${chosen.alias}, which lists the same models`);
+                } else {
+                  codexClaim.backToRouted();
+                }
+              }
               while (codexSeat) {
                 codexTried.add(codexSeat.alias);
                 // Resolved BEFORE the attempt: it decides whether this attempt may
@@ -5792,6 +5834,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // following request and a healthy peer was never reached — the single-seat
                 // outage this change exists to remove, surviving on the one shape Codex
                 // CLI actually speaks (caught in review of #1288).
+                // The forwarders count the request against its seat from here, so
+                // the hold placed at the pick is dropped: counted once, not twice.
+                codexClaim?.release();
                 if (isResponses && responsesBodyRaw) {
                   served = await forwardResponsesToCodex(
                     // The body as written, plus `reasoning.effort` from the model-name
@@ -7796,6 +7841,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       if (upstreamTimeout !== null) upstreamTimeout.clear();
       if (onClientClose !== null) req.off('close', onClientClose);
       releaseQueueSlot();
+      codexClaim?.release();
       if (budgetInflightKey !== null) {
         const left = subtractReservation(keyInflight.get(budgetInflightKey) ?? budgetReserved, budgetReserved);
         if (left.count > 0) keyInflight.set(budgetInflightKey, left); else keyInflight.delete(budgetInflightKey);
