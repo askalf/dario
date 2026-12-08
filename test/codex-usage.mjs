@@ -175,6 +175,15 @@ header('order: per-window floors use the reported duration');
     accounts.orderCodexSeats(seats, NOW, routing)[0].alias === 'bravo');
   check('the weekly floor stops applying when that reading rolls over',
     accounts.orderCodexSeats(seats, long.resetAt, routing)[0].alias === 'alpha');
+
+  usage._resetCodexUsageForTest();
+  const roomy = { usedPercent: 10, windowMinutes: 10080, resetAt: NOW + 86_400_000 };
+  record('alpha', { ...short, usedPercent: 90 }, roomy);
+  record('bravo', { ...short, usedPercent: 50 }, roomy);
+  check('a seat with 10% five-hour headroom keeps its place under the shared 5% floor',
+    accounts.orderCodexSeats(seats, NOW, { strategy: 'fill-first', floor: 0.05 })[0].alias === 'alpha');
+  check('the same seat comes last when the five-hour override is 10%',
+    accounts.orderCodexSeats(seats, NOW, { strategy: 'fill-first', floor: 0.05, overrides: { fiveHour: 0.1 } })[0].alias === 'bravo');
 }
 
 // ---------------------------------------------------------------------------
