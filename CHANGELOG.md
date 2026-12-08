@@ -13,6 +13,8 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.27.0] - 2026-12-08
+
 - **An Antigravity account can serve requests, against Google's terms.** Google's Antigravity terms prohibit using its sign-in in other software and using it as a model proxy, and Google suspends accounts for it. `dario add antigravity [NAME] --accept-risk` does it anyway for a user who has read that: without the flag the command prints the warning and stops, and a proxy with an account stored repeats the warning at startup. Sign-in is a Google OAuth URL whose redirect is pasted back; the account is stored under `~/.dario/antigravity-accounts`. A `/v1/chat/completions` request whose model carries the `antigravity:` prefix is translated to Antigravity's Gemini-shaped wire, sent under the Antigravity app's name, and the answer translated back, streams included. Only a model that resolves to the `antigravity:` prefix reaches the account — the name the client sends, or a `--model-alias` target that carries it. Text and function tools only: a request with an image part, another tool type or a non-text `response_format` is refused. `/v1/messages` is not served, one account serves at a time, and a named key with a daily budget is refused on this route. See [docs/antigravity.md](docs/antigravity.md). Addresses #1959.
 
 ## [6.26.0] - 2026-12-08
