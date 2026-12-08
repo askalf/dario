@@ -626,6 +626,87 @@ export function orderCodexSeats<T extends { alias: string; idToken?: string; gra
 }
 let codexCooldowns = new ProviderCooldowns();
 
+/** Requests being forwarded to each seat right now. */
+const codexInFlight = new Map<string, number>();
+/**
+ * alias -> hold -> when it lapses. A hold is one request's: placed when the
+ * request is given the seat, dropped when it forwards or ends. It exists
+ * because a burst picks its seats before any of its requests reaches a
+ * forwarder, so in-flight counts alone would send the whole burst to one seat.
+ */
+const codexHolds = new Map<string, Map<symbol, number>>();
+/** A hold nobody dropped lapses after this long, so a lost one cannot keep a seat looking busy. */
+const CODEX_HOLD_MS = 15_000;
+
+function liveCodexHolds(alias: string, now: number): number {
+  const holds = codexHolds.get(alias);
+  if (!holds) return 0;
+  for (const [hold, lapsesAt] of holds) if (lapsesAt <= now) holds.delete(hold);
+  if (holds.size === 0) codexHolds.delete(alias);
+  return holds.size;
+}
+
+/** Hold `alias` for one request. The returned function drops that hold and no other; a second call does nothing. */
+function holdCodexSeat(alias: string, now: number = Date.now()): () => void {
+  const hold = Symbol(alias);
+  const holds = codexHolds.get(alias) ?? new Map<symbol, number>();
+  holds.set(hold, now + CODEX_HOLD_MS);
+  codexHolds.set(alias, holds);
+  return () => {
+    const mine = codexHolds.get(alias);
+    if (mine?.delete(hold) && mine.size === 0) codexHolds.delete(alias);
+  };
+}
+
+/** A forward to `alias` has started. */
+export function codexInFlightStart(alias: string): void {
+  codexInFlight.set(alias, (codexInFlight.get(alias) ?? 0) + 1);
+}
+
+/** A forward to `alias` has ended, however it ended. */
+export function codexInFlightEnd(alias: string): void {
+  const left = (codexInFlight.get(alias) ?? 0) - 1;
+  if (left > 0) codexInFlight.set(alias, left); else codexInFlight.delete(alias);
+}
+
+/** How busy a seat is: requests being forwarded to it, plus requests holding it that have not forwarded yet. */
+export function codexSeatLoad(alias: string, now: number = Date.now()): number {
+  return (codexInFlight.get(alias) ?? 0) + liveCodexHolds(alias, now);
+}
+
+/**
+ * The seat a new conversation takes when load may choose it.
+ *
+ * `first` is the seat the strategy order gives. Another seat replaces it only
+ * when it is above the headroom floor as `first` is, is less busy, and
+ * `interchangeable(first, seat)` says a request is routed the same way on
+ * either. So load decides WHICH seat serves and never WHAT a request is routed
+ * on, and an idle pool picks `first` exactly as it did before load was read.
+ */
+function leastBusyCodexSeat(
+  first: CodexAccountCredentials,
+  askable: readonly CodexAccountCredentials[],
+  interchangeable: (a: CodexAccountCredentials, b: CodexAccountCredentials) => boolean,
+  now: number = Date.now(),
+): CodexAccountCredentials {
+  const routing = currentCodexRouting();
+  const aboveFloor = (s: CodexAccountCredentials): boolean =>
+    codexAboveHeadroomFloor(s.alias, now, routing.floor, routing.overrides, codexGrantKey(s));
+  if (!aboveFloor(first)) return first;
+  let best = first;
+  let bestLoad = codexSeatLoad(first.alias, now);
+  for (const seat of askable) {
+    if (seat === first || !aboveFloor(seat)) continue;
+    const load = codexSeatLoad(seat.alias, now);
+    // Asked only of a seat that would win on load, so an idle pool asks nothing.
+    if (load < bestLoad && interchangeable(first, seat)) {
+      best = seat;
+      bestLoad = load;
+    }
+  }
+  return best;
+}
+
 /** conversation sticky key -> alias. Bounded; swept when it exceeds the cap. */
 const codexSticky = new Map<string, string>();
 const CODEX_STICKY_MAX = 500;
@@ -648,6 +729,8 @@ export function codexCooldownRemainingMs(alias: string): number {
 /** Test seam — forget every cool-down and binding. */
 export function _resetCodexPoolForTest(): void {
   codexSticky.clear();
+  codexInFlight.clear();
+  codexHolds.clear();
   // A fresh instance rather than clearing per alias: the previous version
   // emptied the sticky map first and then iterated it, so it cleared nothing
   // and cool-downs leaked between test cases.
@@ -703,10 +786,26 @@ export async function selectCodexAccount(
   preferredAlias?: string,
   opts?: { stickyKey?: string | null },
 ): Promise<CodexAccountCredentials | null> {
+  return (await pickCodexAccount(preferredAlias, opts))?.account ?? null;
+}
+
+/** A pick, and the seat the strategy order alone gives when load chose another one. */
+interface CodexPick {
+  account: CodexAccountCredentials;
+  byOrder: CodexAccountCredentials | null;
+}
+
+async function pickCodexAccount(
+  preferredAlias?: string,
+  opts?: {
+    stickyKey?: string | null;
+    interchangeable?: (a: CodexAccountCredentials, b: CodexAccountCredentials) => boolean;
+  },
+): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
     const one = await loadCodexAccount(alias);
-    if (one) return one;
+    if (one) return { account: one, byOrder: null };
   }
   const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
@@ -719,15 +818,71 @@ export async function selectCodexAccount(
       const hit = byAlias.find((c) => c.alias === bound);
       // A binding to a seat that has since been removed falls through to a
       // fresh pick rather than failing the request.
-      if (hit) return hit;
+      if (hit) return { account: hit, byOrder: null };
       codexSticky.delete(key);
     }
   }
 
-  const free = orderCodexSeats(byAlias).find((c) => !codexCooldowns.isCooled(c.alias));
-  if (!free) return null;
+  const askable = orderCodexSeats(byAlias).filter((c) => !codexCooldowns.isCooled(c.alias));
+  const first = askable[0];
+  if (!first) return null;
+  const free = opts?.interchangeable ? leastBusyCodexSeat(first, askable, opts.interchangeable) : first;
   if (key) bindCodexSticky(key, free.alias);
-  return free;
+  return { account: free, byOrder: free === first ? null : first };
+}
+
+/** A seat held for one request. */
+export interface CodexSeatClaim {
+  /** The seat the request has now. */
+  account: CodexAccountCredentials;
+  /** Drop this request's hold. Safe to call more than once. */
+  release(): void;
+  /**
+   * Give up a seat that load chose for the one the strategy order alone gives,
+   * moving the hold and the conversation's binding with it. Returns that seat,
+   * or null when the request already has it. For a load-chosen seat whose
+   * credentials cannot be loaded: the request then gets the seat it would have
+   * had if load had not been read.
+   */
+  fallBackToOrder(): CodexAccountCredentials | null;
+}
+
+/**
+ * Choose a seat as selectCodexAccount does and hold it for the request.
+ *
+ * With `interchangeable`, a new conversation (step 3) goes to the least busy
+ * seat among those the callback says are routed the same as the first seat in
+ * the strategy order; without it the pick is selectCodexAccount's. Either way
+ * the seat is held until `release`, so the next pick sees it as busy before
+ * this request reaches a forwarder.
+ */
+export async function claimCodexAccount(
+  opts?: {
+    stickyKey?: string | null;
+    interchangeable?: (a: CodexAccountCredentials, b: CodexAccountCredentials) => boolean;
+  },
+): Promise<CodexSeatClaim | null> {
+  const pick = await pickCodexAccount(undefined, opts);
+  if (!pick) return null;
+  const key = opts?.stickyKey ?? null;
+  let byOrder = pick.byOrder;
+  let drop = holdCodexSeat(pick.account.alias);
+  const claim: CodexSeatClaim = {
+    account: pick.account,
+    release: () => drop(),
+    fallBackToOrder: () => {
+      const seat = byOrder;
+      if (!seat) return null;
+      byOrder = null;
+      drop();
+      drop = holdCodexSeat(seat.alias);
+      // Only a binding this pick made: another request may have moved the conversation since.
+      if (key && codexSticky.get(key) === claim.account.alias) bindCodexSticky(key, seat.alias);
+      claim.account = seat;
+      return seat;
+    },
+  };
+  return claim;
 }
 
 /**

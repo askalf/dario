@@ -25,7 +25,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { CodexAccountCredentials } from './codex-accounts.js';
 import { timingHeaders } from './timing.js';
-import { forceRefreshCodexAccount } from './codex-accounts.js';
+import { forceRefreshCodexAccount, getFreshCodexAccount, codexInFlightStart, codexInFlightEnd } from './codex-accounts.js';
 import {
   anthropicToResponsesRequest,
   anthropicUsageFromResponses,
@@ -491,6 +491,7 @@ const modelCache = new Map<string, ModelCacheEntry>();
 /** Test seam — drop the discovery cache. */
 export function clearCodexModelCache(): void {
   modelCache.clear();
+  backgroundListReads.clear();
 }
 
 interface CodexModelsResponse {
@@ -599,6 +600,57 @@ export interface CodexDecline {
 export function peekCodexModelSlugs(alias: string): readonly string[] | null {
   const hit = modelCache.get(alias);
   return hit ? hit.slugs : null;
+}
+
+/**
+ * The cached list for an alias only while getCodexModelSlugs would return it
+ * as it is: read from the backend, not kept after a failed read, and inside
+ * its lifetime. Null otherwise.
+ */
+function peekFreshCodexModelSlugs(alias: string, now: number): readonly string[] | null {
+  const hit = modelCache.get(alias);
+  return hit && hit.ttlMs === MODEL_CACHE_TTL_MS && now - hit.fetchedAt < hit.ttlMs ? hit.slugs : null;
+}
+
+/** alias -> the background read of its list now running, and when the last one started. */
+const backgroundListReads = new Map<string, { startedAt: number; running: Promise<void> | null }>();
+
+/** Read a seat's list without making any request wait for it. At most one read per seat at a time, and none within a failed read's lifetime of the last. */
+function readCodexModelsInBackground(creds: CodexAccountCredentials, now: number): void {
+  const last = backgroundListReads.get(creds.alias);
+  if (last && (last.running || now - last.startedAt < MODEL_CACHE_ERROR_TTL_MS)) return;
+  const entry: { startedAt: number; running: Promise<void> | null } = { startedAt: now, running: null };
+  entry.running = getFreshCodexAccount(creds)
+    .then((fresh) => getCodexModelSlugs(fresh))
+    .then(() => undefined, () => undefined)
+    .finally(() => { entry.running = null; });
+  backgroundListReads.set(creds.alias, entry);
+}
+
+/** Test seam: resolves when no background list read is running. */
+export async function _codexBackgroundListReadsSettled(): Promise<void> {
+  await Promise.all([...backgroundListReads.values()].map((r) => r.running));
+}
+
+/**
+ * Whether a request is routed the same way on either seat: both lists are
+ * fresh and name the same models. Routing reads only the picked seat's list,
+ * so two seats with the same list give every request the same route, the same
+ * wire name and the same fallback.
+ *
+ * A list that is not fresh answers false and is read in the background, so the
+ * request in hand never waits on it and a later one can be placed by load.
+ */
+export function interchangeableCodexSeats(a: CodexAccountCredentials, b: CodexAccountCredentials): boolean {
+  const now = Date.now();
+  const la = peekFreshCodexModelSlugs(a.alias, now);
+  const lb = peekFreshCodexModelSlugs(b.alias, now);
+  if (!la) readCodexModelsInBackground(a, now);
+  if (!lb) readCodexModelsInBackground(b, now);
+  if (!la || !lb) return false;
+  const names = new Set(la.map((s) => s.toLowerCase()));
+  const others = new Set(lb.map((s) => s.toLowerCase()));
+  return names.size === others.size && [...names].every((s) => others.has(s));
 }
 
 export async function getCodexModelSlugs(
@@ -1485,7 +1537,7 @@ export async function refreshAfterCodexAuthFailure(
   }
 }
 
-export async function forwardResponsesToCodex(
+async function forwardResponsesToCodexUntracked(
   res: ServerResponse,
   body: Record<string, unknown>,
   creds: CodexAccountCredentials,
@@ -1719,7 +1771,7 @@ export async function forwardResponsesToCodex(
  * testable without network (test/codex-backend.mjs), matching the pattern
  * test/codex-oauth.mjs already uses.
  */
-export async function forwardToCodex(
+async function forwardToCodexUntracked(
   req: IncomingMessage,
   res: ServerResponse,
   body: Buffer,
@@ -2162,4 +2214,26 @@ export async function forwardToCodex(
     timeout.clear();
     res.removeListener('close', onClientClose);
   }
+}
+
+/** Count a forward against its seat for as long as it runs, so placement can read how busy the seat is. */
+async function withCodexSeatInFlight<T>(alias: string, run: () => Promise<T>): Promise<T> {
+  codexInFlightStart(alias);
+  try {
+    return await run();
+  } finally {
+    codexInFlightEnd(alias);
+  }
+}
+
+export async function forwardResponsesToCodex(
+  ...args: Parameters<typeof forwardResponsesToCodexUntracked>
+): Promise<boolean> {
+  return withCodexSeatInFlight(args[2].alias, () => forwardResponsesToCodexUntracked(...args));
+}
+
+export async function forwardToCodex(
+  ...args: Parameters<typeof forwardToCodexUntracked>
+): Promise<boolean> {
+  return withCodexSeatInFlight(args[3].alias, () => forwardToCodexUntracked(...args));
 }
