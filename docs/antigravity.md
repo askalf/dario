@@ -6,7 +6,7 @@
 >
 > Expect to lose Antigravity on the account you sign in with. Do not sign in with an account you cannot afford to have suspended.
 >
-> Google's models are available through dario with no terms problem: get a Gemini API key, run `dario backend add gemini --key=... --base-url=https://generativelanguage.googleapis.com/v1beta/openai`, and name the model as `openai:<model>`.
+> Google's models are available through dario with no terms problem: get a Gemini API key, run `dario backend add gemini --key=... --base-url=https://generativelanguage.googleapis.com/v1beta/openai`, and name the model as `openai:<model>`. The `openai:` prefix selects the OpenAI-compatible route, not a backend by name, and the proxy uses the first compatible backend it finds when it starts. So Gemini must be the active compatible backend (remove any other with `dario backend remove`), and the proxy must be restarted after you configure it; otherwise the conversation can go to another provider.
 
 ## What you are risking
 

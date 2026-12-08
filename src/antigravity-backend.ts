@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { withoutSecrets } from './redact.js';
-import { controlJson, controlText, wholeBody } from './antigravity-oauth.js';
+import { controlJson, wholeBody, CONTROL_BODY_LIMIT } from './antigravity-oauth.js';
 import { AntigravityAnswer, SseData } from './antigravity-translate.js';
 import type { AntigravityAccountCredentials } from './antigravity-accounts.js';
 
@@ -50,8 +50,10 @@ export async function loadAntigravityProject(accessToken: string): Promise<strin
     throw new Error('Antigravity gave no answer to the project lookup (a network error or a timeout)');
   });
   if (!res.ok) {
-    const body = await controlText(res);
-    throw new Error(`Antigravity refused the account (${res.status}): ${withoutSecrets(body, [accessToken]).slice(0, 200)}`);
+    // The decoded error.message is redacted, not the raw text: a token quoted with JSON escapes
+    // would not match the token in the raw body, and would be printed in a form that decodes back to it.
+    const said = upstreamErrorMessage(await wholeBody(res, CONTROL_BODY_LIMIT), [accessToken]);
+    throw new Error(`Antigravity refused the account (${res.status}): ${said.slice(0, 200)}`);
   }
   const json = await controlJson(res, 'the Antigravity project lookup') as { cloudaicompanionProject?: unknown } | null;
   const project = json?.cloudaicompanionProject;

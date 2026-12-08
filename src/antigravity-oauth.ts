@@ -39,10 +39,13 @@ export interface AntigravityTokens {
 /** A refresh the token endpoint answered with an error: its status and, when it is one OAuth names, its error code. */
 export class AntigravityRefreshError extends Error {
   readonly status: number;
+  /** The OAuth error code the body carried (`invalid_grant`), '' when it carried none that could be read. */
+  readonly code: string;
   constructor(status: number, detail: string) {
     super(`Antigravity token refresh failed (${status})${detail && `: ${detail}`}`);
     this.name = 'AntigravityRefreshError';
     this.status = status;
+    this.code = detail;
   }
 }
 
@@ -93,10 +96,15 @@ export async function wholeBody(res: Response, limit: number): Promise<Uint8Arra
   }
 }
 
-/** The text of a small control response: '' when it runs past CONTROL_BODY_LIMIT or stops part way. */
+/**
+ * The text of a small control response: '' when it runs past CONTROL_BODY_LIMIT,
+ * stops part way or is not UTF-8. The bytes are decoded strictly, so a body with
+ * a byte that is not UTF-8 is not repaired into one that parses.
+ */
 export async function controlText(res: Response): Promise<string> {
   const body = await wholeBody(res, CONTROL_BODY_LIMIT);
-  return body === null ? '' : Buffer.from(body).toString('utf8');
+  if (body === null) return '';
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(body); } catch { return ''; }
 }
 
 /**

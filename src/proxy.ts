@@ -5316,9 +5316,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // The listing inside getFreshAntigravityAccount is the only other thing it throws.
           if (!(err instanceof AntigravityCredentialsUnavailableError)) { antigravityStoreUnreadable(err); return; }
           console.log(`[dario] #${requestCount} antigravity account ${err.alias} credentials unavailable: 503`);
-          // 400 and 401 mean Google refused the stored sign-in; anything else may clear, and the next request asks again.
-          const rejected = err.status === 400 || err.status === 401;
-          antigravityUnavailable(err.message, rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}, err.alias);
+          // invalid_grant means Google refused the stored sign-in; anything else may clear, and the next request asks again.
+          antigravityUnavailable(err.message, err.rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}, err.alias);
           return;
         }
         if (!antigravityCreds) {

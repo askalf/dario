@@ -45,6 +45,7 @@ const stub = createServer((req, res) => {
       projectCalls.push({ auth: req.headers.authorization, agent: req.headers['user-agent'], body: raw });
       const a = projectAnswer();
       if (a.drop) return req.socket.destroy();
+      if (a.raw) { res.writeHead(a.status, { 'Content-Type': 'application/json' }); return res.end(a.body); }
       return send(a.status, a.body);
     }
     send(404, {});
@@ -163,6 +164,11 @@ header('dario add antigravity --accept-risk');
   check('a refusal that repeats the access token is shown without it',
     echoedToken.code === 1 && echoedToken.out.includes('Antigravity refused the account (403)') && echoedToken.out.includes('no access for Bearer [REDACTED]')
     && !echoedToken.out.includes('agy-at-1') && (await stored('echoedtoken')) === null, echoedToken.out);
+  projectAnswer = () => ({ status: 403, body: '{"error":{"message":"no access for Bearer \\u0061gy-at-1"}}', raw: true });
+  const escapedToken = await runCli(['antigravity', 'add', 'escapedtoken', '--accept-risk'], 'good-code');
+  check('a refusal that quotes the access token with JSON escapes is shown decoded and without it',
+    escapedToken.code === 1 && escapedToken.out.includes('no access for Bearer [REDACTED]') && !escapedToken.out.includes('agy-at-1')
+    && !escapedToken.out.includes('\\u0061gy-at-1') && (await stored('escapedtoken')) === null, escapedToken.out);
   projectAnswer = () => ({ drop: true });
   const dropped = await runCli(['antigravity', 'add', 'dropped', '--accept-risk'], 'good-code');
   check('a project lookup that gets no answer is reported in fixed words',
@@ -464,6 +470,28 @@ header('the store');
     && afterCleared.status === 400 && afterCleared.lockPath === undefined && rejectedAsks === 1, `${stuck?.lockPath} ${afterCleared?.status} ${afterCleared?.lockPath} ${rejectedAsks}`);
   await removeAntigravityAccount('race');
 
+  // A 400 or 401 that is not a definitive grant rejection (no body, a body that is not JSON, another
+  // OAuth error) may be temporary: the next request asks Google again, and serves once it recovers.
+  for (const [what, answer] of [
+    ['no body', () => new Response('', { status: 400 })],
+    ['a body that is not JSON', () => new Response('<html>busy</html>', { status: 400 })],
+    ['another error code', () => new Response(JSON.stringify({ error: 'temporarily_unavailable' }), { status: 400, headers: { 'content-type': 'application/json' } })],
+    ['a 401 with no error code', () => new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } })],
+    ['invalid_grant beside a byte that is not UTF-8', () => new Response(Buffer.concat([Buffer.from('{"error":"invalid_grant","error_description":"bad '), Buffer.from([0xff]), Buffer.from('"}')]), { status: 400, headers: { 'content-type': 'application/json' } })],
+  ]) {
+    await addAntigravityAccount('race', pair('flaky', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
+    let asks = 0;
+    globalThis.fetch = async () => { asks++; return answer(); };
+    const failed = await getFreshAntigravityAccount().then(() => null, (e) => e);
+    globalThis.fetch = async () => { asks++; return new Response(JSON.stringify({ access_token: 'at-recovered', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } }); };
+    const recovered = await getFreshAntigravityAccount().then((v) => v, (e) => e);
+    globalThis.fetch = realFetch;
+    check(`a refresh refused with ${what} is not remembered: the next request asks again and is served`,
+      failed instanceof AntigravityCredentialsUnavailableError && failed.rejected === false && failed.message.includes('The next request tries again') && !failed.message.includes('Sign in again')
+      && recovered?.accessToken === 'at-recovered' && asks === 2, `${failed?.message} ${recovered?.message ?? recovered?.accessToken} ${asks}`);
+    await removeAntigravityAccount('race');
+  }
+
   // Google answers with a new token and the record cannot be written (the stub puts a directory
   // that is not empty where the account file was, so the rename fails).
   await addAntigravityAccount('race', pair('full', Date.now() - 1000), 'proj-race', CLIENT, SECRET);
@@ -551,6 +579,10 @@ header('the store');
     const whole = await loadAntigravityAccount('ccc');
     await unlink(fileOf('ccc'));
     check('a stored access token with a line break in it is not an account record; the same record with a token dario takes is', withBreak === null && whole?.accessToken === 'x', JSON.stringify(withBreak));
+    await writeFile(fileOf('ccc'), JSON.stringify({ alias: 'ccc', accessToken: 'x', expiresAt: Date.now() + 3_600_000, projectId: 'p', clientId: 'c', clientSecret: 's' }).replace('{', '{"refreshToken":"rt-\\ud800x",'));
+    const surrogate = await loadAntigravityAccount('ccc');
+    await unlink(fileOf('ccc'));
+    check('a stored refresh token with a lone surrogate in it is not an account record', surrogate === null, JSON.stringify(surrogate));
   }
   await addAntigravityAccount('zzz', pair('z'), 'proj-z', CLIENT, SECRET);
   check('and, sorting first, leaves no account to serve', (await getFreshAntigravityAccount()) === null);
