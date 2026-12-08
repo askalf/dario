@@ -12,6 +12,7 @@ import { buildHealthResponse, derivePoolStatus, probeRequested, shouldDiscloseHe
 import { allowedHosts, isBrowserRequest, isCrossOriginAllowed, isHostAllowed, trustedOriginSet } from './browser-guard.js';
 import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
+import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
 import { CC_TOOL_DEFINITIONS_UNADVERTISABLE, CC_TEMPLATE_PROMPT_BYTES, resolveMaxTokens, buildCCRequest, applyCcPromptCaching, isGenuineCCClient, isDesktopGatewayRequest, parseEffortSuffix, reverseMapResponse, createStreamingReverseMapper, orderHeadersForOutbound, overlayTemplateHeaderValues, forwardClientCCIdentityHeaders, isMcpToolName, UnsupportedClientToolError, CLIENT_TOOL_MCP_PREFIX, CC_TEMPLATE, CC_CACHE_CONTROL, effectiveCacheControl, withForced1hBeta, type ToolMapping, type RequestContext, type EffortValue } from './cc-template.js';
 import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity } from './body-identity.js';
@@ -1684,6 +1685,17 @@ export function writeLogLine(stream: WriteStream | null, entry: ProxyLogEntry): 
   }
 }
 
+/**
+ * A name the client chose, as a log line can carry it: printable ASCII only
+ * and at most 120 characters (a longer one is cut to 117 and three dots), so a
+ * line break or a terminal control sequence in a model name cannot forge a
+ * line or drive the operator's terminal.
+ */
+export function modelForLog(name: string): string {
+  const shown = (name.length > 120 ? `${name.slice(0, 117)}...` : name);
+  return shown.replace(/[^\x20-\x7e]/g, '?');
+}
+
 export function sanitizeError(err: unknown): string {
   // Pattern set lives in src/redact.ts so OAuth call sites can run the
   // same redaction directly on response-body strings without importing
@@ -1899,6 +1911,12 @@ export async function clearStaleSocket(path: string, timeoutMs = 1000): Promise<
 }
 
 export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
+  // A server-wide --model replaces the model of every request, on both paths; the Grok route
+  // serves /v1/chat/completions only, so it is named per request instead.
+  if (opts.model && parseGrokModel(opts.model)?.prefixed) {
+    console.error('[dario] --model does not take a grok: or xai: prefix. Name a grok-* model in the request instead.');
+    process.exit(1);
+  }
   const port = opts.port ?? DEFAULT_PORT;
   const host = opts.host ?? process.env.DARIO_HOST ?? DEFAULT_HOST;
   const verbose = opts.verbose ?? false;
@@ -5073,6 +5091,124 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       }
 
+      // A Grok subscription (grok-accounts.ts). Decided here, ahead of shadow compare and of
+      // the other providers' routing, and outside their try block: a request this block takes
+      // is answered in it, and a `grok:` or `xai:` prefix is binding, so a prefixed request
+      // reaches no other provider. The prefix is read from the name the client sent, before any
+      // --model-alias, and from an alias's target after it. A bare `grok-*` name is taken only
+      // on /v1/chat/completions, with a Grok account stored and no server-wide --model (which
+      // replaces every request's model or forces its provider); otherwise it is left to the
+      // routing below, as before.
+      // On /v1/responses two names are looked at: the one the client sent, and the one the
+      // translation above made of it (a model sent with reasoning effort is renamed), which is
+      // the name the routing below resolves aliases against. A binding target under either
+      // stops the request here.
+      const grokNames = [...new Set([responsesBodyRaw?.model, parsedBody?.model].filter((m): m is string => typeof m === 'string'))];
+      const grokTargetOf = (name: string): { model: string; prefixed: boolean } | null => {
+        const named = parseGrokModel(name);
+        return named?.prefixed ? named : parseGrokModel(applyModelAlias(name, modelAliases) ?? name);
+      };
+      const grokTargets = grokNames.map(grokTargetOf);
+      const grokTarget = grokTargets.find((t) => t?.prefixed) ?? grokTargets[0] ?? null;
+      if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
+        // The 503s this block answers itself, in the shape a chat completions client reads.
+        const grokUnavailable = (message: string, extraHeaders: Record<string, string> = {}, account?: string): void => {
+          res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extraHeaders });
+          res.end(JSON.stringify({ error: { message, type: 'server_error', param: null, code: 'grok_account_unavailable' }, ...(account ? { account } : {}) }));
+        };
+        // A store that cannot be listed is not "no account": the request is answered here and
+        // goes to no other provider.
+        const grokStoreUnreadable = (err: unknown): void => {
+          const why = (err as NodeJS.ErrnoException)?.code ?? 'unknown error';
+          console.log(`[dario] #${requestCount} grok account store could not be read (${why}): 503`);
+          grokUnavailable(`The Grok account store (~/.dario/grok-accounts) could not be read (${why}), so this request was not routed.`);
+        };
+        let grokStored = false;
+        if (isOpenAI) {
+          try {
+            grokStored = (await listGrokAccountAliases()).length > 0;
+          } catch (err) {
+            requestCount++;
+            grokStoreUnreadable(err);
+            return;
+          }
+        }
+        if (grokTarget.prefixed && (!grokStored || grokTarget.model === '')) {
+          requestCount++;
+          const message = !isOpenAI
+            ? 'a grok: or xai: prefix is served on /v1/chat/completions only'
+            : grokTarget.model === ''
+              ? 'a grok: or xai: prefix needs a model name after it'
+              : 'a grok: or xai: prefix needs a Grok account, and none is stored; run `dario add grok`';
+          res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+          res.end(JSON.stringify(isOpenAI
+            ? { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }
+            : { type: 'error', error: { type: 'invalid_request_error', message } }));
+          return;
+        }
+        if (grokStored) {
+          requestCount++;
+          // The refusals that need nothing from xAI come first, so none of them refreshes the sign-in.
+          if (pinnedAccount) {
+            res.writeHead(409, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+            res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `${SEAT_PIN_HEADER} names a Claude pool seat, but this request routes to grok; drop the header or ask for a Claude model` } }));
+            return;
+          }
+          // Grok requests are not written to the ledger, so a key with a daily budget would spend none of it here.
+          if (requestAuth.key?.budget) {
+            const message = `key "${requestAuth.key.name}" has a daily budget, and Grok requests are not metered; use a key without a budget for Grok models`;
+            res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+            res.end(JSON.stringify({ error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }));
+            return;
+          }
+          // One of dario's own replays (a continuation leg, the family fallback's re-send) comes in
+          // under the root key, so the budget check above cannot see the key the client used. This
+          // route takes no failover, so a replay is refused here whatever it carries.
+          if (requestDepth > 0 || req.headers[FAMILY_FALLBACK_LEG_HEADER] !== undefined) {
+            const message = 'dario does not replay a request onto the Grok subscription.';
+            res.writeHead(429, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+            res.end(JSON.stringify({ error: { message, type: 'rate_limit_error', param: null, code: 'fallback_not_allowed' } }));
+            return;
+          }
+          // The body goes to xAI as bytes, so it must name `model` once: with two members the one
+          // checked and routed on here (the last) need not be the one xAI reads. A name that was
+          // prefixed or aliased goes out as the bare model, with the bytes of that value replaced and
+          // the rest of the body as it came in; a body whose name needs no change goes out whole.
+          const grokModelSpan = modelValueSpan(body);
+          const grokBody = grokModelSpan === null ? null
+            : grokTarget.model === parsedBody.model ? body : withModelName(body, grokTarget.model, grokModelSpan);
+          if (grokBody === null) {
+            res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+            res.end(JSON.stringify({ error: { message: 'the request body names `model` more than once', type: 'invalid_request_error', param: 'model', code: null } }));
+            return;
+          }
+          let grokCreds: GrokAccountCredentials | null;
+          try {
+            grokCreds = await getFreshGrokAccount();
+          } catch (err) {
+            // The listing inside getFreshGrokAccount is the only other thing it throws.
+            if (!(err instanceof GrokCredentialsUnavailableError)) { grokStoreUnreadable(err); return; }
+            console.log(`[dario] #${requestCount} grok account ${err.alias} credentials unavailable: 503`);
+            // 400 and 401 mean xAI refused the stored sign-in; anything else may clear, and the next request asks again.
+            const rejected = err.status === 400 || err.status === 401;
+            grokUnavailable(err.message, rejected ? { 'x-dario-upstream-rejection': 'credential_rejected' } : {}, err.alias);
+            return;
+          }
+          if (!grokCreds) {
+            // Stored a moment ago and gone now, or the first file by name is not an account record.
+            grokUnavailable('The stored Grok account could not be read; see `dario grok list`.');
+            return;
+          }
+          if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${modelForLog(grokTarget.model)}) → grok subscription (${grokCreds.alias})`);
+          await forwardToOpenAI(
+            req, res, grokBody,
+            { provider: 'grok', name: `grok:${grokCreds.alias}`, apiKey: grokCreds.accessToken, baseUrl: GROK_API_BASE_URL },
+            corsOrigin, SECURITY_HEADERS, upstreamTimeoutMs, verbose, true,
+          );
+          return;
+        }
+      }
+
       // Provider prefix (v3.10.0). If the body's model field is `<provider>:<model>`
       // with a recognized prefix, strip the prefix and force routing regardless of
       // regex. CLI-level `--model=<provider>:<name>` applies the same override
@@ -5628,6 +5764,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 ? `codex account ${(codexCreds ?? codexUnavailable)!.alias} (${codexModels.length} listed slug${codexModels.length === 1 ? '' : 's'} as Codex CLI ${CODEX_CLIENT_VERSION})`
                 : 'no codex account',
               openaiBackend ? `openai backend ${openaiBackend.name}${isOpenAI ? '' : ' (OpenAI path only)'}` : 'no openai backend',
+              // A bare grok-* name the Grok block above left alone: no account on the chat path, the wrong path otherwise.
+              ...(forcedProvider === null && parseGrokModel(rawModel) ? [isOpenAI ? 'no grok account' : 'a Grok account is served on /v1/chat/completions only'] : []),
               `claude catalog (${getCachedBases().length} bases)`,
             ].join(', ');
             if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) no provider lists ${rawModel}; refusing — consulted ${consulted}`);
