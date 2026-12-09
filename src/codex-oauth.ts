@@ -104,22 +104,25 @@ interface CodexTokenResponse {
  * seconds. An id token that is not a non-empty string is treated as absent. The
  * error names the answer's fields, never their values.
  */
-/** A lifetime in seconds that is positive and, added to now, still a Date (8.64e15 ms is the latest): an infinite expiry is written as null. */
-function isStorableLifetime(seconds: unknown): seconds is number {
-  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 && Date.now() + seconds * 1000 <= 8.64e15;
+/** The expiry a lifetime in seconds gives, read from the clock once: null unless it is positive and ends on a Date (8.64e15 ms is the latest; an infinite expiry is written as null). */
+function expiryOf(seconds: unknown): number | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const at = Date.now() + seconds * 1000;
+  return at <= 8.64e15 ? at : null;
 }
 
 function parseTokenResponse(json: CodexTokenResponse): CodexTokens {
+  const expiresAt = expiryOf(json?.expires_in);
   const ok = typeof json?.access_token === 'string' && json.access_token.length > 0
     && typeof json.refresh_token === 'string' && json.refresh_token.length > 0
-    && isStorableLifetime(json.expires_in);
+    && expiresAt !== null;
   if (!ok) {
     throw new Error(`Codex token response missing required fields: ${JSON.stringify(Object.keys(json ?? {}))}`);
   }
   return {
     accessToken: json.access_token!,
     refreshToken: json.refresh_token!,
-    expiresAt: Date.now() + json.expires_in! * 1000,
+    expiresAt: expiresAt!,
     idToken: typeof json.id_token === 'string' && json.id_token.length > 0 ? json.id_token : undefined,
   };
 }

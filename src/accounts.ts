@@ -1038,27 +1038,29 @@ export async function completeAddAccount(
 interface GrantTokens {
   access_token: string;
   refresh_token: string;
-  expires_in: number;
+  /** Epoch ms, computed once from expires_in when the answer is read, and stored as it is. */
+  expiresAt: number;
   scope?: string;
 }
 
 /**
  * The exchange's answer as a grant, or a throw before anything is read or
  * written: both tokens must be non-empty strings and the lifetime a positive
- * number of seconds that ends on a date (isStorableLifetime), so an answer that lacks one cannot replace a working
+ * number of seconds that ends on a date (expiryOf), so an answer that lacks one cannot replace a working
  * grant with a broken one. A scope that is not a string is treated as absent.
  * The error names the answer's fields, never their values.
  */
 function parseGrantTokens(raw: unknown): GrantTokens {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const expiresAt = expiryOf(r.expires_in);
   const ok = typeof r.access_token === 'string' && r.access_token.length > 0
     && typeof r.refresh_token === 'string' && r.refresh_token.length > 0
-    && isStorableLifetime(r.expires_in);
+    && expiresAt !== null;
   if (!ok) throw new Error(`Token exchange answered without a usable token pair (fields: ${JSON.stringify(Object.keys(r))})`);
   return {
     access_token: r.access_token as string,
     refresh_token: r.refresh_token as string,
-    expires_in: r.expires_in as number,
+    expiresAt,
     ...(typeof r.scope === 'string' ? { scope: r.scope } : {}),
   };
 }
@@ -1067,10 +1069,11 @@ function parseGrantTokens(raw: unknown): GrantTokens {
 // infinite expiry is written to the file as null.
 const LATEST_DATE_MS = 8.64e15;
 
-/** A token lifetime in seconds that is positive and, added to now, still a Date. */
-function isStorableLifetime(seconds: unknown): seconds is number {
-  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0
-    && Date.now() + seconds * 1000 <= LATEST_DATE_MS;
+/** The expiry a token lifetime in seconds gives, read from the clock once: null unless it is positive and ends on a Date. */
+function expiryOf(seconds: unknown): number | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const at = Date.now() + seconds * 1000;
+  return at <= LATEST_DATE_MS ? at : null;
 }
 
 export interface AddAccountOptions {
@@ -1139,7 +1142,7 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
     alias,
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
-    expiresAt: Date.now() + tokens.expires_in * 1000,
+    expiresAt: tokens.expiresAt,
     scopes: tokens.scope?.split(' ') ?? defaultScopes.split(' '),
     deviceId: identity.deviceId,
     accountUuid: identity.accountUuid,
