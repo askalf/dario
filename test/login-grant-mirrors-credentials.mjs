@@ -88,11 +88,19 @@ header('a grant on another alias leaves credentials.json alone');
 
 header('a newer credentials.json is not overwritten');
 {
-  // Another process wrote a token that outlives the one this grant returns.
-  await writeCredentials({ accessToken: 'at-newer', refreshToken: 'rt-newer', expiresAt: Date.now() + 24 * HOUR, scopes: ['user:inference'] });
+  // Another process signed in after this grant began, and its token outlives the one this grant returns.
+  await writeCredentials({ accessToken: 'at-newer', refreshToken: 'rt-newer', expiresAt: Date.now() + 24 * HOUR, scopes: ['user:inference'], grantedAt: Date.now() + HOUR });
   const creds = await grant('login', { access_token: 'at-shorter', refresh_token: 'rt-shorter', expires_in: 3600 });
   check('the grant is saved to the pool', creds.accessToken === 'at-shorter' && (await loadAccount('login'))?.accessToken === 'at-shorter');
   check('credentials.json keeps the newer token', (await readCredentials())?.accessToken === 'at-newer');
+}
+
+header('a credentials.json from before grant times is replaced, whatever its expiry');
+{
+  // Every sign-in records a grant time, so a token without one is an older grant, even one that expires later.
+  await writeCredentials({ accessToken: 'at-legacy', refreshToken: 'rt-legacy', expiresAt: Date.now() + 24 * HOUR, scopes: ['user:inference'] });
+  const creds = await grant('login', { access_token: 'at-dated', refresh_token: 'rt-dated', expires_in: 3600 });
+  check('credentials.json takes the dated grant', (await readCredentials())?.accessToken === 'at-dated' && creds.accessToken === 'at-dated');
 }
 
 header('a mirror that fails does not fail the grant');

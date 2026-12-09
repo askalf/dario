@@ -68,14 +68,18 @@ const CREDS_KEEP_MS = 30 * 86_400_000;
 // Whether the cached credentials are newer than the caller's. A newer GRANT
 // wins outright: a re-login on one replica must not be overwritten by
 // another replica still refreshing the old grant, whose access tokens can
-// expire later. Same grant, or a grant time missing on either side: the
+// expire later. A record with a grant time is newer than one without (every
+// sign-in records one). Same grant, or no grant time on either side: the
 // later expiry wins, as it always has. Same rule in
 // cloudflare/refresh-lock/worker.mjs.
 function isNewer(cached, currentExpiresAt, currentGrantedAt) {
   if (!cached || typeof cached !== 'object' || typeof cached.expiresAt !== 'number') return false;
-  if (Number.isFinite(cached.grantedAt) && Number.isFinite(currentGrantedAt) && cached.grantedAt !== currentGrantedAt) {
+  const datedCached = Number.isFinite(cached.grantedAt), datedCurrent = Number.isFinite(currentGrantedAt);
+  if (datedCached && datedCurrent && cached.grantedAt !== currentGrantedAt) {
     return cached.grantedAt > currentGrantedAt;
   }
+  // A grant time is recorded on every sign-in, so a record without one is the older grant.
+  if (datedCached !== datedCurrent) return datedCached;
   return !currentExpiresAt || cached.expiresAt > currentExpiresAt;
 }
 

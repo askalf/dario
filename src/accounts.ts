@@ -160,31 +160,20 @@ function lockedAccountWrite<T>(alias: string, path: string, fn: () => Promise<T>
 /**
  * Whether `candidate` holds newer credentials than `current`. A newer grant
  * (a fresh login) wins outright, since an older grant's refreshed access
- * token can expire later. Same grant, or a grant time missing on either
- * side: the later expiry wins. The lock services apply the same rule.
+ * token can expire later. A grant with a grant time is newer than one
+ * without: every sign-in records one, so only a record from before grant
+ * times lacks it, whatever its expiry. Same grant, or no grant time on
+ * either side: the later expiry wins. The lock services apply the same rule.
  */
 export function credentialsAreNewer(
   candidate: { expiresAt: number; grantedAt?: number },
   current: { expiresAt?: number; grantedAt?: number },
 ): boolean {
   const a = candidate.grantedAt, b = current.grantedAt;
-  if (typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b) && a !== b) return a > b;
+  const datedA = typeof a === 'number' && Number.isFinite(a), datedB = typeof b === 'number' && Number.isFinite(b);
+  if (datedA && datedB && a !== b) return a > b;
+  if (datedA !== datedB) return datedA;
   return candidate.expiresAt > (current.expiresAt ?? 0);
-}
-
-/**
- * Whether `candidate` may replace the record on file: credentialsAreNewer, except
- * that a grant without a grant time never replaces one that has it. Only a record
- * from before grant times lacks one, so it is an older grant, whatever its expiry:
- * a peer's cached refresh of it can outlive a sign-in made since.
- */
-function replacesOnFile(
-  candidate: { expiresAt: number; grantedAt?: number },
-  onFile: { expiresAt?: number; grantedAt?: number },
-): boolean {
-  const dated = (g: number | undefined): boolean => typeof g === 'number' && Number.isFinite(g);
-  if (dated(onFile.grantedAt) && !dated(candidate.grantedAt)) return false;
-  return credentialsAreNewer(candidate, onFile);
 }
 
 export async function saveAccount(creds: AccountCredentials): Promise<void> {
@@ -581,7 +570,7 @@ export async function adoptSharedCredentials(
   return lockedAccountWrite(shared.alias, path, async () => {
     const current = await loadAccount(shared.alias);
     if (!current) return null;
-    if (replacesOnFile(shared, current)) {
+    if (credentialsAreNewer(shared, current)) {
       await writeAccountFile(path, shared);
       return shared;
     }
@@ -664,7 +653,7 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
 
 /**
  * Store `creds` unless the account file holds credentials at least as new
- * (replacesOnFile), holding the file's lock; a removed account is not
+ * (credentialsAreNewer), holding the file's lock; a removed account is not
  * brought back. Answers with the record that stands: the file's when it is
  * kept, `creds` otherwise.
  */
@@ -674,7 +663,7 @@ async function saveAccountIfNewer(creds: AccountCredentials): Promise<AccountCre
   return lockedAccountWrite(creds.alias, path, async () => {
     const current = await loadAccount(creds.alias);
     if (!current) return creds;
-    if (!replacesOnFile(creds, current)) return current;
+    if (!credentialsAreNewer(creds, current)) return current;
     await writeAccountFile(path, creds);
     return creds;
   });

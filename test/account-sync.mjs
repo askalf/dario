@@ -327,6 +327,11 @@ header('planAccountSync: per alias, the newer record that outlives its removal')
   check('same grant, later expiry here: pushed', p.push.length === 1 && p.save.length === 0);
   p = plan([a], [{ ...a, expiresAt: a.expiresAt + HOUR }]);
   check('same grant, later expiry in the registry: saved', p.save.length === 1 && p.push.length === 0);
+  const undated = { ...a, grantedAt: undefined, expiresAt: a.expiresAt + 6 * HOUR };
+  p = plan([a], [undated]);
+  check('a dated grant here beats an undated registry record that expires later: pushed', p.push.length === 1 && p.save.length === 0);
+  p = plan([undated], [a]);
+  check('an undated grant here loses to a dated registry record: saved', p.save.length === 1 && p.push.length === 0);
   p = plan([{ ...a, grantedAt: g + HOUR, expiresAt: a.expiresAt - 2 * HOUR }], [a]);
   check('a newer grant beats a later expiry', p.push.length === 1 && p.save.length === 0);
 
