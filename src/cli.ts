@@ -57,7 +57,7 @@ import { startAutoOAuthFlow, startManualOAuthFlow, detectHeadlessEnvironment, ge
 import { startProxy, sanitizeError, parseModelAliasSpecs } from './proxy.js';
 import { VALID_EFFORT_VALUES, type EffortValue } from './cc-template.js';
 import { grantAge, describeGrantAge } from './refresh-grant.js';
-import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS } from './accounts.js';
+import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS } from './accounts.js';
 import { removeAccountEverywhere, type SharedRemovalResult } from './account-sync.js';
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
 import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
@@ -1735,8 +1735,8 @@ async function accounts() {
       console.log('');
       if (reauth) {
         console.log(`  Signed account "${alias}" in again.`);
-        if (!stored?.accountId || !creds.accountId) {
-          console.log('  (The Claude account behind the old or the new sign-in was not known, so the two could not be compared.)');
+        if (!stored?.accountId) {
+          console.log('  (The seat was stored before dario recorded its Claude account, so the two could not be compared.)');
         }
         console.log(`  Token expires in ${minutes} minutes (auto-refreshes in the background).`);
         console.log('  Restart `dario proxy` if it is running, so it serves the seat on the new sign-in.');
@@ -1766,6 +1766,14 @@ async function accounts() {
         if (held && signedIn) console.error(`  It holds ${held}; the sign-in was for ${signedIn}.`);
         console.error(`  Sign in with the account it holds, or, to put another account under "${alias}",`);
         console.error(`  run \`dario accounts remove ${alias}\`, then \`dario accounts add ${alias}\`.`);
+        console.error('');
+        process.exit(1);
+      }
+      if (err instanceof AccountReauthUnconfirmedError) {
+        const held = maskEmail(err.heldEmail);
+        console.error('');
+        console.error(`  ${err.message.charAt(0).toUpperCase()}${err.message.slice(1)}${held ? ` (${held})` : ''}.`);
+        console.error(`  Try \`dario accounts add ${alias} --force-reauth\` again in a moment.`);
         console.error('');
         process.exit(1);
       }

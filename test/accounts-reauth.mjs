@@ -61,7 +61,7 @@ globalThis.fetch = async (url, init) => {
   return json(404, {});
 };
 
-const { completeAddAccount, loadAccount, AccountReauthMismatchError, AccountReauthSeatMissingError } = await import('../dist/accounts.js');
+const { completeAddAccount, loadAccount, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
 
 const seatPath = (alias) => join(accountsDir, `${alias}.json`);
@@ -110,20 +110,21 @@ header('another account is refused and nothing changes');
   check('the file is byte for byte as it was', (await readRaw('work')) === raw);
 }
 
-header('a sign-in that cannot be compared is not refused for it');
+header('only a seat stored before its account was recorded takes a sign-in unchecked');
 {
   await storeSeat('legacy', null);
   const creds = await reauth('legacy', 'code-B');
   check('a seat stored before its account was recorded takes the sign-in', (await loadAccount('legacy'))?.accessToken === creds.accessToken);
 
   await storeSeat('work', 'A');
+  const raw = await readRaw('work');
   profileDown = true;
-  const blind = await reauth('work', 'code-B');
+  const blind = await rejects(reauth('work', 'code-A'));
   profileDown = false;
-  const disk = await loadAccount('work');
-  check('a profile that could not be read does not refuse it', disk?.accessToken === blind.accessToken);
-  check('and the record does not claim an account it did not see', disk?.accountId === undefined && disk.accountEmail === undefined);
-  check('the identity is still the seat\'s', disk?.deviceId === 'device-work');
+  check('a profile that could not be read is refused for a seat that records its account', blind instanceof AccountReauthUnconfirmedError && blind.alias === 'work' && blind.heldEmail === 'alice@example.com', String(blind));
+  check('and the file is byte for byte as it was', (await readRaw('work')) === raw);
+  const again = await reauth('work', 'code-A');
+  check('the same sign-in goes through once the profile answers', (await loadAccount('work'))?.accessToken === again.accessToken);
 }
 
 header('a failed exchange or a missing seat writes nothing');

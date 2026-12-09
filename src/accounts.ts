@@ -965,6 +965,23 @@ export class AccountReauthMismatchError extends Error {
 }
 
 /**
+ * A sign-in again (`reauth`) whose Claude account could not be read (the
+ * profile lookup failed), for a seat that records its account: nothing is
+ * written, since writing would drop the account the seat is known by and
+ * with it the check on every later sign-in.
+ */
+export class AccountReauthUnconfirmedError extends Error {
+  readonly alias: string;
+  readonly heldEmail?: string;
+  constructor(alias: string, heldEmail?: string) {
+    super(`the Claude account of the sign-in could not be read, so it could not be confirmed as the one account "${alias}" holds, and its credentials were left as they were`);
+    this.name = 'AccountReauthUnconfirmedError';
+    this.alias = alias;
+    this.heldEmail = heldEmail;
+  }
+}
+
+/**
  * Store a grant the code exchange just returned: as a new account, or, with
  * `reauth`, as the new credentials of the seat already stored under `alias`.
  */
@@ -996,10 +1013,11 @@ async function storeGrant(alias: string, tokens: GrantTokens, defaultScopes: str
  * Replace a stored seat's credentials with a sign-in made for it again
  * (dario#2019). Called only once the code exchange has succeeded, so a sign-in
  * that fails or is abandoned leaves the seat as it was. Checked against the
- * file inside the alias's write chain: the seat must still be stored, and the
- * sign-in must be the same Claude account (the OAuth profile's account uuid)
- * when both sides know it. A seat stored before that uuid was recorded, or a
- * profile that could not be read, cannot be compared and is not refused for it.
+ * file inside the alias's write chain: the seat must still be stored, and when
+ * it records its Claude account (the OAuth profile's account uuid) the sign-in
+ * must be read as that same account. A profile that could not be read is then
+ * refused too, not taken unchecked. Only a seat stored before dario recorded
+ * its account cannot be compared, and is not refused for it.
  *
  * The seat keeps the client identity it presents (`deviceId`/`accountUuid`),
  * since the account behind it is the same; everything else is the new grant's,
@@ -1017,8 +1035,11 @@ async function saveRegrantedAccount(
   const creds = await serializeAccountWrite(alias, async () => {
     const current = await loadAccount(alias);
     if (!current) throw new AccountReauthSeatMissingError(alias);
-    if (current.accountId && profile && current.accountId !== profile.accountId) {
-      throw new AccountReauthMismatchError(alias, current.accountEmail, profile.accountEmail);
+    if (current.accountId) {
+      if (!profile) throw new AccountReauthUnconfirmedError(alias, current.accountEmail);
+      if (profile.accountId !== current.accountId) {
+        throw new AccountReauthMismatchError(alias, current.accountEmail, profile.accountEmail);
+      }
     }
     const next = build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom });
     await writeAccountFile(path, next);
