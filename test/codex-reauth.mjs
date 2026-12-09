@@ -361,6 +361,15 @@ header('admin: a sign-in again is never published to the shared service');
   check('it completes here as a sign-in again while the service holds none', done.status === 200 && done.json?.status === 'reauthenticated', JSON.stringify(done.json));
   const plain = await call('POST', '/admin/codex/login/start', { alias: 'other' });
   check('an add is still published', plain.status === 200 && puts.length === 1 && puts[0].alias === 'other', JSON.stringify(puts));
+
+  // An add for the alias is still pending on the service (started before the seat existed); the sign-in
+  // again started here is the one its redirect completes.
+  deps.sharedLogins.get = async () => ({ codeVerifier: 'add-verifier', state: 'add-state', expiresAt: Date.now() + 600_000 });
+  const again = await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
+  const state = new URL(again.json?.authorize_url ?? 'http://x/').searchParams.get('state');
+  const redirect = `http://localhost:1455/auth/callback?code=code-A&state=${state}`;
+  const local = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: redirect });
+  check('a pending add on the service does not hide the sign-in again started here', local.status === 200 && local.json?.status === 'reauthenticated', JSON.stringify(local.json));
   delete deps.sharedLogins;
   _resetAdminStateForTest();
 }

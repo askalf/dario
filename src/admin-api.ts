@@ -369,13 +369,17 @@ type PendingLookup = { p: PendingLogin | undefined; viaService: boolean };
  * found there, and one another instance already completed is gone from it
  * even though this process still holds a copy, which is dropped. This
  * process's own copy answers when the service does not, and when the login
- * was never published.
+ * was never published. A sign-in again held here answers before the service
+ * is asked: it is never published, so an add found there is another login.
  */
 async function findPending(
   engine: LoginEngine, map: Map<string, PendingLogin>, alias: string, deps: AdminDeps,
 ): Promise<PendingLookup> {
   const own = map.get(alias);
   if (!deps.sharedLogins) return { p: own, viaService: false };
+  // A sign-in again is never on the service (PendingLogin.reauth): on the instance that started it,
+  // it is the login, whatever add another start left on the service under the alias.
+  if (own?.reauth) return { p: own, viaService: false };
   const got = await deps.sharedLogins.get(engine, alias);
   if (got === 'failed') return { p: own, viaService: false };
   if (got) return { p: got, viaService: true };
