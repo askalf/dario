@@ -61,8 +61,9 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
+  codexCooldownRemainingMs,
   setCodexRouting,
 } from './codex-accounts.js';
 import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
@@ -5626,18 +5627,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const resumesStoredThread = requestDepth > 0 && req.headers[STORED_THREAD_LEG_HEADER] !== undefined;
           if (mayJoinStoredThread || resumesStoredThread) storedThreadRequests.add(req);
           const codexStickyKey = codexKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null);
-          // Whether the seat below came from the strategy order, for a new
-          // conversation, and not from a pin or a binding. Only such a seat may
-          // be swapped for a less busy one when the request forwards.
-          let codexFromOrder = false;
-          let codexBinding: symbol | null = null;
+          let codexPick: Awaited<ReturnType<typeof pickCodexAccount>> = null;
           if (await hasAnyCodexAccount()) {
             // With every seat cooling there is no free seat, but the request is
             // still the subscription's: routed on the seat that recovers first,
             // the codex branch below defers it or answers 429 with a retry-after.
-            const codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey });
-            codexFromOrder = codexPick?.fromOrder ?? false;
-            codexBinding = codexPick?.binding ?? null;
+            codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey });
             const stored = codexPick?.account ?? await soonestCodexSeat();
             if (stored) {
               try {
@@ -5821,13 +5816,21 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               // goes to the least busy seat whose own list is that same list.
               // A request that may belong to a stored thread is left where its
               // pick put it, and so is the resume of one (storedThreadRequests).
-              codexClaim = await claimCodexSeat(codexCreds, {
+              const routed = codexCreds;
+              const allowOverflow = codexPick?.fromBinding === true && requestDepth === 0;
+              codexClaim = await claimCodexSeat(routed, {
                 stickyKey: codexStickyKey,
-                binding: codexBinding,
-                standsIn: codexFromOrder && !storedThreadRequests.has(req) ? (seat) => codexSeatHasSameModels(seat, codexModels) : undefined,
+                binding: codexPick?.binding,
+                allowOverflow,
+                standsIn: (codexPick?.fromOrder || allowOverflow) && !storedThreadRequests.has(req)
+                  ? (seat) => (!allowOverflow || codexSeatHasSameModels(routed, codexModels))
+                    && codexSeatHasSameModels(seat, codexModels)
+                  : undefined,
               });
-              let codexSeat: CodexAccountCredentials | null = codexCreds;
-              if (codexClaim.account.alias !== codexCreds.alias) {
+              let codexSeat: CodexAccountCredentials | null = routed;
+              const selectingStandIn = codexClaim.temporary;
+              let standIn: CodexAccountCredentials | null = null;
+              if (codexClaim.account.alias !== routed.alias) {
                 // The chosen seat's credentials are loaded now, which can take a
                 // refresh. If they cannot be loaded, or meanwhile its list
                 // stopped being the routed one, it started cooling or went
@@ -5835,15 +5838,18 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // conversation was given the routed seat, the request keeps the
                 // seat it was routed on, already loaded above.
                 const chosen = await getFreshCodexAccount(codexClaim.account).catch(() => null);
-                if (chosen && codexSeatHasSameModels(chosen, codexModels) && codexClaim.settle(chosen)) {
+                if (selectingStandIn) {
+                  standIn = chosen;
+                  codexSeat = codexClaim.account;
+                } else if (chosen && codexSeatHasSameModels(chosen, codexModels) && codexClaim.settle(chosen)) {
                   codexSeat = chosen;
-                  if (verbose) console.log(`[dario] #${codexReq} codex seat ${codexCreds.alias} is busier: forwarding to ${chosen.alias}, which lists the same models`);
+                  if (verbose) console.log(`[dario] #${codexReq} codex seat ${routed.alias} is busier: forwarding to ${chosen.alias}, which lists the same models`);
                 } else {
                   codexClaim.backToRouted();
                 }
               }
+              let overflowForward = false;
               while (codexSeat) {
-                codexTried.add(codexSeat.alias);
                 // Resolved BEFORE the attempt: it decides whether this attempt may
                 // defer, and becomes the seat to retry on if it declines.
                 // A peer that demonstrably does not list this model cannot serve it;
@@ -5858,7 +5864,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // straight to the client (caught in review of #1288). `peerTried` is
                 // seeded from `codexTried` and grows every pass, so this terminates.
                 let codexPeer: CodexAccountCredentials | null = null;
-                const peerTried = new Set(codexTried);
+                const peerTried = new Set<string>(codexTried);
+                peerTried.add(codexSeat.alias);
                 for (;;) {
                   const candidate = await selectCodexAccountExcluding(peerTried).catch(() => null);
                   if (!candidate) break;
@@ -5869,6 +5876,45 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   }
                   peerTried.add(candidate.alias);
                 }
+                if (codexTried.size === 0 && selectingStandIn) {
+                  const [currentRouted, current] = await Promise.all([
+                    loadCodexAccount(routed.alias),
+                    codexClaim.temporary && standIn ? loadCodexAccount(standIn.alias) : null,
+                  ]);
+                  if (!currentRouted || codexGrantKey(currentRouted) !== codexGrantKey(routed)
+                    || (!Number.isFinite(routed.grantedAt) &&
+                      (currentRouted.accessToken !== routed.accessToken || currentRouted.refreshToken !== routed.refreshToken))) {
+                    res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+                    res.end(JSON.stringify({ error: { type: 'upstream_unavailable', message: 'The routed ChatGPT seat changed before forwarding. Retry the request.' } }));
+                    return;
+                  }
+                  const routedCooldownMs = codexCooldownRemainingMs(routed.alias);
+                  if (routedCooldownMs > 0) {
+                    const output = isResponses ? rawRes : res;
+                    const error = { type: 'rate_limit_error', message: 'The bound ChatGPT seat is rate-limited.' };
+                    output.writeHead(429, {
+                      ...JSON_HEADERS,
+                      'Access-Control-Allow-Origin': corsOrigin,
+                      'retry-after': String(Math.ceil(routedCooldownMs / 1000)),
+                    });
+                    output.end(JSON.stringify(isOpenAI || isResponses ? { error } : { type: 'error', error }));
+                    return;
+                  }
+                  if (codexClaim.temporary) {
+                    if (!current || !standIn || codexAccountNeedsRefresh(current)
+                      || codexGrantKey(current) !== codexGrantKey(standIn) || !codexClaim.settle(current)) {
+                      codexClaim.backToRouted();
+                      codexSeat = currentRouted;
+                      continue;
+                    }
+                    codexSeat = current;
+                    overflowForward = true;
+                    if (verbose) console.log(`[dario] #${codexReq} codex seat ${routed.alias} is at the local threshold: forwarding this turn to ${current.alias}`);
+                  } else {
+                    codexSeat = currentRouted;
+                  }
+                }
+                codexTried.add(codexSeat.alias);
                 // A Responses client on a ChatGPT-subscription model: the backend speaks
                 // that shape natively, so the body goes through as written (model
                 // resolved) and the SSE comes back untouched — no round trip through the
@@ -5913,10 +5959,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 }
                 if (served || !codexPeer) break;
                 console.log(`[dario] codex seat ${codexSeat.alias} declined — retrying this request on ${codexPeer.alias}`);
-                // The conversation follows the request. Its binding still names
-                // the seat that just declined; leaving it there would send the
-                // next turn back to a cooling seat and re-pick from scratch.
-                rebindCodexSticky(codexStickyKey, codexPeer.alias);
+                // The conversation follows the retry unless this turn had only
+                // borrowed a seat. In that case the original binding stays put.
+                if (!overflowForward) rebindCodexSticky(codexStickyKey, codexPeer.alias);
                 codexSeat = await getFreshCodexAccount(codexPeer).catch(() => codexPeer);
               }
             }
