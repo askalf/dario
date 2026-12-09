@@ -5893,7 +5893,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 codexOnDecline(info);
               };
               const writeRetryUnavailable = (info: CodexDecline | null = decline): true =>
-                writeUnavailableCodexRetry(isResponses ? rawRes : res, isOpenAI ? 'openai' : 'anthropic', info);
+                writeUnavailableCodexRetry(isResponses ? rawRes : res, isOpenAI || isResponses ? 'openai' : 'anthropic', info);
               while (codexSeat) {
                 const retrying = codexTried.size > 0;
                 codexTried.add(codexSeat.alias);

@@ -177,7 +177,10 @@ try {
         headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
         body: JSON.stringify(route.body(title)),
       });
-      await response.text();
+      const responseBody = await response.text();
+      if (!scenario.success && response.status >= 400) {
+        check(`${title}, error envelope`, JSON.parse(responseBody).type, route.name === 'Claude fallback' ? 'error' : undefined);
+      }
       check(`${title}, status`, response.status, scenario.success ? 200 : scenario.status ? 503 : 429);
       check(`${title}, Retry-After`, response.headers.get('retry-after'), scenario.success || scenario.status ? null : state.retryAfter);
       const expectedPosts = ['test-at-alpha'];
