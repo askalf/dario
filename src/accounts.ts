@@ -1441,6 +1441,15 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
   if (credentialsAreNewer(loginAcc, tok)) {
     return 'creds-stale';
   }
+  // A login.json with a grant time (a sign-in through dario, which records one) that is
+  // still valid stands against a token without one: Claude Code's own store, or a mirror
+  // the freshness check kept, can still hold the old grant's token, expiring later. An
+  // expired seat still takes it, so a fresh Claude Code login is imported as before.
+  const loginDated = typeof loginAcc.grantedAt === 'number' && Number.isFinite(loginAcc.grantedAt);
+  const tokDated = typeof tok.grantedAt === 'number' && Number.isFinite(tok.grantedAt);
+  if (loginDated && !tokDated && loginAcc.expiresAt > Date.now()) {
+    return 'creds-stale';
+  }
 
   // credentials.json is the newer (or equal-age) token — the #235 case: the
   // single-account path refreshed it and the pool snapshot is stale. Overwrite,

@@ -242,6 +242,18 @@ header('the login seat signed in again survives a restart, over an undated grant
   const resync = await resyncLoginFromCredentialsIfStale();
   const after = await loadAccount('login');
   check('the restart keeps the sign-in again and its account', resync !== 'resynced' && after?.refreshToken === fresh.refreshToken && after?.accountId === 'uuid-A', String(resync));
+  // With Claude Code's credentials read, its store still holds the old grant's token, expiring later.
+  const ccPath = join(home, '.claude', '.credentials.json');
+  await mkdir(join(home, '.claude'), { recursive: true });
+  await writeFile(ccPath, JSON.stringify({ claudeAiOauth: { accessToken: legacy.accessToken, refreshToken: legacy.refreshToken, expiresAt: legacy.expiresAt, scopes: legacy.scopes } }, null, 2));
+  delete process.env.DARIO_IGNORE_CC_CREDENTIALS;
+  _clearCredentialsCacheForTest();
+  const withCc = await resyncLoginFromCredentialsIfStale();
+  process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
+  _clearCredentialsCacheForTest();
+  await rm(ccPath);
+  const afterCc = await loadAccount('login');
+  check('a restart reading Claude Code\'s old, later-expiring token keeps the sign-in again', withCc === 'creds-stale' && afterCc?.refreshToken === fresh.refreshToken && afterCc?.accountId === 'uuid-A', String(withCc));
   // Claude Code's own token never has a grant time: a fresh one is taken over an expired dated seat.
   await writeFile(seatPath('login'), JSON.stringify({ ...after, expiresAt: Date.now() - 60_000 }, null, 2));
   await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-cc-fresh', refreshToken: 'rt-cc-fresh', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
