@@ -45,7 +45,6 @@ const stub = createServer(async (req, res) => {
   const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');
   if (req.url.startsWith('/oauth/token')) {
     state.refreshes++;
-    await state.onRefresh?.();
     if (state.failRefresh) {
       res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid_grant' }));
       return;
@@ -74,6 +73,11 @@ const stub = createServer(async (req, res) => {
     }));
     return;
   }
+  if (token === 'test-at-bravo' && state.onBravoDecline) {
+    await state.onBravoDecline();
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '43' }).end(JSON.stringify({ error: { message: 'mock peer limit' } }));
+    return;
+  }
   if (token === 'test-at-bravo' && state.onBravoAuthFailure) {
     await state.onBravoAuthFailure();
     res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'mock auth rejection' } }));
@@ -82,6 +86,7 @@ const stub = createServer(async (req, res) => {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.write('data: {"type":"response.created","response":{"id":"resp_mock"}}\n\n');
   res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
+  await state.streamGate;
   res.end('data: {"type":"response.completed","response":{"id":"resp_mock","usage":{"input_tokens":1,"output_tokens":1}}}\n\n');
 });
 await new Promise((resolve) => stub.listen(codexPort, '127.0.0.1', resolve));
@@ -117,12 +122,14 @@ const raceCases = [
   { name: 'malformed credentials', onDecline: () => writeFile(seatPath('bravo'), JSON.stringify({ alias: 'bravo', grantedAt: grant })) },
   { name: 'HTTP-date retry', retryAfter: new Date(Date.now() + 60_000).toUTCString(), onDecline: () => rm(seatPath('bravo')) },
   { name: 'cooled', onDecline: () => accounts.noteCodexDecline('bravo', 60_000) },
-  { name: 'refresh failed', expired: true, failRefresh: true, refreshes: 1 },
-  { name: 'cooldown during refresh', expired: true, refreshes: 1, onRefresh: () => accounts.noteCodexDecline('bravo', 60_000) },
-  { name: 'removed during refresh', expired: true, refreshes: 1, onRefresh: () => rm(seatPath('bravo')) },
-  { name: 'replaced during refresh', expired: true, refreshes: 1,
-    onRefresh: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
-  { name: 'same-login refresh', expired: true, refreshes: 1, success: true },
+  { name: 'invalid Retry-After', retryAfter: '1.5', invalidRetryAfter: true, onDecline: () => rm(seatPath('bravo')) },
+  { name: 'refresh needed after selection', expired: true },
+  { name: 'legacy login needs refresh', expired: true, legacy: true },
+  { name: 'independently refreshed same login', success: 'test-at-bravo-fresh',
+    onDecline: () => writeSeat('bravo', { accessToken: 'test-at-bravo-fresh', refreshToken: 'test-rt-bravo-fresh' }) },
+  { name: 'binding follows acceptance before stream completion', retryAfter: '0', streaming: true, success: 'test-at-bravo' },
+  { name: 'declining peer does not take the binding if the next peer is removed',
+    onBravoDecline: () => rm(seatPath('charlie')) },
   { name: 'remembered refresh failure on an unexpired token', failRefresh: true, refreshes: 1,
     onDecline: async () => {
       const bravo = await accounts.loadCodexAccount('bravo');
@@ -131,9 +138,7 @@ const raceCases = [
   { name: 'removed before auth retry', onBravoAuthFailure: () => rm(seatPath('bravo')) },
   { name: 'replaced before auth retry',
     onBravoAuthFailure: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
-  { name: 'replaced while auth retry refreshes', onBravoAuthFailure: () => {}, refreshes: 1,
-    onRefresh: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
-  { name: 'same-login auth retry refresh', onBravoAuthFailure: () => {}, refreshes: 1, success: true },
+  { name: 'auth-rejected peer never refreshes', onBravoAuthFailure: () => {} },
   { name: 'non-rate-limit decline', status: 502, onDecline: () => rm(seatPath('bravo')) },
 ];
 const failures = [];
@@ -160,32 +165,39 @@ try {
       accounts._resetCodexRefreshFailuresForTest();
       backend.clearCodexModelCache();
       await writeSeat('alpha');
-      await writeSeat('bravo');
+      const bravoGrant = scenario.legacy ? { grantedAt: undefined } : {};
+      await writeSeat('bravo', bravoGrant);
       await writeSeat('charlie');
+      let finishStream;
+      const streamGate = scenario.streaming ? new Promise((resolve) => { finishStream = resolve; }) : undefined;
       Object.assign(state, {
         posts: [], refreshes: 0, status: scenario.status ?? 429, retryAfter: scenario.retryAfter ?? '43',
         onDecline: async () => {
-          if (scenario.expired) await writeSeat('bravo', { expiresAt: Date.now() - 1 });
+          if (scenario.expired) await writeSeat('bravo', { ...bravoGrant, expiresAt: Date.now() - 1 });
           await scenario.onDecline?.();
         },
-        onBravoCatalog: scenario.onBravoCatalog, failRefresh: scenario.failRefresh, onRefresh: scenario.onRefresh,
-        onBravoAuthFailure: scenario.onBravoAuthFailure,
+        onBravoCatalog: scenario.onBravoCatalog, failRefresh: scenario.failRefresh, streamGate,
+        onBravoAuthFailure: scenario.onBravoAuthFailure, onBravoDecline: scenario.onBravoDecline,
       });
       const title = `${route.name}: ${scenario.name}`;
       const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/${route.path}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify(route.body(title)),
+        body: JSON.stringify(scenario.streaming ? { ...route.body(title), stream: true } : route.body(title)),
       });
+      if (scenario.streaming) {
+        check(`${title}, binding while streaming`, accounts.codexStickyAliasFor(computeStickyKey(title)), 'bravo');
+        finishStream();
+      }
       const responseBody = await response.text();
       if (!scenario.success && response.status >= 400) {
         check(`${title}, error envelope`, JSON.parse(responseBody).type, route.name === 'Claude fallback' ? 'error' : undefined);
       }
       check(`${title}, status`, response.status, scenario.success ? 200 : scenario.status ? 503 : 429);
-      check(`${title}, Retry-After`, response.headers.get('retry-after'), scenario.success || scenario.status ? null : state.retryAfter);
+      check(`${title}, Retry-After`, response.headers.get('retry-after'), scenario.success || scenario.status || scenario.invalidRetryAfter ? null : state.retryAfter);
       const expectedPosts = ['test-at-alpha'];
-      if (scenario.onBravoAuthFailure) expectedPosts.push('test-at-bravo');
-      if (scenario.success) expectedPosts.push('test-at-bravo-fresh');
+      if (scenario.onBravoAuthFailure || scenario.onBravoDecline) expectedPosts.push('test-at-bravo');
+      if (scenario.success) expectedPosts.push(scenario.success);
       check(`${title}, forwarded credentials`, state.posts, expectedPosts);
       check(`${title}, refreshes`, state.refreshes, scenario.refreshes ?? 0);
       check(`${title}, sticky seat`, accounts.codexStickyAliasFor(computeStickyKey(title)), scenario.success ? 'bravo' : 'alpha');

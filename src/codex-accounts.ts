@@ -738,34 +738,19 @@ export function noteCodexDecline(alias: string, retryAfterMs?: number | null): n
 }
 
 /**
- * Read a preselected retry seat as it exists now. A legacy file with no
- * grant time can prove that its credentials are unchanged, but cannot prove
- * that new credentials under the same alias belong to the same login.
+ * Read a preselected retry peer without refreshing it. A legacy file without
+ * a grant time must still contain the selected credentials.
  */
-export async function validateCodexRetrySeat(
-  selected: CodexAccountCredentials,
-  refresh = false,
-): Promise<CodexAccountCredentials | null> {
-  const read = async (expected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> => {
-    const current = await loadCodexAccount(expected.alias);
-    if (!current || current.alias !== expected.alias || codexSeatStatus(expected.alias).status !== 'ok'
-      || codexGrantKey(current) !== codexGrantKey(expected)
-      || typeof current.accessToken !== 'string' || !current.accessToken
-      || typeof current.refreshToken !== 'string' || !current.refreshToken
-      || !Number.isFinite(current.expiresAt)) return null;
-    if (!Number.isFinite(expected.grantedAt)
-      && (current.accessToken !== expected.accessToken || current.refreshToken !== expected.refreshToken)) return null;
-    return current;
-  };
-
-  const current = await read(selected);
-  if (!current || !codexAccountNeedsRefresh(current)) return current;
-  if (!refresh || !Number.isFinite(current.grantedAt)) return null;
-
-  const fresh = await getFreshCodexAccount(current).catch(() => null);
-  if (!fresh || codexGrantKey(fresh) !== codexGrantKey(current)) return null;
-  const verified = await read(fresh);
-  return verified && !codexAccountNeedsRefresh(verified) ? verified : null;
+export async function validateCodexRetrySeat(selected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
+  const current = await loadCodexAccount(selected.alias);
+  if (!current || current.alias !== selected.alias || codexSeatStatus(selected.alias).status !== 'ok'
+    || codexGrantKey(current) !== codexGrantKey(selected)
+    || typeof current.accessToken !== 'string' || !current.accessToken
+    || typeof current.refreshToken !== 'string' || !current.refreshToken
+    || !Number.isFinite(current.expiresAt) || codexAccountNeedsRefresh(current)) return null;
+  if (!Number.isFinite(selected.grantedAt)
+    && (current.accessToken !== selected.accessToken || current.refreshToken !== selected.refreshToken)) return null;
+  return current;
 }
 
 /** A seat that just served is not rate-limited — clear it. */

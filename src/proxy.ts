@@ -3431,8 +3431,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         if (!candidate) return null;
         let peerSlugs = peekCodexModelSlugs(candidate.alias);
         if (!peerSlugs && allows) {
-          const fresh = await getFreshCodexAccount(candidate).catch(() => null);
-          peerSlugs = fresh ? await getCodexModelSlugs(fresh).catch(() => null) : null;
+          const fresh = await validateCodexRetrySeat(candidate);
+          if (!fresh) return null;
+          peerSlugs = await getCodexModelSlugs(fresh).catch(() => null);
           if (!peerSlugs || peerSlugs.length === 0) { skipped.add(candidate.alias); continue; }
         }
         if (!peerSlugs || pickCodexFallback(fallbackModels, peerSlugs, allows)) return candidate;
@@ -3474,7 +3475,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // This seat lists none of the fallback models. That used to end the
         // attempt outright; a peer may still list one.
         if (!peer) return false;
-        seat = retrying ? await validateCodexRetrySeat(peer, true) : await getFreshCodexAccount(peer).catch(() => peer);
+        seat = retrying ? await validateCodexRetrySeat(peer) : await getFreshCodexAccount(peer).catch(() => peer);
         if (retrying && !seat) return writeUnavailableCodexRetry(res, shape, decline);
         continue;
       }
@@ -3490,6 +3491,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       }
       const priorDecline = decline;
       let retryAuthUnavailable = false;
+      const acceptedAlias = seat.alias;
       decline = null;
       const reqNo = requestCount;
       console.log(`[dario] #${reqNo} ${why} → codex account ${seat.alias} as ${fallbackModel}`);
@@ -3514,15 +3516,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         effortForCodex(fallbackPick.effort),
         undefined,
         timing,
-        retrying ? () => {
-          retryAuthUnavailable = true;
-          writeUnavailableCodexRetry(res, shape, priorDecline);
+        retrying ? {
+          onAuthUnavailable: () => {
+            retryAuthUnavailable = true;
+            writeUnavailableCodexRetry(res, shape, priorDecline);
+          },
+          onAccepted: () => rebindValidatedCodexRetry(stickyKey, priorDecline, acceptedAlias),
         } : undefined,
       );
       if (retryAuthUnavailable) return true;
-      if (retrying) rebindValidatedCodexRetry(stickyKey, priorDecline, seat.alias);
       if (served || !peer) break;
-      seat = await validateCodexRetrySeat(peer, true);
+      seat = await validateCodexRetrySeat(peer);
       if (!seat) return writeUnavailableCodexRetry(res, shape, decline);
       retrying = true;
     }
@@ -5945,9 +5949,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 }
                 const priorDecline = decline;
                 let retryAuthUnavailable = false;
-                const onRetryAuthUnavailable = retrying ? () => {
-                  retryAuthUnavailable = true;
-                  writeRetryUnavailable(priorDecline);
+                const acceptedAlias = codexSeat.alias;
+                const retryPeer = retrying ? {
+                  onAuthUnavailable: () => {
+                    retryAuthUnavailable = true;
+                    writeRetryUnavailable(priorDecline);
+                  },
+                  onAccepted: () => rebindValidatedCodexRetry(codexStickyKey, priorDecline, acceptedAlias),
                 } : undefined;
                 decline = null;
                 if (isResponses && responsesBodyRaw) {
@@ -5959,7 +5967,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
                     captureDecline, canDefer || codexPeer !== null,
                     { queueMs, arrivedAt },
-                    onRetryAuthUnavailable,
+                    retryPeer,
                   );
                 } else {
                   served = await forwardToCodex(
@@ -5975,13 +5983,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     effortForCodex(requestEffort ?? codexKeyEffort),
                     codexGuard,
                     { queueMs, arrivedAt },
-                    onRetryAuthUnavailable,
+                    retryPeer,
                   );
                 }
                 if (retryAuthUnavailable) return;
-                if (retrying) rebindValidatedCodexRetry(codexStickyKey, priorDecline, codexSeat.alias);
                 if (served || !codexPeer) break;
-                codexSeat = await validateCodexRetrySeat(codexPeer, true);
+                codexSeat = await validateCodexRetrySeat(codexPeer);
                 if (!codexSeat) { writeRetryUnavailable(); return; }
               }
             }
