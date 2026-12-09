@@ -160,10 +160,14 @@ try {
       accounts._resetCodexRefreshFailuresForTest();
       backend.clearCodexModelCache();
       await writeSeat('alpha');
-      await writeSeat('bravo', scenario.expired ? { expiresAt: Date.now() - 1 } : {});
+      await writeSeat('bravo');
       await writeSeat('charlie');
       Object.assign(state, {
-        posts: [], refreshes: 0, status: scenario.status ?? 429, retryAfter: scenario.retryAfter ?? '43', onDecline: scenario.onDecline,
+        posts: [], refreshes: 0, status: scenario.status ?? 429, retryAfter: scenario.retryAfter ?? '43',
+        onDecline: async () => {
+          if (scenario.expired) await writeSeat('bravo', { expiresAt: Date.now() - 1 });
+          await scenario.onDecline?.();
+        },
         onBravoCatalog: scenario.onBravoCatalog, failRefresh: scenario.failRefresh, onRefresh: scenario.onRefresh,
         onBravoAuthFailure: scenario.onBravoAuthFailure,
       });
