@@ -773,8 +773,7 @@ export async function addAccountViaOAuth(alias: string, opts: AddAccountOptions 
           throw new Error(`Token exchange failed (${tokenRes.status}): ${redactSecrets(body.slice(0, 200))}`);
         }
 
-        const tokens = await tokenRes.json() as GrantTokens;
-        resolve(await storeGrant(alias, tokens, cfg.scopes, opts));
+        resolve(await storeGrant(alias, await tokenRes.json(), cfg.scopes, opts));
       } catch (err) {
         server.close();
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -916,8 +915,7 @@ export async function completeAddAccount(
     throw new Error(`Token exchange failed (${tokenRes.status}): ${redactSecrets(body.slice(0, 200))}`);
   }
 
-  const tokens = await tokenRes.json() as GrantTokens;
-  return storeGrant(alias, tokens, cfg.scopes, opts);
+  return storeGrant(alias, await tokenRes.json(), cfg.scopes, opts);
 }
 
 /** What an authorization-code exchange answers with. */
@@ -926,6 +924,27 @@ interface GrantTokens {
   refresh_token: string;
   expires_in: number;
   scope?: string;
+}
+
+/**
+ * The exchange's answer as a grant, or a throw before anything is read or
+ * written: both tokens must be non-empty strings and the lifetime a positive
+ * number of seconds, so an answer that lacks one cannot replace a working
+ * grant with a broken one. A scope that is not a string is treated as absent.
+ * The error names the answer's fields, never their values.
+ */
+function parseGrantTokens(raw: unknown): GrantTokens {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const ok = typeof r.access_token === 'string' && r.access_token.length > 0
+    && typeof r.refresh_token === 'string' && r.refresh_token.length > 0
+    && typeof r.expires_in === 'number' && Number.isFinite(r.expires_in) && r.expires_in > 0;
+  if (!ok) throw new Error(`Token exchange answered without a usable token pair (fields: ${JSON.stringify(Object.keys(r))})`);
+  return {
+    access_token: r.access_token as string,
+    refresh_token: r.refresh_token as string,
+    expires_in: r.expires_in as number,
+    ...(typeof r.scope === 'string' ? { scope: r.scope } : {}),
+  };
 }
 
 export interface AddAccountOptions {
@@ -985,7 +1004,8 @@ export class AccountReauthUnconfirmedError extends Error {
  * Store a grant the code exchange just returned: as a new account, or, with
  * `reauth`, as the new credentials of the seat already stored under `alias`.
  */
-async function storeGrant(alias: string, tokens: GrantTokens, defaultScopes: string, opts: AddAccountOptions): Promise<AccountCredentials> {
+async function storeGrant(alias: string, answer: unknown, defaultScopes: string, opts: AddAccountOptions): Promise<AccountCredentials> {
+  const tokens = parseGrantTokens(answer);
   // Who this token is (one GET, never fatal), then which client identity
   // the alias presents — see chooseClientIdentity.
   const profile = await fetchOAuthProfile(tokens.access_token);

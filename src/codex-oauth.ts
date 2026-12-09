@@ -98,15 +98,24 @@ interface CodexTokenResponse {
   id_token?: string;
 }
 
+/**
+ * The token pair an answer carries, or a throw before anything is stored: both
+ * tokens must be non-empty strings and the lifetime a positive number of
+ * seconds. An id token that is not a non-empty string is treated as absent. The
+ * error names the answer's fields, never their values.
+ */
 function parseTokenResponse(json: CodexTokenResponse): CodexTokens {
-  if (!json?.access_token || !json?.refresh_token || typeof json?.expires_in !== 'number') {
+  const ok = typeof json?.access_token === 'string' && json.access_token.length > 0
+    && typeof json.refresh_token === 'string' && json.refresh_token.length > 0
+    && typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) && json.expires_in > 0;
+  if (!ok) {
     throw new Error(`Codex token response missing required fields: ${JSON.stringify(Object.keys(json ?? {}))}`);
   }
   return {
-    accessToken: json.access_token,
-    refreshToken: json.refresh_token,
-    expiresAt: Date.now() + json.expires_in * 1000,
-    idToken: json.id_token,
+    accessToken: json.access_token!,
+    refreshToken: json.refresh_token!,
+    expiresAt: Date.now() + json.expires_in! * 1000,
+    idToken: typeof json.id_token === 'string' && json.id_token.length > 0 ? json.id_token : undefined,
   };
 }
 

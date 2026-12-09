@@ -49,6 +49,8 @@ globalThis.fetch = async (url, init) => {
   const body = typeof init?.body === 'string' ? init.body : '';
   if (body.includes('authorization_code')) {
     exchanges++;
+    // code-partial: a 200 that lacks the refresh token.
+    if (body.includes('"code":"code-partial"')) return json(200, { access_token: `at-partial-${exchanges}`, expires_in: 8 * 3600 });
     const who = /"code":"code-(A|B)"/.exec(body)?.[1];
     if (!who) return json(400, { error: 'invalid_grant' });
     return json(200, { access_token: `at-new-${who}-${exchanges}`, refresh_token: `rt-new-${who}-${exchanges}`, expires_in: 8 * 3600, scope: 'user:inference user:profile' });
@@ -134,6 +136,9 @@ header('a failed exchange or a missing seat writes nothing');
   const bad = await rejects(reauth('work', 'code-wrong'));
   check('a refused exchange throws', /Token exchange failed \(400\)/.test(bad?.message ?? ''), bad?.message);
   check('and the seat is as it was', (await readRaw('work')) === raw);
+  const partial = await rejects(reauth('work', 'code-partial'));
+  check('a 200 without a refresh token throws, naming fields only', /without a usable token pair/.test(partial?.message ?? '') && !/at-partial/.test(partial?.message ?? ''), partial?.message);
+  check('and the seat is byte for byte as it was', (await readRaw('work')) === raw);
   const gone = await rejects(reauth('ghost', 'code-A'));
   check('no seat under the alias is a missing-seat error', gone instanceof AccountReauthSeatMissingError && gone.alias === 'ghost', String(gone));
   check('and no seat is created', (await readRaw('ghost')) === null);

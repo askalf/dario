@@ -72,6 +72,12 @@ const stub = createServer((req, res) => {
       return;
     }
     exchanges++;
+    if (form.get('code') === 'code-partial') {
+      // A 200 that lacks the refresh token.
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ access_token: `at-partial-${exchanges}`, expires_in: 3600, id_token: SIGN_INS.A }));
+      return;
+    }
     const m = /^code-(A|B|A2|nosub|none)$/.exec(form.get('code') ?? '');
     if (!m) {
       res.writeHead(400, { 'content-type': 'application/json' });
@@ -185,6 +191,9 @@ header('store: a failed exchange or a missing seat writes nothing');
   const bad = await rejects(completeAddCodexAccount('work', 'code-wrong', 'verifier', { reauth: true }));
   check('a refused exchange throws', /exchange failed/.test(bad?.message ?? ''), bad?.message);
   check('and the seat is as it was', (await readRaw('work')) === raw);
+  const partial = await rejects(completeAddCodexAccount('work', 'code-partial', 'verifier', { reauth: true }));
+  check('a 200 without a refresh token throws, naming fields only', /missing required fields/.test(partial?.message ?? '') && !/at-partial/.test(partial?.message ?? ''), partial?.message);
+  check('and the seat is byte for byte as it was', (await readRaw('work')) === raw);
   const gone = await rejects(completeAddCodexAccount('ghost', 'code-A', 'verifier', { reauth: true }));
   check('no seat under the alias is a missing-seat error', gone instanceof CodexReauthSeatMissingError && gone.alias === 'ghost', String(gone));
   check('and no seat is created', (await readRaw('ghost')) === null);
