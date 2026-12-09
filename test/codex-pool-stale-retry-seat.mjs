@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { freePort } from './helpers/free-port.mjs';
+import { isolateProxyEnv, refuseOutboundFetch } from './helpers/offline-proxy.mjs';
+
+isolateProxyEnv();
+const outbound = refuseOutboundFetch();
+const codexPort = await freePort();
+const proxyPort = await freePort();
+const model = 'gpt-test';
+const home = await mkdtemp(join(tmpdir(), 'dario-stale-retry-'));
+const root = join(home, '.dario');
+const seats = join(root, 'codex-accounts');
+const expiresAt = Date.now() + 6 * 3_600_000;
+const grant = Date.now() - 3_600_000;
+const seatPath = (alias) => join(seats, `${alias}.json`);
+const writeSeat = (alias, changes = {}) => writeFile(seatPath(alias), JSON.stringify({
+  alias, accessToken: `test-at-${alias}`, refreshToken: `test-rt-${alias}`, expiresAt, grantedAt: grant, ...changes,
+}));
+
+process.env.HOME = home;
+process.env.USERPROFILE = home;
+process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${codexPort}`;
+process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${codexPort}/oauth/token`;
+process.env.DARIO_CODEX_USAGE_POLL_MS = '0';
+await mkdir(seats, { recursive: true });
+await mkdir(join(root, 'accounts'), { recursive: true });
+await writeFile(join(root, 'accounts', 'main.json'), JSON.stringify({
+  alias: 'main', accessToken: 'claude-at', refreshToken: 'claude-rt', expiresAt,
+  scopes: ['user:inference'], deviceId: 'test-device', accountUuid: 'test-account',
+}));
+
+const accounts = await import('../dist/codex-accounts.js');
+const backend = await import('../dist/codex-backend.js');
+const { computeStickyKey } = await import('../dist/pool.js');
+const { startProxy } = await import('../dist/proxy.js');
+const state = { posts: [], refreshes: 0, claudePosts: 0, status: 429 };
+
+const stub = createServer(async (req, res) => {
+  for await (const _ of req) { /* Drain the mock client's request. */ }
+  const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');
+  if (req.url.startsWith('/oauth/token')) {
+    state.refreshes++;
+    await state.onRefresh?.();
+    if (state.failRefresh) {
+      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid_grant' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      access_token: 'test-at-bravo-fresh', refresh_token: 'test-rt-bravo-fresh', expires_in: 21600,
+    }));
+    return;
+  }
+  if (req.url.startsWith('/models')) {
+    if (token === 'test-at-bravo') await state.onBravoCatalog?.();
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      models: [{ slug: model, visibility: 'list' }],
+    }));
+    return;
+  }
+  if (!req.url.startsWith('/responses')) {
+    res.writeHead(404).end();
+    return;
+  }
+  state.posts.push(token);
+  if (token === 'test-at-alpha') {
+    await state.onDecline?.();
+    res.writeHead(state.status, { 'content-type': 'application/json', 'retry-after': state.retryAfter }).end(JSON.stringify({
+      error: { message: 'mock limit', type: 'rate_limit_error' },
+    }));
+    return;
+  }
+  if (token === 'test-at-bravo' && state.onBravoAuthFailure) {
+    await state.onBravoAuthFailure();
+    res.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'mock auth rejection' } }));
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.write('data: {"type":"response.created","response":{"id":"resp_mock"}}\n\n');
+  res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
+  res.end('data: {"type":"response.completed","response":{"id":"resp_mock","usage":{"input_tokens":1,"output_tokens":1}}}\n\n');
+});
+await new Promise((resolve) => stub.listen(codexPort, '127.0.0.1', resolve));
+
+const anthropicFetch = async (url) => {
+  if (String(url).includes('/v1/models')) {
+    return Response.json({ data: [{ id: 'claude-sonnet-5', type: 'model' }] });
+  }
+  state.claudePosts++;
+  return Response.json({ type: 'error', error: { type: 'rate_limit_error', message: 'Claude mock limit' } }, {
+    status: 429,
+    headers: {
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 300),
+    },
+  });
+};
+for (const alias of ['alpha', 'bravo', 'charlie']) await writeSeat(alias);
+await startProxy({
+  port: proxyPort, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
+  poolFallbackModel: model, fetchImpl: anthropicFetch,
+});
+const routes = [
+  { name: 'chat', path: 'chat/completions', body: (text) => ({ model, messages: [{ role: 'user', content: text }] }) },
+  { name: 'responses', path: 'responses', body: (text) => ({ model, input: text, store: false, stream: true }) },
+  { name: 'Claude fallback', path: 'messages', body: (text) => ({
+    model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: text }],
+  }) },
+];
+const raceCases = [
+  { name: 'removed', onDecline: () => rm(seatPath('bravo')) },
+  { name: 'replaced', onDecline: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
+  { name: 'malformed credentials', onDecline: () => writeFile(seatPath('bravo'), JSON.stringify({ alias: 'bravo', grantedAt: grant })) },
+  { name: 'HTTP-date retry', retryAfter: new Date(Date.now() + 60_000).toUTCString(), onDecline: () => rm(seatPath('bravo')) },
+  { name: 'cooled', onDecline: () => accounts.noteCodexDecline('bravo', 60_000) },
+  { name: 'refresh failed', expired: true, failRefresh: true, refreshes: 1 },
+  { name: 'cooldown during refresh', expired: true, refreshes: 1, onRefresh: () => accounts.noteCodexDecline('bravo', 60_000) },
+  { name: 'removed during refresh', expired: true, refreshes: 1, onRefresh: () => rm(seatPath('bravo')) },
+  { name: 'replaced during refresh', expired: true, refreshes: 1,
+    onRefresh: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
+  { name: 'same-login refresh', expired: true, refreshes: 1, success: true },
+  { name: 'remembered refresh failure on an unexpired token', failRefresh: true, refreshes: 1,
+    onDecline: async () => {
+      const bravo = await accounts.loadCodexAccount('bravo');
+      await assert.rejects(accounts.forceRefreshCodexAccount(bravo));
+    } },
+  { name: 'removed before auth retry', onBravoAuthFailure: () => rm(seatPath('bravo')) },
+  { name: 'replaced before auth retry',
+    onBravoAuthFailure: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
+  { name: 'replaced while auth retry refreshes', onBravoAuthFailure: () => {}, refreshes: 1,
+    onRefresh: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
+  { name: 'same-login auth retry refresh', onBravoAuthFailure: () => {}, refreshes: 1, success: true },
+  { name: 'non-rate-limit decline', status: 502, onDecline: () => rm(seatPath('bravo')) },
+];
+const failures = [];
+let checks = 0;
+function check(name, actual, expected) {
+  checks++;
+  try {
+    assert.deepEqual(actual, expected);
+  } catch {
+    const detail = `${name}: saw ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`;
+    failures.push(detail);
+    console.error(detail);
+  }
+}
+
+try {
+  for (const route of routes) {
+    const cases = route.name !== 'Claude fallback' ? raceCases : [
+      ...raceCases,
+      { name: 'removed while reading the catalog', onBravoCatalog: () => rm(seatPath('bravo')) },
+    ];
+    for (const scenario of cases) {
+      accounts._resetCodexPoolForTest();
+      accounts._resetCodexRefreshFailuresForTest();
+      backend.clearCodexModelCache();
+      await writeSeat('alpha');
+      await writeSeat('bravo', scenario.expired ? { expiresAt: Date.now() - 1 } : {});
+      await writeSeat('charlie');
+      Object.assign(state, {
+        posts: [], refreshes: 0, status: scenario.status ?? 429, retryAfter: scenario.retryAfter ?? '43', onDecline: scenario.onDecline,
+        onBravoCatalog: scenario.onBravoCatalog, failRefresh: scenario.failRefresh, onRefresh: scenario.onRefresh,
+        onBravoAuthFailure: scenario.onBravoAuthFailure,
+      });
+      const title = `${route.name}: ${scenario.name}`;
+      const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/${route.path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify(route.body(title)),
+      });
+      await response.text();
+      check(`${title}, status`, response.status, scenario.success ? 200 : scenario.status ? 503 : 429);
+      check(`${title}, Retry-After`, response.headers.get('retry-after'), scenario.success || scenario.status ? null : state.retryAfter);
+      const expectedPosts = ['test-at-alpha'];
+      if (scenario.onBravoAuthFailure) expectedPosts.push('test-at-bravo');
+      if (scenario.success) expectedPosts.push('test-at-bravo-fresh');
+      check(`${title}, forwarded credentials`, state.posts, expectedPosts);
+      check(`${title}, refreshes`, state.refreshes, scenario.refreshes ?? 0);
+      check(`${title}, sticky seat`, accounts.codexStickyAliasFor(computeStickyKey(title)), scenario.success ? 'bravo' : 'alpha');
+    }
+  }
+  check('Claude fallback ran through the Claude upstream', state.claudePosts > 0, true);
+  check('no request left loopback', outbound, []);
+} finally {
+  stub.close();
+  await rm(home, { recursive: true, force: true });
+}
+console.log(`${checks - failures.length} pass, ${failures.length} fail`);
+process.exit(failures.length ? 1 : 0);

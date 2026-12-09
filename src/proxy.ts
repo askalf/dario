@@ -63,7 +63,7 @@ import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESS
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
 import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
-  setCodexRouting,
+  setCodexRouting, codexStickyAliasFor, validateCodexRetrySeat,
 } from './codex-accounts.js';
 import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
@@ -3247,6 +3247,28 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     }).catch(() => { /* a status read must never fail a request */ });
   };
 
+  const writeUnavailableCodexRetry = (
+    res: ServerResponse,
+    shape: 'openai' | 'anthropic',
+    decline: CodexDecline | null,
+  ): true => {
+    if (res.destroyed || res.writableEnded) return true;
+    const limited = decline?.status === 429;
+    const retryAfter = limited && decline.retryAfter && decline.retryAfterMs !== null
+      ? { 'retry-after': decline.retryAfter }
+      : {};
+    const error = limited
+      ? { type: 'rate_limit_error', message: 'The ChatGPT seat is rate-limited.' }
+      : { type: 'upstream_unavailable', message: 'The ChatGPT backend is unavailable.' };
+    res.writeHead(limited ? 429 : 503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...retryAfter });
+    res.end(JSON.stringify(shape === 'anthropic' ? { type: 'error', error } : { error }));
+    return true;
+  };
+
+  const rebindValidatedCodexRetry = (key: string | null, prior: CodexDecline | null, alias: string): void => {
+    if (prior && codexStickyAliasFor(key) === prior.alias) rebindCodexSticky(key, alias);
+  };
+
   /** What the row of a codex request needs from the request handler. */
   interface CodexReportContext {
     consumer: string | undefined;
@@ -3430,9 +3452,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // nextFallbackPeer never returns one already in it.
     const tried = new Set<string>();
     let served = false;
+    let retrying = false;
+    let decline: CodexDecline | null = null;
+    const captureDecline = (info: CodexDecline): void => {
+      decline = info;
+      codexOnDecline(info);
+    };
     while (seat) {
       tried.add(seat.alias);
       const slugs = await getCodexModelSlugs(seat).catch(() => [] as string[]);
+      if (retrying) {
+        const current = await validateCodexRetrySeat(seat);
+        if (!current) return writeUnavailableCodexRetry(res, shape, decline);
+        seat = current;
+      }
       const fallbackPick = pickCodexFallback(fallbackModels, slugs, allows);
       // Resolved BEFORE the attempt: it decides whether this attempt may defer,
       // and becomes the seat to retry on if it declines.
@@ -3441,7 +3474,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // This seat lists none of the fallback models. That used to end the
         // attempt outright; a peer may still list one.
         if (!peer) return false;
-        seat = await getFreshCodexAccount(peer).catch(() => peer);
+        seat = retrying ? await validateCodexRetrySeat(peer, true) : await getFreshCodexAccount(peer).catch(() => peer);
+        if (retrying && !seat) return writeUnavailableCodexRetry(res, shape, decline);
         continue;
       }
       const fallbackModel = fallbackPick.model;
@@ -3449,6 +3483,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       if (!fallbackBody) return false;
       // The body as built, at the send: under a key's allowlist its model must be one the key allows.
       if (allows) { const w = wireModelOf(fallbackBody); if (w.length === 0 || !allows(w)) return false; }
+      if (retrying) {
+        const current = await validateCodexRetrySeat(seat);
+        if (!current) return writeUnavailableCodexRetry(res, shape, decline);
+        seat = current;
+      }
+      const priorDecline = decline;
+      let retryAuthUnavailable = false;
+      decline = null;
       const reqNo = requestCount;
       console.log(`[dario] #${reqNo} ${why} → codex account ${seat.alias} as ${fallbackModel}`);
       requestCount++;
@@ -3464,7 +3506,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // one when the seat named none. The client's own model is the Claude
         // one, which this request never reached.
         (o) => onDone({ ...o, model: o.model || fallbackModel }, reqNo),
-        codexOnDecline,
+        captureDecline,
         // The mirror of the Claude side (dario#1161): an operator who writes
         // `--pool-fallback=gpt-5.6-terra:high` is choosing the effort the
         // failover runs at, so the entry's own suffix reaches the request rather
@@ -3472,14 +3514,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         effortForCodex(fallbackPick.effort),
         undefined,
         timing,
+        retrying ? () => {
+          retryAuthUnavailable = true;
+          writeUnavailableCodexRetry(res, shape, priorDecline);
+        } : undefined,
       );
+      if (retryAuthUnavailable) return true;
+      if (retrying) rebindValidatedCodexRetry(stickyKey, priorDecline, seat.alias);
       if (served || !peer) break;
-      console.log(`[dario] codex seat ${seat.alias} declined — retrying this fallback on ${peer.alias}`);
-      // The conversation follows the request. Its binding still names the seat
-      // that just declined; leaving it there would send the next turn back to a
-      // cooling seat and re-pick from scratch.
-      rebindCodexSticky(stickyKey, peer.alias);
-      seat = await getFreshCodexAccount(peer).catch(() => peer);
+      seat = await validateCodexRetrySeat(peer, true);
+      if (!seat) return writeUnavailableCodexRetry(res, shape, decline);
+      retrying = true;
     }
     if (served) {
       providerCooldowns.clear('codex');
@@ -5842,7 +5887,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   codexClaim.backToRouted();
                 }
               }
+              let decline: CodexDecline | null = null;
+              const captureDecline = (info: CodexDecline): void => {
+                decline = info;
+                codexOnDecline(info);
+              };
+              const writeRetryUnavailable = (info: CodexDecline | null = decline): true =>
+                writeUnavailableCodexRetry(isResponses ? rawRes : res, isOpenAI ? 'openai' : 'anthropic', info);
               while (codexSeat) {
+                const retrying = codexTried.size > 0;
                 codexTried.add(codexSeat.alias);
                 // Resolved BEFORE the attempt: it decides whether this attempt may
                 // defer, and becomes the seat to retry on if it declines.
@@ -5885,6 +5938,18 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // The forwarders count the request against its seat from here, so
                 // the hold placed at the pick is dropped: counted once, not twice.
                 codexClaim?.release();
+                if (retrying) {
+                  const current = await validateCodexRetrySeat(codexSeat);
+                  if (!current) { writeRetryUnavailable(); return; }
+                  codexSeat = current;
+                }
+                const priorDecline = decline;
+                let retryAuthUnavailable = false;
+                const onRetryAuthUnavailable = retrying ? () => {
+                  retryAuthUnavailable = true;
+                  writeRetryUnavailable(priorDecline);
+                } : undefined;
+                decline = null;
                 if (isResponses && responsesBodyRaw) {
                   served = await forwardResponsesToCodex(
                     // The body as written, plus `reasoning.effort` from the model-name
@@ -5892,8 +5957,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     rawRes, withResponsesEffort({ ...responsesBodyRaw, model: rawModel }, effortForCodex(requestEffort ?? keyDefaultEffort)),
                     codexSeat, corsOrigin, SECURITY_HEADERS,
                     upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
-                    codexOnDecline, canDefer || codexPeer !== null,
+                    captureDecline, canDefer || codexPeer !== null,
                     { queueMs, arrivedAt },
+                    onRetryAuthUnavailable,
                   );
                 } else {
                   served = await forwardToCodex(
@@ -5901,7 +5967,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     upstreamTimeoutMs, verbose, isOpenAI ? 'openai' : 'anthropic',
                     codexFetch, canDefer || codexPeer !== null,
                     codexOnDone,
-                    codexOnDecline,
+                    captureDecline,
                     // dario#1260 — the effort named by the model-name suffix stripped
                     // above, else the named key's default unless the client's thinking
                     // budget already picks one. Undefined for every request that has
@@ -5909,15 +5975,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     effortForCodex(requestEffort ?? codexKeyEffort),
                     codexGuard,
                     { queueMs, arrivedAt },
+                    onRetryAuthUnavailable,
                   );
                 }
+                if (retryAuthUnavailable) return;
+                if (retrying) rebindValidatedCodexRetry(codexStickyKey, priorDecline, codexSeat.alias);
                 if (served || !codexPeer) break;
-                console.log(`[dario] codex seat ${codexSeat.alias} declined — retrying this request on ${codexPeer.alias}`);
-                // The conversation follows the request. Its binding still names
-                // the seat that just declined; leaving it there would send the
-                // next turn back to a cooling seat and re-pick from scratch.
-                rebindCodexSticky(codexStickyKey, codexPeer.alias);
-                codexSeat = await getFreshCodexAccount(codexPeer).catch(() => codexPeer);
+                codexSeat = await validateCodexRetrySeat(codexPeer, true);
+                if (!codexSeat) { writeRetryUnavailable(); return; }
               }
             }
             if (served) {

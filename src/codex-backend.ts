@@ -25,7 +25,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { CodexAccountCredentials } from './codex-accounts.js';
 import { timingHeaders } from './timing.js';
-import { forceRefreshCodexAccount, getFreshCodexAccount, codexInFlightStart, codexInFlightEnd } from './codex-accounts.js';
+import { forceRefreshCodexAccount, getFreshCodexAccount, codexInFlightStart, codexInFlightEnd, validateCodexRetrySeat } from './codex-accounts.js';
 import {
   anthropicToResponsesRequest,
   anthropicUsageFromResponses,
@@ -593,6 +593,7 @@ function rememberTrace(traced: CacheTraceInput | undefined): void {
 export interface CodexDecline {
   status: number;
   retryAfterMs: number | null;
+  retryAfter?: string;
   /** The seat that declined. Without it a caller can cool the provider but
    *  not the account, which is the whole point of a pool. */
   alias: string;
@@ -1571,11 +1572,18 @@ export function isCodexAuthFailure(status: number): boolean {
 export async function refreshAfterCodexAuthFailure(
   creds: CodexAccountCredentials,
   verbose: boolean,
+  protectRetrySeat = false,
 ): Promise<CodexAccountCredentials | null> {
-  if (!creds.refreshToken) return null;
+  if (protectRetrySeat && !Number.isFinite(creds.grantedAt)) return null;
+  const current = protectRetrySeat ? await validateCodexRetrySeat(creds) : creds;
+  if (!current?.refreshToken) return null;
   try {
-    const fresh = await forceRefreshCodexAccount(creds);
+    const fresh = await forceRefreshCodexAccount(current);
     if (fresh.accessToken === creds.accessToken) return null;
+    if (protectRetrySeat) {
+      if (codexGrantKey(fresh) !== codexGrantKey(creds)) return null;
+      return validateCodexRetrySeat(fresh);
+    }
     if (verbose) console.log(`[dario] codex account ${creds.alias}: upstream rejected a stored token — refreshed, retrying once`);
     return fresh;
   } catch (err) {
@@ -1606,6 +1614,7 @@ async function forwardResponsesToCodexUntracked(
   deferOnUnavailable = false,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  onRetryAuthUnavailable?: () => void,
 ): Promise<boolean> {
   const startedAt = Date.now();
   // Timing split (src/timing.ts): the first outbound fetch and the headers of
@@ -1696,7 +1705,12 @@ async function forwardResponsesToCodexUntracked(
     let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
     if (isCodexAuthFailure(upstream.status)) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
-      const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
+      const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose, onRetryAuthUnavailable !== undefined);
+      if (!fresh && onRetryAuthUnavailable) {
+        finished = true;
+        onRetryAuthUnavailable();
+        return true;
+      }
       if (fresh) {
         activeCreds = fresh;
         upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
@@ -1711,9 +1725,11 @@ async function forwardResponsesToCodexUntracked(
       // seat cannot serve until someone re-adds it, so cool it and let the
       // chain move on instead of handing the client a 401 it cannot act on.
       const unavailable = upstream.status === 429 || upstream.status >= 500 || isCodexAuthFailure(upstream.status);
-      if (unavailable) {
-        try { onDecline?.({ status: upstream.status, retryAfterMs: parseRetryAfterMs(upstream.headers.get('retry-after')), alias: creds.alias }); }
-        catch { /* a reporting failure must never break a request */ }
+      if (unavailable && onDecline) {
+        try {
+          const retryAfter = upstream.headers.get('retry-after') ?? undefined;
+          onDecline({ status: upstream.status, retryAfterMs: parseRetryAfterMs(retryAfter), retryAfter, alias: creds.alias });
+        } catch { /* a reporting failure must never break a request */ }
       }
       if (deferOnUnavailable && unavailable) {
         if (verbose) console.log(`[dario] codex account ${creds.alias} unavailable (${upstream.status}) — deferring`);
@@ -1848,6 +1864,7 @@ async function forwardToCodexUntracked(
   midstream?: MidstreamGuard | null,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  onRetryAuthUnavailable?: () => void,
 ): Promise<boolean> {
   void req;
   const isAnthropic = shape === 'anthropic';
@@ -2003,7 +2020,12 @@ async function forwardToCodexUntracked(
     // ask again, before any of the decline/report machinery below runs.
     if (isCodexAuthFailure(upstream.status)) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
-      const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
+      const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose, onRetryAuthUnavailable !== undefined);
+      if (!fresh && onRetryAuthUnavailable) {
+        finished = true;
+        onRetryAuthUnavailable();
+        return true;
+      }
       if (fresh) {
         activeCreds = fresh;
         upstream = await timedFetch(target, {
@@ -2043,9 +2065,11 @@ async function forwardToCodexUntracked(
       // the notice inside the branch, a 429 went straight to the client and
       // the seat was never cooled, so selection returned the same limited
       // account forever (found writing the proxy-level test for #1288).
-      if (unavailable) {
-        try { onDecline?.({ status: upstream.status, retryAfterMs: parseRetryAfterMs(upstream.headers.get('retry-after')), alias: creds.alias }); }
-        catch { /* a reporting failure must never break a request */ }
+      if (unavailable && onDecline) {
+        try {
+          const retryAfter = upstream.headers.get('retry-after') ?? undefined;
+          onDecline({ status: upstream.status, retryAfterMs: parseRetryAfterMs(retryAfter), retryAfter, alias: creds.alias });
+        } catch { /* a reporting failure must never break a request */ }
       }
       if (deferOnUnavailable && unavailable) {
         console.log(`[dario] codex account ${creds.alias} unavailable (${upstream.status}) — deferring to the next provider`);
