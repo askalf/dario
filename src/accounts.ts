@@ -150,10 +150,10 @@ const ACCOUNT_LOCK_WAIT_MS = 35_000;
  * again, a refresh), as the chain alone keeps them from interleaving in this
  * process. Always the chain first, then the lock, so the two cannot deadlock.
  */
-function lockedAccountWrite<T>(alias: string, path: string, fn: () => Promise<T>): Promise<T> {
+function lockedAccountWrite<T>(alias: string, path: string, fn: () => Promise<T>, waitMs = ACCOUNT_LOCK_WAIT_MS): Promise<T> {
   return serializeAccountWrite(alias, async () => {
     await ensureDir();
-    return withAccountLock(path, ACCOUNT_LOCK_WAIT_MS, fn);
+    return withAccountLock(path, waitMs, fn);
   });
 }
 
@@ -675,22 +675,48 @@ function isLaterGrant(a: { grantedAt?: number }, b: { grantedAt?: number }): boo
  * Refresh `creds` and store the result. The token request takes seconds, and in
  * that time another process can sign the seat in again (or the shared registry
  * can write a later grant, in this one), so the result is weighed against the
- * file holding its lock: a later grant on the file stands and is the answer.
- * Anything else takes the result, as before. The lock is also taken, and let
- * go, before the request: a lock that stays held then stops the refresh before
- * a token is rotated, not after, when the new pair could not be stored.
+ * file holding its lock: a later grant on the file stands and is the answer,
+ * and a file removed during the request is not brought back (the refreshed pair
+ * is still returned to the caller). Anything else takes the result, as before,
+ * including a seat that had no file when the refresh began. The lock is also
+ * taken before the request, to see whether the file is there: a lock that
+ * stays held then stops the refresh before a token is rotated, not after, when
+ * the new pair could not be stored.
  */
 async function doRefreshAccountToken(creds: AccountCredentials): Promise<AccountCredentials> {
   const path = safeAliasPath(creds.alias);
   if (!path) throw new Error(`invalid account alias: ${creds.alias}`);
-  await lockedAccountWrite(creds.alias, path, async () => undefined);
+  const stored = await lockedAccountWrite(creds.alias, path, async () => (await loadAccount(creds.alias)) !== null);
   const updated = await requestAccountRefresh(creds);
   return lockedAccountWrite(creds.alias, path, async () => {
     const current = await loadAccount(creds.alias);
+    if (!current && stored) return updated;
     if (current && isLaterGrant(current, creds)) return current;
     await writeAccountFile(path, updated);
     return updated;
   });
+}
+
+// A shutdown flush waits this long at most for another process's lock: it must not hold up the exit.
+const FLUSH_LOCK_WAIT_MS = 2_000;
+
+/**
+ * Write a pool seat's tokens over its file at shutdown (dario#790), holding the
+ * file's lock. The file keeps its own scopes and identity, and is left as it is
+ * when it is gone, holds a later grant than the seat (a sign-in again since the
+ * proxy loaded it), or an expiry at least as late. True when written.
+ */
+export async function flushSeatTokens(
+  seat: Pick<AccountCredentials, 'alias' | 'accessToken' | 'refreshToken' | 'expiresAt' | 'grantedAt'>,
+): Promise<boolean> {
+  const path = safeAliasPath(seat.alias);
+  if (!path) return false;
+  return lockedAccountWrite(seat.alias, path, async () => {
+    const disk = await loadAccount(seat.alias);
+    if (!disk || isLaterGrant(disk, seat) || disk.expiresAt >= seat.expiresAt) return false;
+    await writeAccountFile(path, { ...disk, accessToken: seat.accessToken, refreshToken: seat.refreshToken, expiresAt: seat.expiresAt });
+    return true;
+  }, FLUSH_LOCK_WAIT_MS);
 }
 
 async function requestAccountRefresh(creds: AccountCredentials): Promise<AccountCredentials> {

@@ -73,7 +73,7 @@ globalThis.fetch = async (url, init) => {
   return json(404, {});
 };
 
-const { completeAddAccount, loadAccount, refreshAccountToken, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
+const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
 
 const seatPath = (alias) => join(accountsDir, `${alias}.json`);
@@ -192,6 +192,38 @@ header('another process holding the account file\'s lock is waited for');
   const refreshed = await refreshAccountToken(same);
   refreshOk = false;
   check('a refresh of the grant on file is stored', (await loadAccount('work'))?.refreshToken === refreshed.refreshToken && /^rt-refreshed-/.test(refreshed.refreshToken), JSON.stringify(refreshed));
+
+  // A removal in another process during the token request is not undone by the refresh.
+  const doomed = await storeSeat('work', 'A');
+  refreshOk = true;
+  const gate = globalThis.fetch;
+  let release;
+  const held = new Promise((r) => { release = r; });
+  globalThis.fetch = async (url, init) => {
+    if (String(init?.body ?? '').includes('refresh_token')) await held;
+    return gate(url, init);
+  };
+  const refreshing2 = refreshAccountToken(doomed);
+  await new Promise((r) => setTimeout(r, 300));
+  await writeFile(lock, '');
+  await rm(seatPath('work'));
+  await rm(lock);
+  release();
+  const fresh = await refreshing2;
+  globalThis.fetch = gate;
+  refreshOk = false;
+  check('a refresh whose seat was removed during its token request still answers', /^at-refreshed-/.test(fresh.accessToken), JSON.stringify(fresh));
+  check('and does not bring the seat back', (await readRaw('work')) === null);
+}
+
+header('the shutdown flush does not write an old grant over a sign-in again');
+{
+  const regrant = await storeSeat('work', 'A');
+  const raw = await readRaw('work');
+  const oldSeat = { alias: 'work', accessToken: 'at-old-pool', refreshToken: 'rt-old-pool', expiresAt: regrant.expiresAt + 3_600_000, grantedAt: regrant.grantedAt - 1 };
+  check('a seat on an older grant is not flushed', (await flushSeatTokens(oldSeat)) === false && (await readRaw('work')) === raw);
+  const sameSeat = { ...oldSeat, grantedAt: regrant.grantedAt };
+  check('the same grant with a later expiry is', (await flushSeatTokens(sameSeat)) === true && (await loadAccount('work'))?.refreshToken === 'rt-old-pool');
 }
 
 header('the login seat is mirrored to credentials.json like any grant on it');
