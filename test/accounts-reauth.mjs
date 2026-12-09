@@ -197,14 +197,16 @@ header('another process holding the account file\'s lock is waited for');
   const doomed = await storeSeat('work', 'A');
   refreshOk = true;
   const gate = globalThis.fetch;
-  let release;
+  let release, entered;
   const held = new Promise((r) => { release = r; });
+  const atRequest = new Promise((r) => { entered = r; });
   globalThis.fetch = async (url, init) => {
-    if (String(init?.body ?? '').includes('refresh_token')) await held;
+    if (String(init?.body ?? '').includes('refresh_token')) { entered(); await held; }
     return gate(url, init);
   };
   const refreshing2 = refreshAccountToken(doomed);
-  await new Promise((r) => setTimeout(r, 300));
+  // The removal lands while the token request is out, after the refresh saw the seat stored.
+  await atRequest;
   await writeFile(lock, '');
   await rm(seatPath('work'));
   await rm(lock);
