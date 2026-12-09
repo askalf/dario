@@ -253,40 +253,75 @@ header('admin: start');
   check('reauth for an alias with no seat is 404', missing.status === 404, JSON.stringify(missing.json));
   const ok = await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
   check('reauth for a stored seat starts a login', ok.status === 200 && ok.json?.alias === 'work' && /^https:\/\//.test(ok.json?.authorize_url ?? ''), JSON.stringify(ok.json));
-  check('its instructions carry reauth for the complete call', /"reauth": true/.test(ok.json?.instructions ?? ''), ok.json?.instructions);
+  check('its instructions do not ask the complete call to repeat the flag', !/reauth/.test(ok.json?.instructions ?? ''), ok.json?.instructions);
 }
 
-header('admin: complete');
+header('admin: complete takes the operation from the pending login');
 {
   const raw = await readRaw('work');
-  const plain = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A' });
-  check('a complete for a stored seat without reauth is 409', plain.status === 409 && /"reauth": true/.test(plain.json?.error ?? ''), JSON.stringify(plain.json));
+  const contra = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: false });
+  check('a complete that names the other operation is 409', contra.status === 409 && /signs the stored seat in again/.test(contra.json?.error ?? ''), JSON.stringify(contra.json));
   check('and leaves the seat alone', (await readRaw('work')) === raw);
-  const mismatch = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-B', reauth: true });
-  check('a sign-in for another account is 409', mismatch.status === 409 && /another ChatGPT account/.test(mismatch.json?.error ?? ''), JSON.stringify(mismatch.json));
-  await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
-  const unconfirmed = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-none', reauth: true });
-  check('a sign-in that cannot confirm the seat is 409 too', unconfirmed.status === 409 && /could not be confirmed/.test(unconfirmed.json?.error ?? ''), JSON.stringify(unconfirmed.json));
+  const mismatch = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-B' });
+  check('that 409 left the login pending: a sign-in for another account then answers 409 of its own', mismatch.status === 409 && /another ChatGPT account/.test(mismatch.json?.error ?? ''), JSON.stringify(mismatch.json));
   check('and leaves the seat alone', (await readRaw('work')) === raw);
   check('the refusal is audited with its status', audit.some((e) => e.action === 'login_complete' && e.ok === false && e.status === 409 && e.engine === 'codex'));
-  check('the pending login was spent by the attempt', (await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true })).status === 410);
+  check('the pending login was spent by the attempt', (await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A' })).status === 410);
+
+  await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
+  const unconfirmed = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-none' });
+  check('a sign-in that cannot confirm the seat is 409 too', unconfirmed.status === 409 && /could not be confirmed/.test(unconfirmed.json?.error ?? ''), JSON.stringify(unconfirmed.json));
+  check('and leaves the seat alone', (await readRaw('work')) === raw);
 
   await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
   const changedBefore = codexChanged;
-  const ok = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true });
-  check('the same account signs the seat in again', ok.status === 200 && ok.json?.status === 'reauthenticated' && ok.json?.alias === 'work', JSON.stringify(ok.json));
+  const ok = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A' });
+  check('the same account signs the seat in again, the complete naming no operation', ok.status === 200 && ok.json?.status === 'reauthenticated' && ok.json?.alias === 'work', JSON.stringify(ok.json));
   check('the new tokens are on disk', /^at-new-A-/.test((await loadCodexAccount('work'))?.accessToken ?? ''));
   check('the proxy was told', codexChanged === changedBefore + 1);
 
-  // The seat goes between start and complete (a `dario codex remove`, or a removal synced from a peer).
+  // The seat goes between start and complete (a `dario codex remove`, or a removal synced from a peer),
+  // and the complete repeats no flag: it must not turn into an add.
   await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
   await rm(seatPath('work'));
-  const vanished = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true });
-  check('a seat removed before the complete is 404', vanished.status === 404 && /no codex account "work"/.test(vanished.json?.error ?? ''), JSON.stringify(vanished.json));
+  const vanished = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A' });
+  check('a seat removed before a complete with no flag is 404', vanished.status === 404 && /no codex account "work"/.test(vanished.json?.error ?? ''), JSON.stringify(vanished.json));
   check('and nothing is written under the alias', (await readRaw('work')) === null);
   await storeSeat('work', 'acct-A');
-  const after = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true });
+  const after = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A' });
   check('the 404 did not use up the pending login', after.status === 200 && after.json?.status === 'reauthenticated', JSON.stringify(after.json));
+
+  // An add login stays an add.
+  const add = await call('POST', '/admin/codex/login/start', { alias: 'newseat' });
+  check('a plain start for a free alias', add.status === 200, JSON.stringify(add.json));
+  const asReauth = await call('POST', '/admin/codex/login/complete', { alias: 'newseat', code: 'code-B', reauth: true });
+  check('a complete that asks an add login for a sign-in again is 409', asReauth.status === 409 && /adds a codex account/.test(asReauth.json?.error ?? ''), JSON.stringify(asReauth.json));
+  check('and writes nothing', (await readRaw('newseat')) === null);
+  const added = await call('POST', '/admin/codex/login/complete', { alias: 'newseat', code: 'code-B' });
+  check('the login, still pending, completes as an add', added.status === 200 && added.json?.status === 'added', JSON.stringify(added.json));
+}
+
+header('admin: a sign-in again is never published to the shared service');
+{
+  _resetAdminStateForTest();
+  const puts = [];
+  deps.sharedLogins = {
+    put: async (engine, alias, login) => { puts.push({ engine, alias, fields: Object.keys(login) }); return 'stored'; },
+    get: async () => null,
+    remove: async () => true,
+    aliases: async () => [],
+  };
+  await storeSeat('work', 'acct-A');
+  const r = await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
+  check('a sign-in again starts', r.status === 200, JSON.stringify(r.json));
+  check('and is not published', puts.length === 0, JSON.stringify(puts));
+  check('its instructions say to complete it on this instance', /on this instance/.test(r.json?.instructions ?? ''), r.json?.instructions);
+  const done = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A' });
+  check('it completes here as a sign-in again while the service holds none', done.status === 200 && done.json?.status === 'reauthenticated', JSON.stringify(done.json));
+  const plain = await call('POST', '/admin/codex/login/start', { alias: 'other' });
+  check('an add is still published', plain.status === 200 && puts.length === 1 && puts[0].alias === 'other', JSON.stringify(puts));
+  delete deps.sharedLogins;
+  _resetAdminStateForTest();
 }
 
 // --- the CLI --------------------------------------------------------------------
