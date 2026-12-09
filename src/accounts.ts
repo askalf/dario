@@ -172,6 +172,21 @@ export function credentialsAreNewer(
   return candidate.expiresAt > (current.expiresAt ?? 0);
 }
 
+/**
+ * Whether `candidate` may replace the record on file: credentialsAreNewer, except
+ * that a grant without a grant time never replaces one that has it. Only a record
+ * from before grant times lacks one, so it is an older grant, whatever its expiry:
+ * a peer's cached refresh of it can outlive a sign-in made since.
+ */
+function replacesOnFile(
+  candidate: { expiresAt: number; grantedAt?: number },
+  onFile: { expiresAt?: number; grantedAt?: number },
+): boolean {
+  const dated = (g: number | undefined): boolean => typeof g === 'number' && Number.isFinite(g);
+  if (dated(onFile.grantedAt) && !dated(candidate.grantedAt)) return false;
+  return credentialsAreNewer(candidate, onFile);
+}
+
 export async function saveAccount(creds: AccountCredentials): Promise<void> {
   const path = safeAliasPath(creds.alias);
   if (!path) throw new Error(`invalid account alias: ${creds.alias}`);
@@ -566,7 +581,7 @@ export async function adoptSharedCredentials(
   return lockedAccountWrite(shared.alias, path, async () => {
     const current = await loadAccount(shared.alias);
     if (!current) return null;
-    if (credentialsAreNewer(shared, current)) {
+    if (replacesOnFile(shared, current)) {
       await writeAccountFile(path, shared);
       return shared;
     }
@@ -649,7 +664,7 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
 
 /**
  * Store `creds` unless the account file holds credentials at least as new
- * (credentialsAreNewer), holding the file's lock; a removed account is not
+ * (replacesOnFile), holding the file's lock; a removed account is not
  * brought back. Answers with the record that stands: the file's when it is
  * kept, `creds` otherwise.
  */
@@ -659,7 +674,7 @@ async function saveAccountIfNewer(creds: AccountCredentials): Promise<AccountCre
   return lockedAccountWrite(creds.alias, path, async () => {
     const current = await loadAccount(creds.alias);
     if (!current) return creds;
-    if (!credentialsAreNewer(creds, current)) return current;
+    if (!replacesOnFile(creds, current)) return current;
     await writeAccountFile(path, creds);
     return creds;
   });
