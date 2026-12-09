@@ -120,7 +120,7 @@ await writeFile(join(tmpHome, '.dario', 'backends', 'openai.json'), JSON.stringi
 const outbound = refuseOutboundFetch({ claudeModels: ['claude-sonnet-5'] });
 const { startProxy } = await import('../dist/proxy.js');
 const accounts = await import('../dist/codex-accounts.js');
-const { clearCodexModelCache } = await import('../dist/codex-backend.js');
+const { clearCodexModelCache, getCodexModelSlugs } = await import('../dist/codex-backend.js');
 const { createKey, writeKeysFile } = await import('../dist/keys.js');
 const keys = { version: 1, keys: [] };
 const firstKey = createKey(keys, 'first').secret;
@@ -144,7 +144,7 @@ await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false,
   passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
   poolFallbackModel: `${SLUG},claude-sonnet-5`,
-  modelAliases: { 'stored-alias': 'codex:' + SLUG },
+  modelAliases: { 'stored-alias': 'codex:' + SLUG, 'api-alias': 'openai:claude-sonnet-5', 'bare-alias': 'minimax' },
 });
 // a second proxy whose server-wide default sends every unprefixed request to the API-key backend
 await startProxy({
@@ -267,6 +267,39 @@ header('an unknown follow-up goes to the exact pinned seat or is refused');
   check('a present pin gets the follow-up although its catalog omits the model', presentPin.status === 200 && servedBy() === 'delta',
     `${presentPin.status} ${servedBy()}`);
   check('only the pinned seat was asked', state.seen.every((s) => s.alias === 'delta'), state.seen.map((s) => s.alias).join(','));
+  clearCodexModelCache();
+  await getCodexModelSlugs(seat('alpha'));
+  const withSuffix = SLUG + ':high';
+  state.seen.length = 0;
+  const inferred = await ask({ model: withSuffix, previous: 'resp_pinned_suffix' });
+  check('a definite base name from the peer catalog is also used on the wire',
+    inferred.status === 200 && state.seen.length === 1 && servedBy() === 'delta'
+      && state.seen[0].model === SLUG && state.seen[0].effort === 'high', JSON.stringify(state.seen));
+  CATALOG_SLUG.bravo = withSuffix;
+  await getCodexModelSlugs(seat('bravo'));
+  state.seen.length = 0;
+  const ambiguous = await ask({ model: withSuffix, previous: 'resp_pinned_ambiguous' });
+  check('disagreeing peer catalogs with no pinned match are refused locally',
+    ambiguous.status === 400 && state.seen.length === 0 && ambiguous.body.includes('previous_response_not_found'));
+  CATALOG_SLUG.delta = withSuffix;
+  clearCodexModelCache();
+  await getCodexModelSlugs(seat('alpha'));
+  state.seen.length = 0;
+  const literal = await ask({ model: withSuffix, effort: 'low', previous: 'resp_pinned_literal' });
+  check('the pinned catalog keeps its literal model and separate effort',
+    literal.status === 200 && state.seen.length === 1 && servedBy() === 'delta'
+      && state.seen[0].model === withSuffix && state.seen[0].effort === 'low', JSON.stringify(state.seen));
+  state.unavailableModels.add('delta');
+  clearCodexModelCache();
+  await getCodexModelSlugs(seat('alpha'));
+  state.seen.length = 0;
+  const uncertain = await ask({ model: withSuffix, previous: 'resp_pinned_no_catalog' });
+  check('peer base alone cannot rewrite a model if the pin catalog is unavailable',
+    uncertain.status === 400 && state.seen.length === 0 && uncertain.body.includes('previous_response_not_found'));
+  state.unavailableModels.delete('delta');
+  delete CATALOG_SLUG.bravo;
+  CATALOG_SLUG.delta = DELTA_ONLY;
+  clearCodexModelCache();
   delete process.env.DARIO_CODEX_ACCOUNT;
   await unlink(join(codexDir, 'delta.json'));
   accounts.resetCodexPresenceCache();
@@ -283,10 +316,19 @@ header('a known follow-up that names another provider goes to that provider');
   const claudeNamed = await ask({ text: 'now on Claude', previous: opened.id, model: 'claude:claude-sonnet-5' });
   check('a claude: prefix is answered on the Claude route', claudeNamed.body.includes('Claude pool') && !claudeNamed.body.includes('was issued by'),
     `${claudeNamed.status} ${claudeNamed.body.slice(0, 200)}`);
-  const openaiNamed = await ask({ text: 'now on the API key', previous: opened.id, model: `openai:${SLUG}` });
-  check('an openai: prefix is answered on the OpenAI route', openaiNamed.status !== 200 && !openaiNamed.body.includes('was issued by'),
-    `${openaiNamed.status} ${openaiNamed.body.slice(0, 200)}`);
+  for (const model of ['openai:claude-sonnet-5', 'api-alias']) {
+    const openaiNamed = await ask({ previous: opened.id, model });
+    const error = JSON.parse(openaiNamed.body).error;
+    check(model + ' retains the explicit unsupported route', openaiNamed.status === 400
+      && error.param === 'previous_response_id' && error.code === null, openaiNamed.body.slice(0, 200));
+  }
   check('no ChatGPT seat was asked', state.seen.length === 0, state.seen.map((s) => s.alias).join(','));
+  for (const model of ['minimax', 'bare-alias']) {
+    state.seen.length = 0;
+    const followUp = await ask({ previous: opened.id, model });
+    check(model + ' is a bare name and uses the issuer', followUp.status === 200
+      && state.seen.length === 1 && servedBy() === issuer && state.seen[0].model === 'minimax', JSON.stringify(state.seen));
+  }
   const codexNamed = await ask({ text: 'back on codex', previous: opened.id, model: `codex:${SLUG}` });
   check('a codex: prefix still goes to the issuer', codexNamed.status === 200 && servedBy() === issuer, `${codexNamed.status} ${servedBy()} ${issuer}`);
   accounts._resetCodexPoolForTest();
@@ -325,8 +367,10 @@ header('under a server-wide openai: default, an unprefixed follow-up still goes 
   check('the API-key backend was not asked', state.apiKeyBackendHits === backendBefore, state.apiKeyBackendHits - backendBefore);
   check('under the model the client sent, not the server default', state.seen.at(-1)?.model === SLUG, String(state.seen.at(-1)?.model));
   state.seen.length = 0;
-  const openaiNamed = await ask({ text: 'now naming the API key', previous: opened.id, model: `openai:${SLUG}`, port: OPENAI_DEFAULT_PORT });
-  check('a request that names openai: is still not answered as a follow-up to the issuer', openaiNamed.status !== 200 && !openaiNamed.body.includes('was issued by'),
+  const openaiNamed = await ask({ text: 'now naming the API key', previous: opened.id, model: 'openai:claude-sonnet-5', port: OPENAI_DEFAULT_PORT });
+  const error = JSON.parse(openaiNamed.body).error;
+  check('an explicitly requested OpenAI route returns the unsupported-field error',
+    openaiNamed.status === 400 && error.param === 'previous_response_id' && error.code === null,
     `${openaiNamed.status} ${openaiNamed.body.slice(0, 160)}`);
   check('and no ChatGPT seat was asked', state.seen.length === 0, state.seen.map((s) => s.alias).join(','));
   accounts._resetCodexPoolForTest();

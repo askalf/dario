@@ -440,12 +440,20 @@ export function budgetModelsFor(
     cliModelRaw: string | null | undefined;
     isOpenAI: boolean;
     compatBackend?: CompatBackendKind;
+    codexIssuerKnown?: boolean;
   },
 ): string[] {
   const out = new Set<string>();
-  const aliased = miniMaxShorthand(applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel, ctx.compatBackend ?? null);
+  const clientTarget = applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel;
+  const explicit = parseProviderPrefix(clientTarget);
+  const followsIssuer = ctx.codexIssuerKnown && (!explicit || explicit.provider === 'codex');
+  const aliased = followsIssuer ? clientTarget : miniMaxShorthand(clientTarget, ctx.compatBackend ?? null);
   const prefix = parseProviderPrefix(aliased);
-  if (prefix) {
+  if (followsIssuer) {
+    const model = prefix?.model ?? clientTarget;
+    out.add(model);
+    out.add(parseEffortSuffix(model).model);
+  } else if (prefix) {
     out.add(prefix.provider === 'claude' ? resolveClaudeAlias(parseEffortSuffix(prefix.model).model) : prefix.model);
   } else if (ctx.cliProviderOverride === 'openai' && ctx.cliModelRaw) {
     out.add(ctx.cliModelRaw);
@@ -5070,6 +5078,21 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       }
 
+      const previousResponseId = isResponses && typeof parsedBody?.previous_response_id === 'string'
+        ? parsedBody.previous_response_id
+        : null;
+      const responsePrincipal = requestAuth.key?.hash ?? null;
+      const rememberedIssuer = previousResponseId === null ? undefined : responseIssuers.get(previousResponseId);
+      const refusePreviousResponse = (message: string): void => {
+        requestCount++;
+        res.writeHead(400, JSON_HEADERS);
+        res.end(JSON.stringify(codexPreviousResponseError(message)));
+      };
+      if (rememberedIssuer === null || (rememberedIssuer && rememberedIssuer.principal !== responsePrincipal)) {
+        refusePreviousResponse('This previous_response_id is unavailable. Send the full input instead.');
+        return;
+      }
+
       // A named key's daily budget (dario#1318 follow-up): what the ledger has
       // counted for this key today against its caps, refused here in the
       // request's own wire shape before anything goes upstream. Checked at
@@ -5099,9 +5122,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const outboundMax = passthrough
             ? (typeof clientMax === 'number' ? clientMax : null)
             : resolveMaxTokens(opts.maxTokens, { max_tokens: clientMax });
-          const billedAs = budgetModelsFor(typeof pb?.model === 'string' ? pb.model : '', {
+          const billedAs = budgetModelsFor(typeof pb?.model === 'string' ? (rememberedIssuer ? pb.model.trim() : pb.model) : '', {
             modelAliases, modelOverride, fastModelOverride, cliProviderOverride, cliModelRaw, isOpenAI,
             compatBackend: compatBackendKind(openaiBackend),
+            codexIssuerKnown: rememberedIssuer !== undefined,
           });
           budgetReserved = requestBudgetReservation(
             billedAs, body.length, outboundMax, costOfTokensFailClosed, Date.now(),
@@ -5168,21 +5192,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           res.end(JSON.stringify({ error: { message: known ? err.message : 'request could not be translated', type: 'invalid_request_error', param: known ? err.param ?? null : null, code: null } }));
           return;
         }
-      }
-
-      const previousResponseId = typeof responsesBodyRaw?.previous_response_id === 'string'
-        ? responsesBodyRaw.previous_response_id
-        : null;
-      const responsePrincipal = requestAuth.key?.hash ?? null;
-      const rememberedIssuer = previousResponseId === null ? undefined : responseIssuers.get(previousResponseId);
-      const refusePreviousResponse = (message: string): void => {
-        requestCount++;
-        res.writeHead(400, JSON_HEADERS);
-        res.end(JSON.stringify(codexPreviousResponseError(message)));
-      };
-      if (rememberedIssuer === null || (rememberedIssuer && rememberedIssuer.principal !== responsePrincipal)) {
-        refusePreviousResponse('This previous_response_id is unavailable. Send the full input instead.');
-        return;
       }
 
       // A Grok subscription (grok-accounts.ts). Decided here, ahead of shadow compare and of
@@ -5452,7 +5461,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             body = Buffer.from(JSON.stringify(parsed));
             if (verbose && aliasTarget !== null) console.log('[dario] model alias: ' + clientModel + ' -> ' + aliasTarget);
           }
-          const prefix = parseProviderPrefix(miniMaxShorthand(rawModel, compatBackendKind(openaiBackend)));
+          const prefix = parseProviderPrefix(rememberedIssuer ? rawModel : miniMaxShorthand(rawModel, compatBackendKind(openaiBackend)));
           if (prefix) {
             forcedProvider = prefix.provider;
             // dario#419 — optional effort suffix (model:high / model-high). Claude
@@ -5670,7 +5679,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             codexScope = stored;
           } else if (scopedFollowUp) {
             const aliases = await listCodexAccountAliases();
-            codexRouteModels = aliases.flatMap((alias) => peekCodexModelSlugs(alias) ?? []);
+            const configured = await Promise.all(aliases.map(loadCodexAccount));
+            codexRouteModels = configured.flatMap((seat) => seat ? peekCodexModelSlugs(seat.alias, codexGrantKey(seat)) ?? [] : []);
             const pin = process.env.DARIO_CODEX_ACCOUNT || (aliases.length === 1 ? aliases[0] : null);
             if (pin) {
               const scoped = await loadCodexAccount(pin);
@@ -5701,7 +5711,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 return;
               }
               codexUnavailable = err;
-              codexModels = peekCodexModelSlugs(stored.alias) ?? [];
+              codexModels = peekCodexModelSlugs(stored.alias, codexScope ? codexGrantKey(stored) : undefined) ?? [];
             }
           }
           // dario#1260 — an effort suffix on a CODEX model (`gpt-5.6-terra:high`).
@@ -5741,9 +5751,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const requestPoolFallbackModels = selectPoolFallbackModels(poolFallbackSpec, rawModel);
           const requestPoolFallbackModel = requestPoolFallbackModels[0] ?? null;
           const routingModels = [...codexModels, ...codexRouteModels];
-          const requestedEffort = scopedFollowUp ? parseEffortSuffix(rawModel) : null;
-          const routingModel = requestedEffort?.effort && !isCodexModel(rawModel, routingModels)
-            && isCodexModel(requestedEffort.model, routingModels) ? requestedEffort.model : rawModel;
+          const suffix = scopedFollowUp && !issuer ? parseEffortSuffix(rawModel) : null;
+          const peerBase = suffix?.effort && !isCodexModel(rawModel, codexModels)
+            && isCodexModel(suffix.model, codexRouteModels) ? suffix : null;
+          const routingModel = peerBase && !isCodexModel(rawModel, routingModels) ? peerBase.model : rawModel;
           const decision = routeProvider({
             isOpenAIPath: isOpenAI,
             model: routingModel,
@@ -5754,9 +5765,21 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             poolFallbackModel: requestPoolFallbackModel,
             poolSize: pool.size,
           });
-          if (scopedFollowUp && decision.provider === 'codex' && !codexScope) {
-            refusePreviousResponse(lookupMessage);
-            return;
+          if (scopedFollowUp && decision.provider === 'codex') {
+            if (!codexScope) {
+              refusePreviousResponse(lookupMessage);
+              return;
+            }
+            if (peerBase && codexCreds) {
+              if (!peekCodexModelSlugs(codexCreds.alias, codexGrantKey(codexCreds))?.length || isCodexModel(rawModel, codexRouteModels)) {
+                refusePreviousResponse('The pinned ChatGPT seat has no unambiguous model match for this previous_response_id. Send the exact model and specify reasoning effort separately.');
+                return;
+              }
+              rawModel = peerBase.model;
+              requestEffort = peerBase.effort;
+              peek.model = rawModel;
+              body = Buffer.from(JSON.stringify(parsedBody));
+            }
           }
           // A pin names a Claude POOL seat, so it is only meaningful for a request
           // this proxy would dispatch through that pool. Provider routing happens

@@ -600,10 +600,13 @@ export interface CodexDecline {
 }
 
 /** The cached slug list for an alias WITHOUT fetching. For the admin surface:
- *  a status read must never cost an upstream call or a token refresh. */
-export function peekCodexModelSlugs(alias: string): readonly string[] | null {
+ *  a status read must never cost an upstream call or a token refresh. With a
+ *  grant, only a current successful discovery from that login counts. */
+export function peekCodexModelSlugs(alias: string, grant?: string): readonly string[] | null {
   const hit = modelCache.get(alias);
-  return hit ? hit.slugs : null;
+  if (!hit) return null;
+  if (grant !== undefined && (hit.grant !== grant || hit.ttlMs !== MODEL_CACHE_TTL_MS || Date.now() - hit.fetchedAt >= hit.ttlMs)) return null;
+  return hit.slugs;
 }
 
 /**
