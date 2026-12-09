@@ -29,7 +29,7 @@ import { credentialsAreNewer, grantedAfter } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
-import { codexGrantKey, extractChatGPTAccountId } from './codex-identity.js';
+import { codexGrantKey, extractChatGPTAccountId, extractChatGPTSubject } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -264,7 +264,7 @@ export class CodexReauthSeatMissingError extends Error {
   }
 }
 
-/** A sign-in again (`reauth`) for another ChatGPT account than the seat holds: nothing is written. */
+/** A sign-in again (`reauth`) for another ChatGPT account or user than the seat holds: nothing is written. */
 export class CodexReauthAccountMismatchError extends Error {
   readonly alias: string;
   constructor(alias: string) {
@@ -275,22 +275,47 @@ export class CodexReauthAccountMismatchError extends Error {
 }
 
 /**
- * Whether two id tokens name different ChatGPT accounts. Only a difference both
- * tokens show counts: a seat stored without an id token, or a token without the
- * claim, cannot be compared, and says nothing either way.
+ * A sign-in again (`reauth`) that does not name what the stored sign-in names
+ * (an answer without an id token, or a token without the claim): nothing is
+ * written, since writing would drop what the seat is known by and with it the
+ * check on every later sign-in.
  */
-export function codexAccountsDiffer(storedIdToken: string | undefined, newIdToken: string | undefined): boolean {
-  const before = extractChatGPTAccountId(storedIdToken);
-  const after = extractChatGPTAccountId(newIdToken);
-  return before !== null && after !== null && before !== after;
+export class CodexReauthUnconfirmedError extends Error {
+  readonly alias: string;
+  constructor(alias: string) {
+    super(`the sign-in did not say which ChatGPT account and user it is for, so it could not be confirmed as the one Codex account "${alias}" holds, and its credentials were left as they were`);
+    this.name = 'CodexReauthUnconfirmedError';
+    this.alias = alias;
+  }
+}
+
+/**
+ * How a new sign-in's id token compares with the one a seat stores, on the
+ * ChatGPT account (`chatgpt_account_id`, a workspace) and the user (`sub`).
+ * 'mismatch': a value both tokens carry differs. 'unconfirmed': the stored
+ * token carries a value the new one lacks. 'same': each value the stored token
+ * carries, the new one carries too, equal. 'uncompared': the stored token
+ * carries neither (a seat stored without one), so nothing is known to compare.
+ */
+export type CodexIdentityComparison = 'same' | 'mismatch' | 'unconfirmed' | 'uncompared';
+
+export function compareCodexIdentity(storedIdToken: string | undefined, newIdToken: string | undefined): CodexIdentityComparison {
+  const pairs = [
+    [extractChatGPTAccountId(storedIdToken), extractChatGPTAccountId(newIdToken)],
+    [extractChatGPTSubject(storedIdToken), extractChatGPTSubject(newIdToken)],
+  ];
+  if (pairs.some(([before, after]) => before !== null && after !== null && before !== after)) return 'mismatch';
+  if (pairs.some(([before, after]) => before !== null && after === null)) return 'unconfirmed';
+  return pairs.some(([before]) => before !== null) ? 'same' : 'uncompared';
 }
 
 /**
  * Exchange the code and store the login under `alias`. With `reauth` the alias
  * must already hold a seat (dario#2019): the new login replaces its credentials
  * only once the exchange has succeeded, only while the seat is still stored, and
- * only when it is the same ChatGPT account, checked against the file inside the
- * alias's write chain. Otherwise it throws and the stored seat is left as it was.
+ * only when its id token names the same ChatGPT account and user as the stored
+ * one does (compareCodexIdentity), checked against the file inside the alias's
+ * write chain. Otherwise it throws and the stored seat is left as it was.
  * The new login is a new grant either way, so its readings and model list start
  * fresh, as they do after a remove and add.
  */
@@ -317,7 +342,9 @@ export async function completeAddCodexAccount(
     await serializeCodexWrite(alias, async () => {
       const current = await loadCodexAccount(alias);
       if (!current) throw new CodexReauthSeatMissingError(alias);
-      if (codexAccountsDiffer(current.idToken, creds.idToken)) throw new CodexReauthAccountMismatchError(alias);
+      const identity = compareCodexIdentity(current.idToken, creds.idToken);
+      if (identity === 'mismatch') throw new CodexReauthAccountMismatchError(alias);
+      if (identity === 'unconfirmed') throw new CodexReauthUnconfirmedError(alias);
       await writeCodexFile(path, creds);
     });
   } else {

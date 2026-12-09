@@ -37,13 +37,28 @@ process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
 
-/** An id token whose auth claim names `account` (or none), shaped as OpenAI's: header.payload.signature. */
-const idToken = (account) => {
-  const payload = account ? { 'https://api.openai.com/auth': { chatgpt_account_id: account } } : { sub: 'no-claim' };
+/**
+ * An id token shaped as OpenAI's (header.payload.signature) whose auth claim names `account` and whose
+ * `sub` names the user: by default the one user of that account (acct-A -> user-A). Null leaves either out.
+ */
+const idToken = (account, sub = account ? `user-${account.slice(5)}` : null) => {
+  const payload = {
+    ...(sub ? { sub } : {}),
+    ...(account ? { 'https://api.openai.com/auth': { chatgpt_account_id: account } } : {}),
+  };
   return `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
 };
+// What each code signs in as: an account and a user, A2 a second member of workspace A, nosub a token
+// without a subject, none an answer without an id token.
+const SIGN_INS = {
+  A: idToken('acct-A'),
+  B: idToken('acct-B'),
+  A2: idToken('acct-A', 'user-A2'),
+  nosub: idToken('acct-A', null),
+  none: undefined,
+};
 
-// The code names the account the sign-in is for: code-A, code-B, code-none. Anything else is refused.
+// The code names the sign-in (SIGN_INS): code-A, code-B, code-A2, code-nosub, code-none. Anything else is refused.
 let exchanges = 0;
 let refreshStatus = 401;
 const stub = createServer((req, res) => {
@@ -57,7 +72,7 @@ const stub = createServer((req, res) => {
       return;
     }
     exchanges++;
-    const m = /^code-(A|B|none)$/.exec(form.get('code') ?? '');
+    const m = /^code-(A|B|A2|nosub|none)$/.exec(form.get('code') ?? '');
     if (!m) {
       res.writeHead(400, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: 'invalid_grant' }));
@@ -69,7 +84,7 @@ const stub = createServer((req, res) => {
       access_token: `at-new-${who}-${exchanges}`,
       refresh_token: `rt-new-${who}-${exchanges}`,
       expires_in: 3600,
-      ...(who === 'none' ? {} : { id_token: idToken(`acct-${who}`) }),
+      ...(SIGN_INS[who] ? { id_token: SIGN_INS[who] } : {}),
     }));
   });
 });
@@ -78,8 +93,8 @@ const TOKEN_URL = `http://127.0.0.1:${stub.address().port}/token`;
 process.env.DARIO_CODEX_TOKEN_URL = TOKEN_URL;
 
 const {
-  completeAddCodexAccount, loadCodexAccount, codexAccountsDiffer, getFreshCodexAccount, getCodexRefreshFailure,
-  CodexReauthAccountMismatchError, CodexReauthSeatMissingError, _resetCodexRefreshFailuresForTest,
+  completeAddCodexAccount, loadCodexAccount, compareCodexIdentity, getFreshCodexAccount, getCodexRefreshFailure,
+  CodexReauthAccountMismatchError, CodexReauthSeatMissingError, CodexReauthUnconfirmedError, _resetCodexRefreshFailuresForTest,
 } = await import('../dist/codex-accounts.js');
 const { handleAdminRequest, _resetAdminStateForTest } = await import('../dist/admin-api.js');
 
@@ -102,14 +117,18 @@ async function storeSeat(alias, account, extra = {}) {
 }
 const rejects = async (p) => { try { await p; return null; } catch (err) { return err; } };
 
-header('codexAccountsDiffer: only a difference both tokens show counts');
+header('compareCodexIdentity: the account and the user, and nothing the stored token knows may go');
 {
-  check('same account', codexAccountsDiffer(idToken('acct-A'), idToken('acct-A')) === false);
-  check('two accounts', codexAccountsDiffer(idToken('acct-A'), idToken('acct-B')) === true);
-  check('no stored token cannot be compared', codexAccountsDiffer(undefined, idToken('acct-A')) === false);
-  check('a token without the claim cannot be compared', codexAccountsDiffer(idToken(null), idToken('acct-B')) === false);
-  check('no new token cannot be compared', codexAccountsDiffer(idToken('acct-A'), undefined) === false);
-  check('a malformed token cannot be compared', codexAccountsDiffer('not-a-jwt', idToken('acct-B')) === false);
+  check('same account and user', compareCodexIdentity(idToken('acct-A'), idToken('acct-A')) === 'same');
+  check('two accounts', compareCodexIdentity(idToken('acct-A'), idToken('acct-B')) === 'mismatch');
+  check('two members of one workspace', compareCodexIdentity(idToken('acct-A'), idToken('acct-A', 'user-A2')) === 'mismatch');
+  check('a stored token with only the account still compares it', compareCodexIdentity(idToken('acct-A', null), idToken('acct-A')) === 'same');
+  check('a new token without the subject the stored one has is unconfirmed', compareCodexIdentity(idToken('acct-A'), idToken('acct-A', null)) === 'unconfirmed');
+  check('no new token is unconfirmed', compareCodexIdentity(idToken('acct-A'), undefined) === 'unconfirmed');
+  check('a malformed new token is unconfirmed', compareCodexIdentity(idToken('acct-A'), 'not-a-jwt') === 'unconfirmed');
+  check('a difference wins over a missing value', compareCodexIdentity(idToken('acct-A'), idToken('acct-B', null)) === 'mismatch');
+  check('no stored token cannot be compared', compareCodexIdentity(undefined, idToken('acct-A')) === 'uncompared');
+  check('a stored token naming neither cannot be compared', compareCodexIdentity(idToken(null, null), idToken('acct-B')) === 'uncompared');
 }
 
 header('store: the same account replaces the seat and clears its refresh failure');
@@ -139,15 +158,24 @@ header('store: another account is refused and nothing changes');
   check('the file is byte for byte as it was', (await readRaw('work')) === raw);
 }
 
-header('store: a seat that cannot be compared is not refused for it');
+header('store: another member of the workspace, or a sign-in that names less, is refused');
+{
+  await storeSeat('work', 'acct-A');
+  const raw = await readRaw('work');
+  const mate = await rejects(completeAddCodexAccount('work', 'code-A2', 'verifier', { reauth: true }));
+  check('a second member of the same workspace is a mismatch', mate instanceof CodexReauthAccountMismatchError, String(mate));
+  const none = await rejects(completeAddCodexAccount('work', 'code-none', 'verifier', { reauth: true }));
+  check('an answer without an id token is unconfirmed', none instanceof CodexReauthUnconfirmedError && none.alias === 'work', String(none));
+  const nosub = await rejects(completeAddCodexAccount('work', 'code-nosub', 'verifier', { reauth: true }));
+  check('a token without the stored subject is unconfirmed', nosub instanceof CodexReauthUnconfirmedError, String(nosub));
+  check('the file is byte for byte as it was after all three', (await readRaw('work')) === raw);
+}
+
+header('store: only a seat stored without an id token takes a sign-in unchecked');
 {
   await storeSeat('legacy', undefined);
   const creds = await completeAddCodexAccount('legacy', 'code-B', 'verifier', { reauth: true });
   check('a seat stored without an id token takes the sign-in', (await loadCodexAccount('legacy'))?.accessToken === creds.accessToken);
-  await storeSeat('work', 'acct-A');
-  const none = await completeAddCodexAccount('work', 'code-none', 'verifier', { reauth: true });
-  const disk = await loadCodexAccount('work');
-  check('a sign-in whose answer has no id token is taken too', disk?.accessToken === none.accessToken && disk.idToken === undefined);
 }
 
 header('store: a failed exchange or a missing seat writes nothing');
@@ -227,6 +255,9 @@ header('admin: complete');
   check('and leaves the seat alone', (await readRaw('work')) === raw);
   const mismatch = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-B', reauth: true });
   check('a sign-in for another account is 409', mismatch.status === 409 && /another ChatGPT account/.test(mismatch.json?.error ?? ''), JSON.stringify(mismatch.json));
+  await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
+  const unconfirmed = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-none', reauth: true });
+  check('a sign-in that cannot confirm the seat is 409 too', unconfirmed.status === 409 && /could not be confirmed/.test(unconfirmed.json?.error ?? ''), JSON.stringify(unconfirmed.json));
   check('and leaves the seat alone', (await readRaw('work')) === raw);
   check('the refusal is audited with its status', audit.some((e) => e.action === 'login_complete' && e.ok === false && e.status === 409 && e.engine === 'codex'));
   check('the pending login was spent by the attempt', (await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true })).status === 410);

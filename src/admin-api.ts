@@ -89,6 +89,7 @@ import {
   completeAddCodexAccount,
   CodexReauthAccountMismatchError,
   CodexReauthSeatMissingError,
+  CodexReauthUnconfirmedError,
   removeCodexAccount,
   loadAllCodexAccounts,
   listCodexAccountAliases,
@@ -620,8 +621,9 @@ async function doCompleteCodexLogin(
     deps.audit?.({ action: 'login_complete', ok: true, status: 200, alias: creds.alias, remote, engine: 'codex' });
     return { ok: true, alias: creds.alias, expiresAt: creds.expiresAt };
   } catch (err) {
-    // A sign-in again that would change the seat's account, or whose seat went while it ran, wrote nothing.
-    const status = err instanceof CodexReauthAccountMismatchError ? 409 : err instanceof CodexReauthSeatMissingError ? 404 : 400;
+    // A sign-in again that would change or could not confirm the seat's account, or whose seat went while it ran, wrote nothing.
+    const status = err instanceof CodexReauthAccountMismatchError || err instanceof CodexReauthUnconfirmedError ? 409
+      : err instanceof CodexReauthSeatMissingError ? 404 : 400;
     deps.audit?.({ action: 'login_complete', ok: false, status, alias, remote, engine: 'codex' });
     return { ok: false, status, error: (err as Error).message };
   }

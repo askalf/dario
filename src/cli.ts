@@ -60,8 +60,7 @@ import { grantAge, describeGrantAge } from './refresh-grant.js';
 import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS } from './accounts.js';
 import { removeAccountEverywhere, type SharedRemovalResult } from './account-sync.js';
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
-import { extractChatGPTAccountId } from './codex-identity.js';
+import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, CodexReauthUnconfirmedError, compareCodexIdentity, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
 import { describeCodexWindow, type CodexUsageView } from './codex-usage.js';
 import { listGrokAccountAliases, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias } from './grok-accounts.js';
 import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
@@ -2018,9 +2017,10 @@ async function codex() {
       console.log('');
       if (reauth) {
         console.log(`  Signed Codex account "${alias}" in again.`);
-        // The check needs the account id in both id tokens; say so when one lacked it.
-        const compared = extractChatGPTAccountId(stored?.idToken) !== null && extractChatGPTAccountId(creds.idToken) !== null;
-        if (!compared) console.log('  (The stored sign-in did not name its ChatGPT account, so the account could not be compared.)');
+        // A seat whose stored token names nothing took the sign-in unchecked; say so.
+        if (compareCodexIdentity(stored?.idToken, creds.idToken) === 'uncompared') {
+          console.log('  (The stored sign-in did not name its ChatGPT account or user, so the two could not be compared.)');
+        }
         console.log('  A proxy that is already running uses it on the seat\'s next request —');
         console.log('  no restart needed.');
       } else {
@@ -2030,6 +2030,11 @@ async function codex() {
       }
       console.log('');
     } catch (err) {
+      if (err instanceof CodexReauthUnconfirmedError) {
+        console.error(`[dario] ${err.message.charAt(0).toUpperCase()}${err.message.slice(1)}.`);
+        console.error(`        Try \`dario codex add ${alias} --force-reauth\` again.`);
+        process.exit(1);
+      }
       if (err instanceof CodexReauthAccountMismatchError) {
         console.error(`[dario] ${err.message.charAt(0).toUpperCase()}${err.message.slice(1)}.`);
         console.error(`        Sign in with the ChatGPT account it holds, or, to put another account under "${alias}",`);
