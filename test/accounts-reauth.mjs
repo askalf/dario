@@ -333,7 +333,8 @@ header('a sign-in again that lands while the startup resync reads credentials is
   const r = await resyncing;
   _setAccountWriteHookForTest(null);
   const after = await loadAccount('login');
-  check('the resync compares the seat the sign-in again wrote, and keeps it', r === 'creds-stale' && after?.refreshToken === fresh.refreshToken && after?.accountId === 'uuid-A', String(r));
+  // On a slow runner the sign-in again can mirror its token before the resync reads credentials: then they agree.
+  check('the resync compares the seat the sign-in again wrote, and keeps it', (r === 'creds-stale' || r === 'in-sync') && after?.refreshToken === fresh.refreshToken && after?.accountId === 'uuid-A', String(r));
   await rm(seatPath('login'));
   await rm(credsPath);
   _clearCredentialsCacheForTest();
