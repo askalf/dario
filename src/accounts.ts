@@ -1045,7 +1045,7 @@ interface GrantTokens {
 /**
  * The exchange's answer as a grant, or a throw before anything is read or
  * written: both tokens must be non-empty strings and the lifetime a positive
- * number of seconds, so an answer that lacks one cannot replace a working
+ * number of seconds that ends on a date (isStorableLifetime), so an answer that lacks one cannot replace a working
  * grant with a broken one. A scope that is not a string is treated as absent.
  * The error names the answer's fields, never their values.
  */
@@ -1053,7 +1053,7 @@ function parseGrantTokens(raw: unknown): GrantTokens {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const ok = typeof r.access_token === 'string' && r.access_token.length > 0
     && typeof r.refresh_token === 'string' && r.refresh_token.length > 0
-    && typeof r.expires_in === 'number' && Number.isFinite(r.expires_in) && r.expires_in > 0;
+    && isStorableLifetime(r.expires_in);
   if (!ok) throw new Error(`Token exchange answered without a usable token pair (fields: ${JSON.stringify(Object.keys(r))})`);
   return {
     access_token: r.access_token as string,
@@ -1061,6 +1061,16 @@ function parseGrantTokens(raw: unknown): GrantTokens {
     expires_in: r.expires_in as number,
     ...(typeof r.scope === 'string' ? { scope: r.scope } : {}),
   };
+}
+
+// The latest time a Date holds, in epoch ms; past it toISOString throws, and an
+// infinite expiry is written to the file as null.
+const LATEST_DATE_MS = 8.64e15;
+
+/** A token lifetime in seconds that is positive and, added to now, still a Date. */
+function isStorableLifetime(seconds: unknown): seconds is number {
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0
+    && Date.now() + seconds * 1000 <= LATEST_DATE_MS;
 }
 
 export interface AddAccountOptions {

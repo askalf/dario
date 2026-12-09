@@ -104,10 +104,15 @@ interface CodexTokenResponse {
  * seconds. An id token that is not a non-empty string is treated as absent. The
  * error names the answer's fields, never their values.
  */
+/** A lifetime in seconds that is positive and, added to now, still a Date (8.64e15 ms is the latest): an infinite expiry is written as null. */
+function isStorableLifetime(seconds: unknown): seconds is number {
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 && Date.now() + seconds * 1000 <= 8.64e15;
+}
+
 function parseTokenResponse(json: CodexTokenResponse): CodexTokens {
   const ok = typeof json?.access_token === 'string' && json.access_token.length > 0
     && typeof json.refresh_token === 'string' && json.refresh_token.length > 0
-    && typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) && json.expires_in > 0;
+    && isStorableLifetime(json.expires_in);
   if (!ok) {
     throw new Error(`Codex token response missing required fields: ${JSON.stringify(Object.keys(json ?? {}))}`);
   }
