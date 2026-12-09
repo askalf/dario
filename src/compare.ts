@@ -32,8 +32,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerResponse } from 'node:http';
 
-import { forwardToCodex, getCodexModelSlugs, isCodexModel } from './codex-backend.js';
-import { hasAnyCodexAccount, selectCodexAccount, getFreshCodexAccount } from './codex-accounts.js';
+import { forwardToCodex, isCodexModel } from './codex-backend.js';
+import { codexWireModel, resolveCodexRoute } from './codex-routing.js';
+import { effortForCodex } from './effort.js';
 
 /** Request header that arms a comparison: `x-dario-compare: <model>`. */
 export const COMPARE_HEADER = 'x-dario-compare';
@@ -214,23 +215,22 @@ export async function runCompare(opts: {
   verbose: boolean;
 }): Promise<{ side: CompareSide | null; skipped?: string }> {
   try {
-    if (!(await hasAnyCodexAccount())) return { side: null, skipped: 'no Codex account configured' };
-    const stored = await selectCodexAccount();
-    if (!stored) return { side: null, skipped: 'no Codex account configured' };
-
-    const creds = await getFreshCodexAccount(stored);
-    const slugs = await getCodexModelSlugs(creds).catch(() => [] as string[]);
-    if (!isCodexModel(opts.targetModel, slugs)) {
-      return { side: null, skipped: `${opts.targetModel} is not served by Codex account ${creds.alias}` };
+    const route = await resolveCodexRoute(opts.targetModel, null, false);
+    if (!route) return { side: null, skipped: 'ChatGPT seat routing changed while preparing the comparison' };
+    if (!route.seat) return { side: null, skipped: 'no Codex account configured' };
+    const { creds, seat } = route;
+    const wire = codexWireModel(opts.targetModel, seat.slugs);
+    if (!creds || !isCodexModel(wire.model, seat.slugs)) {
+      return { side: null, skipped: `${opts.targetModel} is not available on the configured ChatGPT subscription` };
     }
 
-    const body = withModel(opts.body, opts.targetModel);
+    const body = withModel(opts.body, wire.model);
     if (!body) return { side: null, skipped: 'request body is not JSON' };
 
     const { sink, side } = captureSink();
     await forwardToCodex(
       {} as never, sink, body, creds, opts.corsOrigin, {},
-      opts.timeoutMs, opts.verbose, opts.shape,
+      opts.timeoutMs, opts.verbose, opts.shape, undefined, false, undefined, undefined, effortForCodex(wire.effort),
     );
     return { side: side() };
   } catch (err) {

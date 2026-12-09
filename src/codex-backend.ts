@@ -517,7 +517,7 @@ export async function fetchCodexModels(
   const headers = buildCodexHeaders(creds);
   // Discovery is JSON, not SSE — the shared header builder asks for a stream.
   headers['Accept'] = 'application/json';
-  const res = await fetchImpl(target, { method: 'GET', headers });
+  const res = await fetchImpl(target, { method: 'GET', headers, signal: AbortSignal.timeout(5_000) });
   if (!res.ok) throw new Error(`codex /models ${res.status}`);
   const parsed = (await res.json()) as CodexModelsResponse;
   const entries = parsed.models ?? parsed.data ?? [];
@@ -605,6 +605,12 @@ export function peekCodexModelSlugs(alias: string): readonly string[] | null {
   return hit ? hit.slugs : null;
 }
 
+export function cachedCodexCatalog(seat: CodexAccountCredentials): { slugs: readonly string[]; current: boolean } {
+  const hit = modelCache.get(seat.alias);
+  if (!hit || hit.grant !== codexGrantKey(seat)) return { slugs: [], current: false };
+  return { slugs: hit.slugs, current: Date.now() - hit.fetchedAt < hit.ttlMs };
+}
+
 /**
  * alias and login -> the read of that login's list now running. `forRequest`
  * is false while only a background read wants the answer.
@@ -685,6 +691,10 @@ function readCodexModelsInBackground(creds: CodexAccountCredentials, now: number
     .then(() => undefined, () => undefined)
     .finally(() => { entry.running = null; });
   backgroundListReads.set(creds.alias, entry);
+}
+
+export function prewarmCodexCatalog(seat: CodexAccountCredentials): void {
+  readCodexModelsInBackground(seat, Date.now());
 }
 
 /** Test seam: resolves when no background list read is running. */

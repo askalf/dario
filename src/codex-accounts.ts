@@ -795,6 +795,20 @@ export function rebindCodexSticky(key: string | null | undefined, alias: string)
   bindCodexSticky(key, alias);
 }
 
+export function commitCodexRoute(key: string | null, before: string | null, alias: string, fromOrder: boolean): symbol | null {
+  if (!key) return null;
+  const current = codexStickyAliasFor(key);
+  if (current === alias) {
+    codexUnsharedBindings.delete(key);
+    return null;
+  }
+  if (!fromOrder || current !== before) return null;
+  bindCodexSticky(key, alias);
+  const binding = Symbol(key);
+  codexUnsharedBindings.set(key, binding);
+  return binding;
+}
+
 /**
  * Choose a ChatGPT seat for this request.
  *
