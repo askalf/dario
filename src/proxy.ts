@@ -238,8 +238,9 @@ function codexStickyKeyForBody(body: Buffer): string | null {
 }
 
 /**
- * Requests that may belong to a stored `/v1/responses` thread. Their ChatGPT
- * seat bindings are kept under a key of their own (codexKeyFor), apart from
+ * Requests that may belong to a stored `/v1/responses` thread, and the
+ * resumes of their streams (STORED_THREAD_LEG_HEADER). Their ChatGPT seat
+ * bindings are kept under a key of their own (codexKeyFor), apart from
  * stateless conversations with the same opening.
  */
 const storedThreadRequests = new WeakSet<IncomingMessage>();
@@ -566,6 +567,18 @@ export const FABLE_FALLBACK_CREDIT_BETA = 'fallback-credit-2026-06-01';
  * hop. A client that sends it only turns that re-send off for its request.
  */
 export const FAMILY_FALLBACK_LEG_HEADER = 'x-dario-family-fallback-leg';
+
+/**
+ * Marks the resume of a stream that died mid-way (a mid-stream continuation)
+ * as the resume of a `/v1/responses` request that may belong to a stored
+ * thread. The resume arrives as a new request on another endpoint, so without
+ * the mark its ChatGPT seat would be picked as for a stateless conversation
+ * with the same opening. With it the resume is picked under the request's own
+ * key (codexKeyFor) and is not placed by load. Read on a resume only. A client
+ * that sends it with a resume's depth header only gets that pick for its own
+ * request.
+ */
+export const STORED_THREAD_LEG_HEADER = 'x-dario-stored-thread-leg';
 
 /**
  * The model allowlist of the named key a request came in on, carried by the requests dario sends
@@ -4810,8 +4823,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
        */
       const sameModelTarget = (): ContinuationTarget | null => {
         const m = parseClientBody()?.model;
-        return typeof m === 'string' && m.length > 0 ? { model: m, label: `${m} (same model)` } : null;
+        return typeof m === 'string' && m.length > 0 ? { model: m, label: `${m} (same model)`, ...storedThreadLeg() } : null;
       };
+      /**
+       * What a resume's target carries when this request may belong to a stored
+       * thread. The resume is a new request: it says itself what it resumes, so
+       * any ChatGPT seat it reaches (the continuation target below, or the
+       * same-model resume's own fallback from a spent Claude pool) is picked
+       * under this request's key.
+       */
+      const storedThreadLeg = (): { headers?: Record<string, string> } =>
+        storedThreadRequests.has(req) ? { headers: { [STORED_THREAD_LEG_HEADER]: '1' } } : {};
       const loopbackHeaders = (): Record<string, string> => {
         const h: Record<string, string> = {};
         if (apiKey) h['x-api-key'] = apiKey;
@@ -4962,6 +4984,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         return {
           model: `codex:${pick.model}${pick.effort ? `:${pick.effort}` : ''}`,
           label: `${pick.model} (codex ${creds.alias})`,
+          ...storedThreadLeg(),
         };
       };
 
@@ -5599,7 +5622,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // to that conversation's binding moves it.
           const mayJoinStoredThread = isResponses && responsesBodyRaw !== null
             && (responsesBodyRaw.previous_response_id != null || responsesBodyRaw.store !== false);
-          if (mayJoinStoredThread) storedThreadRequests.add(req);
+          // The resume of such a request's stream is one too (STORED_THREAD_LEG_HEADER).
+          const resumesStoredThread = requestDepth > 0 && req.headers[STORED_THREAD_LEG_HEADER] !== undefined;
+          if (mayJoinStoredThread || resumesStoredThread) storedThreadRequests.add(req);
           const codexStickyKey = codexKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null);
           // Whether the seat below came from the strategy order, for a new
           // conversation, and not from a pin or a binding. Only such a seat may
@@ -5795,11 +5820,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               // to choose is which seat it is forwarded to. A new conversation
               // goes to the least busy seat whose own list is that same list.
               // A request that may belong to a stored thread is left where its
-              // pick put it (mayJoinStoredThread above).
+              // pick put it, and so is the resume of one (storedThreadRequests).
               codexClaim = await claimCodexSeat(codexCreds, {
                 stickyKey: codexStickyKey,
                 binding: codexBinding,
-                standsIn: codexFromOrder && !mayJoinStoredThread ? (seat) => codexSeatHasSameModels(seat, codexModels) : undefined,
+                standsIn: codexFromOrder && !storedThreadRequests.has(req) ? (seat) => codexSeatHasSameModels(seat, codexModels) : undefined,
               });
               let codexSeat: CodexAccountCredentials | null = codexCreds;
               if (codexClaim.account.alias !== codexCreds.alias) {
