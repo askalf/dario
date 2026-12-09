@@ -14,6 +14,8 @@ dario codex remove altman
 
 `dario add altman` names whose plan you are attaching; `dario add amodei` attaches a Claude account instead. The browser lands on a `localhost` page that doesn't load — expected, nothing is listening there. Copy the whole address bar and paste it at the prompt; dario reads the code out of it.
 
+When a seat's sign-in ends upstream (the log says `token refresh failed (401)` with `refresh_token_invalidated`), sign it in again in place with `dario codex add <alias> --force-reauth` (#2019). The alias stays, the stored credentials are replaced only once the new sign-in completes, and only by the same ChatGPT account: a sign-in to another account is refused and the seat is left as it was. The check compares the ChatGPT account id in the two sign-ins, which names a workspace, so it cannot tell two members of one Team workspace apart; a seat stored without an id token cannot be compared. A running proxy uses the new sign-in on the seat's next request.
+
 ```bash
 curl localhost:3456/v1/models | jq -r '.data[].id'
 curl localhost:3456/v1/chat/completions -H 'content-type: application/json' \

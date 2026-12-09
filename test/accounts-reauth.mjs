@@ -1,0 +1,190 @@
+#!/usr/bin/env node
+/**
+ * test/accounts-reauth.mjs
+ *
+ * Signing a stored Claude seat in again in place (#2019): `dario accounts add
+ * <alias> --force-reauth`. `dario accounts add` refused an alias that exists,
+ * and `dario doctor` told the operator to re-grant with it all the same.
+ *
+ * The rule under test: the stored credentials are replaced only by a completed
+ * sign-in, only while the seat is still stored, and only by the same Claude
+ * account (the OAuth profile's account uuid) when both sides know it. The seat
+ * keeps its client identity. Anything refused leaves the file byte for byte.
+ *
+ * The grant path (completeAddAccount) runs in this process with fetch stubbed;
+ * the CLI's own checks run as a child process and stop before any request.
+ * Nothing leaves the machine.
+ */
+import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+let pass = 0, fail = 0;
+const check = (name, cond, detail) => {
+  if (cond) { pass++; console.log(`  OK ${name}`); }
+  else { fail++; console.log(`  FAIL ${name}${detail ? ' :: ' + detail : ''}`); }
+};
+const header = (n) => console.log(`\n=== ${n} ===`);
+
+// The temp home must be in place before accounts and oauth are imported.
+const home = await mkdtemp(join(tmpdir(), 'dario-accounts-reauth-'));
+process.env.HOME = home;
+process.env.USERPROFILE = home;
+const accountsDir = join(home, '.dario', 'accounts');
+await mkdir(accountsDir, { recursive: true });
+
+// The code names the account the sign-in is for (code-A, code-B); anything else is refused. The profile
+// lookup answers for the access token the exchange gave out, or 404 when `profileDown` is set.
+const ACCOUNTS = {
+  A: { uuid: 'uuid-A', email: 'alice@example.com' },
+  B: { uuid: 'uuid-B', email: 'bob@example.com' },
+};
+let exchanges = 0;
+let profileDown = false;
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+globalThis.fetch = async (url, init) => {
+  const u = String(url);
+  const body = typeof init?.body === 'string' ? init.body : '';
+  if (body.includes('authorization_code')) {
+    exchanges++;
+    const who = /"code":"code-(A|B)"/.exec(body)?.[1];
+    if (!who) return json(400, { error: 'invalid_grant' });
+    return json(200, { access_token: `at-new-${who}-${exchanges}`, refresh_token: `rt-new-${who}-${exchanges}`, expires_in: 8 * 3600, scope: 'user:inference user:profile' });
+  }
+  if (u.endsWith('/api/oauth/profile')) {
+    const who = /^Bearer at-new-(A|B)-/.exec(init?.headers?.Authorization ?? '')?.[1];
+    if (profileDown || !who) return json(404, {});
+    return json(200, { account: { uuid: ACCOUNTS[who].uuid, email: ACCOUNTS[who].email }, organization: { uuid: `org-${who}` } });
+  }
+  return json(404, {});
+};
+
+const { completeAddAccount, loadAccount, AccountReauthMismatchError, AccountReauthSeatMissingError } = await import('../dist/accounts.js');
+const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
+
+const seatPath = (alias) => join(accountsDir, `${alias}.json`);
+const readRaw = (alias) => readFile(seatPath(alias), 'utf-8').catch(() => null);
+/** A stored seat whose refresh token died: an expired token, an identity of its own, and (unless null) its account. */
+async function storeSeat(alias, who) {
+  const creds = {
+    alias,
+    accessToken: `at-old-${alias}`,
+    refreshToken: `rt-old-${alias}`,
+    expiresAt: Date.now() - 60_000,
+    scopes: ['user:inference'],
+    deviceId: `device-${alias}`,
+    accountUuid: `client-${alias}`,
+    identityFrom: 'generated',
+    grantedAt: Date.now() - 20 * 86_400_000,
+    organizationId: 'org-old',
+    ...(who ? { accountId: ACCOUNTS[who].uuid, accountEmail: ACCOUNTS[who].email } : {}),
+  };
+  await writeFile(seatPath(alias), JSON.stringify(creds, null, 2));
+  return creds;
+}
+const reauth = (alias, code) => completeAddAccount(alias, code, 'verifier', 'state', { reauth: true });
+const rejects = async (p) => { try { await p; return null; } catch (err) { return err; } };
+
+header('the same account replaces the credentials and keeps the seat\'s identity');
+{
+  const old = await storeSeat('work', 'A');
+  const before = Date.now();
+  const creds = await reauth('work', 'code-A');
+  const disk = await loadAccount('work');
+  check('the new tokens are on disk', disk?.accessToken === creds.accessToken && /^at-new-A-/.test(disk.accessToken) && /^rt-new-A-/.test(disk.refreshToken), JSON.stringify(disk));
+  check('the client identity is the seat\'s own', disk?.deviceId === old.deviceId && disk.accountUuid === old.accountUuid && disk.identityFrom === 'generated');
+  check('a new grant restarts the clock', disk?.grantedAt >= before && disk.grantedAt > old.grantedAt);
+  check('the account and organization are the new profile\'s', disk?.accountId === 'uuid-A' && disk.accountEmail === 'alice@example.com' && disk.organizationId === 'org-A');
+  check('the granted scopes are stored', disk?.scopes?.join(' ') === 'user:inference user:profile');
+}
+
+header('another account is refused and nothing changes');
+{
+  await storeSeat('work', 'A');
+  const raw = await readRaw('work');
+  const err = await rejects(reauth('work', 'code-B'));
+  check('a mismatch error naming the alias', err instanceof AccountReauthMismatchError && err.alias === 'work', String(err));
+  check('carrying both emails for the CLI to mask', err?.heldEmail === 'alice@example.com' && err?.signedInEmail === 'bob@example.com');
+  check('the file is byte for byte as it was', (await readRaw('work')) === raw);
+}
+
+header('a sign-in that cannot be compared is not refused for it');
+{
+  await storeSeat('legacy', null);
+  const creds = await reauth('legacy', 'code-B');
+  check('a seat stored before its account was recorded takes the sign-in', (await loadAccount('legacy'))?.accessToken === creds.accessToken);
+
+  await storeSeat('work', 'A');
+  profileDown = true;
+  const blind = await reauth('work', 'code-B');
+  profileDown = false;
+  const disk = await loadAccount('work');
+  check('a profile that could not be read does not refuse it', disk?.accessToken === blind.accessToken);
+  check('and the record does not claim an account it did not see', disk?.accountId === undefined && disk.accountEmail === undefined);
+  check('the identity is still the seat\'s', disk?.deviceId === 'device-work');
+}
+
+header('a failed exchange or a missing seat writes nothing');
+{
+  await storeSeat('work', 'A');
+  const raw = await readRaw('work');
+  const bad = await rejects(reauth('work', 'code-wrong'));
+  check('a refused exchange throws', /Token exchange failed \(400\)/.test(bad?.message ?? ''), bad?.message);
+  check('and the seat is as it was', (await readRaw('work')) === raw);
+  const gone = await rejects(reauth('ghost', 'code-A'));
+  check('no seat under the alias is a missing-seat error', gone instanceof AccountReauthSeatMissingError && gone.alias === 'ghost', String(gone));
+  check('and no seat is created', (await readRaw('ghost')) === null);
+}
+
+header('the login seat is mirrored to credentials.json like any grant on it');
+{
+  await storeSeat('login', 'A');
+  _clearCredentialsCacheForTest();
+  const creds = await reauth('login', 'code-A');
+  const file = JSON.parse(await readFile(join(home, '.dario', 'credentials.json'), 'utf-8')).claudeAiOauth;
+  check('credentials.json holds the new token', file?.accessToken === creds.accessToken && file.grantedAt === creds.grantedAt, JSON.stringify(file && Object.keys(file)));
+}
+
+header('without reauth an add is still a plain add');
+{
+  const creds = await completeAddAccount('fresh', 'code-B', 'verifier', 'state');
+  const disk = await loadAccount('fresh');
+  check('a new alias is stored with an identity of its own', disk?.accessToken === creds.accessToken && typeof disk.deviceId === 'string' && disk.deviceId.length > 0 && disk.deviceId !== 'device-work');
+}
+
+// --- the CLI's own checks: each exits before any request ---------------------------
+const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+function runCli(argv) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [cli, ...argv], {
+      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+    child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+  });
+}
+
+header('cli: accounts add names the flag, and the flag needs a seat');
+{
+  await storeSeat('work', 'A');
+  const raw = await readRaw('work');
+  const plain = await runCli(['accounts', 'add', 'work']);
+  check('accounts add on a stored alias still exits 1', plain.code === 1, plain.stderr);
+  check('and says how to sign it in again', plain.stderr.includes('dario accounts add work --force-reauth'), plain.stderr);
+  const none = await runCli(['accounts', 'add', '--force-reauth', 'ghost']);
+  check('--force-reauth for an alias with no seat exits 1', none.code === 1 && /No account "ghost" to sign in again/.test(none.stderr), none.stderr);
+  const keychain = await runCli(['accounts', 'add', 'work', '--force-reauth', '--from-keychain']);
+  check('--force-reauth with --from-keychain exits 1 and says to pick one', keychain.code === 1 && /--force-reauth.*--from-keychain/.test(keychain.stderr), keychain.stderr);
+  check('the seat is untouched by all three', (await readRaw('work')) === raw);
+  check('and nothing was made under the flag', (await readRaw('--force-reauth')) === null);
+}
+
+await rm(home, { recursive: true, force: true }).catch(() => {});
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail === 0 ? 0 : 1);

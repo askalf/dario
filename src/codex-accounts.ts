@@ -29,7 +29,7 @@ import { credentialsAreNewer, grantedAfter } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
-import { codexGrantKey } from './codex-identity.js';
+import { codexGrantKey, extractChatGPTAccountId } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -254,12 +254,54 @@ export async function startAddCodexAccount(
   return { authorizeUrl, codeVerifier, state };
 }
 
+/** A sign-in again (`reauth`) for a seat that is no longer stored: nothing is written, so the alias stays free. */
+export class CodexReauthSeatMissingError extends Error {
+  readonly alias: string;
+  constructor(alias: string) {
+    super(`there is no Codex account "${alias}" to sign in again (it may have been removed while the sign-in ran)`);
+    this.name = 'CodexReauthSeatMissingError';
+    this.alias = alias;
+  }
+}
+
+/** A sign-in again (`reauth`) for another ChatGPT account than the seat holds: nothing is written. */
+export class CodexReauthAccountMismatchError extends Error {
+  readonly alias: string;
+  constructor(alias: string) {
+    super(`the sign-in is for another ChatGPT account than Codex account "${alias}" holds, so its credentials were left as they were`);
+    this.name = 'CodexReauthAccountMismatchError';
+    this.alias = alias;
+  }
+}
+
+/**
+ * Whether two id tokens name different ChatGPT accounts. Only a difference both
+ * tokens show counts: a seat stored without an id token, or a token without the
+ * claim, cannot be compared, and says nothing either way.
+ */
+export function codexAccountsDiffer(storedIdToken: string | undefined, newIdToken: string | undefined): boolean {
+  const before = extractChatGPTAccountId(storedIdToken);
+  const after = extractChatGPTAccountId(newIdToken);
+  return before !== null && after !== null && before !== after;
+}
+
+/**
+ * Exchange the code and store the login under `alias`. With `reauth` the alias
+ * must already hold a seat (dario#2019): the new login replaces its credentials
+ * only once the exchange has succeeded, only while the seat is still stored, and
+ * only when it is the same ChatGPT account, checked against the file inside the
+ * alias's write chain. Otherwise it throws and the stored seat is left as it was.
+ * The new login is a new grant either way, so its readings and model list start
+ * fresh, as they do after a remove and add.
+ */
 export async function completeAddCodexAccount(
   alias: string,
   code: string,
   codeVerifier: string,
+  opts: { reauth?: boolean } = {},
 ): Promise<CodexAccountCredentials> {
-  if (!safeAliasPath(alias)) {
+  const path = safeAliasPath(alias);
+  if (!path) {
     throw new Error(`invalid account alias "${alias}"`);
   }
   const tokens: CodexTokens = await exchangeCodexAuthorizationCode(code, codeVerifier);
@@ -271,7 +313,16 @@ export async function completeAddCodexAccount(
     idToken: tokens.idToken,
     grantedAt: Date.now(),
   };
-  await saveCodexAccount(creds);
+  if (opts.reauth) {
+    await serializeCodexWrite(alias, async () => {
+      const current = await loadCodexAccount(alias);
+      if (!current) throw new CodexReauthSeatMissingError(alias);
+      if (codexAccountsDiffer(current.idToken, creds.idToken)) throw new CodexReauthAccountMismatchError(alias);
+      await writeCodexFile(path, creds);
+    });
+  } else {
+    await saveCodexAccount(creds);
+  }
   // Freshly minted credentials — whatever the old ones failed with is history.
   refreshFailures.delete(alias);
   return creds;
@@ -453,7 +504,7 @@ function noteRefreshFailure(alias: string, err: unknown): CodexRefreshFailureEnt
     // themselves are never logged.
     console.error(
       `[dario] codex account ${alias}: token refresh failed (${status || 'no response'}): ${entry.message} — ` +
-      `not retrying for ${Math.round(REFRESH_FAILURE_TTL_MS / 1000)}s. Re-add with \`dario codex add ${alias}\` if this persists.`,
+      `not retrying for ${Math.round(REFRESH_FAILURE_TTL_MS / 1000)}s. Sign in again with \`dario codex add ${alias} --force-reauth\` if this persists.`,
     );
     entry.logged = true;
   }

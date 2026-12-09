@@ -705,7 +705,7 @@ function generatePKCE(): { codeVerifier: string; codeChallenge: string } {
  * auto-detected CC OAuth config (same scanner the single-account path uses).
  * Saves to `~/.dario/accounts/<alias>.json` on success.
  */
-export async function addAccountViaOAuth(alias: string): Promise<AccountCredentials> {
+export async function addAccountViaOAuth(alias: string, opts: AddAccountOptions = {}): Promise<AccountCredentials> {
   const cfg = await detectCCOAuthConfig();
   const { codeVerifier, codeChallenge } = generatePKCE();
   // 32 random bytes → 43-char base64url state. Matches what CC v2.1.116+
@@ -773,34 +773,8 @@ export async function addAccountViaOAuth(alias: string): Promise<AccountCredenti
           throw new Error(`Token exchange failed (${tokenRes.status}): ${redactSecrets(body.slice(0, 200))}`);
         }
 
-        const tokens = await tokenRes.json() as {
-          access_token: string;
-          refresh_token: string;
-          expires_in: number;
-          scope?: string;
-        };
-
-        // Who this token is (one GET, never fatal), then which client identity
-        // the alias presents — see chooseClientIdentity.
-        const profile = await fetchOAuthProfile(tokens.access_token);
-        const others = (await loadAllAccounts()).filter((a) => a.alias !== alias);
-        const identity = await chooseClientIdentity(others, profile);
-
-        const creds: AccountCredentials = {
-          alias,
-          accessToken: tokens.access_token,
-          refreshToken: tokens.refresh_token,
-          expiresAt: Date.now() + tokens.expires_in * 1000,
-          scopes: tokens.scope?.split(' ') ?? cfg.scopes.split(' '),
-          deviceId: identity.deviceId,
-          accountUuid: identity.accountUuid,
-          identityFrom: identity.identityFrom,
-          grantedAt: Date.now(),
-          ...profileFields(profile),
-        };
-
-        await saveGrantedAccount(creds);
-        resolve(creds);
+        const tokens = await tokenRes.json() as GrantTokens;
+        resolve(await storeGrant(alias, tokens, cfg.scopes, opts));
       } catch (err) {
         server.close();
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -855,7 +829,7 @@ export async function addAccountViaOAuth(alias: string): Promise<AccountCredenti
  * dispatch chain (rundll32 / explorer) can't be relied on to deliver the
  * full URL to the browser.
  */
-export async function addAccountViaManualOAuth(alias: string): Promise<AccountCredentials> {
+export async function addAccountViaManualOAuth(alias: string, opts: AddAccountOptions = {}): Promise<AccountCredentials> {
   const { authorizeUrl, codeVerifier, state } = await startAddAccount(alias);
 
   console.log('');
@@ -870,16 +844,17 @@ export async function addAccountViaManualOAuth(alias: string): Promise<AccountCr
 
   const pasted = await readLineFromStdin('  Code: ');
   const { code, state: returnedState } = parseManualPaste(pasted);
+  const rerun = `dario accounts add ${alias} --manual${opts.reauth ? ' --force-reauth' : ''}`;
 
   if (!code) {
-    throw new Error(`No authorization code entered. Re-run \`dario accounts add ${alias} --manual\`.`);
+    throw new Error(`No authorization code entered. Re-run \`${rerun}\`.`);
   }
 
   if (returnedState && returnedState !== state) {
-    throw new Error(`State mismatch — the pasted code is from a different login attempt. Re-run \`dario accounts add ${alias} --manual\` and paste the most recent code.`);
+    throw new Error(`State mismatch — the pasted code is from a different login attempt. Re-run \`${rerun}\` and paste the most recent code.`);
   }
 
-  return completeAddAccount(alias, code, codeVerifier, state);
+  return completeAddAccount(alias, code, codeVerifier, state, opts);
 }
 
 /**
@@ -916,6 +891,7 @@ export async function completeAddAccount(
   code: string,
   codeVerifier: string,
   state: string,
+  opts: AddAccountOptions = {},
 ): Promise<AccountCredentials> {
   if (!safeAliasPath(alias)) {
     throw new Error(`invalid account alias "${alias}"`);
@@ -940,31 +916,117 @@ export async function completeAddAccount(
     throw new Error(`Token exchange failed (${tokenRes.status}): ${redactSecrets(body.slice(0, 200))}`);
   }
 
-  const tokens = await tokenRes.json() as {
-    access_token: string;
-    refresh_token: string;
-    expires_in: number;
-    scope?: string;
-  };
+  const tokens = await tokenRes.json() as GrantTokens;
+  return storeGrant(alias, tokens, cfg.scopes, opts);
+}
 
+/** What an authorization-code exchange answers with. */
+interface GrantTokens {
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+  scope?: string;
+}
+
+export interface AddAccountOptions {
+  /**
+   * Sign the seat stored under the alias in again (`dario accounts add NAME
+   * --force-reauth`, dario#2019) instead of adding one: see saveRegrantedAccount.
+   */
+  reauth?: boolean;
+}
+
+/** A sign-in again (`reauth`) for a seat that is no longer stored: nothing is written, so the alias stays free. */
+export class AccountReauthSeatMissingError extends Error {
+  readonly alias: string;
+  constructor(alias: string) {
+    super(`there is no account "${alias}" to sign in again (it may have been removed while the sign-in ran)`);
+    this.name = 'AccountReauthSeatMissingError';
+    this.alias = alias;
+  }
+}
+
+/**
+ * A sign-in again (`reauth`) for another Claude account than the seat holds:
+ * nothing is written. Carries both emails, when known, for the caller to show
+ * masked.
+ */
+export class AccountReauthMismatchError extends Error {
+  readonly alias: string;
+  readonly heldEmail?: string;
+  readonly signedInEmail?: string;
+  constructor(alias: string, heldEmail?: string, signedInEmail?: string) {
+    super(`the sign-in is for another Claude account than account "${alias}" holds, so its credentials were left as they were`);
+    this.name = 'AccountReauthMismatchError';
+    this.alias = alias;
+    this.heldEmail = heldEmail;
+    this.signedInEmail = signedInEmail;
+  }
+}
+
+/**
+ * Store a grant the code exchange just returned: as a new account, or, with
+ * `reauth`, as the new credentials of the seat already stored under `alias`.
+ */
+async function storeGrant(alias: string, tokens: GrantTokens, defaultScopes: string, opts: AddAccountOptions): Promise<AccountCredentials> {
+  // Who this token is (one GET, never fatal), then which client identity
+  // the alias presents — see chooseClientIdentity.
   const profile = await fetchOAuthProfile(tokens.access_token);
-  const others = (await loadAllAccounts()).filter((a) => a.alias !== alias);
-  const identity = await chooseClientIdentity(others, profile);
-
-  const creds: AccountCredentials = {
+  const build = (identity: { deviceId: string; accountUuid: string; identityFrom?: IdentitySource }): AccountCredentials => ({
     alias,
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
     expiresAt: Date.now() + tokens.expires_in * 1000,
-    scopes: tokens.scope?.split(' ') ?? cfg.scopes.split(' '),
+    scopes: tokens.scope?.split(' ') ?? defaultScopes.split(' '),
     deviceId: identity.deviceId,
     accountUuid: identity.accountUuid,
     identityFrom: identity.identityFrom,
     grantedAt: Date.now(),
     ...profileFields(profile),
-  };
+  });
+  if (opts.reauth) return saveRegrantedAccount(alias, profile, build);
 
+  const others = (await loadAllAccounts()).filter((a) => a.alias !== alias);
+  const creds = build(await chooseClientIdentity(others, profile));
   await saveGrantedAccount(creds);
+  return creds;
+}
+
+/**
+ * Replace a stored seat's credentials with a sign-in made for it again
+ * (dario#2019). Called only once the code exchange has succeeded, so a sign-in
+ * that fails or is abandoned leaves the seat as it was. Checked against the
+ * file inside the alias's write chain: the seat must still be stored, and the
+ * sign-in must be the same Claude account (the OAuth profile's account uuid)
+ * when both sides know it. A seat stored before that uuid was recorded, or a
+ * profile that could not be read, cannot be compared and is not refused for it.
+ *
+ * The seat keeps the client identity it presents (`deviceId`/`accountUuid`),
+ * since the account behind it is the same; everything else is the new grant's,
+ * which restarts its ~28-day clock (refresh-grant.ts) and, on the running
+ * proxy, the seat's live state (AccountPool.add). The `login` seat is mirrored
+ * to credentials.json as any grant on it is.
+ */
+async function saveRegrantedAccount(
+  alias: string,
+  profile: OAuthProfile | null,
+  build: (identity: { deviceId: string; accountUuid: string; identityFrom?: IdentitySource }) => AccountCredentials,
+): Promise<AccountCredentials> {
+  const path = safeAliasPath(alias);
+  if (!path) throw new Error(`invalid account alias "${alias}"`);
+  const creds = await serializeAccountWrite(alias, async () => {
+    const current = await loadAccount(alias);
+    if (!current) throw new AccountReauthSeatMissingError(alias);
+    if (current.accountId && profile && current.accountId !== profile.accountId) {
+      throw new AccountReauthMismatchError(alias, current.accountEmail, profile.accountEmail);
+    }
+    const next = build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom });
+    await writeAccountFile(path, next);
+    return next;
+  });
+  await mirrorLoginToCredentials(creds).catch((err) => {
+    console.error(`[dario] could not mirror the granted ${creds.alias} token to credentials.json: ${err instanceof Error ? err.message : err}`);
+  });
   return creds;
 }
 

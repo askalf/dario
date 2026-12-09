@@ -16,8 +16,8 @@
  *
  * The same four for a ChatGPT (altman) seat (dario#1009) — a headless proxy
  * could add a Claude seat over HTTP but a ChatGPT one only from a terminal:
- *   POST   /admin/codex/login/start     { alias? }              -> { alias, authorize_url, expires_at, instructions }
- *   POST   /admin/codex/login/complete  { alias, code }         -> { alias, status, expires_at }   (code = the redirect URL or the bare code)
+ *   POST   /admin/codex/login/start     { alias?, reauth? }     -> { alias, authorize_url, expires_at, instructions }
+ *   POST   /admin/codex/login/complete  { alias, code, reauth? } -> { alias, status, expires_at }   (code = the redirect URL or the bare code)
  *   GET    /admin/codex/accounts                                -> { accounts: [{ alias, expiresAt, needsRefresh }], count }
  *   DELETE /admin/codex/accounts/<alias>                        -> { alias, removed }
  *
@@ -87,6 +87,8 @@ import {
 import {
   startAddCodexAccount,
   completeAddCodexAccount,
+  CodexReauthAccountMismatchError,
+  CodexReauthSeatMissingError,
   removeCodexAccount,
   loadAllCodexAccounts,
   listCodexAccountAliases,
@@ -550,10 +552,16 @@ async function doStartCodexLogin(
   deps: AdminDeps,
   remote: string | undefined,
   create = false,
+  reauth = false,
 ): Promise<StartResult> {
   if (!makeRoom(pendingCodexLogins, alias)) return { ok: false, status: 429, error: PENDING_FULL };
-  if ((await listCodexAccountAliases()).includes(alias)) {
-    return { ok: false, status: 409, error: `codex account "${alias}" already exists — DELETE /admin/codex/accounts/${alias} first` };
+  // A sign-in again (dario#2019) needs the seat; a new seat needs the alias free.
+  const stored = (await listCodexAccountAliases()).includes(alias);
+  if (reauth && !stored) {
+    return { ok: false, status: 404, error: `no codex account "${alias}" to sign in again` };
+  }
+  if (!reauth && stored) {
+    return { ok: false, status: 409, error: `codex account "${alias}" already exists — pass "reauth": true to sign it in again, or DELETE /admin/codex/accounts/${alias} first` };
   }
   try {
     const { authorizeUrl, codeVerifier, state } = await startAddCodexAccount(alias);
@@ -575,6 +583,7 @@ async function doCompleteCodexLogin(
   now: number,
   deps: AdminDeps,
   remote: string | undefined,
+  reauth = false,
 ): Promise<CompleteResult> {
   if (!alias || !rawCode) return { ok: false, status: 400, error: 'missing "alias" or "code"' };
   const found = await findPending('codex', pendingCodexLogins, alias, deps);
@@ -592,9 +601,13 @@ async function doCompleteCodexLogin(
   }
   // The login may have been started on an instance that lacks this alias, and without the shared
   // registry a seat is on one instance only. Checked here, before the claim, so nothing is consumed
-  // and the login still completes on an instance without the seat.
-  if ((await listCodexAccountAliases()).includes(alias)) {
-    return { ok: false, status: 409, error: `codex account "${alias}" already exists on this instance: DELETE /admin/codex/accounts/${alias} first` };
+  // and the login still completes on an instance without the seat (or, signed in again, on one with it).
+  const stored = (await listCodexAccountAliases()).includes(alias);
+  if (reauth && !stored) {
+    return { ok: false, status: 404, error: `no codex account "${alias}" on this instance to sign in again` };
+  }
+  if (!reauth && stored) {
+    return { ok: false, status: 409, error: `codex account "${alias}" already exists on this instance: pass "reauth": true to sign it in again, or DELETE /admin/codex/accounts/${alias} first` };
   }
   // Single-use, regardless of exchange outcome.
   if (!(await claimPending('codex', pendingCodexLogins, alias, found, deps))) {
@@ -602,13 +615,15 @@ async function doCompleteCodexLogin(
     return { ok: false, status: 410, error: NO_PENDING_CODEX };
   }
   try {
-    const creds = await completeAddCodexAccount(alias, code, p.codeVerifier);
+    const creds = await completeAddCodexAccount(alias, code, p.codeVerifier, { reauth });
     await deps.onCodexAccountsChanged?.();
     deps.audit?.({ action: 'login_complete', ok: true, status: 200, alias: creds.alias, remote, engine: 'codex' });
     return { ok: true, alias: creds.alias, expiresAt: creds.expiresAt };
   } catch (err) {
-    deps.audit?.({ action: 'login_complete', ok: false, status: 400, alias, remote, engine: 'codex' });
-    return { ok: false, status: 400, error: (err as Error).message };
+    // A sign-in again that would change the seat's account, or whose seat went while it ran, wrote nothing.
+    const status = err instanceof CodexReauthAccountMismatchError ? 409 : err instanceof CodexReauthSeatMissingError ? 404 : 400;
+    deps.audit?.({ action: 'login_complete', ok: false, status, alias, remote, engine: 'codex' });
+    return { ok: false, status, error: (err as Error).message };
   }
 }
 
@@ -803,11 +818,14 @@ export async function handleAdminRequest(
       });
       return true;
     }
-    // POST /admin/codex/login/start  { alias? }  — a ChatGPT (altman) seat, headless (dario#1009)
+    // POST /admin/codex/login/start  { alias?, reauth? }  — a ChatGPT (altman) seat, headless (dario#1009)
     if (urlPath === '/admin/codex/login/start') {
       if (method !== 'POST') { send(res, 405, { error: 'Method not allowed (use POST)' }); return true; }
       const body = await readJsonBody(req);
       let alias = typeof body.alias === 'string' ? body.alias.trim() : '';
+      // Sign a stored seat in again in place (dario#2019) rather than add one.
+      const reauth = body.reauth === true;
+      if (reauth && !alias) { send(res, 400, { error: '"reauth" needs the "alias" of the seat to sign in again' }); return true; }
       let result: StartResult | undefined;
       if (!alias) {
         const taken = new Set<string>([...(await listCodexAccountAliases()), ...pendingCodexLogins.keys(), ...(await sharedAliases('codex', deps))]);
@@ -816,27 +834,29 @@ export async function handleAdminRequest(
         alias = made.alias;
         result = made;
       }
-      result ??= await doStartCodexLogin(alias, now, deps, remote);
+      result ??= await doStartCodexLogin(alias, now, deps, remote, false, reauth);
       if (!result.ok) { send(res, result.status, { error: result.error }); return true; }
+      const reauthField = reauth ? ', "reauth": true' : '';
       send(res, 200, {
         alias: result.alias,
         authorize_url: result.authorizeUrl,
         expires_at: new Date(result.expiresAt).toISOString(),
-        instructions: `Open authorize_url and log in with the ChatGPT account. The browser lands on a localhost page that does not load — that is expected. POST { "alias": "${result.alias}", "code": "<the whole address bar of that page>" } to /admin/codex/login/complete.`,
+        instructions: `Open authorize_url and log in with the ChatGPT account${reauth ? ' the seat holds' : ''}. The browser lands on a localhost page that does not load — that is expected. POST { "alias": "${result.alias}", "code": "<the whole address bar of that page>"${reauthField} } to /admin/codex/login/complete.`,
       });
       return true;
     }
-    // POST /admin/codex/login/complete  { alias, code }
+    // POST /admin/codex/login/complete  { alias, code, reauth? }
     if (urlPath === '/admin/codex/login/complete') {
       if (method !== 'POST') { send(res, 405, { error: 'Method not allowed (use POST)' }); return true; }
       const body = await readJsonBody(req);
       const alias = typeof body.alias === 'string' ? body.alias.trim() : '';
       const rawCode = typeof body.code === 'string' ? body.code : '';
+      const reauth = body.reauth === true;
       const wait = deps.rateLimit?.('mutation') ?? 0;
       if (wait > 0) { sendThrottled(res, wait, 'mutation', deps.audit, remote, alias || undefined); return true; }
-      const result = await doCompleteCodexLogin(alias, rawCode, now, deps, remote);
+      const result = await doCompleteCodexLogin(alias, rawCode, now, deps, remote, reauth);
       if (!result.ok) { send(res, result.status, { error: result.error }); return true; }
-      send(res, 200, { alias: result.alias, status: 'added', expires_at: new Date(result.expiresAt).toISOString() });
+      send(res, 200, { alias: result.alias, status: reauth ? 'reauthenticated' : 'added', expires_at: new Date(result.expiresAt).toISOString() });
       return true;
     }
     // GET /admin/codex/accounts

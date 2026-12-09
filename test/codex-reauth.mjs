@@ -1,0 +1,313 @@
+#!/usr/bin/env node
+/**
+ * test/codex-reauth.mjs
+ *
+ * Signing a stored ChatGPT seat in again in place (#2019): `dario codex add
+ * <alias> --force-reauth`, and `"reauth": true` on the admin API's codex login.
+ * Before, the refresh-failure log told the operator to run `dario codex add
+ * <alias>`, which refuses an alias that exists, so the only way back was a
+ * remove and an add.
+ *
+ * The rule under test: the stored credentials are replaced only by a completed
+ * sign-in, only while the seat is still stored, and only by the same ChatGPT
+ * account (the account id in the two id tokens). Anything else leaves the file
+ * byte for byte as it was.
+ *
+ * Hermetic: HOME is a mkdtemp'd dir, the token endpoint is a local stub, the
+ * CLI runs as a child process against the same stub. Nothing leaves the machine.
+ */
+import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+let pass = 0, fail = 0;
+const check = (name, cond, detail) => {
+  if (cond) { pass++; console.log(`  OK ${name}`); }
+  else { fail++; console.log(`  FAIL ${name}${detail ? ' :: ' + detail : ''}`); }
+};
+const header = (n) => console.log(`\n=== ${n} ===`);
+
+// --- isolation: store + token endpoint, before the modules load ---------------
+const tmpHome = await mkdtemp(join(tmpdir(), 'dario-codex-reauth-'));
+process.env.HOME = tmpHome;
+process.env.USERPROFILE = tmpHome;
+const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
+
+/** An id token whose auth claim names `account` (or none), shaped as OpenAI's: header.payload.signature. */
+const idToken = (account) => {
+  const payload = account ? { 'https://api.openai.com/auth': { chatgpt_account_id: account } } : { sub: 'no-claim' };
+  return `e30.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+};
+
+// The code names the account the sign-in is for: code-A, code-B, code-none. Anything else is refused.
+let exchanges = 0;
+let refreshStatus = 401;
+const stub = createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => { body += c; });
+  req.on('end', () => {
+    const form = new URLSearchParams(body);
+    if (form.get('grant_type') === 'refresh_token') {
+      res.writeHead(refreshStatus, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'refresh_token_invalidated', message: 'Your session has ended.' } }));
+      return;
+    }
+    exchanges++;
+    const m = /^code-(A|B|none)$/.exec(form.get('code') ?? '');
+    if (!m) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'invalid_grant' }));
+      return;
+    }
+    const who = m[1];
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      access_token: `at-new-${who}-${exchanges}`,
+      refresh_token: `rt-new-${who}-${exchanges}`,
+      expires_in: 3600,
+      ...(who === 'none' ? {} : { id_token: idToken(`acct-${who}`) }),
+    }));
+  });
+});
+await new Promise((r) => stub.listen(0, '127.0.0.1', r));
+const TOKEN_URL = `http://127.0.0.1:${stub.address().port}/token`;
+process.env.DARIO_CODEX_TOKEN_URL = TOKEN_URL;
+
+const {
+  completeAddCodexAccount, loadCodexAccount, codexAccountsDiffer, getFreshCodexAccount, getCodexRefreshFailure,
+  CodexReauthAccountMismatchError, CodexReauthSeatMissingError, _resetCodexRefreshFailuresForTest,
+} = await import('../dist/codex-accounts.js');
+const { handleAdminRequest, _resetAdminStateForTest } = await import('../dist/admin-api.js');
+
+const seatPath = (alias) => join(seatsDir, `${alias}.json`);
+const readRaw = (alias) => readFile(seatPath(alias), 'utf-8').catch(() => null);
+/** A stored seat as `dario codex add` writes one: an expired token, so a refresh would be asked for. */
+async function storeSeat(alias, account, extra = {}) {
+  await mkdir(seatsDir, { recursive: true });
+  const creds = {
+    alias,
+    accessToken: `at-old-${alias}`,
+    refreshToken: `rt-old-${alias}`,
+    expiresAt: Date.now() - 60_000,
+    ...(account === undefined ? {} : { idToken: idToken(account) }),
+    grantedAt: Date.now() - 86_400_000,
+    ...extra,
+  };
+  await writeFile(seatPath(alias), JSON.stringify(creds, null, 2));
+  return creds;
+}
+const rejects = async (p) => { try { await p; return null; } catch (err) { return err; } };
+
+header('codexAccountsDiffer: only a difference both tokens show counts');
+{
+  check('same account', codexAccountsDiffer(idToken('acct-A'), idToken('acct-A')) === false);
+  check('two accounts', codexAccountsDiffer(idToken('acct-A'), idToken('acct-B')) === true);
+  check('no stored token cannot be compared', codexAccountsDiffer(undefined, idToken('acct-A')) === false);
+  check('a token without the claim cannot be compared', codexAccountsDiffer(idToken(null), idToken('acct-B')) === false);
+  check('no new token cannot be compared', codexAccountsDiffer(idToken('acct-A'), undefined) === false);
+  check('a malformed token cannot be compared', codexAccountsDiffer('not-a-jwt', idToken('acct-B')) === false);
+}
+
+header('store: the same account replaces the seat and clears its refresh failure');
+{
+  _resetCodexRefreshFailuresForTest();
+  const old = await storeSeat('work', 'acct-A');
+  // The proxy tried to refresh the dead token and remembered the failure (the 401 in #2019).
+  const err = await rejects(getFreshCodexAccount(old));
+  check('a dead refresh token is remembered against the seat', err && getCodexRefreshFailure('work')?.status === 401, err?.message);
+  const before = Date.now();
+  const creds = await completeAddCodexAccount('work', 'code-A', 'verifier', { reauth: true });
+  const disk = await loadCodexAccount('work');
+  check('the new tokens are on disk', disk?.accessToken === creds.accessToken && /^at-new-A-/.test(disk.accessToken) && /^rt-new-A-/.test(disk.refreshToken), JSON.stringify(disk));
+  check('under the same alias', disk?.alias === 'work');
+  check('as a new grant', disk?.grantedAt >= before && disk.grantedAt > old.grantedAt);
+  check('with the new id token', disk?.idToken === idToken('acct-A'));
+  check('the remembered refresh failure is gone', getCodexRefreshFailure('work') === null);
+}
+
+header('store: another account is refused and nothing changes');
+{
+  await storeSeat('work', 'acct-A');
+  const raw = await readRaw('work');
+  const err = await rejects(completeAddCodexAccount('work', 'code-B', 'verifier', { reauth: true }));
+  check('a mismatch error naming the alias', err instanceof CodexReauthAccountMismatchError && err.alias === 'work', String(err));
+  check('the message says the seat was left alone', /another ChatGPT account.*left as they were/.test(err?.message ?? ''));
+  check('the file is byte for byte as it was', (await readRaw('work')) === raw);
+}
+
+header('store: a seat that cannot be compared is not refused for it');
+{
+  await storeSeat('legacy', undefined);
+  const creds = await completeAddCodexAccount('legacy', 'code-B', 'verifier', { reauth: true });
+  check('a seat stored without an id token takes the sign-in', (await loadCodexAccount('legacy'))?.accessToken === creds.accessToken);
+  await storeSeat('work', 'acct-A');
+  const none = await completeAddCodexAccount('work', 'code-none', 'verifier', { reauth: true });
+  const disk = await loadCodexAccount('work');
+  check('a sign-in whose answer has no id token is taken too', disk?.accessToken === none.accessToken && disk.idToken === undefined);
+}
+
+header('store: a failed exchange or a missing seat writes nothing');
+{
+  await storeSeat('work', 'acct-A');
+  const raw = await readRaw('work');
+  const bad = await rejects(completeAddCodexAccount('work', 'code-wrong', 'verifier', { reauth: true }));
+  check('a refused exchange throws', /exchange failed/.test(bad?.message ?? ''), bad?.message);
+  check('and the seat is as it was', (await readRaw('work')) === raw);
+  const gone = await rejects(completeAddCodexAccount('ghost', 'code-A', 'verifier', { reauth: true }));
+  check('no seat under the alias is a missing-seat error', gone instanceof CodexReauthSeatMissingError && gone.alias === 'ghost', String(gone));
+  check('and no seat is created', (await readRaw('ghost')) === null);
+}
+
+header('store: without reauth an add is still a plain add');
+{
+  const creds = await completeAddCodexAccount('fresh', 'code-B', 'verifier');
+  check('a new alias is stored', (await loadCodexAccount('fresh'))?.accessToken === creds.accessToken);
+}
+
+// --- admin API --------------------------------------------------------------------
+const TOKEN = 's3cret-admin-token';
+function mockReq(method, url, headers = {}, bodyObj = undefined) {
+  const r = new EventEmitter();
+  r.method = method; r.url = url; r.headers = headers; r.destroy = () => {};
+  r.socket = { remoteAddress: '127.0.0.1' };
+  setImmediate(() => {
+    if (bodyObj !== undefined) r.emit('data', Buffer.from(JSON.stringify(bodyObj)));
+    r.emit('end');
+  });
+  return r;
+}
+function mockRes() {
+  return {
+    statusCode: 0, headers: null, body: '', ended: false,
+    writeHead(s, h) { this.statusCode = s; this.headers = h; return this; },
+    end(b) { this.body = b || ''; this.ended = true; return this; },
+  };
+}
+const audit = [];
+let codexChanged = 0;
+const deps = {
+  adminTokenBuf: Buffer.from(TOKEN),
+  audit: (e) => audit.push(e),
+  onCodexAccountsChanged: async () => { codexChanged++; },
+};
+async function call(method, url, body) {
+  const req = mockReq(method, url, { authorization: `Bearer ${TOKEN}` }, body);
+  const res = mockRes();
+  await handleAdminRequest(req, res, url, deps);
+  let json = null;
+  try { json = JSON.parse(res.body); } catch { /* not json */ }
+  return { status: res.statusCode, json };
+}
+
+header('admin: start');
+{
+  _resetAdminStateForTest();
+  await storeSeat('work', 'acct-A');
+  const plain = await call('POST', '/admin/codex/login/start', { alias: 'work' });
+  check('a start for a stored seat without reauth is still 409', plain.status === 409, JSON.stringify(plain.json));
+  check('and the 409 names reauth', /"reauth": true/.test(plain.json?.error ?? ''), plain.json?.error);
+  const noAlias = await call('POST', '/admin/codex/login/start', { reauth: true });
+  check('reauth without an alias is 400', noAlias.status === 400 && /alias/.test(noAlias.json?.error ?? ''), JSON.stringify(noAlias.json));
+  const missing = await call('POST', '/admin/codex/login/start', { alias: 'ghost', reauth: true });
+  check('reauth for an alias with no seat is 404', missing.status === 404, JSON.stringify(missing.json));
+  const ok = await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
+  check('reauth for a stored seat starts a login', ok.status === 200 && ok.json?.alias === 'work' && /^https:\/\//.test(ok.json?.authorize_url ?? ''), JSON.stringify(ok.json));
+  check('its instructions carry reauth for the complete call', /"reauth": true/.test(ok.json?.instructions ?? ''), ok.json?.instructions);
+}
+
+header('admin: complete');
+{
+  const raw = await readRaw('work');
+  const plain = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A' });
+  check('a complete for a stored seat without reauth is 409', plain.status === 409 && /"reauth": true/.test(plain.json?.error ?? ''), JSON.stringify(plain.json));
+  check('and leaves the seat alone', (await readRaw('work')) === raw);
+  const mismatch = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-B', reauth: true });
+  check('a sign-in for another account is 409', mismatch.status === 409 && /another ChatGPT account/.test(mismatch.json?.error ?? ''), JSON.stringify(mismatch.json));
+  check('and leaves the seat alone', (await readRaw('work')) === raw);
+  check('the refusal is audited with its status', audit.some((e) => e.action === 'login_complete' && e.ok === false && e.status === 409 && e.engine === 'codex'));
+  check('the pending login was spent by the attempt', (await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true })).status === 410);
+
+  await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
+  const changedBefore = codexChanged;
+  const ok = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true });
+  check('the same account signs the seat in again', ok.status === 200 && ok.json?.status === 'reauthenticated' && ok.json?.alias === 'work', JSON.stringify(ok.json));
+  check('the new tokens are on disk', /^at-new-A-/.test((await loadCodexAccount('work'))?.accessToken ?? ''));
+  check('the proxy was told', codexChanged === changedBefore + 1);
+
+  // The seat goes between start and complete (a `dario codex remove`, or a removal synced from a peer).
+  await call('POST', '/admin/codex/login/start', { alias: 'work', reauth: true });
+  await rm(seatPath('work'));
+  const vanished = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true });
+  check('a seat removed before the complete is 404', vanished.status === 404 && /no codex account "work"/.test(vanished.json?.error ?? ''), JSON.stringify(vanished.json));
+  check('and nothing is written under the alias', (await readRaw('work')) === null);
+  await storeSeat('work', 'acct-A');
+  const after = await call('POST', '/admin/codex/login/complete', { alias: 'work', code: 'code-A', reauth: true });
+  check('the 404 did not use up the pending login', after.status === 200 && after.json?.status === 'reauthenticated', JSON.stringify(after.json));
+}
+
+// --- the CLI --------------------------------------------------------------------
+const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+/** Run the CLI as a child (async, so the stub in this process can answer it), feeding `input` to the prompt. */
+function runCli(argv, input = '') {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [cli, ...argv], {
+      env: { PATH: process.env.PATH ?? '', HOME: tmpHome, USERPROFILE: tmpHome, DARIO_CODEX_TOKEN_URL: TOKEN_URL, NO_COLOR: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+    child.on('close', (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    child.stdin.end(input);
+  });
+}
+
+header('cli: the dead end from #2019 now names the flag');
+{
+  await storeSeat('work', 'acct-A');
+  const r = await runCli(['codex', 'add', 'work'], '');
+  check('codex add on a stored alias still exits 1', r.code === 1, r.stderr);
+  check('and says how to sign it in again', r.stderr.includes('dario codex add work --force-reauth'), r.stderr);
+  const none = await runCli(['codex', 'add', 'ghost', '--force-reauth'], '');
+  check('--force-reauth for an alias with no seat exits 1', none.code === 1 && /No Codex account "ghost" to sign in again/.test(none.stderr), none.stderr);
+  check('and creates nothing', (await readRaw('ghost')) === null);
+}
+
+header('cli: --force-reauth signs the seat in again');
+{
+  await storeSeat('work', 'acct-A');
+  const r = await runCli(['codex', 'add', '--force-reauth', 'work'], 'code-A\n');
+  check('exits 0 with the flag before the name', r.code === 0, r.stderr + r.stdout);
+  check('says it signed the seat in again', /Signed Codex account "work" in again/.test(r.stdout), r.stdout);
+  check('without the cannot-compare note', !/could not be compared/.test(r.stdout));
+  check('the new tokens are on disk', /^at-new-A-/.test((await loadCodexAccount('work'))?.accessToken ?? ''));
+
+  const raw = await readRaw('work');
+  const bad = await runCli(['codex', 'add', 'work', '--force-reauth'], 'code-B\n');
+  check('another account exits 1', bad.code === 1, bad.stdout);
+  check('and says what was refused and the way to swap accounts', /another ChatGPT account/.test(bad.stderr) && bad.stderr.includes('dario codex remove work') && bad.stderr.includes('dario codex add work'), bad.stderr);
+  check('and leaves the seat alone', (await readRaw('work')) === raw);
+
+  await storeSeat('legacy', undefined);
+  const legacy = await runCli(['codex', 'add', 'legacy', '--force-reauth'], 'code-A\n');
+  check('a seat stored without an id token is signed in and says it could not compare', legacy.code === 0 && /could not be compared/.test(legacy.stdout), legacy.stdout + legacy.stderr);
+}
+
+header('cli: dario add altman --force-reauth takes the default name');
+{
+  await storeSeat('altman', 'acct-B');
+  const r = await runCli(['add', 'altman', '--force-reauth'], 'code-B\n');
+  check('the flag is not read as the name', r.code === 0 && /Signed Codex account "altman" in again/.test(r.stdout), r.stdout + r.stderr);
+  check('the altman seat holds the new tokens', /^at-new-B-/.test((await loadCodexAccount('altman'))?.accessToken ?? ''));
+  check('no seat was made under the flag', (await readRaw('--force-reauth')) === null);
+}
+
+stub.close();
+await rm(tmpHome, { recursive: true, force: true }).catch(() => {});
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail === 0 ? 0 : 1);

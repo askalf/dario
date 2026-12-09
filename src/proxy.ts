@@ -4621,7 +4621,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         shape: 'openai' | 'anthropic',
       ): void => {
         const message = `Codex account "${err.alias}" cannot refresh its token (${err.status || 'no response'} from the OpenAI token endpoint). `
-          + `This is the ChatGPT subscription, not the Claude one — re-add it with \`dario codex add ${err.alias}\`.`;
+          + `This is the ChatGPT subscription, not the Claude one — sign it in again with \`dario codex add ${err.alias} --force-reauth\`.`;
         console.log(`[dario] #${requestCount} codex account ${err.alias} credentials unavailable — 503`);
         res.writeHead(503, { ...JSON_HEADERS, 'x-dario-upstream-rejection': 'credential_rejected' });
         res.end(JSON.stringify(
