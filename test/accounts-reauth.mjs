@@ -77,7 +77,7 @@ globalThis.fetch = async (url, init) => {
 
 const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, backfillIdentity, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
-const { resyncLoginFromCredentialsIfStale, credentialsAreNewer } = await import('../dist/accounts.js');
+const { resyncLoginFromCredentialsIfStale, grantIsNewer } = await import('../dist/accounts.js');
 
 const seatPath = (alias) => join(accountsDir, `${alias}.json`);
 const readRaw = (alias) => readFile(seatPath(alias), 'utf-8').catch(() => null);
@@ -226,7 +226,7 @@ header('another process holding the account file\'s lock is waited for');
 
 header('the login seat signed in again survives a restart, over an undated grant that expires later');
 {
-  check('a dated grant is newer than an undated one that expires later', credentialsAreNewer({ expiresAt: 1, grantedAt: 5 }, { expiresAt: 9 }) === true && credentialsAreNewer({ expiresAt: 9 }, { expiresAt: 1, grantedAt: 5 }) === false);
+  check('among dario\'s records a dated grant is newer than an undated one that expires later', grantIsNewer({ expiresAt: 1, grantedAt: 5 }, { expiresAt: 9 }) === true && grantIsNewer({ expiresAt: 9 }, { expiresAt: 1, grantedAt: 5 }) === false);
   // A login seat from before grant times, and credentials.json holding the same old tokens, expiring after the new sign-in will.
   const legacy = await storeSeat('login', null);
   delete legacy.grantedAt;
@@ -242,6 +242,12 @@ header('the login seat signed in again survives a restart, over an undated grant
   const resync = await resyncLoginFromCredentialsIfStale();
   const after = await loadAccount('login');
   check('the restart keeps the sign-in again and its account', resync !== 'resynced' && after?.refreshToken === fresh.refreshToken && after?.accountId === 'uuid-A', String(resync));
+  // Claude Code's own token never has a grant time: a fresh one is taken over an expired dated seat.
+  await writeFile(seatPath('login'), JSON.stringify({ ...after, expiresAt: Date.now() - 60_000 }, null, 2));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-cc-fresh', refreshToken: 'rt-cc-fresh', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const fromCc = await resyncLoginFromCredentialsIfStale();
+  check('a fresh undated token in credentials.json still replaces an expired dated seat', fromCc === 'resynced' && (await loadAccount('login'))?.refreshToken === 'rt-cc-fresh', String(fromCc));
   await rm(seatPath('login'));
   await rm(credsPath);
   _clearCredentialsCacheForTest();

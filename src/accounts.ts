@@ -160,20 +160,35 @@ function lockedAccountWrite<T>(alias: string, path: string, fn: () => Promise<T>
 /**
  * Whether `candidate` holds newer credentials than `current`. A newer grant
  * (a fresh login) wins outright, since an older grant's refreshed access
- * token can expire later. A grant with a grant time is newer than one
- * without: every sign-in records one, so only a record from before grant
- * times lacks it, whatever its expiry. Same grant, or no grant time on
- * either side: the later expiry wins. The lock services apply the same rule.
+ * token can expire later. Same grant, or a grant time missing on either
+ * side: the later expiry wins. This is the rule for the `login` seat against
+ * credentials.json, which can hold Claude Code's own token: that never
+ * carries a grant time, so its absence says nothing about its age there.
  */
 export function credentialsAreNewer(
   candidate: { expiresAt: number; grantedAt?: number },
   current: { expiresAt?: number; grantedAt?: number },
 ): boolean {
   const a = candidate.grantedAt, b = current.grantedAt;
-  const datedA = typeof a === 'number' && Number.isFinite(a), datedB = typeof b === 'number' && Number.isFinite(b);
-  if (datedA && datedB && a !== b) return a > b;
-  if (datedA !== datedB) return datedA;
+  if (typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b) && a !== b) return a > b;
   return candidate.expiresAt > (current.expiresAt ?? 0);
+}
+
+/**
+ * credentialsAreNewer for records dario writes and shares (seat files, the
+ * shared registry, the lock services), where every sign-in records a grant
+ * time: one without it is from before grant times and so the older grant,
+ * even when its access token expires later. The lock services apply the same
+ * rule. Not for credentials.json, which can hold Claude Code's own token.
+ */
+export function grantIsNewer(
+  candidate: { expiresAt: number; grantedAt?: number },
+  current: { expiresAt?: number; grantedAt?: number },
+): boolean {
+  const datedA = typeof candidate.grantedAt === 'number' && Number.isFinite(candidate.grantedAt);
+  const datedB = typeof current.grantedAt === 'number' && Number.isFinite(current.grantedAt);
+  if (datedA !== datedB) return datedA;
+  return credentialsAreNewer(candidate, current);
 }
 
 export async function saveAccount(creds: AccountCredentials): Promise<void> {
@@ -252,7 +267,7 @@ export async function saveSharedAccount(
     const removedHere = localRemovals.get(creds.alias);
     if (removedHere !== undefined && removedHere >= opts.fetchedAt) return { saved: false };
     const current = await loadAccount(creds.alias);
-    if (current && grantedAfter(current, opts.removedAt) && !credentialsAreNewer(creds, current)) return { saved: false };
+    if (current && grantedAfter(current, opts.removedAt) && !grantIsNewer(creds, current)) return { saved: false };
     await writeAccountFile(path, creds);
     return { saved: true, replaced: current ?? undefined };
   });
@@ -570,11 +585,11 @@ export async function adoptSharedCredentials(
   return lockedAccountWrite(shared.alias, path, async () => {
     const current = await loadAccount(shared.alias);
     if (!current) return null;
-    if (credentialsAreNewer(shared, current)) {
+    if (grantIsNewer(shared, current)) {
       await writeAccountFile(path, shared);
       return shared;
     }
-    return credentialsAreNewer(current, local) ? current : null;
+    return grantIsNewer(current, local) ? current : null;
   });
 }
 
@@ -653,7 +668,7 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
 
 /**
  * Store `creds` unless the account file holds credentials at least as new
- * (credentialsAreNewer), holding the file's lock; a removed account is not
+ * (grantIsNewer), holding the file's lock; a removed account is not
  * brought back. Answers with the record that stands: the file's when it is
  * kept, `creds` otherwise.
  */
@@ -663,7 +678,7 @@ async function saveAccountIfNewer(creds: AccountCredentials): Promise<AccountCre
   return lockedAccountWrite(creds.alias, path, async () => {
     const current = await loadAccount(creds.alias);
     if (!current) return creds;
-    if (!credentialsAreNewer(creds, current)) return current;
+    if (!grantIsNewer(creds, current)) return current;
     await writeAccountFile(path, creds);
     return creds;
   });
@@ -1185,7 +1200,9 @@ async function saveRegrantedAccount(
     await writeAccountFile(path, next);
     return next;
   });
-  await mirrorLoginToCredentials(creds).catch((err) => {
+  // The operator asked for this grant: it goes to credentials.json whatever that holds, or a
+  // later-expiring old token there would be read back over it at the next start.
+  await mirrorLoginToCredentials(creds, { force: true }).catch((err) => {
     console.error(`[dario] could not mirror the granted ${creds.alias} token to credentials.json: ${err instanceof Error ? err.message : err}`);
   });
   return creds;
@@ -1469,6 +1486,9 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
  * `dario login --force-reauth`) just wrote a fresher family — never clobber it;
  * resyncLoginFromCredentialsIfStale pulls that direction on next startup.
  *
+ * `force` (a sign-in again, which the operator asked for) mirrors without the
+ * freshness check.
+ *
  * Best-effort: a mirror failure must never fail the refresh that produced the
  * live token. Returns one of:
  *   - 'skip-not-login' : alias isn't the reserved `login` — nothing to mirror
@@ -1477,6 +1497,7 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
  */
 export async function mirrorLoginToCredentials(
   refreshed: AccountCredentials,
+  opts: { force?: boolean } = {},
 ): Promise<'skip-not-login' | 'mirrored' | 'creds-newer'> {
   if (refreshed.alias !== MIGRATED_LOGIN_ALIAS) return 'skip-not-login';
 
@@ -1487,7 +1508,7 @@ export async function mirrorLoginToCredentials(
   // is another process's fresher family we must not overwrite (#805 direction).
   // A newer grant counts as newer even with an earlier expiry: credentials
   // adopted from a peer instance after a re-login can expire first.
-  if (current && !credentialsAreNewer(refreshed, current)) return 'creds-newer';
+  if (current && !opts.force && !credentialsAreNewer(refreshed, current)) return 'creds-newer';
 
   await saveCredentialsTokens({
     accessToken: refreshed.accessToken,

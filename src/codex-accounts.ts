@@ -11,7 +11,7 @@
  *
  * With --pool-shared-accounts the files also sync through a registry of their
  * own (codex-account-sync.ts). The only thing that shares with accounts.ts is
- * how two records order: credentialsAreNewer and grantedAfter.
+ * how two records order: grantIsNewer and grantedAfter.
  */
 import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
 import { join, basename } from 'node:path';
@@ -25,7 +25,7 @@ import {
   CodexRefreshError,
   type CodexTokens,
 } from './codex-oauth.js';
-import { credentialsAreNewer, grantedAfter } from './accounts.js';
+import { credentialsAreNewer, grantedAfter, grantIsNewer } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
 import { withAccountLock } from './account-lock.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
@@ -218,7 +218,7 @@ export async function saveSharedCodexAccount(
     const removedHere = localCodexRemovals.get(creds.alias);
     if (removedHere !== undefined && removedHere >= opts.fetchedAt) return { saved: false };
     const current = await loadCodexAccount(creds.alias);
-    if (current && grantedAfter(current, opts.removedAt) && !credentialsAreNewer(creds, current)) return { saved: false };
+    if (current && grantedAfter(current, opts.removedAt) && !grantIsNewer(creds, current)) return { saved: false };
     await writeCodexFile(path, creds);
     // New credentials: a failure remembered against the old ones says nothing about these.
     refreshFailures.delete(creds.alias);

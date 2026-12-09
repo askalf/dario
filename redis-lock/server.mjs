@@ -206,6 +206,8 @@ const ACCOUNT_PUT_SCRIPT =
   "local cur = redis.call('HGET', KEYS[1], ARGV[1]) " +
   "if cur then local c = cjson.decode(cur) local cg = tonumber(c.grantedAt) " +
   "if g and cg and g ~= cg then if g < cg then return 0 end " +
+  "elseif cg and not g then return 0 " +
+  "elseif g and not cg then " +
   "elseif tonumber(c.expiresAt) and e <= tonumber(c.expiresAt) then return 0 end end " +
   "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]) " +
   "if rm then redis.call('HDEL', KEYS[2], ARGV[1]) end return 1";

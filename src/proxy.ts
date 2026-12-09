@@ -35,7 +35,7 @@ import { OverageGuard, buildHaltErrorBody, type HaltState } from './overage-guar
 import { notify as osNotify } from './notify.js';
 import { grantAge, grantThresholds, worstGrantLevel, describeGrantAge, type GrantLevel } from './refresh-grant.js';
 import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-pin.js';
-import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
+import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantIsNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
@@ -2364,7 +2364,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // The seat can move on while the lock service answers (a login, a
     // refresh, a removal); replace it only if it is still there and older.
     const live = pool.get(alias);
-    if (!live || !credentialsAreNewer(shared, live)) return;
+    if (!live || !grantIsNewer(shared, live)) return;
     // add(), not updateTokens(): a newer grant carries its own grantedAt, and
     // add() is what starts a re-granted seat's live state fresh.
     pool.add(alias, {
@@ -3143,7 +3143,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // granted before it.
         if (!grantedAfter(rec, localAccountRemovals().get(rec.alias))) continue;
         const live = pool.get(rec.alias);
-        if (live && !credentialsAreNewer(rec, live)) continue;
+        if (live && !grantIsNewer(rec, live)) continue;
         pool.add(rec.alias, {
           accessToken: rec.accessToken, refreshToken: rec.refreshToken, expiresAt: rec.expiresAt,
           deviceId: rec.deviceId, accountUuid: rec.accountUuid, grantedAt: rec.grantedAt,

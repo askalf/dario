@@ -130,6 +130,8 @@ function startFakeRedis() {
       const c = JSON.parse(cur);
       const cg = typeof c.grantedAt === 'number' ? c.grantedAt : null;
       if (g !== null && cg !== null && g !== cg) { if (g < cg) return ':0\r\n'; }
+      else if (cg !== null && g === null) return ':0\r\n';
+      else if (g !== null && cg === null) { /* a dated grant over one from before grant times */ }
       else if (typeof c.expiresAt === 'number' && e <= c.expiresAt) return ':0\r\n';
     }
     hash(recKey).set(alias, record);
@@ -537,6 +539,13 @@ async function scenario(name, make) {
   header(`${name}: what the service accepts`);
   check('a record under another alias is refused', (await rawCall('/accounts/work/put', { credentials: { ...work, alias: 'other' } })).status === 400);
   check('a record with no refresh token is refused', (await rawCall('/accounts/work/put', { credentials: { ...work, refreshToken: undefined } })).status === 400);
+  const legacyRec = { ...seat('legacy'), refreshToken: 'rt-legacy', grantedAt: undefined, expiresAt: Date.now() + 20 * HOUR };
+  await rawCall('/accounts/legacy/put', { credentials: legacyRec });
+  const datedRec = { ...seat('legacy'), refreshToken: 'rt-dated', grantedAt: Date.now(), expiresAt: Date.now() + 2 * HOUR };
+  const putDated = await rawCall('/accounts/legacy/put', { credentials: datedRec });
+  check('a dated login is stored over an undated record that expires later', putDated.body.stored === true && (await registry()).accounts.legacy?.refreshToken === 'rt-dated');
+  const putBack = await rawCall('/accounts/legacy/put', { credentials: legacyRec });
+  check('and the undated record is not stored back over it', putBack.body.stored === false && (await registry()).accounts.legacy?.refreshToken === 'rt-dated');
   const named = await rawCall('/accounts/peek/put', { credentials: seat('peek') });
   check('an alias named like a lock action is an account', named.status === 200 && named.body.stored === true && (await registry()).accounts.peek?.alias === 'peek');
 
