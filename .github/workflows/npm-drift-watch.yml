@@ -100,7 +100,7 @@ jobs:
       # body text, so the close cannot reach an issue that only mentions npm drift.
       - name: Report
         if: steps.check.outputs.drift == 'true' || steps.check.outputs.drift == 'false'
-        uses: askalf/ci/actions/drift-report@fbaf53f7768c9d6e7f88fb91144230d56d6d1fc9 # main 2026-12-08, askalf/ci#295
+        uses: askalf/ci/actions/drift-report@75d186ca35bbfc8af26e4e5d953c691af28b4b56 # main 2026-12-09, askalf/ci#297
         with:
           label: npm-drift
           issue: ${{ steps.check.outputs.drift == 'true' }}
