@@ -772,7 +772,10 @@ async function requestAccountRefresh(creds: AccountCredentials): Promise<Account
 /**
  * Fill in `accountId` (and the profile's other fields) on a record that predates
  * them, from one profile GET; saves and returns the record, unchanged when
- * nothing could be learned. Kept OUT of the token refresh itself so the
+ * nothing could be learned. The fields are saved holding the file's lock, and
+ * only while the file still holds the tokens the profile was read with: a seat
+ * signed in again or removed during the GET is left as it is, and `creds` comes
+ * back unchanged. Kept OUT of the token refresh itself so the
  * refresh stays a single, sequenced token exchange — a caller with a mocked
  * or injected fetch sees exactly the calls it always did (dario#1263).
  */
@@ -780,9 +783,15 @@ export async function backfillIdentity(creds: AccountCredentials, fetchImpl: typ
   if (creds.accountId) return creds;
   const profile = await fetchOAuthProfile(creds.accessToken, fetchImpl);
   if (!profile) return creds;
-  const updated: AccountCredentials = { ...creds, ...profileFields(profile) };
-  await saveAccount(updated);
-  return updated;
+  const path = safeAliasPath(creds.alias);
+  if (!path) return creds;
+  return lockedAccountWrite(creds.alias, path, async () => {
+    const current = await loadAccount(creds.alias);
+    if (!current || current.accessToken !== creds.accessToken || current.refreshToken !== creds.refreshToken) return creds;
+    const updated: AccountCredentials = { ...current, ...profileFields(profile) };
+    await writeAccountFile(path, updated);
+    return updated;
+  });
 }
 
 /** Test-only — inspect the in-flight map. Production code has no business peeking. */

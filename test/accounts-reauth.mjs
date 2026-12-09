@@ -73,7 +73,7 @@ globalThis.fetch = async (url, init) => {
   return json(404, {});
 };
 
-const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
+const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, backfillIdentity, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
 
 const seatPath = (alias) => join(accountsDir, `${alias}.json`);
@@ -216,6 +216,27 @@ header('another process holding the account file\'s lock is waited for');
   refreshOk = false;
   check('a refresh whose seat was removed during its token request still answers', /^at-refreshed-/.test(fresh.accessToken), JSON.stringify(fresh));
   check('and does not bring the seat back', (await readRaw('work')) === null);
+}
+
+header('an identity backfill saves only over the tokens its profile was read with');
+{
+  const profileOf = (who) => json(200, { account: { uuid: ACCOUNTS[who].uuid, email: ACCOUNTS[who].email }, organization: { uuid: `org-${who}` } });
+  // The seat is signed in again while the profile request is out.
+  const legacy = await storeSeat('bf', null);
+  const regrant = { ...legacy, accessToken: 'at-again', refreshToken: 'rt-again', grantedAt: legacy.grantedAt + 1_000 };
+  const again = await backfillIdentity(legacy, async () => { await writeFile(seatPath('bf'), JSON.stringify(regrant, null, 2)); return profileOf('A'); });
+  const after = JSON.parse((await readRaw('bf')) ?? '{}');
+  check('a seat signed in again during the profile request keeps the new tokens', after.refreshToken === 'rt-again' && !after.accountId, JSON.stringify(after));
+  check('and the backfill hands back what it was given', again.refreshToken === legacy.refreshToken && !again.accountId);
+  // The seat is removed while the profile request is out.
+  const doomed = await storeSeat('bf', null);
+  await backfillIdentity(doomed, async () => { await rm(seatPath('bf')); return profileOf('A'); });
+  check('a seat removed during the profile request is not brought back', (await readRaw('bf')) === null);
+  // Nothing happens meanwhile: the account is learned and saved.
+  const plain = await storeSeat('bf', null);
+  const learned = await backfillIdentity(plain, async () => profileOf('A'));
+  check('an unchanged seat learns its account', learned.accountId === 'uuid-A' && (await loadAccount('bf'))?.accountId === 'uuid-A');
+  await rm(seatPath('bf'));
 }
 
 header('the shutdown flush does not write an old grant over a sign-in again');
