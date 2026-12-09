@@ -46,16 +46,21 @@ See the [MiniMax API reference](https://platform.minimax.io/docs/api-reference/t
 ## AI/ML API API-key backend
 
 `dario backend add aimlapi --key=<api-key>` uses `https://api.aimlapi.com/v1`
-(keys at https://aimlapi.com/app/keys). Like the MiniMax preset it takes the
-existing single compatible-backend slot, so it replaces nothing you already
-configured unless you remove that backend first; `--base-url` still wins.
+(keys at https://aimlapi.com/app/keys); `--base-url` still wins. The proxy
+uses one compatible backend: running the add command again under the same
+name overwrites the saved key and URL, and adding it under another name next
+to an existing backend leaves which of them the proxy picks unspecified, so
+remove the other backend (`dario backend remove <name>`) first.
 Restart the proxy after changing its backend.
 
 Model IDs are AI/ML API's own `vendor/model` IDs (the chat models in
 `GET https://api.aimlapi.com/v1/models`, type `openai/chat-completions`), sent
 with the `aimlapi:` prefix, for example `aimlapi:openai/gpt-5-mini` or
-`aimlapi:anthropic/claude-sonnet-5`. The prefix is stripped and the rest of the
-request, including `tools` and `stream`, passes through unchanged. dario does
+`aimlapi:anthropic/claude-sonnet-5`. The prefix only sends the request to the
+configured compatible backend; it does not select the AI/ML API host, so it
+reaches AI/ML API only when that is the configured backend. dario removes
+`aimlapi:` from `model` and forwards the other fields, including `tools` and
+`stream`, as sent. dario does
 not publish a fixed AI/ML API catalog in `/v1/models`. This API-key route
 supports Chat Completions, not Messages.
 See the [AI/ML API docs](https://docs.aimlapi.com/).

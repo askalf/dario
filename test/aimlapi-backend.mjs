@@ -97,11 +97,11 @@ try {
   await new Promise(r => hop.listen(hopPort, '127.0.0.1', r));
   locals.push(hop);
   redirectVia = `http://127.0.0.1:${hopPort}/v1/chat/completions`;
-  // 307 would replay the POST: fetch cannot resend the body, so nothing reaches the other host.
+  // 307 replays the POST body where the runtime supports it; either way the key stays behind.
   const replay = await post(base, { model: 'aimlapi:openai/gpt-5-mini', messages });
   await replay.text();
-  assert.equal(replay.status, 502);
-  assert.equal(seen.length, 0, 'a 307 to another origin reaches nothing');
+  assert.equal(seen.some(h => h.authorization !== undefined || JSON.stringify(h).includes('fixture-key')), false, 'a 307 to another origin does not carry the key');
+  seen.length = 0;
   // 302 is followed as a GET: the other host is reached, without the key.
   hopStatus = 302;
   const redirected = await post(base, { model: 'aimlapi:openai/gpt-5-mini', messages });
