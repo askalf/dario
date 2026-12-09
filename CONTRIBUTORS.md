@@ -35,5 +35,6 @@ Everyone whose issue, pull request or audit shaped dario, with what they found o
 | [@dizzystuff](https://github.com/dizzystuff) | Fable's weekly allowance arrives as `7d_oi`, not `7d_fable`, so headroom now counts it ([#1262](https://github.com/askalf/dario/issues/1262)) |
 | [@ZQiannnn](https://github.com/ZQiannnn) | Fable `input_schema.type` 400 on every request, with a full reproduction and the confirmed fix ([#1376](https://github.com/askalf/dario/issues/1376)) |
 | [@andrewmalov](https://github.com/andrewmalov) | Hard-park seats at the headroom floor ([#1450](https://github.com/askalf/dario/pull/1450)) |
+| [@tumcode](https://github.com/tumcode) | A parked-pool escape test that starts the proxy with OS notifications off ([#1950](https://github.com/askalf/dario/pull/1950)), OpenAI's one-time rate-limit resets for Codex seats ([#1957](https://github.com/askalf/dario/pull/1957)), least-busy seat placement for new ChatGPT conversations, with in-flight counting and request-owned holds ([#1934](https://github.com/askalf/dario/pull/1934), landed in [#2015](https://github.com/askalf/dario/pull/2015)) |
 
 [Back to the README](README.md)
