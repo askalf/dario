@@ -49,6 +49,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, forgetCodexAccount, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
 import { loadCodexAccount } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey } from './codex-identity.js';
+import { codexPreviousResponseError, type CodexIssuerCheck } from './codex-response-issuer.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
 
@@ -1585,6 +1586,16 @@ export async function refreshAfterCodexAuthFailure(
   }
 }
 
+function codexIssuerGuard(check: CodexIssuerCheck | undefined, refuse: (reason: string) => void) {
+  if (!check) return undefined;
+  return async (candidate: CodexAccountCredentials): Promise<boolean> => {
+    const reason = await check(candidate);
+    if (!reason) return false;
+    refuse(reason);
+    return true;
+  };
+}
+
 async function forwardResponsesToCodexUntracked(
   res: ServerResponse,
   body: Record<string, unknown>,
@@ -1606,6 +1617,10 @@ async function forwardResponsesToCodexUntracked(
   deferOnUnavailable = false,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  ownership?: {
+    noteResponse: (id: string, creds: CodexAccountCredentials) => void;
+    checkIssuer?: CodexIssuerCheck;
+  },
 ): Promise<boolean> {
   const startedAt = Date.now();
   // Timing split (src/timing.ts): the first outbound fetch and the headers of
@@ -1693,11 +1708,21 @@ async function forwardResponsesToCodexUntracked(
     // pass through dario, so its cache affinity is rebuilt here from the key
     // it sends in the body.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
+    const refuseOtherLogin = codexIssuerGuard(ownership?.checkIssuer, (reason) => {
+      if (!clientGone) {
+        res.writeHead(400, { 'Content-Type': 'application/json', ...securityHeaders });
+        res.end(JSON.stringify(codexPreviousResponseError(reason)));
+      }
+      report(clientGone ? 499 : 400, null);
+    });
+    if (await refuseOtherLogin?.(activeCreds)) return true;
     let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
     if (isCodexAuthFailure(upstream.status)) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
+      if (await refuseOtherLogin?.(activeCreds)) return true;
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
+        if (await refuseOtherLogin?.(fresh)) return true;
         activeCreds = fresh;
         upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
       }
@@ -1735,32 +1760,31 @@ async function forwardResponsesToCodexUntracked(
     timeout.streaming();
     const reader = upstream.body.getReader();
     const decoder = new TextDecoder();
-    let tail = '';
+    const parser = createResponsesSSEParser();
     let terminal = false;
+    const observe = (events: ReturnType<typeof parser.push>): void => {
+      for (const event of events) {
+        const isTerminal = isTerminalResponsesEvent(event.type);
+        const id = event.response?.id;
+        if ((isTerminal || event.type === 'response.created' || event.type === 'response.in_progress')
+          && typeof id === 'string' && id.length > 0) ownership?.noteResponse(id, activeCreds);
+        if (!isTerminal) continue;
+        terminal = true;
+        usage = splitResponsesUsage(event.response?.usage) ?? usage;
+      }
+    };
     try {
       while (true) {
         const { done, value } = await reader.read();
         timeout.touch();
-        if (done) break;
-        if (clientGone) break;
-        res.write(value);
-        // Usage rides the terminal event; read it off the wire as it passes.
-        // The terminal event also ENDS the response here: Codex CLI closes
-        // its side the moment it has `response.completed`, and waiting for the
-        // backend's EOF instead turned every finished turn into a "client
-        // disconnected" abort in the log.
-        tail += decoder.decode(value, { stream: true });
-        const frames = tail.split('\n\n');
-        tail = frames.pop() ?? '';
-        for (const f of frames) {
-          const line = f.split('\n').find((l) => l.startsWith('data:'));
-          if (!line) continue;
-          let ev: { type?: string; response?: { usage?: unknown } };
-          try { ev = JSON.parse(line.slice(5)) as typeof ev; } catch { continue; }
-          if (!isTerminalResponsesEvent(ev.type ?? '')) continue;
-          terminal = true;
-          usage = splitResponsesUsage(ev.response?.usage) ?? usage;
+        if (done) {
+          observe(parser.push(decoder.decode()));
+          observe(parser.flush());
+          break;
         }
+        if (clientGone) break;
+        observe(parser.push(decoder.decode(value, { stream: true })));
+        res.write(value);
         if (terminal) break;
       }
     } finally {
@@ -1848,6 +1872,7 @@ async function forwardToCodexUntracked(
   midstream?: MidstreamGuard | null,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  checkIssuer?: CodexIssuerCheck,
 ): Promise<boolean> {
   void req;
   const isAnthropic = shape === 'anthropic';
@@ -1993,6 +2018,15 @@ async function forwardToCodexUntracked(
     // The key the body goes out with, derived or the client's own, is the
     // session the backend routes the conversation by.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: String(scrubbed.prompt_cache_key ?? ''), model: String(scrubbed.model ?? model) };
+    const refuseOtherLogin = codexIssuerGuard(checkIssuer, (reason) => {
+      if (!clientGone) {
+        res.writeHead(400, { 'Content-Type': 'application/json', ...securityHeaders });
+        const error = codexPreviousResponseError(reason);
+        res.end(JSON.stringify(isAnthropic ? { type: 'error', ...error } : error));
+      }
+      report(clientGone ? 499 : 400, null, clientWantsStream, model);
+    });
+    if (await refuseOtherLogin?.(activeCreds)) return true;
     let upstream = await timedFetch(target, {
       method: 'POST',
       headers: buildCodexHeaders(activeCreds, requestHeaders),
@@ -2003,8 +2037,10 @@ async function forwardToCodexUntracked(
     // ask again, before any of the decline/report machinery below runs.
     if (isCodexAuthFailure(upstream.status)) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
+      if (await refuseOtherLogin?.(activeCreds)) return true;
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
+        if (await refuseOtherLogin?.(fresh)) return true;
         activeCreds = fresh;
         upstream = await timedFetch(target, {
           method: 'POST',
