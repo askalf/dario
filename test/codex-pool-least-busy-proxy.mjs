@@ -340,7 +340,7 @@ header('a request routed to Claude takes no ChatGPT seat and moves no conversati
   check('it held none while it was upstream', state.loadsAtClaude === 'alpha=1 bravo=0 charlie=0', state.loadsAtClaude);
   check('and holds none afterwards', loads() === 'alpha=1 bravo=0 charlie=0', loads());
   await askChat(MODEL, text);
-  check('the conversation is still where the order put it, not on the less busy seat', servedBy() === 'alpha', servedBy());
+  check('catalog discovery for Claude did not bind the conversation to alpha', servedBy() === 'bravo', servedBy());
   idle('alpha');
   check('no seat is held afterwards', await noneHeld(), loads());
 }
