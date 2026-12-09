@@ -65,6 +65,13 @@ export interface AccountCredentials {
   /** Epoch ms of the OAuth grant; see OAuthTokens.grantedAt / refresh-grant.ts. */
   grantedAt?: number;
   /**
+   * SHA-256 (hex) of the whole refresh token a sign-in again (`--force-reauth`)
+   * replaced on this seat, never the token itself. Another store (Claude Code's
+   * own) can still hold that old grant's token, and nothing else tells it apart
+   * from a fresh login there: the startup resync never takes it back.
+   */
+  replacedRefreshTokenSha256?: string;
+  /**
    * Anthropic organization behind the token (`anthropic-organization-id` on
    * responses), observed by the proxy the first time the seat serves and
    * written here with the seat's next token refresh. Absent until then, and
@@ -1180,6 +1187,10 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
  * proxy, the seat's live state (AccountPool.add). The `login` seat is mirrored
  * to credentials.json as any grant on it is.
  */
+function refreshTokenSha256(refreshToken: string): string {
+  return createHash('sha256').update(refreshToken).digest('hex');
+}
+
 async function saveRegrantedAccount(
   alias: string,
   profile: OAuthProfile | null,
@@ -1196,7 +1207,10 @@ async function saveRegrantedAccount(
         throw new AccountReauthMismatchError(alias, current.accountEmail, profile.accountEmail);
       }
     }
-    const next = build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom });
+    const next: AccountCredentials = {
+      ...build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom }),
+      replacedRefreshTokenSha256: refreshTokenSha256(current.refreshToken),
+    };
     await writeAccountFile(path, next);
     return next;
   });
@@ -1441,12 +1455,18 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
   if (credentialsAreNewer(loginAcc, tok)) {
     return 'creds-stale';
   }
+  // The token a sign-in again replaced never comes back, whatever its expiry: Claude Code's
+  // own store keeps it until Claude Code signs in again itself, and while it is still valid
+  // it looks like a fresh login.
+  if (loginAcc.replacedRefreshTokenSha256 && refreshTokenSha256(tok.refreshToken) === loginAcc.replacedRefreshTokenSha256) {
+    return 'creds-stale';
+  }
   // A login.json with a grant time (a sign-in through dario, which records one) stands
-  // against a token without one: Claude Code's own store, or a mirror the freshness check
-  // kept, can still hold the old grant's token, expiring later. An expired access token
-  // says nothing about its refresh token, so the seat keeps its place once both have
-  // expired too. Only an expired seat against a token that is still valid takes it, so a
-  // fresh Claude Code login is imported as before.
+  // against a token without one: a mirror the freshness check kept can still hold an older
+  // grant's token, expiring later. An expired access token says nothing about its refresh
+  // token, so the seat keeps its place once both have expired too. Only an expired seat
+  // against another token that is still valid takes it, so a fresh Claude Code login is
+  // imported as before.
   const loginDated = typeof loginAcc.grantedAt === 'number' && Number.isFinite(loginAcc.grantedAt);
   const tokDated = typeof tok.grantedAt === 'number' && Number.isFinite(tok.grantedAt);
   const now = Date.now();

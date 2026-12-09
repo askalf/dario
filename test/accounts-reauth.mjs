@@ -16,6 +16,7 @@
  * Nothing leaves the machine.
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -258,6 +259,14 @@ header('the login seat signed in again survives a restart, over an undated grant
   const bothExpired = await resyncLoginFromCredentialsIfStale();
   const afterBoth = await loadAccount('login');
   check('once both access tokens have expired the seat keeps the refresh token of the sign-in again', bothExpired === 'creds-stale' && afterBoth?.refreshToken === fresh.refreshToken && afterBoth?.accountId === 'uuid-A', String(bothExpired));
+  // Between the two expiries: the seat has expired, the old grant's token has not.
+  const seatRaw = await readFile(seatPath('login'), 'utf-8');
+  check('the seat records a hash of the refresh token it replaced, not the token', afterBoth?.replacedRefreshTokenSha256 === createHash('sha256').update(legacy.refreshToken).digest('hex') && !seatRaw.includes(legacy.refreshToken));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { ...oldGrant.claudeAiOauth, expiresAt: Date.now() + 11 * 3_600_000 } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const between = await resyncLoginFromCredentialsIfStale();
+  const afterBetween = await loadAccount('login');
+  check('between the two expiries the replaced token does not come back', between === 'creds-stale' && afterBetween?.refreshToken === fresh.refreshToken && afterBetween?.accountId === 'uuid-A', String(between));
   // Claude Code's own token never has a grant time: a fresh one is taken over an expired dated seat.
   await writeFile(seatPath('login'), JSON.stringify({ ...after, expiresAt: Date.now() - 60_000 }, null, 2));
   await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-cc-fresh', refreshToken: 'rt-cc-fresh', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
