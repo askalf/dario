@@ -1,9 +1,9 @@
 import {
   codexAccountNeedsRefresh, codexCooldownRemainingMs, codexStickyAliasFor, CodexCredentialsUnavailableError,
-  getFreshCodexAccount, loadAllCodexAccounts, loadCodexAccount, orderCodexSeats, type CodexAccountCredentials,
+  getFreshCodexAccount, listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, orderCodexSeats, type CodexAccountCredentials,
 } from './codex-accounts.js';
 import { cachedCodexCatalog, getCodexModelSlugs, isCodexModel, prewarmCodexCatalog } from './codex-backend.js';
-import { codexGrantKey } from './codex-identity.js';
+import { sameCodexRouteLogin } from './codex-identity.js';
 import { parseEffortSuffix } from './effort.js';
 
 export const CODEX_ROUTE_ATTEMPTS = 3;
@@ -22,6 +22,8 @@ export interface CodexRoute {
   creds?: CodexAccountCredentials;
   unavailable?: CodexCredentialsUnavailableError;
   retryAfterMs?: number;
+  ownershipUnknown?: boolean;
+  pinNoFit?: boolean;
   fromOrder: boolean;
   bound: string | null;
   pinned: boolean;
@@ -48,19 +50,13 @@ async function discoverCatalog(account: CodexAccountCredentials): Promise<Catalo
     : loaded;
 }
 
-export function sameCodexRouteLogin(expected: CodexAccountCredentials, candidate: CodexAccountCredentials): boolean {
-  if (candidate.alias !== expected.alias || codexGrantKey(candidate) !== codexGrantKey(expected)) return false;
-  return (Number.isSafeInteger(expected.grantedAt) && (expected.grantedAt ?? 0) > 0)
-    || (candidate.accessToken === expected.accessToken && candidate.refreshToken === expected.refreshToken);
-}
-
 export async function currentCodexDispatchCredentials(expected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
   const current = await loadCodexAccount(expected.alias);
   return current && sameCodexRouteLogin(expected, current) && !codexAccountNeedsRefresh(current) ? current : null;
 }
 
 function changedGrant(seat: CatalogSeat): boolean {
-  return seat.loaded !== undefined && codexGrantKey(seat.loaded) !== codexGrantKey(seat.account);
+  return seat.loaded !== undefined && !sameCodexRouteLogin(seat.account, seat.loaded);
 }
 
 export function codexWireModel(model: string, slugs: readonly string[]) {
@@ -117,10 +113,32 @@ export async function resolveCodexRoute(
   const catalog = [...new Set(seats.flatMap(({ slugs }) => slugs))];
   const owned = seats.length > 0 && (explicit || modelRank(model, catalog) > 0);
   const route = { owned, catalog, bound, warmAliases, pinned: pinned !== undefined, fromOrder: false };
-  if (!owned) return { ...route, seat: primary ?? seats[0] };
+  if (!owned) {
+    const aliases = await listCodexAccountAliases();
+    const reread = await Promise.all(aliases.map((alias) => loadCodexAccount(alias)));
+    const current = reread.filter((account) => account !== null);
+    const snapshot = new Map(seats.map(({ account }) => [account.alias, account]));
+    if (current.length !== snapshot.size || current.some((account) => {
+      const consulted = snapshot.get(account.alias);
+      return !consulted || !sameCodexRouteLogin(consulted, account);
+    })) return null;
+    const catalogs = seats.map(({ account }) => cachedCodexCatalog(account));
+    if (catalogs.some(({ slugs }) => modelRank(model, slugs) > 0)) return null;
+    return {
+      ...route,
+      seat: primary ?? seats[0],
+      ownershipUnknown: current.length !== aliases.length || catalogs.some(({ authoritative }) => !authoritative),
+    };
+  }
 
   const pin = pinned && byAlias.get(pinned.alias);
   const matching = seats.filter(({ slugs }) => modelRank(model, slugs) > 0);
+  if (pin && modelRank(model, pin.slugs) === 0 && matching.length > 0) {
+    const current = await loadCodexAccount(pin.account.alias);
+    if (!current || !sameCodexRouteLogin(pin.account, current)) return null;
+    const { authoritative } = cachedCodexCatalog(current);
+    return { ...route, seat: pin, pinNoFit: authoritative, ownershipUnknown: !authoritative };
+  }
   const eligible = pin ? [pin] : matching.length > 0 ? matching : seats;
   const ordered = [...eligible].sort((a, b) => Number(b.account.alias === bound) - Number(a.account.alias === bound)
       || modelRank(model, b.slugs) - modelRank(model, a.slugs));

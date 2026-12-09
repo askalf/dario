@@ -237,7 +237,7 @@ export async function runCompare(opts: {
     const { sink, side } = captureSink();
     await forwardToCodex(
       {} as never, sink, body, current, opts.corsOrigin, {},
-      opts.timeoutMs, opts.verbose, opts.shape, undefined, false, undefined, undefined, effort,
+      opts.timeoutMs, opts.verbose, opts.shape, undefined, false, undefined, undefined, effort, undefined, undefined, true,
     );
     return { side: side() };
   } catch (err) {

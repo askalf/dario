@@ -389,8 +389,8 @@ header('cold credentials failures preserve explicit provider precedence');
   check('explicit ChatGPT gets a credentials error without an available catalog',
     failed.status === 503 && failed.body.includes('alpha') && state.seen.length === 0 && state.apiKeyBackendHits === meteredBefore);
   const ordinary = await askChat(BASE);
-  check('an ordinary model without catalog evidence follows normal provider routing',
-    ordinary.status === 500 && state.apiKeyBackendHits === meteredBefore + 1);
+  check('an ordinary GPT model with unavailable catalogs stops locally', ordinary.status === 503 && state.apiKeyBackendHits === meteredBefore);
+  check('an explicit metered model still routes there', (await askChat(`openai:${BASE}`)).status === 500 && state.apiKeyBackendHits === meteredBefore + 1);
   check('no seat was bound or held', loadsBinding('check subscription ownership') === null && idleEverywhere(), loads());
   check('all discovery and forwarding stayed offline', outbound.length === 0, outbound.join(', '));
 }

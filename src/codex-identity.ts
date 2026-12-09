@@ -36,6 +36,16 @@ export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'id
   return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
 }
 
+export function codexHasGrantTime(creds: CodexAccountCredentials): boolean {
+  return Number.isSafeInteger(creds.grantedAt) && (creds.grantedAt ?? 0) > 0;
+}
+
+export function sameCodexRouteLogin(expected: CodexAccountCredentials, candidate: CodexAccountCredentials): boolean {
+  if (candidate.alias !== expected.alias || codexGrantKey(candidate) !== codexGrantKey(expected)) return false;
+  return codexHasGrantTime(expected)
+    || (candidate.accessToken === expected.accessToken && candidate.refreshToken === expected.refreshToken);
+}
+
 /**
  * The key a seat's reset lock, reset holds and room evidence go under: `acct:<id>`, the ChatGPT account its
  * id token names, which every login of the account shares. Null when the token names none: such a login

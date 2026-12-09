@@ -62,10 +62,11 @@ import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
 import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
-  codexSeatStatus,
+  codexSeatStatus, codexCooldownRemainingMs,
   setCodexRouting,
 } from './codex-accounts.js';
-import { CODEX_ROUTE_ATTEMPTS, codexWireModel, currentCodexDispatchCredentials, resolveCodexRoute, sameCodexRouteLogin, type CodexRoute } from './codex-routing.js';
+import { CODEX_ROUTE_ATTEMPTS, codexWireModel, currentCodexDispatchCredentials, resolveCodexRoute, type CodexRoute } from './codex-routing.js';
+import { sameCodexRouteLogin } from './codex-identity.js';
 import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
@@ -5667,6 +5668,24 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `${SEAT_PIN_HEADER} names a Claude pool seat, but this request routes to ${decision.provider}; drop the header or ask for a Claude model` } }));
             return;
           }
+          if (codexRoute?.ownershipUnknown
+            && (forcedProvider === 'codex' || decision.provider === 'codex' || decision.provider === 'openai' || isOpenAIModel(requestedModel))) {
+            requestCount++;
+            const message = 'ChatGPT model ownership could not be verified because a seat catalog is unavailable.';
+            res.writeHead(503, JSON_HEADERS);
+            res.end(JSON.stringify(isOpenAI || isResponses
+              ? { error: { type: 'upstream_unavailable', message } }
+              : { type: 'error', error: { type: 'api_error', message } }));
+            return;
+          }
+          if (codexRoute?.pinNoFit) {
+            requestCount++;
+            const message = `The pinned ChatGPT seat "${codexRoute.seat?.account.alias}" does not list "${requestedModel}".`;
+            res.writeHead(400, JSON_HEADERS);
+            const error = { type: 'invalid_request_error', message };
+            res.end(JSON.stringify(isOpenAI || isResponses ? { error } : { type: 'error', error }));
+            return;
+          }
           if (rawModel && codexUnavailable && decision.provider === 'codex') {
             requestCount++;
             writeCodexCredentialsUnavailable(codexUnavailable, isOpenAI ? 'openai' : 'anthropic');
@@ -5805,9 +5824,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   codexClaim.backToRouted();
                 }
               }
-              const refuseChangedCodexSeat = (): void => {
+              const refuseUnavailableCodexSeat = (
+                message = 'The selected ChatGPT seat changed before forwarding. Retry the request.',
+              ): void => {
                 const target = isResponses ? rawRes : res;
-                const message = 'The selected ChatGPT seat changed before forwarding. Retry the request.';
                 target.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
                 target.end(JSON.stringify(isOpenAI || isResponses
                   ? { error: { type: 'upstream_unavailable', message } }
@@ -5835,9 +5855,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 for (;;) {
                   const candidate = await selectCodexAccountExcluding(peerTried).catch(() => null);
                   if (!candidate) break;
-                  const peerSlugs = rawModel ? peekCodexModelSlugs(candidate.alias) : null;
-                  if ((!peerSlugs || isCodexModel(rawModel, peerSlugs))
-                    && (!fallbackAllows || fallbackAllows(codexWireModel(requestedModel, cachedCodexCatalog(candidate).slugs).model))) {
+                  const peerSlugs = cachedCodexCatalog(candidate).slugs;
+                  if ((!peekCodexModelSlugs(candidate.alias) || isCodexModel(rawModel, peerSlugs))
+                    && (!fallbackAllows || fallbackAllows(codexWireModel(requestedModel, peerSlugs).model))) {
                     codexPeer = candidate;
                     break;
                   }
@@ -5859,11 +5879,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // The forwarders count the request against its seat from here, so
                 // the hold placed at the pick is dropped: counted once, not twice.
                 const current = await currentCodexDispatchCredentials(codexSeat);
-                if (!current) { refuseChangedCodexSeat(); return; }
+                if (!current) { refuseUnavailableCodexSeat(); return; }
                 codexSeat = current;
+                const remaining = codexCooldownRemainingMs(codexSeat.alias);
+                if (remaining > 0) {
+                  writeAllProvidersRateLimited(['codex'], { alias: codexSeat.alias, retryAfterMs: remaining });
+                  return;
+                }
                 lastWire = codexWireModel(requestedModel, codexSeat.alias === codexCreds.alias
                   ? destinationModels : cachedCodexCatalog(codexSeat).slugs);
-                const wireBody = lastWire.model === rawModel ? body : Buffer.from(JSON.stringify({ ...parsedBody, model: lastWire.model }));
+                const chatEffort = isOpenAI && typeof parsedBody?.reasoning_effort !== 'string'
+                  ? effortForCodex(lastWire.effort) : undefined;
+                const wireBody = lastWire.model === rawModel && !chatEffort ? body : Buffer.from(JSON.stringify({
+                  ...parsedBody, model: lastWire.model, ...(chatEffort ? { reasoning_effort: chatEffort } : {}),
+                }));
                 if (fallbackWireRefused(() => lastWire.model, retrying)) return;
                 if (priorCodexAlias !== null) {
                   console.log(`[dario] codex seat ${priorCodexAlias} declined, forwarding the existing retry to ${codexSeat.alias}`);
@@ -5879,6 +5908,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
                     codexOnDecline, canDefer || codexPeer !== null,
                     { queueMs, arrivedAt },
+                    true,
                   );
                 } else {
                   served = await forwardToCodex(
@@ -5894,12 +5924,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     effortForCodex(lastWire.effort ?? codexKeyEffort),
                     codexGuard,
                     { queueMs, arrivedAt },
+                    true,
                   );
                 }
                 if (served || !codexPeer) break;
                 priorCodexAlias = codexSeat.alias;
                 const fresh = await getFreshCodexAccount(codexPeer).catch(() => null);
-                if (!fresh || !sameCodexRouteLogin(codexPeer, fresh)) { refuseChangedCodexSeat(); return; }
+                if (!fresh) {
+                  refuseUnavailableCodexSeat('The selected ChatGPT retry seat could not refresh its credentials.');
+                  return;
+                }
+                if (!sameCodexRouteLogin(codexPeer, fresh)) { refuseUnavailableCodexSeat(); return; }
                 codexSeat = fresh;
               }
             }
