@@ -690,14 +690,10 @@ function codexSeatAboveFloor(seat: CodexAccountCredentials, now: number): boolea
 }
 
 /**
- * The seat a new conversation forwards to when load may choose it.
- *
- * `first` is the seat the request was routed on, the first in the strategy
- * order. Another seat replaces it only when it is above the headroom floor as
- * `first` is, is less busy, and `standsIn(seat)` says the request, routed as
- * it already is, can be forwarded to that seat unchanged. So load decides
- * WHICH seat serves and never WHAT a request is routed on, and an idle pool
- * forwards to `first` exactly as it did before load was read.
+ * Rank eligible stand-ins in strategy order. A new conversation moves only
+ * to a less busy seat. At the threshold, a bound conversation can borrow any
+ * eligible peer and uses the routed seat if none qualifies. Either way the
+ * routed seat and its stand-in must be above the headroom floor.
  */
 function leastBusyCodexSeat(
   first: CodexAccountCredentials,
@@ -712,7 +708,7 @@ function leastBusyCodexSeat(
   for (const seat of others) {
     if (seat.alias === first.alias || !codexSeatAboveFloor(seat, now)) continue;
     const load = codexSeatLoad(seat.alias, now);
-    // Asked only of a seat that would win on load, so an idle pool asks nothing.
+    // A new conversation on an idle seat has no less busy peer to check.
     if (load < bestLoad && standsIn(seat)) {
       best = seat;
       bestLoad = load;
@@ -891,14 +887,14 @@ export interface CodexSeatClaim {
 
 /**
  * Hold a seat for a request that is routed to the subscription and about to
- * forward. The seat is `routed`, the one the request was routed on, unless
- * `standsIn` is given and a less busy seat passes it (leastBusyCodexSeat).
+ * forward. The seat is `routed` unless a stand-in qualifies under the rule
+ * for a new conversation or the threshold for a conversation already bound.
  *
  * A caller whose seat came from a pin passes no `standsIn`. For a bound
  * stateless conversation, `allowOverflow` enables a temporary seat at the
  * local threshold. A request with a new conversation (`stickyKey`) passes
- * the `binding` its pick made, and is given
- * another seat only while that binding is its alone. The binding itself moves
+ * the `binding` its pick made, and is given another seat only while that
+ * binding is its alone. The binding itself moves
  * at `settle`, not here, so a request of the same conversation picked in
  * between is still given the routed seat and this one then stays there too.
  *

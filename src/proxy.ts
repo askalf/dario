@@ -63,6 +63,7 @@ import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESS
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
 import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
+  codexCooldownRemainingMs,
   setCodexRouting,
 } from './codex-accounts.js';
 import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
@@ -5880,9 +5881,23 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     loadCodexAccount(routed.alias),
                     codexClaim.temporary && standIn ? loadCodexAccount(standIn.alias) : null,
                   ]);
-                  if (!currentRouted || codexGrantKey(currentRouted) !== codexGrantKey(routed)) {
+                  if (!currentRouted || codexGrantKey(currentRouted) !== codexGrantKey(routed)
+                    || (!Number.isFinite(routed.grantedAt) &&
+                      (currentRouted.accessToken !== routed.accessToken || currentRouted.refreshToken !== routed.refreshToken))) {
                     res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
                     res.end(JSON.stringify({ error: { type: 'upstream_unavailable', message: 'The routed ChatGPT seat changed before forwarding. Retry the request.' } }));
+                    return;
+                  }
+                  const routedCooldownMs = codexCooldownRemainingMs(routed.alias);
+                  if (routedCooldownMs > 0) {
+                    const output = isResponses ? rawRes : res;
+                    const error = { type: 'rate_limit_error', message: 'The bound ChatGPT seat is rate-limited.' };
+                    output.writeHead(429, {
+                      ...JSON_HEADERS,
+                      'Access-Control-Allow-Origin': corsOrigin,
+                      'retry-after': String(Math.ceil(routedCooldownMs / 1000)),
+                    });
+                    output.end(JSON.stringify(isOpenAI || isResponses ? { error } : { type: 'error', error }));
                     return;
                   }
                   if (codexClaim.temporary) {

@@ -385,9 +385,16 @@ header('a turn never forwards on a bound login that changes while a stand-in loa
   const updateLogin = {
     removed: () => rm(alphaPath),
     replaced: () => writeFile(alphaPath, JSON.stringify({ ...seat('alpha'), grantedAt: GRANTED_AT + 1 })),
+    'replaced legacy': () => writeFile(alphaPath, JSON.stringify({
+      ...seat('alpha'), grantedAt: undefined, accessToken: 'codex-at-alpha-replacement',
+    })),
   };
-  for (const [change, standInRefreshes] of [['removed', true], ['replaced', true], ['removed', false]]) {
+  for (const [change, standInRefreshes] of [['removed', true], ['replaced', true], ['removed', false], ['replaced legacy', true]]) {
     const text = `changing seat ${Math.random()}`;
+    accounts._resetCodexRefreshFailuresForTest();
+    if (change === 'replaced legacy') {
+      await writeFile(alphaPath, JSON.stringify({ ...seat('alpha'), grantedAt: undefined }));
+    }
     await askChat(MODEL, text);
     await writeSeat('bravo', Date.now() - 60_000);
     const refreshesBefore = state.refreshes;
@@ -410,6 +417,50 @@ header('a turn never forwards on a bound login that changes while a stand-in loa
       await writeSeat('bravo');
     }
     check('temporary holds clear on a changed login', await noneHeld(), loads());
+  }
+}
+
+header('a bound seat that cools during stand-in refresh stops the turn before forwarding');
+{
+  const routes = [
+    ['chat/completions', (text) => ({ model: MODEL, messages: [{ role: 'user', content: text }] }), true],
+    ['responses', (text) => ({ model: MODEL, input: text, stream: true, store: false }), false],
+  ];
+  for (const [path, body, refreshed] of routes) {
+    const ask = (text) => fetch(`http://127.0.0.1:${PROXY_PORT}/v1/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body(text)),
+    });
+    const text = `cooling bound seat ${path}`;
+    accounts._resetCodexRefreshFailuresForTest();
+    await (await ask(text)).text();
+    await writeSeat('bravo', Date.now() - 60_000);
+    const refreshesBefore = state.refreshes;
+    state.beforeRefresh = () => {
+      accounts.noteCodexDecline('alpha', 43_000);
+      return refreshed;
+    };
+    state.seen.length = 0;
+    busy('alpha', 4);
+    try {
+      const response = await ask(text);
+      await response.text();
+      const retryAfter = Number(response.headers.get('retry-after'));
+      check(`${path}: the stand-in attempted refresh exactly once`, state.refreshes === refreshesBefore + 1);
+      check(`${path}: the turn returns a local 429 with the bound seat's cool-down`,
+        response.status === 429 && retryAfter > 0 && retryAfter <= 43, `${response.status} ${retryAfter}`);
+      check(`${path}: no seat received the turn`, state.seen.length === 0, servedBy());
+    } finally {
+      idle('alpha', 4);
+      state.beforeRefresh = null;
+      accounts.clearCodexDecline('alpha');
+      await writeSeat('bravo');
+    }
+    check(`${path}: temporary holds clear after the local 429`, await noneHeld(), loads());
+    state.seen.length = 0;
+    await (await ask(text)).text();
+    check(`${path}: the next turn uses the original seat once it is askable`, servedBy() === 'alpha', servedBy());
   }
 }
 
