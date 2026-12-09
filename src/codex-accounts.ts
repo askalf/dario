@@ -29,7 +29,7 @@ import { credentialsAreNewer, grantedAfter } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
-import { codexGrantKey } from './codex-identity.js';
+import { codexAccountKey, codexGrantKey } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -703,11 +703,12 @@ function leastBusyCodexSeat(
   first: CodexAccountCredentials,
   others: readonly CodexAccountCredentials[],
   standsIn: (seat: CodexAccountCredentials) => boolean,
-  now: number = Date.now(),
+  now: number,
+  overflow: boolean,
 ): CodexAccountCredentials {
   if (!codexSeatAboveFloor(first, now)) return first;
   let best = first;
-  let bestLoad = codexSeatLoad(first.alias, now);
+  let bestLoad = overflow ? Infinity : codexSeatLoad(first.alias, now);
   for (const seat of others) {
     if (seat.alias === first.alias || !codexSeatAboveFloor(seat, now)) continue;
     const load = codexSeatLoad(seat.alias, now);
@@ -820,6 +821,7 @@ export async function selectCodexAccount(
 export interface CodexPick {
   account: CodexAccountCredentials;
   fromOrder: boolean;
+  fromBinding: boolean;
   /** The mark of the binding this pick made for its conversation; null when it made none. */
   binding: symbol | null;
 }
@@ -832,7 +834,7 @@ export async function pickCodexAccount(
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
     const one = await loadCodexAccount(alias);
-    if (one) return { account: one, fromOrder: false, binding: null };
+    if (one) return { account: one, fromOrder: false, fromBinding: false, binding: null };
   }
   const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
@@ -847,7 +849,7 @@ export async function pickCodexAccount(
       codexUnsharedBindings.delete(key);
       // A binding to a seat that has since been removed falls through to a
       // fresh pick rather than failing the request.
-      if (hit) return { account: hit, fromOrder: false, binding: null };
+      if (hit) return { account: hit, fromOrder: false, fromBinding: true, binding: null };
       codexSticky.delete(key);
     }
   }
@@ -860,23 +862,23 @@ export async function pickCodexAccount(
     binding = Symbol(key);
     codexUnsharedBindings.set(key, binding);
   }
-  return { account: free, fromOrder: true, binding };
+  return { account: free, fromOrder: true, fromBinding: false, binding };
 }
 
 /** A seat held for one request that is about to forward. */
 export interface CodexSeatClaim {
   /** The seat the request has now. */
   account: CodexAccountCredentials;
+  /** This request may use another seat while leaving its conversation bound to the routed seat. */
+  readonly temporary: boolean;
   /** Drop this request's hold. Safe to call more than once. */
   release(): void;
   /**
-   * Make a seat load chose the request's seat for good: its conversation is
-   * bound to it from here. `loaded` is the seat's credentials as they were
+   * Confirm the seat load chose and bind a new conversation to it. A temporary
+   * seat never changes the binding. `loaded` is the credentials as they were
    * loaded for the forward. False, with nothing changed, when the seat has
-   * started cooling or has gone under the headroom floor, or the
-   * conversation's binding is no longer this request's alone; the caller then
-   * goes back to the routed seat. True, with nothing to do, when the request
-   * has the routed seat.
+   * stopped qualifying while credentials loaded. The caller then goes back to
+   * the routed seat. True, with nothing to do, when it already has that seat.
    */
   settle(loaded?: CodexAccountCredentials): boolean;
   /**
@@ -892,9 +894,10 @@ export interface CodexSeatClaim {
  * forward. The seat is `routed`, the one the request was routed on, unless
  * `standsIn` is given and a less busy seat passes it (leastBusyCodexSeat).
  *
- * `standsIn` is for a new conversation only: a caller whose seat came from a
- * pin or a binding passes none and keeps its seat. A request with a
- * conversation (`stickyKey`) passes the `binding` its pick made, and is given
+ * A caller whose seat came from a pin passes no `standsIn`. For a bound
+ * stateless conversation, `allowOverflow` enables a temporary seat at the
+ * local threshold. A request with a new conversation (`stickyKey`) passes
+ * the `binding` its pick made, and is given
  * another seat only while that binding is its alone. The binding itself moves
  * at `settle`, not here, so a request of the same conversation picked in
  * between is still given the routed seat and this one then stays there too.
@@ -907,27 +910,50 @@ export async function claimCodexSeat(
   opts?: {
     stickyKey?: string | null;
     binding?: symbol | null;
+    allowOverflow?: boolean;
     standsIn?: (seat: CodexAccountCredentials) => boolean;
   },
 ): Promise<CodexSeatClaim> {
   const key = opts?.stickyKey ?? null;
   const ownsBinding = (): boolean =>
     key === null || (opts?.binding != null && codexUnsharedBindings.get(key) === opts.binding);
+  const overflow = opts?.allowOverflow === true;
+  const configured = process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT?.trim();
+  const threshold = configured && /^\d+$/.test(configured) && Number.isSafeInteger(Number(configured))
+    ? Number(configured) : 4;
+  const routedAccount = overflow ? codexAccountKey(routed) : null;
+  const standsIn = (seat: CodexAccountCredentials): boolean =>
+    (routedAccount === null || routedAccount !== codexAccountKey(seat)) && (opts?.standsIn?.(seat) ?? false);
+  const canChoose = (now: number): boolean => {
+    if (!opts?.standsIn || !codexStrategySharesLoad() || codexCooldowns.isCooled(routed.alias)) return false;
+    const load = codexSeatLoad(routed.alias, now);
+    return overflow
+      ? threshold > 0 && key !== null && codexSticky.get(key) === routed.alias && load >= threshold
+      : ownsBinding() && load > 0;
+  };
+
   let chosen = routed;
-  // A routed seat with no load keeps the request: no seat can be less busy.
-  if (opts?.standsIn && codexStrategySharesLoad() && ownsBinding() && !codexCooldowns.isCooled(routed.alias) && codexSeatLoad(routed.alias) > 0) {
-    const askable = orderCodexSeats(await loadAllCodexAccounts()).filter((c) => !codexCooldowns.isCooled(c.alias));
-    chosen = leastBusyCodexSeat(routed, askable, opts.standsIn);
+  if (canChoose(Date.now())) {
+    const all = await loadAllCodexAccounts();
+    const now = Date.now();
+    if (canChoose(now)) {
+      const askable = orderCodexSeats(all, now).filter((c) => !codexCooldowns.isCooled(c.alias));
+      chosen = leastBusyCodexSeat(routed, askable, standsIn, now, overflow);
+    }
   }
   let drop = holdCodexSeat(chosen.alias);
   const claim: CodexSeatClaim = {
     account: chosen,
+    get temporary() { return overflow && claim.account.alias !== routed.alias; },
     release: () => drop(),
-    settle: (loaded) => {
+    settle: (loaded = claim.account) => {
       if (claim.account.alias === routed.alias) return true;
-      if (codexCooldowns.isCooled(claim.account.alias) || !ownsBinding()) return false;
-      // A reading taken while the seat's credentials were loading may have put it under the floor.
-      if (!codexSeatAboveFloor(loaded ?? claim.account, Date.now())) return false;
+      const now = Date.now();
+      if (codexCooldowns.isCooled(claim.account.alias) || !codexSeatAboveFloor(loaded, now)) return false;
+      if (overflow) {
+        return canChoose(now) && codexSeatAboveFloor(routed, now) && standsIn(loaded);
+      }
+      if (!ownsBinding()) return false;
       if (key) bindCodexSticky(key, claim.account.alias);
       return true;
     },

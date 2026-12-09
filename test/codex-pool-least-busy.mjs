@@ -11,6 +11,7 @@ const sandbox = await mkdtemp(join(tmpdir(), 'dario-codex-least-busy-'));
 process.env['HOME'] = sandbox;
 process.env['USERPROFILE'] = sandbox;
 delete process.env['DARIO_CODEX_ACCOUNT'];
+delete process.env['DARIO_CODEX_MAX_INFLIGHT_PER_SEAT'];
 const accountsDir = join(sandbox, '.dario', 'codex-accounts');
 await mkdir(accountsDir, { recursive: true });
 
@@ -358,6 +359,44 @@ header('a pinned seat is held, and load does not move it');
   claim.release();
   codexInFlightEnd('charlie');
   delete process.env['DARIO_CODEX_ACCOUNT'];
+}
+
+header('a temporary seat is rechecked after asynchronous work');
+{
+  _resetCodexPoolForTest();
+  const stickyKey = 'overflow';
+  const alpha = (await pickCodexAccount(undefined, { stickyKey })).account;
+  for (let i = 0; i < 4; i++) codexInFlightStart('alpha');
+  const tryOverflow = () => claimCodexSeat(alpha, { stickyKey, allowOverflow: true, standsIn: any });
+
+  const pending = tryOverflow();
+  codexInFlightEnd('alpha');
+  const stayed = await pending;
+  check('the turn stays on alpha if its load falls below the threshold during seat discovery',
+    stayed.account.alias === 'alpha' && !stayed.temporary);
+  stayed.release();
+  codexInFlightStart('alpha');
+
+  const claim = await tryOverflow();
+  check('the temporary claim chose bravo by strategy order on a load tie', claim.temporary && claim.account.alias === 'bravo');
+  for (let i = 0; i < 3; i++) codexInFlightStart('bravo');
+  check('the claim itself does not make bravo as busy as alpha', claim.settle() === true);
+  check('confirming the temporary seat leaves the binding on alpha', codexStickyAliasFor(stickyKey) === 'alpha');
+  codexInFlightStart('bravo');
+  check('the temporary seat remains eligible when other traffic makes it just as busy', claim.settle() === true);
+  codexInFlightEnd('alpha');
+  check('the temporary seat is rejected once the bound seat drops below the threshold', claim.settle() === false);
+  codexInFlightStart('alpha');
+
+  claim.backToRouted();
+  check('the temporary hold is gone and only the other requests remain on bravo', codexSeatLoad('bravo') === 4);
+  check('the returned claim holds alpha', !claim.temporary && codexSeatLoad('alpha') === 5);
+  claim.release();
+  for (let i = 0; i < 4; i++) {
+    codexInFlightEnd('alpha');
+    codexInFlightEnd('bravo');
+  }
+  check('all seats are clear', codexSeatLoad('alpha') === 0 && codexSeatLoad('bravo') === 0, loads());
 }
 
 await rm(sandbox, { recursive: true, force: true });

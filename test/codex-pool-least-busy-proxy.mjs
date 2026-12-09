@@ -36,6 +36,14 @@ const codexStub = createServer(async (req, res) => {
   const alias = bearerAlias(req);
   if (req.url.startsWith('/oauth/token')) {
     state.refreshes++;
+    if (state.beforeRefresh) {
+      const succeeded = await state.beforeRefresh();
+      if (succeeded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ access_token: 'codex-at-bravo', refresh_token: 'codex-rt-bravo', expires_in: 21600 }));
+        return;
+      }
+    }
     res.writeHead(400, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'refresh token revoked' }));
     return;
@@ -58,6 +66,7 @@ const codexStub = createServer(async (req, res) => {
         res.end(JSON.stringify({ error: { message: `Previous response ${body.previous_response_id} not found.`, type: 'invalid_request_error' } }));
         return;
       }
+      if (state.holdAlpha && alias === 'alpha' && Array.isArray(body.input) && body.input.some((m) => JSON.stringify(m).includes(state.holdText))) await state.holdAlpha;
       if (state.delayMs) await sleep(state.delayMs);
       const id = `resp_${alias}_${++state.responses}`;
       state.lastId = id;
@@ -275,6 +284,133 @@ header('requests of one new conversation sent at once are all served by one seat
   check('all three are served', statuses.every((s) => s === 200), statuses.join(','));
   check('by one seat, whichever it is', state.seen.length === 3 && new Set(state.seen.map((s) => s.alias)).size === 1, servedBy());
   check('no seat is held or in flight afterwards', await noneHeld(), loads());
+}
+
+header('a bound stateless conversation overflows only while its seat is at the local threshold');
+{
+  const text = `overlap ${Math.random()}`;
+  const stateless = { store: false };
+  await askResponses(stateless, text);
+  const inflight = [];
+  const waitForwards = async (count) => {
+    for (let i = 0; i < 250 && state.seen.length < count; i++) await sleep(20);
+    if (state.seen.length !== count) throw new Error(`expected ${count} forwards, saw ${servedBy()}`);
+  };
+  let releaseAlpha;
+  try {
+    state.seen.length = 0;
+    state.holdText = text;
+    state.holdAlpha = new Promise((resolve) => { releaseAlpha = resolve; });
+    for (let count = 1; count <= 4; count++) {
+      inflight.push(askResponses(stateless, text));
+      await waitForwards(count);
+    }
+    check('the first four overlapping forwards all use alpha', servedBy() === 'alpha,alpha,alpha,alpha', servedBy());
+    inflight.push(askResponses(stateless, text));
+    await waitForwards(5);
+    check('the fifth overlapping forward uses bravo at the default threshold', state.seen[4].alias === 'bravo', servedBy());
+  } finally {
+    releaseAlpha();
+    await Promise.all(inflight);
+    state.holdAlpha = null;
+  }
+  state.seen.length = 0;
+  check('the next turn returns to alpha after the forwards finish', await askResponses(stateless, text) === 200 && servedBy() === 'alpha', servedBy());
+  check('all forwarding counts and claims are cleared', await noneHeld(), loads());
+}
+
+header('bound overflow counts pending holds and honors the seat eligibility rules');
+{
+  const text = `threshold ${Math.random()}`;
+  await askChat(MODEL, text);
+  const [alpha, bravo] = await accounts.loadAllCodexAccounts().then((seats) =>
+    ['alpha', 'bravo'].map((alias) => seats.find((seat) => seat.alias === alias)));
+  const holds = await Promise.all(Array.from({ length: 4 }, () => accounts.claimCodexSeat(alpha)));
+  const bravoHolds = await Promise.all(Array.from({ length: 3 }, () => accounts.claimCodexSeat(bravo)));
+  const expect = async (name, alias, ask = () => askChat(MODEL, text)) => {
+    state.seen.length = 0;
+    check(name, await ask() === 200 && servedBy() === alias, servedBy());
+  };
+  try {
+    await expect('four pending assignments trigger overflow even when the peer is only one claim lighter', 'bravo');
+    busy('bravo');
+    try {
+      await expect('a peer tied with the bound seat takes the turn', 'bravo');
+      busy('bravo');
+      try {
+        await expect('the only eligible peer takes the turn even if it is busier', 'bravo');
+      } finally {
+        idle('bravo');
+      }
+    } finally {
+      idle('bravo');
+    }
+    accounts.noteCodexDecline('bravo', 60_000);
+    await expect('a cooling peer and an idle unequal catalog do not take the turn', 'alpha');
+    accounts.clearCodexDecline('bravo');
+    headroom('bravo', 100);
+    await expect('a peer under the headroom floor does not take the turn', 'alpha');
+    headroom('bravo', 40);
+    process.env.DARIO_CODEX_ACCOUNT = 'alpha';
+    await expect('an explicitly pinned seat keeps the turn', 'alpha');
+    delete process.env.DARIO_CODEX_ACCOUNT;
+    process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT = '0';
+    await expect('zero disables bound overflow', 'alpha');
+    process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT = '5';
+    await expect('a configured threshold above the seat load keeps the turn', 'alpha');
+    delete process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT;
+    for (const strategy of ['fill-first', 'expiring-first']) {
+      accounts.setCodexRouting({ strategy, floor: 0.05 });
+      await expect(`${strategy} keeps the bound seat`, 'alpha');
+    }
+    accounts.setCodexRouting({ strategy: 'headroom', floor: 0.05 });
+    const storedText = `stored threshold ${Math.random()}`;
+    await expect('a stored thread keeps the routed seat at the threshold', 'alpha', () => askResponses({}, storedText));
+    const stored = state.lastId;
+    await expect('a stored follow-up stays on its own seat at the threshold', 'alpha',
+      () => askResponses({ store: false, previous_response_id: stored }, storedText));
+  } finally {
+    for (const hold of [...holds, ...bravoHolds]) hold.release();
+    delete process.env.DARIO_CODEX_ACCOUNT;
+    delete process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT;
+    accounts.clearCodexDecline('bravo');
+    headroom('bravo', 40);
+  }
+  check('no claims leaked after the eligibility checks', await noneHeld(), loads());
+}
+
+header('a turn never forwards on a bound login that changes while a stand-in loads');
+{
+  const alphaPath = join(seatsDir, 'alpha.json');
+  const updateLogin = {
+    removed: () => rm(alphaPath),
+    replaced: () => writeFile(alphaPath, JSON.stringify({ ...seat('alpha'), grantedAt: GRANTED_AT + 1 })),
+  };
+  for (const [change, standInRefreshes] of [['removed', true], ['replaced', true], ['removed', false]]) {
+    const text = `changing seat ${Math.random()}`;
+    await askChat(MODEL, text);
+    await writeSeat('bravo', Date.now() - 60_000);
+    const refreshesBefore = state.refreshes;
+    state.beforeRefresh = async () => {
+      await updateLogin[change]();
+      return standInRefreshes;
+    };
+    busy('alpha', 4);
+    state.seen.length = 0;
+    try {
+      const status = await askChat(MODEL, text);
+      const label = `${change} login (stand-in refresh ${standInRefreshes ? 'succeeded' : 'failed'})`;
+      check(`${label}: the mutation ran during refresh`, state.refreshes === refreshesBefore + 1);
+      check(`${label}: the turn returns a local 503 without forwarding`, status === 503 && state.seen.length === 0,
+        `${status} ${servedBy()}`);
+    } finally {
+      state.beforeRefresh = null;
+      idle('alpha', 4);
+      await writeSeat('alpha');
+      await writeSeat('bravo');
+    }
+    check('temporary holds clear on a changed login', await noneHeld(), loads());
+  }
 }
 
 header('a /v1/responses request that may belong to a stored thread keeps the pick the order gives');
