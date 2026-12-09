@@ -23,11 +23,11 @@ import { homedir } from 'node:os';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { detectCCOAuthConfig } from './cc-oauth-detect.js';
-import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry } from './oauth.js';
+import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry, type CredentialsFile } from './oauth.js';
 import { openBrowser } from './open-browser.js';
 import { redactSecrets } from './redact.js';
 import { durableWriteFile } from './durable-write.js';
-import { withAccountLock } from './account-lock.js';
+import { AccountLockedError, withAccountLock } from './account-lock.js';
 
 const MANUAL_REDIRECT_URI = 'https://platform.claude.com/oauth/code/callback';
 
@@ -65,12 +65,13 @@ export interface AccountCredentials {
   /** Epoch ms of the OAuth grant; see OAuthTokens.grantedAt / refresh-grant.ts. */
   grantedAt?: number;
   /**
-   * SHA-256 (hex) of the whole refresh token a sign-in again (`--force-reauth`)
-   * replaced on this seat, never the token itself. Another store (Claude Code's
-   * own) can still hold that old grant's token, and nothing else tells it apart
-   * from a fresh login there: the startup resync never takes it back.
+   * SHA-256 (hex) of each whole refresh token a sign-in again (`--force-reauth`)
+   * replaced on this seat, never the tokens themselves; every sign-in again adds
+   * one. Another store (Claude Code's own) can still hold such an old grant's
+   * token, and nothing else tells it apart from a fresh login there: the
+   * startup resync never takes one back.
    */
-  replacedRefreshTokenSha256?: string;
+  replacedRefreshTokenHashes?: string[];
   /**
    * Anthropic organization behind the token (`anthropic-organization-id` on
    * responses), observed by the proxy the first time the seat serves and
@@ -1191,6 +1192,11 @@ function refreshTokenSha256(refreshToken: string): string {
   return createHash('sha256').update(refreshToken).digest('hex');
 }
 
+function replacedHashes(acc: AccountCredentials): string[] {
+  const list = acc.replacedRefreshTokenHashes;
+  return Array.isArray(list) ? list.filter((h): h is string => typeof h === 'string') : [];
+}
+
 async function saveRegrantedAccount(
   alias: string,
   profile: OAuthProfile | null,
@@ -1209,7 +1215,7 @@ async function saveRegrantedAccount(
     }
     const next: AccountCredentials = {
       ...build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom }),
-      replacedRefreshTokenSha256: refreshTokenSha256(current.refreshToken),
+      replacedRefreshTokenHashes: [...new Set([...replacedHashes(current), refreshTokenSha256(current.refreshToken)])],
     };
     await writeAccountFile(path, next);
     return next;
@@ -1424,18 +1430,35 @@ export async function ensureLoginCredentialsInPool(
  * back-filled snapshot.
  */
 export async function resyncLoginFromCredentialsIfStale(): Promise<
-  'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale'
+  'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale' | 'busy'
 > {
   const aliases = await listAccountAliases();
   if (aliases.length === 0) return 'no-pool';
   if (!aliases.includes(MIGRATED_LOGIN_ALIAS)) return 'no-login';
 
-  const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
-  if (!loginAcc) return 'no-login';
-
   const creds = await loadCredentials();
   const tok = creds?.claudeAiOauth;
   if (!tok?.accessToken || !tok?.refreshToken) return 'no-creds';
+
+  // The seat is read, compared and written holding its lock, after the credentials are read:
+  // a sign-in again in another process that lands meanwhile is what gets compared, not
+  // overwritten. A seat removed meanwhile stays removed.
+  const path = safeAliasPath(MIGRATED_LOGIN_ALIAS)!;
+  try {
+    return await lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, () => resyncLoginSeat(path, tok));
+  } catch (err) {
+    // Another writer held the seat past the wait: leave it as it is, as for a stale credentials.json.
+    if (err instanceof AccountLockedError) return 'busy';
+    throw err;
+  }
+}
+
+async function resyncLoginSeat(
+  path: string,
+  tok: NonNullable<CredentialsFile['claudeAiOauth']>,
+): Promise<'no-login' | 'in-sync' | 'resynced' | 'creds-stale'> {
+  const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
+  if (!loginAcc) return 'no-login';
 
   if (
     loginAcc.accessToken === tok.accessToken &&
@@ -1455,22 +1478,10 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
   if (credentialsAreNewer(loginAcc, tok)) {
     return 'creds-stale';
   }
-  // The token a sign-in again replaced never comes back, whatever its expiry: Claude Code's
-  // own store keeps it until Claude Code signs in again itself, and while it is still valid
-  // it looks like a fresh login.
-  if (loginAcc.replacedRefreshTokenSha256 && refreshTokenSha256(tok.refreshToken) === loginAcc.replacedRefreshTokenSha256) {
-    return 'creds-stale';
-  }
-  // A login.json with a grant time (a sign-in through dario, which records one) stands
-  // against a token without one: a mirror the freshness check kept can still hold an older
-  // grant's token, expiring later. An expired access token says nothing about its refresh
-  // token, so the seat keeps its place once both have expired too. Only an expired seat
-  // against another token that is still valid takes it, so a fresh Claude Code login is
-  // imported as before.
-  const loginDated = typeof loginAcc.grantedAt === 'number' && Number.isFinite(loginAcc.grantedAt);
-  const tokDated = typeof tok.grantedAt === 'number' && Number.isFinite(tok.grantedAt);
-  const now = Date.now();
-  if (loginDated && !tokDated && !(loginAcc.expiresAt <= now && tok.expiresAt > now)) {
+  // A token a sign-in again replaced never comes back, whatever its expiry: Claude Code's own
+  // store keeps it until Claude Code signs in again itself, and while it is still valid it
+  // looks like a fresh login. Any other token is taken by the rule above, as before.
+  if (replacedHashes(loginAcc).includes(refreshTokenSha256(tok.refreshToken))) {
     return 'creds-stale';
   }
 
@@ -1478,7 +1489,7 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
   // single-account path refreshed it and the pool snapshot is stale. Overwrite,
   // preserving deviceId/accountUuid (they don't rotate with token refresh;
   // they're pool-internal identity).
-  await saveAccount({
+  await writeAccountFile(path, {
     alias: MIGRATED_LOGIN_ALIAS,
     accessToken: tok.accessToken,
     refreshToken: tok.refreshToken,
@@ -1488,6 +1499,8 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
     accountUuid: loginAcc.accountUuid,
     grantedAt: tok.grantedAt ?? loginAcc.grantedAt,
     organizationId: loginAcc.organizationId,
+    // The replaced tokens stay refused under the grant taken here too.
+    ...(loginAcc.replacedRefreshTokenHashes ? { replacedRefreshTokenHashes: replacedHashes(loginAcc) } : {}),
   });
   return 'resynced';
 }
