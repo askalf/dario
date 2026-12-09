@@ -33,7 +33,7 @@ import { join } from 'node:path';
 import type { ServerResponse } from 'node:http';
 
 import { forwardToCodex, isCodexModel } from './codex-backend.js';
-import { codexWireModel, resolveCodexRoute } from './codex-routing.js';
+import { codexWireModel, currentCodexDispatchCredentials, resolveCodexRoute } from './codex-routing.js';
 import { effortForCodex } from './effort.js';
 
 /** Request header that arms a comparison: `x-dario-compare: <model>`. */
@@ -97,13 +97,13 @@ export function readCompareTarget(headers: Record<string, unknown>): string | nu
  * JSON — the caller then skips the comparison rather than sending something it
  * could not read.
  */
-export function withModel(body: Buffer, model: string): Buffer | null {
+export function withModel(body: Buffer, model: string, chatEffort?: string): Buffer | null {
   try {
     const parsed = JSON.parse(body.toString()) as Record<string, unknown>;
     if (typeof parsed !== 'object' || parsed === null) return null;
     // A comparison is always non-streaming: nobody is watching it arrive, and a
     // single JSON body is far easier to diff later than two SSE transcripts.
-    return Buffer.from(JSON.stringify({ ...parsed, model, stream: false }));
+    return Buffer.from(JSON.stringify({ ...parsed, model, stream: false, ...(chatEffort ? { reasoning_effort: chatEffort } : {}) }));
   } catch {
     return null;
   }
@@ -210,11 +210,14 @@ export async function runCompare(opts: {
   body: Buffer;
   shape: 'openai' | 'anthropic';
   targetModel: string;
+  allows?: (model: string) => boolean;
   corsOrigin: string;
   timeoutMs: number;
   verbose: boolean;
 }): Promise<{ side: CompareSide | null; skipped?: string }> {
   try {
+    const denied = 'The comparison model is not allowed for this key';
+    if (opts.allows && !opts.allows(opts.targetModel)) return { side: null, skipped: denied };
     const route = await resolveCodexRoute(opts.targetModel, null, false);
     if (!route) return { side: null, skipped: 'ChatGPT seat routing changed while preparing the comparison' };
     if (!route.seat) return { side: null, skipped: 'no Codex account configured' };
@@ -224,13 +227,17 @@ export async function runCompare(opts: {
       return { side: null, skipped: `${opts.targetModel} is not available on the configured ChatGPT subscription` };
     }
 
-    const body = withModel(opts.body, wire.model);
+    if (opts.allows && !opts.allows(wire.model)) return { side: null, skipped: denied };
+    const effort = effortForCodex(wire.effort);
+    const body = withModel(opts.body, wire.model, opts.shape === 'openai' ? effort : undefined);
     if (!body) return { side: null, skipped: 'request body is not JSON' };
+    const current = await currentCodexDispatchCredentials(creds);
+    if (!current) return { side: null, skipped: 'ChatGPT seat routing changed while preparing the comparison' };
 
     const { sink, side } = captureSink();
     await forwardToCodex(
-      {} as never, sink, body, creds, opts.corsOrigin, {},
-      opts.timeoutMs, opts.verbose, opts.shape, undefined, false, undefined, undefined, effortForCodex(wire.effort),
+      {} as never, sink, body, current, opts.corsOrigin, {},
+      opts.timeoutMs, opts.verbose, opts.shape, undefined, false, undefined, undefined, effort,
     );
     return { side: side() };
   } catch (err) {

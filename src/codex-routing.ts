@@ -1,5 +1,5 @@
 import {
-  codexCooldownRemainingMs, codexStickyAliasFor, CodexCredentialsUnavailableError,
+  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexStickyAliasFor, CodexCredentialsUnavailableError,
   getFreshCodexAccount, loadAllCodexAccounts, loadCodexAccount, orderCodexSeats, type CodexAccountCredentials,
 } from './codex-accounts.js';
 import { cachedCodexCatalog, getCodexModelSlugs, isCodexModel, prewarmCodexCatalog } from './codex-backend.js';
@@ -46,6 +46,17 @@ async function discoverCatalog(account: CodexAccountCredentials): Promise<Catalo
   return loaded.loaded
     ? { ...loaded, account: loaded.loaded, slugs: await getCodexModelSlugs(loaded.loaded) }
     : loaded;
+}
+
+export function sameCodexRouteLogin(expected: CodexAccountCredentials, candidate: CodexAccountCredentials): boolean {
+  if (candidate.alias !== expected.alias || codexGrantKey(candidate) !== codexGrantKey(expected)) return false;
+  return (Number.isSafeInteger(expected.grantedAt) && (expected.grantedAt ?? 0) > 0)
+    || (candidate.accessToken === expected.accessToken && candidate.refreshToken === expected.refreshToken);
+}
+
+export async function currentCodexDispatchCredentials(expected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
+  const current = await loadCodexAccount(expected.alias);
+  return current && sameCodexRouteLogin(expected, current) && !codexAccountNeedsRefresh(current) ? current : null;
 }
 
 function changedGrant(seat: CatalogSeat): boolean {
@@ -126,8 +137,8 @@ export async function resolveCodexRoute(
     const loaded = await loadCredentials(seat);
     if (changedGrant(loaded)) return null;
     if (loaded.loaded) {
-      const current = await loadCodexAccount(seat.account.alias);
-      if (!current || codexGrantKey(current) !== codexGrantKey(loaded.loaded)) return null;
+      const current = await currentCodexDispatchCredentials(loaded.loaded);
+      if (!current) return null;
       const remaining = codexCooldownRemainingMs(seat.account.alias);
       if (remaining > 0) {
         if (!cooling?.retryAfterMs || remaining < cooling.retryAfterMs) {
@@ -136,7 +147,7 @@ export async function resolveCodexRoute(
         continue;
       }
       return {
-        ...route, seat: loaded, creds: loaded.loaded,
+        ...route, seat: loaded, creds: current,
         fromOrder: !pin && seat.account.alias !== bound,
       };
     }

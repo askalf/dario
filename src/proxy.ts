@@ -65,7 +65,7 @@ import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh
   codexSeatStatus,
   setCodexRouting,
 } from './codex-accounts.js';
-import { CODEX_ROUTE_ATTEMPTS, codexWireModel, resolveCodexRoute, type CodexRoute } from './codex-routing.js';
+import { CODEX_ROUTE_ATTEMPTS, codexWireModel, currentCodexDispatchCredentials, resolveCodexRoute, sameCodexRouteLogin, type CodexRoute } from './codex-routing.js';
 import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
@@ -4854,11 +4854,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
        * The picks already judge each candidate as it would be sent; this catches any rewrite after
        * them. True when it refused and answered the client.
        */
-      const fallbackWireRefused = (wire: () => string): boolean => {
+      const fallbackWireRefused = (wire: () => string, codexRetry = false): boolean => {
         if (!fallbackAllows) return false;
         // Every continuation leg is a replay of the client's request under the list it carries,
         // whatever model the hop names, and so is the family fallback's re-send.
-        const byFallback = res.getHeader('x-dario-pool-fallback') !== undefined
+        const byFallback = codexRetry || res.getHeader('x-dario-pool-fallback') !== undefined
           || res.getHeader('x-dario-family-fallback') !== undefined
           || requestDepth > 0
           || req.headers[FAMILY_FALLBACK_LEG_HEADER] !== undefined;
@@ -5543,6 +5543,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           body: compareRequestBody,
           shape: compareShape,
           targetModel: compareTarget,
+          allows: fallbackAllows,
           corsOrigin,
           timeoutMs: upstreamTimeoutMs,
           verbose,
@@ -5796,17 +5797,25 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // conversation was given the routed seat, the request keeps the
                 // seat it was routed on, already loaded above.
                 const chosen = await getFreshCodexAccount(codexClaim.account).catch(() => null);
-                if (chosen && codexSeatHasSameModels(chosen, destinationModels) && codexClaim.settle(chosen)) {
+                if (chosen && sameCodexRouteLogin(codexClaim.account, chosen)
+                  && codexSeatHasSameModels(chosen, destinationModels) && codexClaim.settle(chosen)) {
                   codexSeat = chosen;
                   if (verbose) console.log(`[dario] #${codexReq} codex seat ${codexCreds.alias} is busier: forwarding to ${chosen.alias}, which lists the same models`);
                 } else {
                   codexClaim.backToRouted();
                 }
               }
+              const refuseChangedCodexSeat = (): void => {
+                const target = isResponses ? rawRes : res;
+                const message = 'The selected ChatGPT seat changed before forwarding. Retry the request.';
+                target.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+                target.end(JSON.stringify(isOpenAI || isResponses
+                  ? { error: { type: 'upstream_unavailable', message } }
+                  : { type: 'error', error: { type: 'api_error', message } }));
+              };
+              let priorCodexAlias: string | null = null;
               while (codexSeat) {
-                lastWire = codexWireModel(requestedModel, codexSeat.alias === codexCreds.alias
-                  ? destinationModels : cachedCodexCatalog(codexSeat).slugs);
-                const wireBody = lastWire.model === rawModel ? body : Buffer.from(JSON.stringify({ ...parsedBody, model: lastWire.model }));
+                const retrying = priorCodexAlias !== null;
                 codexTried.add(codexSeat.alias);
                 // Resolved BEFORE the attempt: it decides whether this attempt may
                 // defer, and becomes the seat to retry on if it declines.
@@ -5849,6 +5858,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // CLI actually speaks (caught in review of #1288).
                 // The forwarders count the request against its seat from here, so
                 // the hold placed at the pick is dropped: counted once, not twice.
+                const current = await currentCodexDispatchCredentials(codexSeat);
+                if (!current) { refuseChangedCodexSeat(); return; }
+                codexSeat = current;
+                lastWire = codexWireModel(requestedModel, codexSeat.alias === codexCreds.alias
+                  ? destinationModels : cachedCodexCatalog(codexSeat).slugs);
+                const wireBody = lastWire.model === rawModel ? body : Buffer.from(JSON.stringify({ ...parsedBody, model: lastWire.model }));
+                if (fallbackWireRefused(() => lastWire.model, retrying)) return;
+                if (priorCodexAlias !== null) {
+                  console.log(`[dario] codex seat ${priorCodexAlias} declined, forwarding the existing retry to ${codexSeat.alias}`);
+                  rebindCodexSticky(codexStickyKey, codexSeat.alias);
+                }
                 codexClaim?.release();
                 if (isResponses && responsesBodyRaw) {
                   served = await forwardResponsesToCodex(
@@ -5877,12 +5897,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   );
                 }
                 if (served || !codexPeer) break;
-                console.log(`[dario] codex seat ${codexSeat.alias} declined — retrying this request on ${codexPeer.alias}`);
-                // The conversation follows the request. Its binding still names
-                // the seat that just declined; leaving it there would send the
-                // next turn back to a cooling seat and re-pick from scratch.
-                rebindCodexSticky(codexStickyKey, codexPeer.alias);
-                codexSeat = await getFreshCodexAccount(codexPeer).catch(() => codexPeer);
+                priorCodexAlias = codexSeat.alias;
+                const fresh = await getFreshCodexAccount(codexPeer).catch(() => null);
+                if (!fresh || !sameCodexRouteLogin(codexPeer, fresh)) { refuseChangedCodexSeat(); return; }
+                codexSeat = fresh;
               }
             }
             if (served) {
