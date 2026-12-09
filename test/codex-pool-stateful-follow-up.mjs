@@ -24,7 +24,7 @@ const SEATS = ['alpha', 'bravo', 'charlie'];
 const DELTA_ONLY = 'gpt-delta-only';
 const CATALOG_SLUG = { delta: DELTA_ONLY };
 
-const state = { rateLimit: new Set(), retryAfter: '120', unauthorized: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0, duringRefresh: null };
+const state = { rateLimit: new Set(), retryAfter: '120', unauthorized: new Set(), seen: [], responses: 0, crlf: false, apiKeyBackendHits: 0, duringRefresh: null, unavailableModels: new Set() };
 const bearerAlias = (req) => /codex-at-([a-z]+)/i.exec(req.headers['authorization'] || '')?.[1] ?? null;
 
 const codexStub = createServer((req, res) => {
@@ -47,6 +47,7 @@ const codexStub = createServer((req, res) => {
     return;
   }
   if (req.url.startsWith('/models')) {
+    if (state.unavailableModels.has(alias)) { res.writeHead(503).end(); return; }
       res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ models: [{ slug: CATALOG_SLUG[alias] ?? SLUG, visibility: 'list' }] }));
     return;
@@ -119,6 +120,7 @@ await writeFile(join(tmpHome, '.dario', 'backends', 'openai.json'), JSON.stringi
 const outbound = refuseOutboundFetch({ claudeModels: ['claude-sonnet-5'] });
 const { startProxy } = await import('../dist/proxy.js');
 const accounts = await import('../dist/codex-accounts.js');
+const { clearCodexModelCache } = await import('../dist/codex-backend.js');
 const { createKey, writeKeysFile } = await import('../dist/keys.js');
 const keys = { version: 1, keys: [] };
 const firstKey = createKey(keys, 'first').secret;
@@ -142,6 +144,7 @@ await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false,
   passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
   poolFallbackModel: `${SLUG},claude-sonnet-5`,
+  modelAliases: { 'stored-alias': 'codex:' + SLUG },
 });
 // a second proxy whose server-wide default sends every unprefixed request to the API-key backend
 await startProxy({
@@ -327,6 +330,29 @@ header('under a server-wide openai: default, an unprefixed follow-up still goes 
     `${openaiNamed.status} ${openaiNamed.body.slice(0, 160)}`);
   check('and no ChatGPT seat was asked', state.seen.length === 0, state.seen.map((s) => s.alias).join(','));
   accounts._resetCodexPoolForTest();
+}
+
+header('a known follow-up keeps the native model and effort when catalog discovery fails');
+{
+  const opened = await ask();
+  const issuer = servedBy();
+  check('the stored turn opened', opened.status === 200 && opened.id !== null && issuer !== null);
+  state.unavailableModels.add(issuer);
+  clearCodexModelCache();
+  for (const [model, expected] of [
+    [SLUG, SLUG],
+    ['chatgpt:' + SLUG, SLUG],
+    ['stored-alias', SLUG],
+    [SLUG + ':high', SLUG + ':high'],
+  ]) {
+    state.seen.length = 0;
+    const followUp = await ask({ previous: opened.id, model, effort: 'low' });
+    check(model + ' retains its wire model and explicit effort on the issuing login',
+      followUp.status === 200 && state.seen.length === 1 && state.seen[0].alias === issuer
+        && state.seen[0].model === expected && state.seen[0].effort === 'low', JSON.stringify(state.seen));
+  }
+  state.unavailableModels.clear();
+  clearCodexModelCache();
 }
 
 header('only the authenticated key that opened a response can continue it');

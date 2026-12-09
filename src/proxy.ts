@@ -5441,16 +5441,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // User-defined aliases first — before provider-prefix parsing, so
           // an alias target carrying a prefix (`my-fast` → `openai:gpt-4o`)
           // retargets the backend through the existing machinery below.
-          {
-            const clientModel = (parsed.model as string | undefined) ?? '';
-            const aliasTarget = applyModelAlias(clientModel, modelAliases);
-            if (aliasTarget !== null) {
-              parsed.model = aliasTarget;
-              body = Buffer.from(JSON.stringify(parsed));
-              if (verbose) console.log(`[dario] model alias: ${clientModel} → ${aliasTarget}`);
-            }
+          const translatedModel = typeof parsed.model === 'string' ? parsed.model : '';
+          const clientModel = previousResponseId !== null && typeof responsesBodyRaw?.model === 'string'
+            ? responsesBodyRaw.model.trim()
+            : translatedModel;
+          const aliasTarget = applyModelAlias(clientModel, modelAliases);
+          const rawModel = aliasTarget ?? clientModel;
+          if (rawModel !== translatedModel) {
+            parsed.model = rawModel;
+            body = Buffer.from(JSON.stringify(parsed));
+            if (verbose && aliasTarget !== null) console.log('[dario] model alias: ' + clientModel + ' -> ' + aliasTarget);
           }
-          const rawModel = (parsed.model as string | undefined) ?? '';
           const prefix = parseProviderPrefix(miniMaxShorthand(rawModel, compatBackendKind(openaiBackend)));
           if (prefix) {
             forcedProvider = prefix.provider;
@@ -5484,7 +5485,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // Direct MiniMax text IDs, including saved legacy IDs, use the
             // compatible backend unchanged. Gateway IDs still need a prefix.
             forcedProvider = 'openai';
-          } else if (!isOpenAIModel(rawModel) && forcedProvider !== 'openai') {
+          } else if (previousResponseId === null && !isOpenAIModel(rawModel) && forcedProvider !== 'openai') {
             // dario#419 — bare Claude model name carrying an effort suffix with no
             // provider prefix (e.g. Cursor's `claude-opus-4-8-high`). OpenAI-bound
             // models are excluded so their own suffixes pass through untouched.
