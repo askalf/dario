@@ -32,6 +32,9 @@ const header = (n) => console.log(`\n=== ${n} ===`);
 const home = await mkdtemp(join(tmpdir(), 'dario-accounts-reauth-'));
 process.env.HOME = home;
 process.env.USERPROFILE = home;
+// The login mirror reads the stored credentials: dario's own file only, never Claude Code's or the OS keychain,
+// which belong to the user and not to the temp home.
+process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
 const accountsDir = join(home, '.dario', 'accounts');
 await mkdir(accountsDir, { recursive: true });
 
@@ -42,11 +45,18 @@ const ACCOUNTS = {
   B: { uuid: 'uuid-B', email: 'bob@example.com' },
 };
 let exchanges = 0;
+let refreshes = 0;
+let refreshOk = false;
 let profileDown = false;
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 globalThis.fetch = async (url, init) => {
   const u = String(url);
   const body = typeof init?.body === 'string' ? init.body : '';
+  if (body.includes('grant_type=refresh_token') || body.includes('"grant_type":"refresh_token"')) {
+    refreshes++;
+    if (refreshOk) return json(200, { access_token: `at-refreshed-${refreshes}`, refresh_token: `rt-refreshed-${refreshes}`, expires_in: 8 * 3600 });
+    return json(400, { error: 'invalid_grant' });
+  }
   if (body.includes('authorization_code')) {
     exchanges++;
     // code-partial: a 200 that lacks the refresh token.
@@ -63,7 +73,7 @@ globalThis.fetch = async (url, init) => {
   return json(404, {});
 };
 
-const { completeAddAccount, loadAccount, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
+const { completeAddAccount, loadAccount, refreshAccountToken, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
 
 const seatPath = (alias) => join(accountsDir, `${alias}.json`);
@@ -144,6 +154,46 @@ header('a failed exchange or a missing seat writes nothing');
   check('and no seat is created', (await readRaw('ghost')) === null);
 }
 
+header('another process holding the account file\'s lock is waited for');
+{
+  // Another dario process holds <alias>.json.lock and removes the seat while the sign-in waits on it.
+  await storeSeat('work', 'A');
+  const lock = `${seatPath('work')}.lock`;
+  await writeFile(lock, '');
+  const pending = rejects(reauth('work', 'code-A'));
+  await new Promise((r) => setTimeout(r, 300));
+  await rm(seatPath('work'));
+  await rm(lock);
+  const gone = await pending;
+  check('a sign-in that waited out a removal in another process finds no seat', gone instanceof AccountReauthSeatMissingError, String(gone));
+  check('and does not bring the seat back', (await readRaw('work')) === null);
+
+  // A refresh of the old grant waits on the lock before its token request, so a lock that stays held
+  // stops it before a token is rotated; when another process signed the seat in again meanwhile, the
+  // refreshed old grant does not replace the new one.
+  const old = await storeSeat('work', 'A');
+  refreshOk = true;
+  await writeFile(lock, '');
+  const before = refreshes;
+  const refreshing = refreshAccountToken(old);
+  await new Promise((r) => setTimeout(r, 300));
+  check('no token request while the lock is held', refreshes === before);
+  const regrant = { ...old, accessToken: 'at-other-process', refreshToken: 'rt-other-process', expiresAt: Date.now() + 8 * 3_600_000, grantedAt: Date.now() };
+  await writeFile(seatPath('work'), JSON.stringify(regrant, null, 2));
+  await rm(lock);
+  const kept = await refreshing;
+  refreshOk = false;
+  check('the refresh answers with the new grant', kept.accessToken === 'at-other-process', JSON.stringify(kept));
+  check('and the file still holds it', (await loadAccount('work'))?.refreshToken === 'rt-other-process');
+
+  // The same grant on the file takes the refresh, as before.
+  const same = await storeSeat('work', 'A');
+  refreshOk = true;
+  const refreshed = await refreshAccountToken(same);
+  refreshOk = false;
+  check('a refresh of the grant on file is stored', (await loadAccount('work'))?.refreshToken === refreshed.refreshToken && /^rt-refreshed-/.test(refreshed.refreshToken), JSON.stringify(refreshed));
+}
+
 header('the login seat is mirrored to credentials.json like any grant on it');
 {
   await storeSeat('login', 'A');
@@ -165,7 +215,7 @@ const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 function runCli(argv) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [cli, ...argv], {
-      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, NO_COLOR: '1' },
+      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, DARIO_IGNORE_CC_CREDENTIALS: '1', NO_COLOR: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '', stderr = '';

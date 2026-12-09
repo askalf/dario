@@ -27,6 +27,7 @@ import {
 } from './codex-oauth.js';
 import { credentialsAreNewer, grantedAfter } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
+import { withAccountLock } from './account-lock.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
 import { codexGrantKey, extractChatGPTAccountId, extractChatGPTSubject } from './codex-identity.js';
@@ -141,6 +142,25 @@ function serializeCodexWrite<T>(alias: string, fn: () => Promise<T>): Promise<T>
   return next;
 }
 
+// How long a write waits for another process to let go of the seat file's lock. A holder keeps
+// it for one read and one write, so a lock still held after this was left by a process that
+// stopped while it held it (account-lock.ts: the operator deletes it).
+const CODEX_LOCK_WAIT_MS = 35_000;
+
+/**
+ * Run `fn` in the alias's write chain, holding the seat file's lock
+ * (account-lock.ts), for every write that depends on what the file holds and
+ * every removal, so a check and the write or removal after it cannot
+ * interleave with another dario process's (a `dario codex remove`, a sign-in
+ * again, a refresh). Always the chain first, then the lock.
+ */
+function lockedCodexWrite<T>(alias: string, path: string, fn: () => Promise<T>): Promise<T> {
+  return serializeCodexWrite(alias, async () => {
+    await ensureDir();
+    return withAccountLock(path, CODEX_LOCK_WAIT_MS, fn);
+  });
+}
+
 async function writeCodexFile(path: string, creds: CodexAccountCredentials): Promise<void> {
   await ensureDir();
   await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
@@ -169,7 +189,7 @@ export function localCodexAccountRemovals(): ReadonlyMap<string, number> {
 export async function removeCodexAccount(alias: string): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  return serializeCodexWrite(alias, async () => {
+  return lockedCodexWrite(alias, path, async () => {
     try {
       await unlink(path);
       localCodexRemovals.set(alias, Date.now());
@@ -194,7 +214,7 @@ export async function saveSharedCodexAccount(
 ): Promise<{ saved: boolean; replaced?: CodexAccountCredentials }> {
   const path = safeAliasPath(creds.alias);
   if (!path) return { saved: false };
-  return serializeCodexWrite(creds.alias, async () => {
+  return lockedCodexWrite(creds.alias, path, async () => {
     const removedHere = localCodexRemovals.get(creds.alias);
     if (removedHere !== undefined && removedHere >= opts.fetchedAt) return { saved: false };
     const current = await loadCodexAccount(creds.alias);
@@ -216,7 +236,7 @@ export async function saveSharedCodexAccount(
 export async function removeSharedCodexAccount(alias: string, removedAt: number): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  return serializeCodexWrite(alias, async () => {
+  return lockedCodexWrite(alias, path, async () => {
     const current = await loadCodexAccount(alias);
     if (!current || grantedAfter(current, removedAt)) return false;
     try {
@@ -339,7 +359,8 @@ export async function completeAddCodexAccount(
     grantedAt: Date.now(),
   };
   if (opts.reauth) {
-    await serializeCodexWrite(alias, async () => {
+    // Holding the seat file's lock: a removal in another process cannot land between the check and the write.
+    await lockedCodexWrite(alias, path, async () => {
       const current = await loadCodexAccount(alias);
       if (!current) throw new CodexReauthSeatMissingError(alias);
       const identity = compareCodexIdentity(current.idToken, creds.idToken);
@@ -367,6 +388,11 @@ export function codexAccountNeedsRefresh(creds: CodexAccountCredentials): boolea
 }
 
 export async function refreshCodexAccount(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
+  const path = safeAliasPath(creds.alias);
+  if (!path) throw new Error(`invalid codex account alias: ${creds.alias}`);
+  // Taken and let go before the request: a lock that stays held then stops the refresh before a
+  // token is rotated, not after, when the new pair could not be stored.
+  await lockedCodexWrite(creds.alias, path, async () => undefined);
   const tokens = await refreshCodexAccessToken(creds.refreshToken);
   const updated: CodexAccountCredentials = {
     ...creds,
@@ -391,17 +417,19 @@ class CodexSeatRemovedError extends Error {
 /**
  * Save what a refresh returned and answer with the credentials that survive.
  * The token request takes seconds, and in that time the shared registry can
- * write a newer login or remove the seat, or a peer's later refresh can land.
- * So the result is weighed against the file inside this process's write chain
- * for the alias: a file that changed to another login, or to a later expiry of this one, stands,
- * and a file that has gone is not brought back. A file that did not change takes
- * the result whatever its expiry: a forced refresh replaces a token the backend
- * refused, which may have looked good for longer than the new one.
+ * write a newer login or remove the seat, a peer's later refresh can land, or
+ * another process can sign the seat in again or remove it. So the result is
+ * weighed against the file inside the alias's write chain, holding its lock:
+ * a file that changed to another login, or to a later expiry of this one,
+ * stands, and a file that has gone is not brought back. A file that did not
+ * change takes the result whatever its expiry: a forced refresh replaces a
+ * token the backend refused, which may have looked good for longer than the
+ * new one.
  */
 async function commitCodexRefresh(before: CodexAccountCredentials, updated: CodexAccountCredentials): Promise<CodexAccountCredentials> {
   const path = safeAliasPath(before.alias);
   if (!path) throw new Error(`invalid codex account alias: ${before.alias}`);
-  return serializeCodexWrite(before.alias, async () => {
+  return lockedCodexWrite(before.alias, path, async () => {
     const current = await loadCodexAccount(before.alias);
     if (!current) throw new CodexSeatRemovedError(before.alias);
     const changed = current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken;
@@ -559,9 +587,9 @@ function noteRefreshRecovered(alias: string): void {
  * on an expiring token shouldn't fire N identical refresh calls. One in-memory
  * promise per alias collapses them. If a second dario process refreshes the same
  * account at the same time, both simply succeed, and the other process's token
- * stays valid until its own expiry. Within one process commitCodexRefresh keeps
- * the later expiry on disk. Two processes sharing a directory have no write chain
- * in common, so there the last writer wins, which costs nothing for that reason.
+ * stays valid until its own expiry. commitCodexRefresh keeps the later expiry
+ * on disk, holding the seat file's lock, so processes sharing a directory
+ * weigh their results against each other's as one process does.
  */
 const inflightRefresh = new Map<string, Promise<CodexAccountCredentials>>();
 

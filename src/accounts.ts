@@ -27,6 +27,7 @@ import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseM
 import { openBrowser } from './open-browser.js';
 import { redactSecrets } from './redact.js';
 import { durableWriteFile } from './durable-write.js';
+import { withAccountLock } from './account-lock.js';
 
 const MANUAL_REDIRECT_URI = 'https://platform.claude.com/oauth/code/callback';
 
@@ -136,6 +137,26 @@ function serializeAccountWrite<T>(alias: string, fn: () => Promise<T>): Promise<
   return next;
 }
 
+// How long a write waits for another process to let go of the account file's lock. A holder
+// keeps it for one read and one write, so a lock still held after this was left by a process
+// that stopped while it held it (account-lock.ts: the operator deletes it).
+const ACCOUNT_LOCK_WAIT_MS = 35_000;
+
+/**
+ * Run `fn` in the alias's write chain, holding the account file's lock
+ * (account-lock.ts), for every write that depends on what the file holds and
+ * every removal: a check and the write or removal after it then cannot
+ * interleave with another dario process's (a `dario accounts remove`, a sign-in
+ * again, a refresh), as the chain alone keeps them from interleaving in this
+ * process. Always the chain first, then the lock, so the two cannot deadlock.
+ */
+function lockedAccountWrite<T>(alias: string, path: string, fn: () => Promise<T>): Promise<T> {
+  return serializeAccountWrite(alias, async () => {
+    await ensureDir();
+    return withAccountLock(path, ACCOUNT_LOCK_WAIT_MS, fn);
+  });
+}
+
 /**
  * Whether `candidate` holds newer credentials than `current`. A newer grant
  * (a fresh login) wins outright, since an older grant's refreshed access
@@ -189,7 +210,7 @@ export function localAccountRemovals(): ReadonlyMap<string, number> {
 export async function removeAccount(alias: string): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  return serializeAccountWrite(alias, async () => {
+  return lockedAccountWrite(alias, path, async () => {
     try {
       await unlink(path);
       localRemovals.set(alias, Date.now());
@@ -223,7 +244,7 @@ export async function saveSharedAccount(
 ): Promise<{ saved: boolean; replaced?: AccountCredentials }> {
   const path = safeAliasPath(creds.alias);
   if (!path) return { saved: false };
-  return serializeAccountWrite(creds.alias, async () => {
+  return lockedAccountWrite(creds.alias, path, async () => {
     const removedHere = localRemovals.get(creds.alias);
     if (removedHere !== undefined && removedHere >= opts.fetchedAt) return { saved: false };
     const current = await loadAccount(creds.alias);
@@ -243,7 +264,7 @@ export async function saveSharedAccount(
 export async function removeSharedAccount(alias: string, removedAt: number): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  return serializeAccountWrite(alias, async () => {
+  return lockedAccountWrite(alias, path, async () => {
     const current = await loadAccount(alias);
     if (!current || grantedAfter(current, removedAt)) return false;
     try {
@@ -542,7 +563,7 @@ export async function adoptSharedCredentials(
   // first) that is still handed back, so the caller's seat catches up.
   const path = safeAliasPath(shared.alias);
   if (!path) return null;
-  return serializeAccountWrite(shared.alias, async () => {
+  return lockedAccountWrite(shared.alias, path, async () => {
     const current = await loadAccount(shared.alias);
     if (!current) return null;
     if (credentialsAreNewer(shared, current)) {
@@ -592,10 +613,11 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
     }
     if (res.credentials) {
       // Another instance already refreshed more recently than what we're
-      // holding — adopt it, no Anthropic call needed at all.
-      await saveAccount(res.credentials);
-      if (res.credentials.expiresAt - Date.now() >= ADOPTED_MIN_LIFE_MS) return res.credentials;
-      creds = res.credentials;
+      // holding — adopt it, no Anthropic call needed at all. The file may
+      // hold something newer still (a sign-in again), which then stands.
+      const kept = await saveAccountIfNewer(res.credentials);
+      if (kept.expiresAt - Date.now() >= ADOPTED_MIN_LIFE_MS) return kept;
+      creds = kept;
       continue;
     }
     if (res.acquired) {
@@ -625,7 +647,53 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
   return doRefreshAccountToken(creds);
 }
 
+/**
+ * Store `creds` unless the account file holds credentials at least as new
+ * (credentialsAreNewer), holding the file's lock; a removed account is not
+ * brought back. Answers with the record that stands: the file's when it is
+ * kept, `creds` otherwise.
+ */
+async function saveAccountIfNewer(creds: AccountCredentials): Promise<AccountCredentials> {
+  const path = safeAliasPath(creds.alias);
+  if (!path) throw new Error(`invalid account alias: ${creds.alias}`);
+  return lockedAccountWrite(creds.alias, path, async () => {
+    const current = await loadAccount(creds.alias);
+    if (!current) return creds;
+    if (!credentialsAreNewer(creds, current)) return current;
+    await writeAccountFile(path, creds);
+    return creds;
+  });
+}
+
+/** Whether `a` is a later grant than `b`: a sign-in made after it, or the first grant of a record from before grant times. */
+function isLaterGrant(a: { grantedAt?: number }, b: { grantedAt?: number }): boolean {
+  if (typeof a.grantedAt !== 'number' || !Number.isFinite(a.grantedAt)) return false;
+  return typeof b.grantedAt !== 'number' || !Number.isFinite(b.grantedAt) || a.grantedAt > b.grantedAt;
+}
+
+/**
+ * Refresh `creds` and store the result. The token request takes seconds, and in
+ * that time another process can sign the seat in again (or the shared registry
+ * can write a later grant, in this one), so the result is weighed against the
+ * file holding its lock: a later grant on the file stands and is the answer.
+ * Anything else takes the result, as before. The lock is also taken, and let
+ * go, before the request: a lock that stays held then stops the refresh before
+ * a token is rotated, not after, when the new pair could not be stored.
+ */
 async function doRefreshAccountToken(creds: AccountCredentials): Promise<AccountCredentials> {
+  const path = safeAliasPath(creds.alias);
+  if (!path) throw new Error(`invalid account alias: ${creds.alias}`);
+  await lockedAccountWrite(creds.alias, path, async () => undefined);
+  const updated = await requestAccountRefresh(creds);
+  return lockedAccountWrite(creds.alias, path, async () => {
+    const current = await loadAccount(creds.alias);
+    if (current && isLaterGrant(current, creds)) return current;
+    await writeAccountFile(path, updated);
+    return updated;
+  });
+}
+
+async function requestAccountRefresh(creds: AccountCredentials): Promise<AccountCredentials> {
   const cfg = await detectCCOAuthConfig();
   const res = await fetch(cfg.tokenUrl, {
     method: 'POST',
@@ -652,14 +720,12 @@ async function doRefreshAccountToken(creds: AccountCredentials): Promise<Account
     expires_in: number;
   };
 
-  const updated: AccountCredentials = {
+  return {
     ...creds,
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
     expiresAt: Date.now() + data.expires_in * 1000,
   };
-  await saveAccount(updated);
-  return updated;
 }
 
 /**
@@ -1033,7 +1099,9 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
  * Replace a stored seat's credentials with a sign-in made for it again
  * (dario#2019). Called only once the code exchange has succeeded, so a sign-in
  * that fails or is abandoned leaves the seat as it was. Checked against the
- * file inside the alias's write chain: the seat must still be stored, and when
+ * file inside the alias's write chain and holding its lock, so a removal in
+ * this process or another cannot land between the check and the write: the
+ * seat must still be stored, and when
  * it records its Claude account (the OAuth profile's account uuid) the sign-in
  * must be read as that same account. A profile that could not be read is then
  * refused too, not taken unchecked. Only a seat stored before dario recorded
@@ -1052,7 +1120,7 @@ async function saveRegrantedAccount(
 ): Promise<AccountCredentials> {
   const path = safeAliasPath(alias);
   if (!path) throw new Error(`invalid account alias "${alias}"`);
-  const creds = await serializeAccountWrite(alias, async () => {
+  const creds = await lockedAccountWrite(alias, path, async () => {
     const current = await loadAccount(alias);
     if (!current) throw new AccountReauthSeatMissingError(alias);
     if (current.accountId) {

@@ -60,6 +60,7 @@ const SIGN_INS = {
 
 // The code names the sign-in (SIGN_INS): code-A, code-B, code-A2, code-nosub, code-none. Anything else is refused.
 let exchanges = 0;
+let refreshes = 0;
 let refreshStatus = 401;
 const stub = createServer((req, res) => {
   let body = '';
@@ -67,6 +68,12 @@ const stub = createServer((req, res) => {
   req.on('end', () => {
     const form = new URLSearchParams(body);
     if (form.get('grant_type') === 'refresh_token') {
+      refreshes++;
+      if (refreshStatus === 200) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ access_token: `at-refreshed-${refreshes}`, refresh_token: `rt-refreshed-${refreshes}`, expires_in: 3600 }));
+        return;
+      }
       res.writeHead(refreshStatus, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: { code: 'refresh_token_invalidated', message: 'Your session has ended.' } }));
       return;
@@ -99,7 +106,7 @@ const TOKEN_URL = `http://127.0.0.1:${stub.address().port}/token`;
 process.env.DARIO_CODEX_TOKEN_URL = TOKEN_URL;
 
 const {
-  completeAddCodexAccount, loadCodexAccount, compareCodexIdentity, getFreshCodexAccount, getCodexRefreshFailure,
+  completeAddCodexAccount, loadCodexAccount, compareCodexIdentity, getFreshCodexAccount, getCodexRefreshFailure, refreshCodexAccount,
   CodexReauthAccountMismatchError, CodexReauthSeatMissingError, CodexReauthUnconfirmedError, _resetCodexRefreshFailuresForTest,
 } = await import('../dist/codex-accounts.js');
 const { handleAdminRequest, _resetAdminStateForTest } = await import('../dist/admin-api.js');
@@ -197,6 +204,40 @@ header('store: a failed exchange or a missing seat writes nothing');
   const gone = await rejects(completeAddCodexAccount('ghost', 'code-A', 'verifier', { reauth: true }));
   check('no seat under the alias is a missing-seat error', gone instanceof CodexReauthSeatMissingError && gone.alias === 'ghost', String(gone));
   check('and no seat is created', (await readRaw('ghost')) === null);
+}
+
+header('store: another process holding the seat file\'s lock is waited for');
+{
+  // Another dario process (`dario codex remove`, or a refresh) holds <seat>.json.lock and removes the
+  // seat while the sign-in waits on it: the sign-in must find no seat, not recreate it.
+  await storeSeat('work', 'acct-A');
+  const lock = `${seatPath('work')}.lock`;
+  await writeFile(lock, '');
+  const pending = rejects(completeAddCodexAccount('work', 'code-A', 'verifier', { reauth: true }));
+  await new Promise((r) => setTimeout(r, 300));
+  await rm(seatPath('work'));
+  await rm(lock);
+  const gone = await pending;
+  check('a sign-in that waited out a removal in another process finds no seat', gone instanceof CodexReauthSeatMissingError, String(gone));
+  check('and does not bring the seat back', (await readRaw('work')) === null);
+
+  // A refresh of the old sign-in waits on the lock before its token request, so a lock that stays held
+  // stops it before a token is rotated; when another process signed the seat in again meanwhile, the
+  // refresh's result does not replace the new sign-in.
+  const old = await storeSeat('work', 'acct-A');
+  refreshStatus = 200;
+  await writeFile(lock, '');
+  const before = refreshes;
+  const refreshing = refreshCodexAccount(old);
+  await new Promise((r) => setTimeout(r, 300));
+  check('no token request while the lock is held', refreshes === before);
+  const relogin = { ...old, accessToken: 'at-other-process', refreshToken: 'rt-other-process', expiresAt: Date.now() + 3_600_000, grantedAt: Date.now() };
+  await writeFile(seatPath('work'), JSON.stringify(relogin, null, 2));
+  await rm(lock);
+  const kept = await refreshing;
+  refreshStatus = 401;
+  check('the refresh answers with the new sign-in', kept.accessToken === 'at-other-process', JSON.stringify(kept));
+  check('and the file still holds it', (await loadCodexAccount('work'))?.refreshToken === 'rt-other-process');
 }
 
 header('store: without reauth an add is still a plain add');
