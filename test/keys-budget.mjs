@@ -139,6 +139,14 @@ header('the reservation prices the model the request is billed as (dario#1378)')
   check('a --model override is a candidate beside the client model', budgetModelsFor('claude-haiku-4-5', forced).includes('claude-opus-5-5'), budgetModelsFor('claude-haiku-4-5', forced));
   check('…and --fast-model on a haiku request', budgetModelsFor('claude-haiku-4-5', { ...forced, fastModelOverride: 'claude-sonnet-5' }).includes('claude-sonnet-5'));
   check('--model=openai:<name> names the model', JSON.stringify(budgetModelsFor('anything', { ...plain, cliProviderOverride: 'openai', cliModelRaw: 'gpt-5.5' })) === '["gpt-5.5"]');
+  const knownFollowUp = {
+    ...plain, cliProviderOverride: 'openai', cliModelRaw: 'gpt-5.5', codexIssuerKnown: true,
+    modelAliases: { 'stored-alias': 'gpt-6-astra:high', 'api-alias': 'openai:gpt-5.5' },
+  };
+  check('a known follow-up reserves both possible wire names under an OpenAI default',
+    JSON.stringify(budgetModelsFor('stored-alias', knownFollowUp)) === '["gpt-6-astra:high","gpt-6-astra"]');
+  check('an explicit provider alias still determines the budget model',
+    JSON.stringify(budgetModelsFor('api-alias', knownFollowUp)) === '["gpt-5.5"]');
   check('a codex: model is priced as the OpenAI id', JSON.stringify(budgetModelsFor('codex:gpt-6-astra', plain)) === '["gpt-6-astra"]');
   check('the chat shape\'s OpenAI-name map is a candidate', budgetModelsFor('gpt-4', { ...plain, isOpenAI: true }).includes('claude-opus-4-6'));
   check('a __proto__ model name is just an unknown name', budgetModelsFor('__proto__', { ...plain, isOpenAI: true }).every((m) => typeof m === 'string'));

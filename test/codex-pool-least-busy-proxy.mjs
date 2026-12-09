@@ -287,9 +287,10 @@ header('a /v1/responses request that may belong to a stored thread keeps the pic
   status = await askResponses({ store: true });
   check('so does one that sets store: true', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
   state.seen.length = 0;
-  status = await askResponses({ store: false, previous_response_id: 'resp_alpha_1' });
-  check('so does one that names previous_response_id', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
-  check('and it reached the backend with that id', state.seen[0]?.previous === 'resp_alpha_1', JSON.stringify(state.seen[0]));
+  const previous = state.lastId;
+  status = await askResponses({ store: false, previous_response_id: previous });
+  check('a follow-up stays on the issuing seat', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
+  check('and it reached the backend with that id', state.seen[0]?.previous === previous, JSON.stringify(state.seen[0]));
   state.seen.length = 0;
   status = await askResponses({ store: false });
   check('one that sets store: false and names no earlier response is placed by load', status === 200 && servedBy() === 'bravo', `${status} ${servedBy()}`);

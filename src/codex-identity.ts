@@ -36,6 +36,14 @@ export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'id
   return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
 }
 
+export function codexVerifiedLogin(creds: CodexAccountCredentials): string | null {
+  const account = extractChatGPTAccountId(creds.idToken);
+  const grant = creds.grantedAt;
+  return account && typeof grant === 'number' && Number.isSafeInteger(grant) && grant > 0
+    ? codexGrantKey(creds)
+    : null;
+}
+
 /**
  * The key a seat's reset lock, reset holds and room evidence go under: `acct:<id>`, the ChatGPT account its
  * id token names, which every login of the account shares. Null when the token names none: such a login
