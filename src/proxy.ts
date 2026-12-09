@@ -467,6 +467,7 @@ const PROVIDER_PREFIXES: Record<string, 'openai' | 'claude' | 'codex'> = {
   openrouter: 'openai',
   groq: 'openai',
   minimax: 'openai',
+  aimlapi: 'openai',
   compat: 'openai',
   local: 'openai',
   codex: 'codex',

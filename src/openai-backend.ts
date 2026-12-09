@@ -27,6 +27,7 @@ export const MINIMAX_MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M3'] as const;
 export function defaultBackendBaseUrl(name: string): string {
   if (name.toLowerCase() === 'minimax') return 'https://api.minimax.io/v1';
   if (name.toLowerCase() === 'minimax-cn') return 'https://api.minimax.cn/v1';
+  if (name.toLowerCase() === 'aimlapi') return 'https://api.aimlapi.com/v1';
   return 'https://api.openai.com/v1';
 }
 

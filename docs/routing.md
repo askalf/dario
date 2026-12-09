@@ -43,6 +43,23 @@ M3 also accepts disabled thinking. The proxy does not rewrite explicit settings
 or remove image/video content parts, tool calls, or reasoning history.
 See the [MiniMax API reference](https://platform.minimax.io/docs/api-reference/text-openai-api).
 
+## AI/ML API API-key backend
+
+`dario backend add aimlapi --key=<api-key>` uses `https://api.aimlapi.com/v1`
+(keys at https://aimlapi.com/app/keys). Like the MiniMax preset it takes the
+existing single compatible-backend slot, so it replaces nothing you already
+configured unless you remove that backend first; `--base-url` still wins.
+Restart the proxy after changing its backend.
+
+Model IDs are AI/ML API's own `vendor/model` IDs (the chat models in
+`GET https://api.aimlapi.com/v1/models`, type `openai/chat-completions`), sent
+with the `aimlapi:` prefix, for example `aimlapi:openai/gpt-5-mini` or
+`aimlapi:anthropic/claude-sonnet-5`. The prefix is stripped and the rest of the
+request, including `tools` and `stream`, passes through unchanged. dario does
+not publish a fixed AI/ML API catalog in `/v1/models`. This API-key route
+supports Chat Completions, not Messages.
+See the [AI/ML API docs](https://docs.aimlapi.com/).
+
 ---
 
 [← README](../README.md) · [all reference docs](../README.md#reference)
