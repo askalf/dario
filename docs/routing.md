@@ -29,17 +29,17 @@ with `dario proxy --no-claude-auth`.
 
 On a direct MiniMax endpoint, model `minimax` on `/v1/chat/completions` selects
 `MiniMax-M3.1-Flash`; on a custom gateway, `minimax` is that gateway's own model id and the request goes to the gateway with the name unchanged.
-Direct endpoints advertise `MiniMax-M3.1-Flash` followed by `MiniMax-M3` in
-`/v1/models`; either full ID routes directly. Use `minimax:<model>` for an
+Direct endpoints list `MiniMax-M3.1-Flash`, `MiniMax-M4`, and `MiniMax-M3`
+in that order in `/v1/models`. All three full IDs route directly. Use `minimax:<model>` for an
 explicit legacy or custom ID, or `--model=minimax:MiniMax-M3.1-Flash` for a server-wide Flash
 override. Custom gateways retain their own IDs and are not assigned a direct
 MiniMax catalog. This API-key route supports Chat Completions, not Messages.
 
-Request fields and streamed responses pass through unchanged. Flash defaults
-to adaptive thinking and `reasoning_effort: "max"` upstream; it accepts `low`,
-`medium`, `high`, `xhigh`, and `max`. Do not send `thinking.type: "disabled"`,
-`reasoning_effort: "none"`, `service_tier`, or `reasoning_split: false` to Flash.
-M3 also accepts disabled thinking. The proxy does not rewrite explicit settings
+Request fields and streamed responses pass through unchanged. M4 and Flash use
+adaptive thinking and default to `reasoning_effort: "max"`. Both accept `low`,
+`medium`, `high`, `xhigh`, and `max`. Both return HTTP 400 for
+`thinking.type: "disabled"` or `reasoning_effort: "none"`. For Flash, also omit
+`service_tier` and `reasoning_split: false`. M3 accepts disabled thinking. The proxy does not rewrite explicit settings
 or remove image/video content parts, tool calls, or reasoning history.
 See the [MiniMax API reference](https://platform.minimax.io/docs/api-reference/text-openai-api).
 
