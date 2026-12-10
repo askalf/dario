@@ -68,9 +68,13 @@ const CREDS_KEEP_MS = 30 * 86_400_000;
 // Whether the cached credentials are newer than the caller's. A newer GRANT
 // wins outright: a re-login on one replica must not be overwritten by
 // another replica still refreshing the old grant, whose access tokens can
-// expire later. A record with a grant time is newer than one without (every
-// sign-in records one). Same grant, or no grant time on either side: the
-// later expiry wins, as it always has. Same rule in
+// expire later. For the same reason a cached pair with no grant time is
+// never newer than a caller that has one. Every other case, a caller that
+// sends no grant time included, is the later expiry, as it always has been:
+// this cache keeps a pair for 30 days and hears of no removal, so a dated
+// pair here can be from a seat the alias no longer holds, and it must not
+// beat a current seat that has no grant time (a keychain import, a client
+// from before the field). Same rule in
 // cloudflare/refresh-lock/worker.mjs.
 function isNewer(cached, currentExpiresAt, currentGrantedAt) {
   if (!cached || typeof cached !== 'object' || typeof cached.expiresAt !== 'number') return false;
@@ -78,8 +82,7 @@ function isNewer(cached, currentExpiresAt, currentGrantedAt) {
   if (datedCached && datedCurrent && cached.grantedAt !== currentGrantedAt) {
     return cached.grantedAt > currentGrantedAt;
   }
-  // A grant time is recorded on every sign-in, so a record without one is the older grant.
-  if (datedCached !== datedCurrent) return datedCached;
+  if (!datedCached && datedCurrent) return false;
   return !currentExpiresAt || cached.expiresAt > currentExpiresAt;
 }
 
@@ -194,8 +197,11 @@ const REGISTRY_KEYS = {
   accounts: { records: 'accounts:records', removed: 'accounts:removed' },
   'codex-accounts': { records: 'codex-accounts:records', removed: 'codex-accounts:removed' },
 };
-// Store a record only when it is newer than the stored one (the isNewer rule
-// above: a newer grant, or the same grant with a later expiry) and, when the
+// Store a record only when it is newer than the stored one (a newer grant, a
+// record with a grant time over one without, or the same grant with a later
+// expiry: unlike isNewer above, a dated record always replaces an undated
+// one here, since a removal deletes the record and only a later grant is let
+// back in, so a dated record is never from a seat the alias gave up) and, when the
 // alias has a removal marker, only when it was granted after that removal.
 // Storing clears the marker. Returns 1 when stored, 0 when refused.
 // ARGV: alias, record JSON, grantedAt ('' when absent), expiresAt.

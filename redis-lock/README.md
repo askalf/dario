@@ -65,7 +65,9 @@ DARIO_REFRESH_LOCK_TOKEN=<same value as LOCK_TOKEN>
 `{credentials}` when the shared credentials are newer than the caller's, `{}`
 otherwise. Takes no lock; dario calls it at startup and on every refresh tick
 before deciding to refresh. Newer means a later `grantedAt` (a fresh
-`dario login`) when both sides carry one, else a later `expiresAt`. A server
+`dario login`) when both sides carry one, else a later `expiresAt`; shared
+credentials without a `grantedAt` are never newer than a caller that sends
+one. A server
 without this endpoint answers 404, which dario reads as nothing to adopt.
 
 `POST /lock/<alias>/release` `{holder, lockId, credentials?}` →

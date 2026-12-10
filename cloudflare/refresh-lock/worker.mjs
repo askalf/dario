@@ -279,14 +279,15 @@ export class RefreshLock {
           || typeof c.refreshToken !== 'string' || typeof c.expiresAt !== 'number' || !Number.isFinite(c.expiresAt)) {
         return json({ error: 'credentials for this alias required' }, 400);
       }
-      // Stored only when newer than the stored record (isNewer: a newer
-      // grant, or the same grant with a later expiry) and, under a removal
-      // marker, only when granted after that removal. Storing clears it.
+      // Stored only when newer than the stored record (recordIsNewer: a
+      // newer grant, a record with a grant time over one without, or the
+      // same grant with a later expiry) and, under a removal marker, only
+      // when granted after that removal. Storing clears it.
       const stored = await this.state.blockConcurrencyWhile(async () => {
         const removedAt = await this.state.storage.get(removedKey);
         if (typeof removedAt === 'number' && !(Number.isFinite(c.grantedAt) && c.grantedAt > removedAt)) return false;
         const current = await this.state.storage.get(recordKey);
-        if (current && !isNewer(c, current.expiresAt, current.grantedAt)) return false;
+        if (current && !recordIsNewer(c, current)) return false;
         await this.state.storage.put(recordKey, c);
         if (removedAt !== undefined) await this.state.storage.delete(removedKey);
         return true;
@@ -334,18 +335,34 @@ const MAX_LOGIN_TTL_MS = 3_600_000;
 // Whether the cached credentials are newer than the caller's. A newer GRANT
 // wins outright: a re-login on one replica must not be overwritten by
 // another replica still refreshing the old grant, whose access tokens can
-// expire later. A record with a grant time is newer than one without (every
-// sign-in records one). Same grant, or no grant time on either side: the
-// later expiry wins, as it always has. Same rule in redis-lock/server.mjs.
+// expire later. For the same reason a cached pair with no grant time is
+// never newer than a caller that has one. Every other case, a caller that
+// sends no grant time included, is the later expiry, as it always has been:
+// this cache keeps a pair for 30 days and hears of no removal, so a dated
+// pair here can be from a seat the alias no longer holds, and it must not
+// beat a current seat that has no grant time (a keychain import, a client
+// from before the field). Same rule in redis-lock/server.mjs.
 function isNewer(cached, currentExpiresAt, currentGrantedAt) {
   if (!cached || typeof cached !== 'object' || typeof cached.expiresAt !== 'number') return false;
   const datedCached = Number.isFinite(cached.grantedAt), datedCurrent = Number.isFinite(currentGrantedAt);
   if (datedCached && datedCurrent && cached.grantedAt !== currentGrantedAt) {
     return cached.grantedAt > currentGrantedAt;
   }
-  // A grant time is recorded on every sign-in, so a record without one is the older grant.
-  if (datedCached !== datedCurrent) return datedCached;
+  if (!datedCached && datedCurrent) return false;
   return !currentExpiresAt || cached.expiresAt > currentExpiresAt;
+}
+
+// Whether a registry record is newer than the stored one. isNewer, except
+// that a record with a grant time is also newer than one without, whatever
+// their expiries: the registry deletes a record when its seat is removed and
+// lets only a later grant back in, so a dated record in it is never from a
+// seat the alias gave up, and a sign-in made over a seat from before grant
+// times has to replace that seat's record to reach the other replicas. Same
+// rule as the put script in redis-lock/server.mjs.
+function recordIsNewer(record, stored) {
+  const dated = Number.isFinite(record.grantedAt), datedStored = Number.isFinite(stored.grantedAt);
+  if (dated !== datedStored) return dated;
+  return isNewer(record, stored.expiresAt, stored.grantedAt);
 }
 
 function json(body, status = 200) {

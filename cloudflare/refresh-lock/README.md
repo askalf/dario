@@ -52,7 +52,9 @@ the Worker answers `503` to every call. Request bodies over 64 KB get `413`.
 `{credentials}` when the shared credentials are newer than the caller's, `{}`
 otherwise. Takes no lock; dario calls it at startup and on every refresh tick
 before deciding to refresh. Newer means a later `grantedAt` (a fresh
-`dario login`) when both sides carry one, else a later `expiresAt`. A Worker
+`dario login`) when both sides carry one, else a later `expiresAt`; shared
+credentials without a `grantedAt` are never newer than a caller that sends
+one. A Worker
 deployed before this endpoint answers 404, which dario reads as nothing to
 adopt, so redeploy the Worker along with the dario upgrade.
 

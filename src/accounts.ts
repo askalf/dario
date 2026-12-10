@@ -182,20 +182,46 @@ export function credentialsAreNewer(
   return candidate.expiresAt > (current.expiresAt ?? 0);
 }
 
+function hasGrantTime(creds: { grantedAt?: number }): boolean {
+  return typeof creds.grantedAt === 'number' && Number.isFinite(creds.grantedAt);
+}
+
 /**
- * credentialsAreNewer for records dario writes and shares (seat files, the
- * shared registry, the lock services), where every sign-in records a grant
- * time: one without it is from before grant times and so the older grant,
- * even when its access token expires later. The lock services apply the same
- * rule. Not for credentials.json, which can hold Claude Code's own token.
+ * credentialsAreNewer for the shared registry and for a seat against its own
+ * file: a record with a grant time is newer than one without, even when the
+ * other's access token expires later. That holds there because a record with
+ * no grant time is either from before grant times or a token taken over from
+ * Claude Code's store (`--from-keychain`, the `login` back-fill), and the
+ * registry never holds a dated record from a seat the alias has since given
+ * up: a removal deletes the record and leaves a marker that only a later
+ * grant passes. The registry's put applies the same rule. Not for
+ * credentials.json, which can hold Claude Code's own token, and not for the
+ * lock service's cache (cachedPairIsNewer).
  */
 export function grantIsNewer(
   candidate: { expiresAt: number; grantedAt?: number },
   current: { expiresAt?: number; grantedAt?: number },
 ): boolean {
-  const datedA = typeof candidate.grantedAt === 'number' && Number.isFinite(candidate.grantedAt);
-  const datedB = typeof current.grantedAt === 'number' && Number.isFinite(current.grantedAt);
+  const datedA = hasGrantTime(candidate), datedB = hasGrantTime(current);
   if (datedA !== datedB) return datedA;
+  return credentialsAreNewer(candidate, current);
+}
+
+/**
+ * credentialsAreNewer for a pair the lock service cached, against the seat it
+ * would replace. A pair with no grant time never replaces a dated seat: a
+ * sign-in is not undone by a refresh of the grant it replaced, whose access
+ * token can expire later. The other way round stays on the later expiry, as
+ * it always was. The cache keeps a pair for 30 days and knows nothing of
+ * removals, so a dated pair in it can be from a seat the alias no longer
+ * holds, and a seat with no grant time can be the newer one (a keychain
+ * import, the `login` back-fill). The lock services apply the same rule.
+ */
+export function cachedPairIsNewer(
+  candidate: { expiresAt: number; grantedAt?: number },
+  current: { expiresAt?: number; grantedAt?: number },
+): boolean {
+  if (!hasGrantTime(candidate) && hasGrantTime(current)) return false;
   return credentialsAreNewer(candidate, current);
 }
 
@@ -563,8 +589,9 @@ async function lockCall<T>(path: string, body: unknown, env = process.env): Prom
  * service is set, or it cannot be reached. Never refreshes and never takes the lock. The
  * proxy asks at startup and on every refresh tick, so a replica runs on its
  * peer's rotation within one tick instead of carrying the old pair until its
- * own refresh window. "Newer" is the lock service's rule: a newer grant, or
- * the same grant with a later expiry.
+ * own refresh window. "Newer" is the lock service's rule (cachedPairIsNewer):
+ * a newer grant, never a pair with no grant time over a dated seat, and
+ * otherwise the later expiry.
  */
 export async function adoptSharedCredentials(
   local: Pick<AccountCredentials, 'alias' | 'expiresAt' | 'grantedAt'>,
@@ -593,7 +620,7 @@ export async function adoptSharedCredentials(
   return lockedAccountWrite(shared.alias, path, async () => {
     const current = await loadAccount(shared.alias);
     if (!current) return null;
-    if (grantIsNewer(shared, current)) {
+    if (cachedPairIsNewer(shared, current)) {
       await writeAccountFile(path, shared);
       return shared;
     }
@@ -675,8 +702,8 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
 }
 
 /**
- * Store `creds` unless the account file holds credentials at least as new
- * (grantIsNewer), holding the file's lock; a removed account is not
+ * Store `creds`, a pair the lock service handed over, unless the account file
+ * holds credentials at least as new (cachedPairIsNewer), holding the file's lock; a removed account is not
  * brought back. Answers with the record that stands: the file's when it is
  * kept, `creds` otherwise.
  */
@@ -686,7 +713,7 @@ async function saveAccountIfNewer(creds: AccountCredentials): Promise<AccountCre
   return lockedAccountWrite(creds.alias, path, async () => {
     const current = await loadAccount(creds.alias);
     if (!current) return creds;
-    if (!grantIsNewer(creds, current)) return current;
+    if (!cachedPairIsNewer(creds, current)) return current;
     await writeAccountFile(path, creds);
     return creds;
   });

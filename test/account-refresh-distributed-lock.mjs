@@ -430,6 +430,31 @@ header('a cached refresh of a grant from before grant times never replaces a dat
   await removeAccount(fixture.alias);
 }
 
+header('a dated pair still cached for the alias does not replace a seat with no grant time that expires later');
+{
+  process.env.DARIO_REFRESH_LOCK_URL = 'http://lock.test';
+  // A seat taken over from Claude Code's store has no grant time. The cache can still hold the
+  // last refresh of the seat the alias held before, dated and long expired; a lock service
+  // from before this rule was narrowed hands it over.
+  const imported = { ...fixture, accessToken: 'imported-a', refreshToken: 'imported-r', expiresAt: Date.now() + 2 * 3_600_000 };
+  const staleDated = { ...fixture, accessToken: 'stale-a', refreshToken: 'stale-r', expiresAt: Date.now() - 72 * 3_600_000, grantedAt: 5_000 };
+  await saveAccount(imported);
+  globalThis.fetch = async () => new Response(JSON.stringify({ credentials: staleDated }), { status: 200 });
+  check('/peek: nothing is adopted', (await adoptSharedCredentials(imported)) === null);
+  check('/peek: the file keeps the imported seat', (await loadAccount(fixture.alias))?.refreshToken === 'imported-r');
+  globalThis.fetch = async (url) => String(url).endsWith('/acquire')
+    ? new Response(JSON.stringify({ acquired: false, credentials: staleDated }), { status: 200 })
+    : new Response(JSON.stringify({}), { status: 200 });
+  const kept = await refreshAccountToken(imported);
+  check('/acquire: the imported seat stands', kept?.refreshToken === 'imported-r');
+  check('/acquire: the file keeps the imported seat', (await loadAccount(fixture.alias))?.refreshToken === 'imported-r');
+  // The later expiry still wins between the two, as before grant times.
+  const laterDated = { ...staleDated, accessToken: 'later-a', refreshToken: 'later-r', expiresAt: Date.now() + 8 * 3_600_000 };
+  globalThis.fetch = async () => new Response(JSON.stringify({ credentials: laterDated }), { status: 200 });
+  check('/peek: a dated pair that expires later is adopted', (await adoptSharedCredentials(imported))?.refreshToken === 'later-r');
+  await removeAccount(fixture.alias);
+}
+
 // ----- cleanup ---------------------------------------------------------
 restoreFetch();
 delete process.env.DARIO_REFRESH_LOCK_URL;

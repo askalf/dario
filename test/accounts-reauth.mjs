@@ -79,7 +79,7 @@ globalThis.fetch = async (url, init) => {
 const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, backfillIdentity, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
 const { _setAccountWriteHookForTest } = await import('../dist/accounts.js');
-const { resyncLoginFromCredentialsIfStale, grantIsNewer } = await import('../dist/accounts.js');
+const { resyncLoginFromCredentialsIfStale, grantIsNewer, cachedPairIsNewer } = await import('../dist/accounts.js');
 
 const seatPath = (alias) => join(accountsDir, `${alias}.json`);
 const readRaw = (alias) => readFile(seatPath(alias), 'utf-8').catch(() => null);
@@ -230,6 +230,9 @@ header('another process holding the account file\'s lock is waited for');
 header('the login seat signed in again survives a restart, over an undated grant that expires later');
 {
   check('among dario\'s records a dated grant is newer than an undated one that expires later', grantIsNewer({ expiresAt: 1, grantedAt: 5 }, { expiresAt: 9 }) === true && grantIsNewer({ expiresAt: 9 }, { expiresAt: 1, grantedAt: 5 }) === false);
+  check('a pair the lock service cached with no grant time is never newer than a dated seat', cachedPairIsNewer({ expiresAt: 9 }, { expiresAt: 1, grantedAt: 5 }) === false);
+  check('a dated cached pair is newer than a seat with no grant time only by expiry', cachedPairIsNewer({ expiresAt: 1, grantedAt: 5 }, { expiresAt: 9 }) === false && cachedPairIsNewer({ expiresAt: 9, grantedAt: 5 }, { expiresAt: 1 }) === true);
+  check('two dated cached grants order by grant, then by expiry', cachedPairIsNewer({ expiresAt: 1, grantedAt: 6 }, { expiresAt: 9, grantedAt: 5 }) === true && cachedPairIsNewer({ expiresAt: 9, grantedAt: 5 }, { expiresAt: 1, grantedAt: 6 }) === false && cachedPairIsNewer({ expiresAt: 9, grantedAt: 5 }, { expiresAt: 1, grantedAt: 5 }) === true);
   // A login seat from before grant times, and credentials.json holding the same old tokens, expiring after the new sign-in will.
   const legacy = await storeSeat('login', null);
   delete legacy.grantedAt;

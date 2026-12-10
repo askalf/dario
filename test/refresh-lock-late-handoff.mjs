@@ -27,7 +27,7 @@ const home = mkdtempSync(join(tmpdir(), 'dario-late-handoff-'));
 process.env.HOME = home;
 process.env.USERPROFILE = home;
 
-const { refreshAccountToken, adoptSharedCredentials, removeAccount } = await import('../dist/accounts.js');
+const { refreshAccountToken, adoptSharedCredentials, removeAccount, saveAccount, loadAccount } = await import('../dist/accounts.js');
 const { RefreshLock } = await import('../cloudflare/refresh-lock/worker.mjs');
 
 let pass = 0, fail = 0;
@@ -242,6 +242,39 @@ async function scenario(name, make) {
   const bPeek = await adoptSharedCredentials(b3);
   check('B then moves to the newer grant', bPeek?.refreshToken === 'new-1' && bPeek?.grantedAt === G2);
   check('no rotated token was presented', rejections() === 0);
+
+  header(`${name}: a caller with no grant time is ordered by expiry alone`);
+  // The cache holds A's new-1, granted at G2. A seat with no grant time (taken over from
+  // Claude Code's store, or a client from before the field) sends none.
+  const raw = async (action, body) => (await fetch(`${backend.url}/lock/${alias}/${action}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer lock-secret' },
+    body: JSON.stringify(body),
+  })).json();
+  let answer = await raw('peek', { currentExpiresAt: a3.expiresAt + HOUR });
+  check('one that expires later than the dated cached pair is handed nothing', answer.credentials === undefined);
+  answer = await raw('peek', { currentExpiresAt: a3.expiresAt - HOUR });
+  check('one that expires sooner is handed it', answer.credentials?.refreshToken === 'new-1');
+
+  header(`${name}: a seat imported under the alias keeps its tokens over the old seat's cached pair`);
+  advance(9 * HOUR); // new-1's access token expired an hour ago, and its pair is still cached
+  seedFamily('imp', 'imp-0');
+  const imported = { ...copied, accessToken: 'access-imp-0', refreshToken: 'imp-0', expiresAt: Date.now() + 30 * MIN, grantedAt: undefined };
+  await saveAccount(imported);
+  check('its peek adopts nothing', (await adoptSharedCredentials(imported)) === null && (await loadAccount(alias))?.refreshToken === 'imp-0');
+  const imp1 = await refreshAccountToken(imported);
+  check('it refreshes its own token', imp1.refreshToken === 'imp-1' && (await loadAccount(alias))?.refreshToken === 'imp-1');
+  check('no rotated token was presented', rejections() === 0);
+
+  header(`${name}: a cached pair with no grant time is never handed to a dated caller`);
+  // The cache now holds imp-1, which has no grant time and eight hours left.
+  answer = await raw('peek', { currentExpiresAt: Date.now() + HOUR, currentGrantedAt: G2 });
+  check('a dated caller that expires sooner is handed nothing', answer.credentials === undefined);
+  answer = await raw('acquire', { holder: 'dated-caller', currentExpiresAt: Date.now() + HOUR, currentGrantedAt: G2 });
+  check('and takes the lock to refresh its own grant', answer.acquired === true && answer.credentials === undefined);
+  await raw('release', { holder: 'dated-caller', lockId: answer.lockId });
+  answer = await raw('peek', { currentExpiresAt: Date.now() + HOUR });
+  check('a caller with no grant time that expires sooner is handed it', answer.credentials?.refreshToken === 'imp-1');
 
   header(`${name}: the cache only expires after the grant could still be live`);
   advance(31 * DAY);
