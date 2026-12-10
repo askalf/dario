@@ -62,7 +62,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@75d186ca35bbfc8af26e4e5d953c691af28b4b56 # main 2026-12-09, askalf/ci#297
+      - uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
         with:
           persist-credentials: false
 
@@ -134,7 +134,7 @@ jobs:
       # closed on the first aligned run.
       - name: Report
         if: steps.check.outputs.status == '0' || steps.check.outputs.status == '1' || steps.check.outputs.status == '3'
-        uses: askalf/ci/actions/drift-report@75d186ca35bbfc8af26e4e5d953c691af28b4b56 # main 2026-12-09, askalf/ci#297
+        uses: askalf/ci/actions/drift-report@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
         with:
           label: pricing-drift
           label-color: 1D76DB
