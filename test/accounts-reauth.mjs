@@ -16,7 +16,7 @@
  * Nothing leaves the machine.
  */
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { scryptSync } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -102,7 +102,7 @@ async function storeSeat(alias, who) {
   return creds;
 }
 const reauth = (alias, code) => completeAddAccount(alias, code, 'verifier', 'state', { reauth: true });
-const sha = (s) => createHash('sha256').update(s).digest('hex');
+const sha = (s) => scryptSync(s, 'dario replaced refresh token', 32).toString('hex');
 const rejects = async (p) => { try { await p; return null; } catch (err) { return err; } };
 
 header('the same account replaces the credentials and keeps the seat\'s identity');
@@ -241,7 +241,7 @@ header('the login seat signed in again survives a restart, over an undated grant
   const fresh = await reauth('login', 'code-A');
   _clearCredentialsCacheForTest();
   const mirrored = JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth;
-  check('the sign-in again is mirrored to credentials.json', mirrored.refreshToken === fresh.refreshToken, JSON.stringify({ ...mirrored, accessToken: undefined, refreshToken: undefined }));
+  check('the sign-in again is mirrored to credentials.json', mirrored.refreshToken === fresh.refreshToken);
   const resync = await resyncLoginFromCredentialsIfStale();
   const after = await loadAccount('login');
   check('the restart keeps the sign-in again and its account', resync !== 'resynced' && after?.refreshToken === fresh.refreshToken && after?.accountId === 'uuid-A', String(resync));

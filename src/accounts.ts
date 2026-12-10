@@ -20,7 +20,7 @@
 import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
-import { randomUUID, randomBytes, createHash } from 'node:crypto';
+import { randomUUID, randomBytes, createHash, scrypt } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { detectCCOAuthConfig } from './cc-oauth-detect.js';
 import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry, type CredentialsFile } from './oauth.js';
@@ -65,7 +65,7 @@ export interface AccountCredentials {
   /** Epoch ms of the OAuth grant; see OAuthTokens.grantedAt / refresh-grant.ts. */
   grantedAt?: number;
   /**
-   * SHA-256 (hex) of each whole refresh token a sign-in again (`--force-reauth`)
+   * An scrypt hash (hex) of each whole refresh token a sign-in again (`--force-reauth`)
    * replaced on this seat, never the tokens themselves; every sign-in again adds
    * one. Another store (Claude Code's own) can still hold such an old grant's
    * token, and nothing else tells it apart from a fresh login there: the
@@ -1188,8 +1188,13 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
  * proxy, the seat's live state (AccountPool.add). The `login` seat is mirrored
  * to credentials.json as any grant on it is.
  */
-function refreshTokenSha256(refreshToken: string): string {
-  return createHash('sha256').update(refreshToken).digest('hex');
+// scrypt, not a plain digest: the hash of a credential is kept on disk, so it is a slow,
+// password-grade hash. The salt is fixed so one hash can be compared with another.
+const REPLACED_TOKEN_SALT = 'dario replaced refresh token';
+function refreshTokenHash(refreshToken: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    scrypt(refreshToken, REPLACED_TOKEN_SALT, 32, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
+  });
 }
 
 function replacedHashes(acc: AccountCredentials): string[] {
@@ -1215,7 +1220,7 @@ async function saveRegrantedAccount(
     }
     const next: AccountCredentials = {
       ...build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom }),
-      replacedRefreshTokenHashes: [...new Set([...replacedHashes(current), refreshTokenSha256(current.refreshToken)])],
+      replacedRefreshTokenHashes: [...new Set([...replacedHashes(current), await refreshTokenHash(current.refreshToken)])],
     };
     await writeAccountFile(path, next);
     return next;
@@ -1481,7 +1486,8 @@ async function resyncLoginSeat(
   // A token a sign-in again replaced never comes back, whatever its expiry: Claude Code's own
   // store keeps it until Claude Code signs in again itself, and while it is still valid it
   // looks like a fresh login. Any other token is taken by the rule above, as before.
-  if (replacedHashes(loginAcc).includes(refreshTokenSha256(tok.refreshToken))) {
+  const replaced = replacedHashes(loginAcc);
+  if (replaced.length > 0 && replaced.includes(await refreshTokenHash(tok.refreshToken))) {
     return 'creds-stale';
   }
 
