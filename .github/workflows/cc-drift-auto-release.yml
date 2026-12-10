@@ -166,7 +166,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout master (post-merge state)
-        uses: askalf/ci/actions/checkout-with-retry@75d186ca35bbfc8af26e4e5d953c691af28b4b56 # main 2026-12-09, askalf/ci#297
+        uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
         with:
           ref: master
           # HEAD^1 for the pull_request fast-exit, and enough history for

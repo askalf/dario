@@ -194,7 +194,21 @@ async function main() {
         pass: !snippet.includes(DEAD_DEV_CLIENT_ID),
       });
     } else {
-      checks.push({ name: 'PROD block anchor found in binary', pass: false });
+      // A bytecode build (v2.1.341+) has no JS source and so no anchor: the
+      // detector verifies the known prod client ID instead (see
+      // verifyBytecodeOAuthConfig). Prove that from the bytes too.
+      const cid = buf.indexOf(Buffer.from(cfg1.clientId));
+      const near = cid === -1 ? '' : buf.slice(Math.max(0, cid - 4096), cid + 4096 + 36).toString('latin1');
+      console.log('─── Binary proof: bytecode build, no PROD config block; the prod client ID among the sign-in strings ───');
+      console.log(`  client ID at byte ${cid}; dev client ID present: ${buf.includes(Buffer.from(DEAD_DEV_CLIENT_ID))}\n`);
+      checks.push({
+        name: 'bytecode build: the prod client ID sits near a sign-in string',
+        pass: cid !== -1 && (near.includes('/oauth/code/callback') || near.includes('/oauth/authorize')),
+      });
+      checks.push({
+        name: 'bytecode build: the dev client ID is not in the binary',
+        pass: !buf.includes(Buffer.from(DEAD_DEV_CLIENT_ID)),
+      });
     }
 
     // Also verify the `-local-oauth` dev block still exists as dead code.
