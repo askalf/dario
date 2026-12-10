@@ -2287,7 +2287,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // the shared token lineage (dario#235). Runs after the back-fill so a freshly
   // created login.json is seen as in-sync rather than triggering a redundant
   // rewrite.
-  const resyncResult = await resyncLoginFromCredentialsIfStale();
+  // Not under --no-claude-auth: the resync can read a Claude token's profile, or refresh it.
+  const resyncResult = opts.noClaudeAuth ? 'skipped' : await resyncLoginFromCredentialsIfStale();
   if (resyncResult === 'resynced') {
     console.log('[dario] re-synced pool `login` account from current credentials.json (was stale; dario#235)');
   } else if (resyncResult === 'creds-stale') {

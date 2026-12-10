@@ -408,6 +408,46 @@ header('the startup resync keeps the seat\'s account, so a later sign-in again i
   _clearCredentialsCacheForTest();
   const unknown = await resyncLoginFromCredentialsIfStale();
   check('a newer token whose account cannot be read is not taken', unknown === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-cc-b', String(unknown));
+
+  // Claude Code rotated the token while dario was stopped, and both access tokens have since expired.
+  const stale = await loadAccount('login');
+  await writeFile(seatPath('login'), JSON.stringify({ ...stale, expiresAt: Date.now() - 2 * 3_600_000 }, null, 2));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-expired-cc', refreshToken: 'rt-cc-rotated-offline', expiresAt: Date.now() - 60_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const stub = globalThis.fetch;
+  let refreshedWith = null;
+  let refreshAnswer = 200;
+  globalThis.fetch = async (url, init) => {
+    const body = typeof init?.body === 'string' ? init.body : String(init?.body ?? '');
+    if (body.includes('grant_type=refresh_token')) {
+      refreshedWith = new URLSearchParams(body).get('refresh_token');
+      if (refreshAnswer !== 200) return json(refreshAnswer, { error: 'invalid_grant' });
+      return json(200, { access_token: 'at-new-B-refreshed', refresh_token: 'rt-b-refreshed', expires_in: 8 * 3600 });
+    }
+    return stub(url, init);
+  };
+  const recovered = await resyncLoginFromCredentialsIfStale();
+  const seatAfter = await loadAccount('login');
+  _clearCredentialsCacheForTest();
+  const kept = JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth;
+  check('the newer refresh token is refreshed and taken with its account', recovered === 'resynced' && refreshedWith === 'rt-cc-rotated-offline' && seatAfter?.refreshToken === 'rt-b-refreshed' && seatAfter?.accountId === 'uuid-B', String(recovered));
+  check('and the refreshed pair is kept in credentials.json', kept?.refreshToken === 'rt-b-refreshed');
+
+  // An expired older token is never refreshed: the seat is newer.
+  refreshedWith = null;
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-old-cc', refreshToken: 'rt-old-cc', expiresAt: Date.now() - 4 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const older = await resyncLoginFromCredentialsIfStale();
+  check('an older token than the seat is not refreshed', older === 'creds-stale' && refreshedWith === null, String(older));
+
+  // The refresh fails: the seat is left as it was.
+  refreshAnswer = 400;
+  await writeFile(seatPath('login'), JSON.stringify({ ...seatAfter, expiresAt: Date.now() - 2 * 3_600_000 }, null, 2));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-expired-2', refreshToken: 'rt-dead-cc', expiresAt: Date.now() - 60_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const failed = await resyncLoginFromCredentialsIfStale();
+  check('a refresh that fails leaves the seat as it was', failed === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-b-refreshed', String(failed));
+  globalThis.fetch = stub;
   await rm(credsPath);
   _clearCredentialsCacheForTest();
 }

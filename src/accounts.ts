@@ -23,7 +23,7 @@ import { homedir } from 'node:os';
 import { randomUUID, randomBytes, createHash, scrypt } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { detectCCOAuthConfig } from './cc-oauth-detect.js';
-import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry, type CredentialsFile } from './oauth.js';
+import { loadCredentials, refreshTokens, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry, type CredentialsFile } from './oauth.js';
 import { openBrowser } from './open-browser.js';
 import { redactSecrets } from './redact.js';
 import { durableWriteFile } from './durable-write.js';
@@ -1444,9 +1444,24 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
   // A seat that records its account takes the token only with the account its profile names,
   // read before the lock so the lock is never held across the request.
   const seen = await loadAccount(MIGRATED_LOGIN_ALIAS);
-  const profile = seen?.accountId && seen.refreshToken !== tok.refreshToken ? await fetchOAuthProfile(tok.accessToken) : undefined;
+  let profile: OAuthProfile | null | undefined;
+  let install = tok;
+  if (seen?.accountId && seen.refreshToken !== tok.refreshToken
+    && !credentialsAreNewer(seen, tok) && !(await isReplacedToken(seen, tok.refreshToken))) {
+    profile = await fetchOAuthProfile(tok.accessToken);
+    // An expired access token cannot read its profile. Its refresh token is the one the seat
+    // would take and the pool would spend at once, so it is spent here instead: the new pair is
+    // kept in credentials.json (refreshTokens), and its profile names the account.
+    if (!profile && tok.expiresAt <= Date.now()) {
+      const fresh = await refreshTokens().catch(() => null);
+      if (fresh) {
+        install = { ...tok, ...fresh };
+        profile = await fetchOAuthProfile(fresh.accessToken);
+      }
+    }
+  }
   try {
-    return await lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, () => resyncLoginSeat(path, tok, profile));
+    return await lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, () => resyncLoginSeat(path, tok, profile, install));
   } catch (err) {
     // Another writer held the seat past the wait: leave it as it is, as for a stale credentials.json.
     if (err instanceof AccountLockedError) return 'busy';
@@ -1458,6 +1473,8 @@ async function resyncLoginSeat(
   path: string,
   tok: NonNullable<CredentialsFile['claudeAiOauth']>,
   profile: OAuthProfile | null | undefined,
+  // What is written when `tok` is taken: `tok`, or the pair a refresh of it gave.
+  install: NonNullable<CredentialsFile['claudeAiOauth']> = tok,
 ): Promise<'no-login' | 'in-sync' | 'resynced' | 'creds-stale' | 'unconfirmed'> {
   const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
   if (!loginAcc) return 'no-login';
@@ -1495,10 +1512,10 @@ async function resyncLoginSeat(
   // they're pool-internal identity).
   await writeAccountFile(path, {
     alias: MIGRATED_LOGIN_ALIAS,
-    accessToken: tok.accessToken,
-    refreshToken: tok.refreshToken,
-    expiresAt: tok.expiresAt,
-    scopes: tok.scopes ?? loginAcc.scopes ?? [],
+    accessToken: install.accessToken,
+    refreshToken: install.refreshToken,
+    expiresAt: install.expiresAt,
+    scopes: install.scopes ?? loginAcc.scopes ?? [],
     deviceId: loginAcc.deviceId,
     accountUuid: loginAcc.accountUuid,
     grantedAt: tok.grantedAt ?? loginAcc.grantedAt,
