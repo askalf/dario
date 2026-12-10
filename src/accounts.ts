@@ -1198,6 +1198,23 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
 }
 
 /**
+ * The hash a seat keeps of a refresh token a sign-in again replaced, so the
+ * token can be told apart later without being stored. sha256, not a slow KDF,
+ * on purpose: a refresh token is a long random value the OAuth server mints,
+ * never a human-chosen password, so a guess is not a threat a KDF could slow
+ * down. (CodeQL's js/insufficient-password-hash fires on the credentials.json
+ * source and is a false positive for this reason, as on hashKey in keys.ts.)
+ */
+function refreshTokenSha256(refreshToken: string): string {
+  return createHash('sha256').update(refreshToken).digest('hex');
+}
+
+function replacedHashes(acc: AccountCredentials): string[] {
+  const list = acc.replacedRefreshTokenHashes;
+  return Array.isArray(list) ? list.filter((h): h is string => typeof h === 'string') : [];
+}
+
+/**
  * Replace a stored seat's credentials with a sign-in made for it again
  * (dario#2019). Called only once the code exchange has succeeded, so a sign-in
  * that fails or is abandoned leaves the seat as it was. Checked against the
@@ -1210,20 +1227,13 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
  * its account cannot be compared, and is not refused for it.
  *
  * The seat keeps the client identity it presents (`deviceId`/`accountUuid`),
- * since the account behind it is the same; everything else is the new grant's,
+ * since the account behind it is the same, and its list of replaced refresh
+ * tokens, to which the token on file is added as a hash (a seat whose file
+ * holds no refresh token adds nothing). Everything else is the new grant's,
  * which restarts its ~28-day clock (refresh-grant.ts) and, on the running
  * proxy, the seat's live state (AccountPool.add). The `login` seat is mirrored
  * to credentials.json as any grant on it is.
  */
-function refreshTokenSha256(refreshToken: string): string {
-  return createHash('sha256').update(refreshToken).digest('hex');
-}
-
-function replacedHashes(acc: AccountCredentials): string[] {
-  const list = acc.replacedRefreshTokenHashes;
-  return Array.isArray(list) ? list.filter((h): h is string => typeof h === 'string') : [];
-}
-
 async function saveRegrantedAccount(
   alias: string,
   profile: OAuthProfile | null,
@@ -1242,7 +1252,11 @@ async function saveRegrantedAccount(
     }
     const next: AccountCredentials = {
       ...build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom }),
-      replacedRefreshTokenHashes: [...new Set([...replacedHashes(current), refreshTokenSha256(current.refreshToken)])],
+      replacedRefreshTokenHashes: [...new Set([
+        ...replacedHashes(current),
+        // A seat file can lack its refresh token (hand-edited, or cut short): there is none to record.
+        ...(typeof current.refreshToken === 'string' && current.refreshToken ? [refreshTokenSha256(current.refreshToken)] : []),
+      ])],
     };
     await writeAccountFile(path, next);
     return next;

@@ -163,6 +163,18 @@ header('a failed exchange or a missing seat writes nothing');
   check('and no seat is created', (await readRaw('ghost')) === null);
 }
 
+header('a seat file with no refresh token is still signed in again');
+{
+  // What a hand edit, or a write cut short, can leave: the seat this flag exists for.
+  const cut = await storeSeat('cut', 'A');
+  delete cut.refreshToken;
+  await writeFile(seatPath('cut'), JSON.stringify(cut, null, 2));
+  const again = await rejects(reauth('cut', 'code-A'));
+  const disk = await loadAccount('cut');
+  check('the sign-in again is stored', !(again instanceof Error) && /^rt-new-A-/.test(disk?.refreshToken ?? '') && disk?.deviceId === 'device-cut');
+  check('with no replaced token to record', Array.isArray(disk?.replacedRefreshTokenHashes) && disk.replacedRefreshTokenHashes.length === 0);
+}
+
 header('another process holding the account file\'s lock is waited for');
 {
   // Another dario process holds <alias>.json.lock and removes the seat while the sign-in waits on it.
@@ -244,7 +256,7 @@ header('the login seat signed in again survives a restart, over an undated grant
   const fresh = await reauth('login', 'code-A');
   _clearCredentialsCacheForTest();
   const mirrored = JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth;
-  check('the sign-in again is mirrored to credentials.json', mirrored.refreshToken === fresh.refreshToken, JSON.stringify({ ...mirrored, accessToken: undefined, refreshToken: undefined }));
+  check('the sign-in again is mirrored to credentials.json', mirrored.refreshToken === fresh.refreshToken);
   const resync = await resyncLoginFromCredentialsIfStale();
   const after = await loadAccount('login');
   check('the restart keeps the sign-in again and its account', resync !== 'resynced' && after?.refreshToken === fresh.refreshToken && after?.accountId === 'uuid-A', String(resync));
