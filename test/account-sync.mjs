@@ -411,6 +411,12 @@ async function scenario(name, make) {
   changes.length = 0;
   await B.sync.syncOnce();
   check('a pool already holding it is not told again', changes.length === 0);
+  // A pool seat from before grant times, expiring after the sign-in the registry holds.
+  pool.set('extra', { ...extra, grantedAt: undefined, expiresAt: extra.expiresAt + 6 * HOUR });
+  await B.sync.syncOnce();
+  check('a pool seat with no grant time is handed the dated record that expires sooner', changes.length === 1 && changes[0].records.map((r) => r.alias).join() === 'extra');
+  pool.set('extra', { ...extra });
+  changes.length = 0;
 
   header(`${name}: a removal here while a sync waits on the service`);
   // An admin removal on B lands while B's sync pushes the file it read
@@ -648,6 +654,13 @@ async function fileHelpers() {
   const base = seat('files-a');
   await saveAccount(base);
 
+  const undated = { ...base, grantedAt: undefined, refreshToken: 'undated', expiresAt: base.expiresAt + 6 * HOUR };
+  let mixed = await saveSharedAccount(undated, { fetchedAt: Date.now() });
+  check('a record with no grant time is not written over a dated one that expires sooner', mixed.saved === false && (await loadAccount('files-a')).refreshToken === base.refreshToken);
+  await saveAccount(undated);
+  mixed = await saveSharedAccount(base, { fetchedAt: Date.now() });
+  check('a dated record is written over one with no grant time that expires later', mixed.saved === true && mixed.replaced?.refreshToken === 'undated' && (await loadAccount('files-a')).refreshToken === base.refreshToken);
+
   let out = await saveSharedAccount({ ...base, expiresAt: base.expiresAt - HOUR }, { fetchedAt: Date.now() });
   check('an older record is not written', out.saved === false && (await loadAccount('files-a')).expiresAt === base.expiresAt);
   out = await saveSharedAccount({ ...base, refreshToken: 'newer', expiresAt: base.expiresAt + HOUR }, { fetchedAt: Date.now() });
@@ -704,6 +717,12 @@ async function codexFileHelpers() {
   header('codex-accounts.ts: the helpers the sync writes through');
   const base = codexSeat('seat-a');
   await saveCodexAccount(base);
+  const undated = { ...base, grantedAt: undefined, refreshToken: 'undated', expiresAt: base.expiresAt + 6 * HOUR };
+  let mixed = await saveSharedCodexAccount(undated, { fetchedAt: Date.now() });
+  check('a record with no grant time is not written over a dated one that expires sooner', mixed.saved === false && (await loadCodexAccount('seat-a')).refreshToken === base.refreshToken);
+  await saveCodexAccount(undated);
+  mixed = await saveSharedCodexAccount(base, { fetchedAt: Date.now() });
+  check('a dated record is written over one with no grant time that expires later', mixed.saved === true && mixed.replaced?.refreshToken === 'undated' && (await loadCodexAccount('seat-a')).refreshToken === base.refreshToken);
   let out = await saveSharedCodexAccount({ ...base, expiresAt: base.expiresAt - HOUR }, { fetchedAt: Date.now() });
   check('an older record is not written', out.saved === false && (await loadCodexAccount('seat-a')).expiresAt === base.expiresAt);
   out = await saveSharedCodexAccount({ ...base, refreshToken: 'newer', expiresAt: base.expiresAt + HOUR }, { fetchedAt: Date.now() });
