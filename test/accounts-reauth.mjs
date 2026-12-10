@@ -463,14 +463,16 @@ header('the startup resync keeps the seat\'s account, so a later sign-in again i
   check('a refresh answer without a refresh token is not stored anywhere', partial === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-b-refreshed' && JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth.refreshToken === 'rt-cc-3', String(partial));
   globalThis.fetch = fetchBefore;
 
-  // A sign-in again completes while the refresh answer is pending: it stands in both files.
+  // A sign-in again started while the refresh answer is pending waits for the resync, then stands in both files.
   let answerRefresh;
   const refreshHeld = new Promise((r) => { answerRefresh = r; });
   let refreshAsked;
   const refreshSeen = new Promise((r) => { refreshAsked = r; });
+  let refreshCount = 0;
   globalThis.fetch = async (url, init) => {
     const body = String(init?.body ?? '');
     if (body.includes('grant_type=refresh_token')) {
+      refreshCount++;
       refreshAsked();
       await refreshHeld;
       return json(200, { access_token: 'at-new-B-late', refresh_token: 'rt-b-late', expires_in: 8 * 3600 });
@@ -480,13 +482,53 @@ header('the startup resync keeps the seat\'s account, so a later sign-in again i
   _clearCredentialsCacheForTest();
   const racing = resyncLoginFromCredentialsIfStale();
   await refreshSeen;
-  const signedIn = await reauth('login', 'code-B');
+  const signing = reauth('login', 'code-B');
   answerRefresh();
   const raced = await racing;
+  const signedIn = await signing;
   _clearCredentialsCacheForTest();
   const credsAfterRace = JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth;
-  check('the sign-in again stays on the seat', raced === 'creds-stale' && (await loadAccount('login'))?.refreshToken === signedIn.refreshToken, String(raced));
+  check('the sign-in again stays on the seat', raced === 'resynced' && (await loadAccount('login'))?.refreshToken === signedIn.refreshToken, String(raced));
   check('and in credentials.json', credsAfterRace.refreshToken === signedIn.refreshToken);
+
+  // A lock left by a stopped process stops the refresh before any token is spent.
+  const loginLock = `${seatPath('login')}.lock`;
+  await writeFile(seatPath('login'), JSON.stringify({ ...(await loadAccount('login')), expiresAt: Date.now() - 2 * 3_600_000 }, null, 2));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-expired-4', refreshToken: 'rt-cc-4', expiresAt: Date.now() - 60_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  refreshCount = 0;
+  await writeFile(loginLock, '');
+  const waiting = resyncLoginFromCredentialsIfStale();
+  await new Promise((r) => setTimeout(r, 300));
+  check('no token request while another process holds the seat', refreshCount === 0);
+  await rm(loginLock);
+  const afterLock = await waiting;
+  check('the refresh runs once the lock is let go', afterLock === 'resynced' && refreshCount === 1, String(afterLock));
+
+  // A later-expiring login whose profile is being read: a sign-in again waits for it, then stands.
+  let answerProfile;
+  const profileHeld = new Promise((r) => { answerProfile = r; });
+  let profileAsked;
+  const profileSeen = new Promise((r) => { profileAsked = r; });
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/api/oauth/profile') && String(init?.headers?.Authorization ?? '').includes('at-new-B-ext')) {
+      profileAsked();
+      await profileHeld;
+    }
+    return fetchBefore(url, init);
+  };
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-B-ext', refreshToken: 'rt-b-ext', expiresAt: Date.now() + 20 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const reading = resyncLoginFromCredentialsIfStale();
+  await profileSeen;
+  const signing2 = reauth('login', 'code-B');
+  await new Promise((r) => setTimeout(r, 200));
+  answerProfile();
+  const read = await reading;
+  const signedIn2 = await signing2;
+  _clearCredentialsCacheForTest();
+  check('a sign-in again during the profile read is not overwritten', read === 'resynced' && (await loadAccount('login'))?.refreshToken === signedIn2.refreshToken, String(read));
+  check('and stands in credentials.json too', JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth.refreshToken === signedIn2.refreshToken);
   globalThis.fetch = stub;
   await rm(credsPath);
   _clearCredentialsCacheForTest();

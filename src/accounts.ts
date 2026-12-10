@@ -1457,30 +1457,12 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
 
   // The seat is read, compared and written holding its lock, after the credentials are read:
   // a sign-in again in another process that lands meanwhile is what gets compared, not
-  // overwritten. A seat removed meanwhile stays removed.
+  // overwritten. A seat removed meanwhile stays removed. The profile read and the refresh
+  // below run holding it too, so a lock left by a stopped process stops them before a token
+  // is spent, and nothing can land on the seat between the check and the write.
   const path = safeAliasPath(MIGRATED_LOGIN_ALIAS)!;
-  // A newer token is not proof of a rotation: Claude Code may have signed in to another account.
-  // A seat that records its account takes the token only with the account its profile names,
-  // read before the lock so the lock is never held across the request.
-  const seen = await loadAccount(MIGRATED_LOGIN_ALIAS);
-  let profile: OAuthProfile | null | undefined;
-  let install = tok;
-  if (seen?.accountId && seen.refreshToken !== tok.refreshToken
-    && !credentialsAreNewer(seen, tok) && !(await isReplacedToken(seen, tok.refreshToken))) {
-    profile = await fetchOAuthProfile(tok.accessToken);
-    // An expired access token cannot read its profile. Its refresh token is the one the seat
-    // would take and the pool would spend at once, so it is spent here instead. The new pair is
-    // only held here: it is written, to both files, under the lock once the check passes again.
-    if (!profile && tok.expiresAt <= Date.now()) {
-      const fresh = await refreshLoginCandidate(tok.refreshToken).catch(() => null);
-      if (fresh) {
-        install = { ...tok, ...fresh };
-        profile = await fetchOAuthProfile(fresh.accessToken);
-      }
-    }
-  }
   try {
-    return await lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, () => resyncLoginSeat(path, tok, profile, install));
+    return await lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, () => resyncLoginSeat(path, tok));
   } catch (err) {
     // Another writer held the seat past the wait: leave it as it is, as for a stale credentials.json.
     if (err instanceof AccountLockedError) return 'busy';
@@ -1491,9 +1473,6 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
 async function resyncLoginSeat(
   path: string,
   tok: NonNullable<CredentialsFile['claudeAiOauth']>,
-  profile: OAuthProfile | null | undefined,
-  // What is written when `tok` is taken: `tok`, or the pair a refresh of it gave.
-  install: NonNullable<CredentialsFile['claudeAiOauth']> = tok,
 ): Promise<'no-login' | 'in-sync' | 'resynced' | 'creds-stale' | 'unconfirmed'> {
   const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
   if (!loginAcc) return 'no-login';
@@ -1522,11 +1501,28 @@ async function resyncLoginSeat(
   if (await isReplacedToken(loginAcc, tok.refreshToken)) {
     return 'creds-stale';
   }
-  // A refresh spent the token in credentials.json: the pair it gave replaces it there, so the
-  // rotation is kept even when the seat does not take it.
-  if (install !== tok) await saveCredentialsTokens(install);
-  // A seat that records its account is left as it is until the token's own profile names one.
-  if (loginAcc.accountId && !profile) return 'unconfirmed';
+  // A newer token is not proof of a rotation: Claude Code may have signed in to another account.
+  // A seat that records its account takes the token only with the account its profile names.
+  let profile: OAuthProfile | null = null;
+  // What is written: `tok`, or the pair a refresh of it gave.
+  let install = tok;
+  if (loginAcc.accountId) {
+    profile = await fetchOAuthProfile(tok.accessToken);
+    // An expired access token cannot read its profile. Its refresh token is the one the seat
+    // would take and the pool would spend at once, so it is spent here instead, and the pair it
+    // gives replaces it in credentials.json, so the rotation is kept even when the seat does not
+    // take it.
+    if (!profile && tok.expiresAt <= Date.now()) {
+      const fresh = await refreshLoginCandidate(tok.refreshToken).catch(() => null);
+      if (fresh) {
+        install = { ...tok, ...fresh };
+        await saveCredentialsTokens(install);
+        profile = await fetchOAuthProfile(fresh.accessToken);
+      }
+    }
+    // The seat is left as it is until the token's own profile names an account.
+    if (!profile) return 'unconfirmed';
+  }
 
   // credentials.json is the newer (or equal-age) token — the #235 case: the
   // single-account path refreshed it and the pool snapshot is stale. Overwrite,
