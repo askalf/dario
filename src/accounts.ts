@@ -1426,7 +1426,7 @@ export async function ensureLoginCredentialsInPool(
  * back-filled snapshot.
  */
 export async function resyncLoginFromCredentialsIfStale(): Promise<
-  'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale' | 'busy'
+  'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale' | 'busy' | 'unconfirmed'
 > {
   const aliases = await listAccountAliases();
   if (aliases.length === 0) return 'no-pool';
@@ -1440,8 +1440,13 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
   // a sign-in again in another process that lands meanwhile is what gets compared, not
   // overwritten. A seat removed meanwhile stays removed.
   const path = safeAliasPath(MIGRATED_LOGIN_ALIAS)!;
+  // A newer token is not proof of a rotation: Claude Code may have signed in to another account.
+  // A seat that records its account takes the token only with the account its profile names,
+  // read before the lock so the lock is never held across the request.
+  const seen = await loadAccount(MIGRATED_LOGIN_ALIAS);
+  const profile = seen?.accountId && seen.refreshToken !== tok.refreshToken ? await fetchOAuthProfile(tok.accessToken) : undefined;
   try {
-    return await lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, () => resyncLoginSeat(path, tok));
+    return await lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, () => resyncLoginSeat(path, tok, profile));
   } catch (err) {
     // Another writer held the seat past the wait: leave it as it is, as for a stale credentials.json.
     if (err instanceof AccountLockedError) return 'busy';
@@ -1452,7 +1457,8 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
 async function resyncLoginSeat(
   path: string,
   tok: NonNullable<CredentialsFile['claudeAiOauth']>,
-): Promise<'no-login' | 'in-sync' | 'resynced' | 'creds-stale'> {
+  profile: OAuthProfile | null | undefined,
+): Promise<'no-login' | 'in-sync' | 'resynced' | 'creds-stale' | 'unconfirmed'> {
   const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
   if (!loginAcc) return 'no-login';
 
@@ -1480,6 +1486,8 @@ async function resyncLoginSeat(
   if (await isReplacedToken(loginAcc, tok.refreshToken)) {
     return 'creds-stale';
   }
+  // A seat that records its account is left as it is until the token's own profile names one.
+  if (loginAcc.accountId && !profile) return 'unconfirmed';
 
   // credentials.json is the newer (or equal-age) token — the #235 case: the
   // single-account path refreshed it and the pool snapshot is stale. Overwrite,
@@ -1494,10 +1502,9 @@ async function resyncLoginSeat(
     deviceId: loginAcc.deviceId,
     accountUuid: loginAcc.accountUuid,
     grantedAt: tok.grantedAt ?? loginAcc.grantedAt,
-    organizationId: loginAcc.organizationId,
-    // A known account stays known: a sign-in again on a seat with no account is taken unchecked.
-    ...(loginAcc.accountId ? { accountId: loginAcc.accountId } : {}),
-    ...(loginAcc.accountEmail ? { accountEmail: loginAcc.accountEmail } : {}),
+    // The account is the one the token's profile names, so a later sign-in again is checked
+    // against the account the seat really holds.
+    ...(loginAcc.accountId && profile ? profileFields(profile) : { organizationId: loginAcc.organizationId }),
     // The replaced tokens stay refused under the grant taken here too.
     ...(loginAcc.replacedRefreshTokenHashes ? { replacedRefreshTokenHashes: replacedHashes(loginAcc) } : {}),
   });

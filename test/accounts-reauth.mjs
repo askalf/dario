@@ -271,7 +271,7 @@ header('the login seat signed in again survives a restart, over an undated grant
   check('between the two expiries the replaced token does not come back', between === 'creds-stale' && afterBetween?.refreshToken === fresh.refreshToken && afterBetween?.accountId === 'uuid-A', String(between));
   // Claude Code's own token never has a grant time: a fresh one is taken over an expired dated seat.
   await writeFile(seatPath('login'), JSON.stringify({ ...after, expiresAt: Date.now() - 60_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-cc-fresh', refreshToken: 'rt-cc-fresh', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-A-cc', refreshToken: 'rt-cc-fresh', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
   _clearCredentialsCacheForTest();
   const fromCc = await resyncLoginFromCredentialsIfStale();
   check('a fresh undated token in credentials.json still replaces an expired dated seat', fromCc === 'resynced' && (await loadAccount('login'))?.refreshToken === 'rt-cc-fresh', String(fromCc));
@@ -301,7 +301,7 @@ header('a second sign-in again still refuses the first one\'s old token; a seat 
   // A dated login seat that was never signed in again: a later-expiring Claude Code login is taken, as before.
   const plain = await storeSeat('login', 'A');
   await writeFile(seatPath('login'), JSON.stringify({ ...plain, grantedAt: Date.now() - 3_600_000, expiresAt: Date.now() + 3_600_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-cc-other', refreshToken: 'rt-cc-other', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-A-cc2', refreshToken: 'rt-cc-other', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
   _clearCredentialsCacheForTest();
   const plainR = await resyncLoginFromCredentialsIfStale();
   check('a seat never signed in again takes a later-expiring Claude Code login', plainR === 'resynced' && (await loadAccount('login'))?.refreshToken === 'rt-cc-other', String(plainR));
@@ -386,13 +386,28 @@ header('the startup resync keeps the seat\'s account, so a later sign-in again i
   const seat = await storeSeat('login', 'A');
   await writeFile(seatPath('login'), JSON.stringify({ ...seat, expiresAt: Date.now() + 3_600_000 }, null, 2));
   // Claude Code rotated the seat's token: same grant, later expiry.
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-cc-rotated', refreshToken: 'rt-cc-rotated', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-A-rot', refreshToken: 'rt-cc-rotated', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
   _clearCredentialsCacheForTest();
   const r = await resyncLoginFromCredentialsIfStale();
   const after = await loadAccount('login');
   check('the rotation is taken and the account kept', r === 'resynced' && after?.refreshToken === 'rt-cc-rotated' && after?.accountId === 'uuid-A' && after?.accountEmail === 'alice@example.com', String(r));
   const other = await rejects(reauth('login', 'code-B'));
   check('a sign-in again for another account is still refused', other instanceof AccountReauthMismatchError && (await loadAccount('login'))?.refreshToken === 'rt-cc-rotated', String(other));
+
+  // Claude Code signed in to account B: the token is taken under B, not labelled A.
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-B-cc', refreshToken: 'rt-cc-b', expiresAt: Date.now() + 9 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const toB = await resyncLoginFromCredentialsIfStale();
+  const asB = await loadAccount('login');
+  check('a newer login to another account is stored with that account', toB === 'resynced' && asB?.refreshToken === 'rt-cc-b' && asB?.accountId === 'uuid-B' && asB?.accountEmail === 'bob@example.com' && asB?.organizationId === 'org-B', String(toB));
+  const backToA = await rejects(reauth('login', 'code-A'));
+  check('then a sign-in again is checked against B', backToA instanceof AccountReauthMismatchError, String(backToA));
+
+  // The profile cannot be read: the seat is left as it was.
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-unknown', refreshToken: 'rt-unknown', expiresAt: Date.now() + 10 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const unknown = await resyncLoginFromCredentialsIfStale();
+  check('a newer token whose account cannot be read is not taken', unknown === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-cc-b', String(unknown));
   await rm(credsPath);
   _clearCredentialsCacheForTest();
 }
