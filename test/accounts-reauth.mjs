@@ -262,6 +262,8 @@ header('the login seat is signed in again with dario login, not here');
   const refused = await rejects(reauth('login', 'code-A'));
   check('a sign-in again on the login seat is refused before any exchange', refused instanceof AccountReauthLoginSeatError && exchanges === before, String(refused));
   check('and the seat is untouched', (await readRaw('login')) === raw);
+  const capital = await rejects(reauth('Login', 'code-A'));
+  check('so is the same seat under another capitalization', capital instanceof AccountReauthLoginSeatError && exchanges === before, String(capital));
   await rm(seatPath('login'));
 }
 
@@ -301,6 +303,12 @@ header('cli: accounts add names the flag, and the flag needs a seat');
   check('--force-reauth with --from-keychain exits 1 and says to pick one', keychain.code === 1 && /--force-reauth.*--from-keychain/.test(keychain.stderr), keychain.stderr);
   const login = await runCli(['accounts', 'add', 'login', '--force-reauth']);
   check('--force-reauth on the login seat exits 1 and names dario login', login.code === 1 && login.stderr.includes('dario login --force-reauth'), login.stderr);
+  const loginCap = await runCli(['accounts', 'add', 'Login', '--force-reauth']);
+  check('and under another capitalization', loginCap.code === 1 && loginCap.stderr.includes('dario login --force-reauth'), loginCap.stderr);
+  await storeSeat('login', 'A');
+  const loginDup = await runCli(['accounts', 'add', 'login']);
+  check('an add on the stored login seat names dario login to sign it in again', loginDup.code === 1 && loginDup.stderr.includes('dario login --force-reauth') && !loginDup.stderr.includes('accounts add login --force-reauth'), loginDup.stderr);
+  await rm(seatPath('login'));
   check('the seat is untouched by all three', (await readRaw('work')) === raw);
   check('and nothing was made under the flag', (await readRaw('--force-reauth')) === null);
 }

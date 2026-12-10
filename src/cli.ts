@@ -57,7 +57,7 @@ import { startAutoOAuthFlow, startManualOAuthFlow, detectHeadlessEnvironment, ge
 import { startProxy, sanitizeError, parseModelAliasSpecs } from './proxy.js';
 import { VALID_EFFORT_VALUES, type EffortValue } from './cc-template.js';
 import { grantAge, describeGrantAge } from './refresh-grant.js';
-import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS } from './accounts.js';
+import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS, isLoginSeatAlias } from './accounts.js';
 import { removeAccountEverywhere, type SharedRemovalResult } from './account-sync.js';
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
 import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, CodexReauthUnconfirmedError, compareCodexIdentity, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
@@ -1454,7 +1454,7 @@ export function formatLiveAccountsListing(payload: LivePayload, port: number, no
     lines.push(`    ${alias.padEnd(20)} ${status.padEnd(26)} 5h ${(s.has5hWindow === false ? 'none' : pct(s.util5h)).padEnd(6)} 7d ${pct(s.util7d).padEnd(6)} ${age(s.utilAgeMs)}`);
     // The one-word next step (dario#1244): a parked seat wants nothing from
     // the operator; an auth-failure streak wants a re-grant.
-    const regrant = alias === MIGRATED_LOGIN_ALIAS ? 'dario login --force-reauth' : `dario accounts add ${alias} --force-reauth`;
+    const regrant = isLoginSeatAlias(alias) ? 'dario login --force-reauth' : `dario accounts add ${alias} --force-reauth`;
     const next = s.action === 'regrant' ? `next: re-grant this seat (${regrant})`
       : s.action === 'wait' ? 'next: nothing, it comes back on its own'
       : null;
@@ -1653,7 +1653,7 @@ async function accounts() {
     }
     const existing = await listAccountAliases();
     const stored = reauth ? await loadAccount(alias) : null;
-    if (reauth && alias === MIGRATED_LOGIN_ALIAS) {
+    if (reauth && isLoginSeatAlias(alias)) {
       console.error(`[dario] The "${alias}" seat is signed in again with \`dario login --force-reauth\`.`);
       process.exit(1);
     }
@@ -1662,7 +1662,8 @@ async function accounts() {
       process.exit(1);
     }
     if (!reauth && existing.includes(alias)) {
-      console.error(`[dario] Account "${alias}" already exists. Sign it in again with \`dario accounts add ${alias} --force-reauth\`, or remove it with \`dario accounts remove ${alias}\`.`);
+      const again = isLoginSeatAlias(alias) ? 'dario login --force-reauth' : `dario accounts add ${alias} --force-reauth`;
+      console.error(`[dario] Account "${alias}" already exists. Sign it in again with \`${again}\`, or remove it with \`dario accounts remove ${alias}\`.`);
       process.exit(1);
     }
 

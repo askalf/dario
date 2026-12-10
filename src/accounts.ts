@@ -1086,8 +1086,16 @@ export class AccountReauthLoginSeatError extends Error {
   }
 }
 
+/**
+ * Whether `alias` names the `login` seat's file. Any capitalization does: on a
+ * case-insensitive file system (macOS by default) `Login.json` is `login.json`.
+ */
+export function isLoginSeatAlias(alias: string): boolean {
+  return alias.toLowerCase() === MIGRATED_LOGIN_ALIAS;
+}
+
 function refuseLoginSeatReauth(alias: string, opts: AddAccountOptions): void {
-  if (opts.reauth && alias === MIGRATED_LOGIN_ALIAS) throw new AccountReauthLoginSeatError(alias);
+  if (opts.reauth && isLoginSeatAlias(alias)) throw new AccountReauthLoginSeatError(alias);
 }
 
 /** A sign-in again (`reauth`) for a seat that is no longer stored: nothing is written, so the alias stays free. */
