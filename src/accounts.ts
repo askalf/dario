@@ -23,7 +23,7 @@ import { homedir } from 'node:os';
 import { randomUUID, randomBytes, createHash, scrypt } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { detectCCOAuthConfig } from './cc-oauth-detect.js';
-import { loadCredentials, refreshTokens, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry, type CredentialsFile } from './oauth.js';
+import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry, type CredentialsFile } from './oauth.js';
 import { openBrowser } from './open-browser.js';
 import { redactSecrets } from './redact.js';
 import { durableWriteFile } from './durable-write.js';
@@ -727,6 +727,25 @@ export async function flushSeatTokens(
     await writeAccountFile(path, { ...disk, accessToken: seat.accessToken, refreshToken: seat.refreshToken, expiresAt: seat.expiresAt });
     return true;
   }, FLUSH_LOCK_WAIT_MS);
+}
+
+/**
+ * Refresh one refresh token and answer with the pair, checked as a grant's
+ * answer is (parseGrantTokens); nothing is written. A process that borrows the
+ * credential read-only (DARIO_NO_TOKEN_REFRESH) refreshes nothing.
+ */
+async function refreshLoginCandidate(refreshToken: string): Promise<{ accessToken: string; refreshToken: string; expiresAt: number }> {
+  if (tokenRefreshDisabled()) throw refreshDisabledError();
+  const cfg = await detectCCOAuthConfig();
+  const res = await fetch(cfg.tokenUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: cfg.clientId }).toString(),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) throw new Error(`Refresh failed for the login candidate (${res.status})`);
+  const tokens = parseGrantTokens(await res.json());
+  return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: tokens.expiresAt };
 }
 
 async function requestAccountRefresh(creds: AccountCredentials): Promise<AccountCredentials> {
@@ -1450,10 +1469,10 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
     && !credentialsAreNewer(seen, tok) && !(await isReplacedToken(seen, tok.refreshToken))) {
     profile = await fetchOAuthProfile(tok.accessToken);
     // An expired access token cannot read its profile. Its refresh token is the one the seat
-    // would take and the pool would spend at once, so it is spent here instead: the new pair is
-    // kept in credentials.json (refreshTokens), and its profile names the account.
+    // would take and the pool would spend at once, so it is spent here instead. The new pair is
+    // only held here: it is written, to both files, under the lock once the check passes again.
     if (!profile && tok.expiresAt <= Date.now()) {
-      const fresh = await refreshTokens().catch(() => null);
+      const fresh = await refreshLoginCandidate(tok.refreshToken).catch(() => null);
       if (fresh) {
         install = { ...tok, ...fresh };
         profile = await fetchOAuthProfile(fresh.accessToken);
@@ -1503,6 +1522,9 @@ async function resyncLoginSeat(
   if (await isReplacedToken(loginAcc, tok.refreshToken)) {
     return 'creds-stale';
   }
+  // A refresh spent the token in credentials.json: the pair it gave replaces it there, so the
+  // rotation is kept even when the seat does not take it.
+  if (install !== tok) await saveCredentialsTokens(install);
   // A seat that records its account is left as it is until the token's own profile names one.
   if (loginAcc.accountId && !profile) return 'unconfirmed';
 

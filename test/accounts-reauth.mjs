@@ -447,6 +447,46 @@ header('the startup resync keeps the seat\'s account, so a later sign-in again i
   _clearCredentialsCacheForTest();
   const failed = await resyncLoginFromCredentialsIfStale();
   check('a refresh that fails leaves the seat as it was', failed === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-b-refreshed', String(failed));
+
+  // A refresh that answers without a refresh token writes nothing.
+  refreshAnswer = 200;
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const body = String(init?.body ?? '');
+    if (body.includes('grant_type=refresh_token')) return json(200, { access_token: 'at-new-B-partial', expires_in: 8 * 3600 });
+    return fetchBefore(url, init);
+  };
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-expired-3', refreshToken: 'rt-cc-3', expiresAt: Date.now() - 60_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const partial = await resyncLoginFromCredentialsIfStale();
+  _clearCredentialsCacheForTest();
+  check('a refresh answer without a refresh token is not stored anywhere', partial === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-b-refreshed' && JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth.refreshToken === 'rt-cc-3', String(partial));
+  globalThis.fetch = fetchBefore;
+
+  // A sign-in again completes while the refresh answer is pending: it stands in both files.
+  let answerRefresh;
+  const refreshHeld = new Promise((r) => { answerRefresh = r; });
+  let refreshAsked;
+  const refreshSeen = new Promise((r) => { refreshAsked = r; });
+  globalThis.fetch = async (url, init) => {
+    const body = String(init?.body ?? '');
+    if (body.includes('grant_type=refresh_token')) {
+      refreshAsked();
+      await refreshHeld;
+      return json(200, { access_token: 'at-new-B-late', refresh_token: 'rt-b-late', expires_in: 8 * 3600 });
+    }
+    return fetchBefore(url, init);
+  };
+  _clearCredentialsCacheForTest();
+  const racing = resyncLoginFromCredentialsIfStale();
+  await refreshSeen;
+  const signedIn = await reauth('login', 'code-B');
+  answerRefresh();
+  const raced = await racing;
+  _clearCredentialsCacheForTest();
+  const credsAfterRace = JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth;
+  check('the sign-in again stays on the seat', raced === 'creds-stale' && (await loadAccount('login'))?.refreshToken === signedIn.refreshToken, String(raced));
+  check('and in credentials.json', credsAfterRace.refreshToken === signedIn.refreshToken);
   globalThis.fetch = stub;
   await rm(credsPath);
   _clearCredentialsCacheForTest();
