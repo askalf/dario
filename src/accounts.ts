@@ -65,9 +65,11 @@ export interface AccountCredentials {
   /** Epoch ms of the OAuth grant; see OAuthTokens.grantedAt / refresh-grant.ts. */
   grantedAt?: number;
   /**
-   * Epoch ms dario imported this credential (a keychain import, the `login`
-   * back-fill from credentials.json), set only when its grant time is unknown.
-   * It orders records (grantIsNewer) and is never read as the grant's age.
+   * Epoch ms the operator imported this credential (`accounts add
+   * --from-keychain`), set only when its grant time is unknown. It orders
+   * records (grantIsNewer) and is never read as the grant's age. The automatic
+   * `login` back-fill does not set it: starting a replica is not a request to
+   * replace the shared account.
    */
   importedAt?: number;
   /**
@@ -718,9 +720,10 @@ async function saveAccountIfNewer(creds: AccountCredentials): Promise<AccountCre
 }
 
 /** Whether `a` is a later grant than `b`: a sign-in made after it, or the first grant of a record from before grant times. */
-function isLaterGrant(a: { grantedAt?: number }, b: { grantedAt?: number }): boolean {
-  if (typeof a.grantedAt !== 'number' || !Number.isFinite(a.grantedAt)) return false;
-  return typeof b.grantedAt !== 'number' || !Number.isFinite(b.grantedAt) || a.grantedAt > b.grantedAt;
+function isLaterGrant(a: { grantedAt?: number; importedAt?: number }, b: { grantedAt?: number; importedAt?: number }): boolean {
+  const at = orderTime(a), bt = orderTime(b);
+  if (at === null) return false;
+  return bt === null || at > bt;
 }
 
 /**
@@ -1418,7 +1421,6 @@ export async function ensureLoginCredentialsInPool(
     accountUuid: identity.accountUuid,
     identityFrom: cc ? 'claude-code' : 'generated',
     grantedAt: tok.grantedAt,
-    ...(tok.grantedAt === undefined ? { importedAt: Date.now() } : {}),
     ...profileFields(profile),
   });
 
@@ -1532,6 +1534,7 @@ async function resyncLoginSeat(
     deviceId: loginAcc.deviceId,
     accountUuid: loginAcc.accountUuid,
     grantedAt: tok.grantedAt ?? loginAcc.grantedAt,
+    ...(tok.grantedAt === undefined && loginAcc.importedAt !== undefined ? { importedAt: loginAcc.importedAt } : {}),
     organizationId: loginAcc.organizationId,
     // The replaced tokens stay refused under the grant taken here too.
     ...(loginAcc.replacedRefreshTokenHashes ? { replacedRefreshTokenHashes: replacedHashes(loginAcc) } : {}),

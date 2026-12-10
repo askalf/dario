@@ -322,6 +322,11 @@ header('add() — a re-grant under the same alias starts the seat fresh (dario#1
   pool.markRejected('a', { ...EMPTY_SNAPSHOT, reset: SECS + 600, updatedAt: NOW });
   pool.add('a', { accessToken: 'x', refreshToken: 'x-r', expiresAt: NOT_EXPIRING, deviceId: 'dev-a2', accountUuid: 'uuid-a2' });
   check('no grantedAt on the record → state kept', pool.get('a').rateLimit.status === 'rejected' && pool.get('a').grantedAt === GRANT);
+
+  // A record with a new import time (a keychain import, no grant time) is a new credential.
+  pool.add('a', { accessToken: 'imp', refreshToken: 'imp-r', expiresAt: NOT_EXPIRING, deviceId: 'dev-a2', accountUuid: 'uuid-a2', importedAt: NOW + 5 });
+  acct = pool.get('a');
+  check('a new import time → state reset and the old grant time dropped', acct.rateLimit.status !== 'rejected' && acct.grantedAt === undefined && acct.importedAt === NOW + 5);
 }
 
 console.log(`\npool-rate-limit-reset: ${pass} passed, ${fail} failed`);

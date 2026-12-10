@@ -195,6 +195,21 @@ header('another process holding the account file\'s lock is waited for');
   check('the refresh answers with the new grant', kept.accessToken === 'at-other-process', JSON.stringify(kept));
   check('and the file still holds it', (await loadAccount('work'))?.refreshToken === 'rt-other-process');
 
+  // A keychain import (no grant time, an import time) made meanwhile stands the same way.
+  const prior = await storeSeat('work', 'A');
+  refreshOk = true;
+  await writeFile(lock, '');
+  const refreshingOld = refreshAccountToken(prior);
+  await new Promise((r) => setTimeout(r, 300));
+  const imported = { ...prior, accessToken: 'at-imported', refreshToken: 'rt-imported', expiresAt: Date.now() + 3_600_000, importedAt: Date.now() };
+  delete imported.grantedAt;
+  await writeFile(seatPath('work'), JSON.stringify(imported, null, 2));
+  await rm(lock);
+  const keptImport = await refreshingOld;
+  refreshOk = false;
+  check('a refresh of the previous grant answers with an import made meanwhile', keptImport.refreshToken === 'rt-imported', JSON.stringify({ ...keptImport, accessToken: undefined, refreshToken: undefined }));
+  check('and the file still holds the import', (await loadAccount('work'))?.refreshToken === 'rt-imported');
+
   // The same grant on the file takes the refresh, as before.
   const same = await storeSeat('work', 'A');
   refreshOk = true;
@@ -277,6 +292,24 @@ header('the login seat signed in again survives a restart, over an undated grant
   _clearCredentialsCacheForTest();
   const fromCc = await resyncLoginFromCredentialsIfStale();
   check('a fresh undated token in credentials.json still replaces an expired dated seat', fromCc === 'resynced' && (await loadAccount('login'))?.refreshToken === 'rt-cc-fresh', String(fromCc));
+  await rm(seatPath('login'));
+  await rm(credsPath);
+  _clearCredentialsCacheForTest();
+}
+
+header('the startup resync keeps an imported login seat\'s import time across a rotation');
+{
+  const credsPath = join(home, '.dario', 'credentials.json');
+  const seat0 = await storeSeat('login', null);
+  delete seat0.grantedAt;
+  seat0.importedAt = 1_234_567;
+  seat0.expiresAt = Date.now() + 3_600_000;
+  await writeFile(seatPath('login'), JSON.stringify(seat0, null, 2));
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-rotated', refreshToken: 'rt-rotated', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  _clearCredentialsCacheForTest();
+  const r = await resyncLoginFromCredentialsIfStale();
+  const after = await loadAccount('login');
+  check('the rotation is taken and the import time kept', r === 'resynced' && after?.refreshToken === 'rt-rotated' && after?.importedAt === 1_234_567, String(r));
   await rm(seatPath('login'));
   await rm(credsPath);
   _clearCredentialsCacheForTest();

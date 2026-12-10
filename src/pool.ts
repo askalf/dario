@@ -1454,7 +1454,10 @@ export class AccountPool {
     // refresh, an admin change to another seat, a peer instance's rotation in
     // HA — keeps the live state as before. So does a record with no grantedAt
     // at all: it cannot be told apart from the same grant.
-    const regranted = existing !== undefined && opts.grantedAt !== undefined && opts.grantedAt !== existing.grantedAt;
+    // A changed import time is a new credential too (an import has no grant time).
+    const regranted = existing !== undefined && (
+      (opts.grantedAt !== undefined && opts.grantedAt !== existing.grantedAt)
+      || (opts.importedAt !== undefined && opts.importedAt !== existing.importedAt));
     const keep = regranted ? undefined : existing;
     this.accounts.set(alias, {
       alias,

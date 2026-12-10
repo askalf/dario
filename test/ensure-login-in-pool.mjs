@@ -111,7 +111,7 @@ header('valid creds + empty accounts → migrates under reserved alias');
   check('scopes copied from credentials.json', Array.isArray(migrated?.scopes) && migrated.scopes.length === 3);
   check('deviceId populated (either from CC or random UUID fallback)', typeof migrated?.deviceId === 'string' && migrated.deviceId.length > 0);
   check('accountUuid populated (either from CC or random UUID fallback)', typeof migrated?.accountUuid === 'string' && migrated.accountUuid.length > 0);
-  check('a credential with no grant time records when it was imported, not a grant time', migrated?.grantedAt === undefined && typeof migrated?.importedAt === 'number' && Math.abs(migrated.importedAt - Date.now()) < 60_000);
+  check('the automatic back-fill records neither a grant time nor an import time', migrated?.grantedAt === undefined && migrated?.importedAt === undefined);
 }
 
 // ======================================================================
