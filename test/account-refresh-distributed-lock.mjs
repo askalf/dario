@@ -415,7 +415,7 @@ header('a cached refresh of a grant from before grant times never replaces a dat
   process.env.DARIO_REFRESH_LOCK_URL = 'http://lock.test';
   // The fixture has no grantedAt: a peer's cached refresh of it outlives the sign-in made since.
   const legacyCached = { ...fixture, accessToken: 'legacy-a', refreshToken: 'legacy-r', expiresAt: Date.now() + 8 * 3_600_000 };
-  const signedIn = { ...fixture, accessToken: 'dated-a', refreshToken: 'dated-r', expiresAt: Date.now() + 2 * 3_600_000, grantedAt: 5_000 };
+  const signedIn = { ...fixture, accessToken: 'dated-a', refreshToken: 'dated-r', expiresAt: Date.now() + 2 * 3_600_000, grantedAt: 5_000, replacedRefreshTokenHashes: ['h-old'] };
   await saveAccount(signedIn);
   globalThis.fetch = async () => new Response(JSON.stringify({ credentials: legacyCached }), { status: 200 });
   const peeked = await adoptSharedCredentials({ alias: fixture.alias, expiresAt: 1_000 });
@@ -427,6 +427,12 @@ header('a cached refresh of a grant from before grant times never replaces a dat
   const refreshed = await refreshAccountToken({ ...fixture });
   check('/acquire: the dated sign-in stands', refreshed?.refreshToken === 'dated-r');
   check('/acquire: the file keeps the sign-in', (await loadAccount(fixture.alias))?.refreshToken === 'dated-r');
+  await removeAccount(fixture.alias);
+  // A plain dated seat (never signed in again) takes the later-expiring cached refresh, as before.
+  await saveAccount({ ...signedIn, replacedRefreshTokenHashes: undefined });
+  globalThis.fetch = async () => new Response(JSON.stringify({ credentials: legacyCached }), { status: 200 });
+  const plainPeek = await adoptSharedCredentials({ alias: fixture.alias, expiresAt: 1_000 });
+  check('/peek: a plain dated seat adopts the later-expiring cached refresh', plainPeek?.refreshToken === 'legacy-r' && (await loadAccount(fixture.alias))?.refreshToken === 'legacy-r');
   await removeAccount(fixture.alias);
 }
 

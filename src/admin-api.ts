@@ -637,7 +637,8 @@ async function doCompleteCodexLogin(
     return { ok: false, status: 404, error: `no codex account "${alias}" on this instance to sign in again` };
   }
   if (!reauth && stored) {
-    return { ok: false, status: 409, error: `codex account "${alias}" already exists on this instance: pass "reauth": true to sign it in again, or DELETE /admin/codex/accounts/${alias} first` };
+    // The operation is chosen at /start, and this login's code is spent on it: a sign-in again is a new login.
+    return { ok: false, status: 409, error: `codex account "${alias}" already exists on this instance: to sign it in again, start a new login at /admin/codex/login/start with "reauth": true and complete that one, or DELETE /admin/codex/accounts/${alias} first` };
   }
   // Single-use, regardless of exchange outcome.
   if (!(await claimPending('codex', pendingCodexLogins, alias, found, deps))) {

@@ -25,7 +25,7 @@ import {
   CodexRefreshError,
   type CodexTokens,
 } from './codex-oauth.js';
-import { credentialsAreNewer, grantedAfter, grantIsNewer } from './accounts.js';
+import { credentialsAreNewer, grantedAfter, grantIsNewer, refreshTokenHash } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
 import { withAccountLock } from './account-lock.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
@@ -48,6 +48,12 @@ export interface CodexAccountCredentials {
    * it existed has none, which reads as older than any removal.
    */
   grantedAt?: number;
+  /**
+   * An scrypt hash (hex) of each refresh token a sign-in again replaced on
+   * this seat, never the tokens. It marks the seat as signed in again, which
+   * the registry orders above a record without a grant time.
+   */
+  replacedRefreshTokenHashes?: string[];
 }
 
 /** Same alias charset/traversal guard as accounts.ts's safeAliasPath. */
@@ -366,6 +372,8 @@ export async function completeAddCodexAccount(
       const identity = compareCodexIdentity(current.idToken, creds.idToken);
       if (identity === 'mismatch') throw new CodexReauthAccountMismatchError(alias);
       if (identity === 'unconfirmed') throw new CodexReauthUnconfirmedError(alias);
+      const prior = Array.isArray(current.replacedRefreshTokenHashes) ? current.replacedRefreshTokenHashes.filter((h) => typeof h === 'string') : [];
+      creds.replacedRefreshTokenHashes = [...new Set([...prior, await refreshTokenHash(current.refreshToken)])];
       await writeCodexFile(path, creds);
     });
   } else {

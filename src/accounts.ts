@@ -182,20 +182,27 @@ export function credentialsAreNewer(
   return candidate.expiresAt > (current.expiresAt ?? 0);
 }
 
+/** Whether this record came from a sign-in again (`--force-reauth`): it lists the tokens it replaced. */
+export function signedInAgain(record: { replacedRefreshTokenHashes?: unknown }): boolean {
+  return Array.isArray(record.replacedRefreshTokenHashes) && record.replacedRefreshTokenHashes.length > 0;
+}
+
 /**
  * credentialsAreNewer for records dario writes and shares (seat files, the
- * shared registry, the lock services), where every sign-in records a grant
- * time: one without it is from before grant times and so the older grant,
- * even when its access token expires later. The lock services apply the same
- * rule. Not for credentials.json, which can hold Claude Code's own token.
+ * shared registry, the lock services, the live pool). A sign-in again is
+ * newer than a record without a grant time, even one whose access token
+ * expires later: that record is the old grant's, kept or cached somewhere.
+ * Any other record without a grant time (a keychain import, a seat from
+ * before grant times) is weighed by expiry, as before. The lock services
+ * apply the same rule.
  */
 export function grantIsNewer(
-  candidate: { expiresAt: number; grantedAt?: number },
-  current: { expiresAt?: number; grantedAt?: number },
+  candidate: { expiresAt: number; grantedAt?: number; replacedRefreshTokenHashes?: unknown },
+  current: { expiresAt?: number; grantedAt?: number; replacedRefreshTokenHashes?: unknown },
 ): boolean {
   const datedA = typeof candidate.grantedAt === 'number' && Number.isFinite(candidate.grantedAt);
   const datedB = typeof current.grantedAt === 'number' && Number.isFinite(current.grantedAt);
-  if (datedA !== datedB) return datedA;
+  if (datedA !== datedB && signedInAgain(datedA ? candidate : current)) return datedA;
   return credentialsAreNewer(candidate, current);
 }
 
@@ -567,12 +574,13 @@ async function lockCall<T>(path: string, body: unknown, env = process.env): Prom
  * the same grant with a later expiry.
  */
 export async function adoptSharedCredentials(
-  local: Pick<AccountCredentials, 'alias' | 'expiresAt' | 'grantedAt'>,
+  local: Pick<AccountCredentials, 'alias' | 'expiresAt' | 'grantedAt' | 'replacedRefreshTokenHashes'>,
 ): Promise<AccountCredentials | null> {
   if (!refreshLockUrl()) return null;
   const res = await lockCall<{ credentials?: AccountCredentials }>(`/lock/${encodeURIComponent(local.alias)}/peek`, {
     currentExpiresAt: local.expiresAt,
     currentGrantedAt: local.grantedAt,
+    currentSignedInAgain: signedInAgain(local),
   });
   const shared = res?.credentials;
   // A lock service from before /peek answers 404, which lockCall turns into
@@ -626,6 +634,7 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
       ttlMs: 20_000,
       currentExpiresAt: creds.expiresAt,
       currentGrantedAt: creds.grantedAt,
+      currentSignedInAgain: signedInAgain(creds),
     });
 
     if (res === null) {
@@ -1191,7 +1200,7 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
 // scrypt, not a plain digest: the hash of a credential is kept on disk, so it is a slow,
 // password-grade hash. The salt is fixed so one hash can be compared with another.
 const REPLACED_TOKEN_SALT = 'dario replaced refresh token';
-function refreshTokenHash(refreshToken: string): Promise<string> {
+export function refreshTokenHash(refreshToken: string): Promise<string> {
   return new Promise((resolve, reject) => {
     scrypt(refreshToken, REPLACED_TOKEN_SALT, 32, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
   });

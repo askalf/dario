@@ -364,6 +364,8 @@ export interface PoolAccount {
   adoptedFrom?: string;
   /** Epoch ms of the OAuth grant (refresh-grant.ts); undefined when unknown. */
   grantedAt?: number;
+  /** Set when the seat's grant is a sign-in again (accounts.ts signedInAgain). */
+  replacedRefreshTokenHashes?: string[];
   /**
    * Auth-failure cool-down (dario#234). Set when an upstream returns
    * 401/403 or an `authentication_error` / `permission_error` /
@@ -1430,6 +1432,7 @@ export class AccountPool {
     deviceId: string;
     accountUuid: string;
     grantedAt?: number;
+    replacedRefreshTokenHashes?: string[];
     organizationId?: string;
     accountId?: string;
     accountEmail?: string;
@@ -1456,6 +1459,7 @@ export class AccountPool {
       refreshToken: opts.refreshToken,
       expiresAt: opts.expiresAt,
       grantedAt: opts.grantedAt ?? keep?.grantedAt,
+      replacedRefreshTokenHashes: opts.replacedRefreshTokenHashes ?? keep?.replacedRefreshTokenHashes,
       organizationId: opts.organizationId ?? keep?.organizationId,
       accountId: opts.accountId ?? keep?.accountId,
       accountEmail: opts.accountEmail ?? keep?.accountEmail,
@@ -2042,6 +2046,7 @@ export interface ReconcilableAccount {
   deviceId: string;
   accountUuid: string;
   grantedAt?: number;
+  replacedRefreshTokenHashes?: string[];
   organizationId?: string;
 }
 
@@ -2067,6 +2072,7 @@ export function reconcilePoolAccounts(pool: AccountPool, accounts: ReconcilableA
       deviceId: a.deviceId,
       accountUuid: a.accountUuid,
       grantedAt: a.grantedAt,
+      replacedRefreshTokenHashes: a.replacedRefreshTokenHashes,
       organizationId: a.organizationId,
     });
   }

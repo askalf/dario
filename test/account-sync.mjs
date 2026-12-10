@@ -121,7 +121,7 @@ function startFakeRedis() {
   const hash = (k) => { if (!hashes.has(k)) hashes.set(k, new Map()); return hashes.get(k); };
   const bulk = (v) => (v === null || v === undefined ? '$-1\r\n' : `$${Buffer.byteLength(v)}\r\n${v}\r\n`);
   // The two account scripts, in JS, step for step with the Lua.
-  const accountPut = ([recKey, rmKey, alias, record, grantedRaw, expiresRaw]) => {
+  const accountPut = ([recKey, rmKey, alias, record, grantedRaw, expiresRaw, signedIn]) => {
     const g = grantedRaw === '' ? null : Number(grantedRaw), e = Number(expiresRaw);
     const rm = hash(rmKey).get(alias);
     if (rm !== undefined && (g === null || g <= Number(rm))) return ':0\r\n';
@@ -130,8 +130,8 @@ function startFakeRedis() {
       const c = JSON.parse(cur);
       const cg = typeof c.grantedAt === 'number' ? c.grantedAt : null;
       if (g !== null && cg !== null && g !== cg) { if (g < cg) return ':0\r\n'; }
-      else if (cg !== null && g === null) return ':0\r\n';
-      else if (g !== null && cg === null) { /* a dated grant over one from before grant times */ }
+      else if (cg !== null && g === null && Array.isArray(c.replacedRefreshTokenHashes) && c.replacedRefreshTokenHashes.length > 0) return ':0\r\n';
+      else if (g !== null && cg === null && signedIn === '1') { /* a sign-in again over an undated record */ }
       else if (typeof c.expiresAt === 'number' && e <= c.expiresAt) return ':0\r\n';
     }
     hash(recKey).set(alias, record);
@@ -330,10 +330,16 @@ header('planAccountSync: per alias, the newer record that outlives its removal')
   p = plan([a], [{ ...a, expiresAt: a.expiresAt + HOUR }]);
   check('same grant, later expiry in the registry: saved', p.save.length === 1 && p.push.length === 0);
   const undated = { ...a, grantedAt: undefined, expiresAt: a.expiresAt + 6 * HOUR };
-  p = plan([a], [undated]);
-  check('a dated grant here beats an undated registry record that expires later: pushed', p.push.length === 1 && p.save.length === 0);
+  const again = { ...a, replacedRefreshTokenHashes: ['h-old'] };
+  p = plan([again], [undated]);
+  check('a sign-in again here beats an undated registry record that expires later: pushed', p.push.length === 1 && p.save.length === 0);
+  p = plan([undated], [again]);
+  check('an undated record here loses to a sign-in again in the registry: saved', p.save.length === 1 && p.push.length === 0);
+  // An undated keychain import that meets an older dated registry record: the later expiry wins, as before.
   p = plan([undated], [a]);
-  check('an undated grant here loses to a dated registry record: saved', p.save.length === 1 && p.push.length === 0);
+  check('an undated import here outlives a plain dated registry record: pushed', p.push.length === 1 && p.save.length === 0);
+  p = plan([a], [undated]);
+  check('a plain dated record here loses to a later-expiring undated one: saved', p.save.length === 1 && p.push.length === 0);
   p = plan([{ ...a, grantedAt: g + HOUR, expiresAt: a.expiresAt - 2 * HOUR }], [a]);
   check('a newer grant beats a later expiry', p.push.length === 1 && p.save.length === 0);
 
@@ -541,9 +547,12 @@ async function scenario(name, make) {
   check('a record with no refresh token is refused', (await rawCall('/accounts/work/put', { credentials: { ...work, refreshToken: undefined } })).status === 400);
   const legacyRec = { ...seat('legacy'), refreshToken: 'rt-legacy', grantedAt: undefined, expiresAt: Date.now() + 20 * HOUR };
   await rawCall('/accounts/legacy/put', { credentials: legacyRec });
-  const datedRec = { ...seat('legacy'), refreshToken: 'rt-dated', grantedAt: Date.now(), expiresAt: Date.now() + 2 * HOUR };
+  const plainRec = { ...seat('legacy'), refreshToken: 'rt-plain', grantedAt: Date.now(), expiresAt: Date.now() + 2 * HOUR };
+  const putPlain = await rawCall('/accounts/legacy/put', { credentials: plainRec });
+  check('a plain dated login is not stored over an undated record that expires later', putPlain.body.stored === false && (await registry()).accounts.legacy?.refreshToken === 'rt-legacy');
+  const datedRec = { ...plainRec, refreshToken: 'rt-dated', replacedRefreshTokenHashes: ['h-old'] };
   const putDated = await rawCall('/accounts/legacy/put', { credentials: datedRec });
-  check('a dated login is stored over an undated record that expires later', putDated.body.stored === true && (await registry()).accounts.legacy?.refreshToken === 'rt-dated');
+  check('a sign-in again is stored over an undated record that expires later', putDated.body.stored === true && (await registry()).accounts.legacy?.refreshToken === 'rt-dated');
   const putBack = await rawCall('/accounts/legacy/put', { credentials: legacyRec });
   check('and the undated record is not stored back over it', putBack.body.stored === false && (await registry()).accounts.legacy?.refreshToken === 'rt-dated');
   const named = await rawCall('/accounts/peek/put', { credentials: seat('peek') });

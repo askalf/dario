@@ -2370,6 +2370,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     pool.add(alias, {
       accessToken: shared.accessToken, refreshToken: shared.refreshToken, expiresAt: shared.expiresAt,
       deviceId: shared.deviceId, accountUuid: shared.accountUuid, grantedAt: shared.grantedAt,
+      replacedRefreshTokenHashes: shared.replacedRefreshTokenHashes,
       organizationId: shared.organizationId, accountId: shared.accountId, accountEmail: shared.accountEmail,
       rateLimitTier: shared.rateLimitTier, seatTier: shared.seatTier,
     });
@@ -2493,6 +2494,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         deviceId: acc.deviceId,
         accountUuid: acc.accountUuid,
         grantedAt: acc.grantedAt,
+        replacedRefreshTokenHashes: acc.replacedRefreshTokenHashes,
         organizationId: acc.organizationId,
         accountId: acc.accountId,
         accountEmail: acc.accountEmail,
@@ -2655,6 +2657,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           deviceId: acc.deviceId,
           accountUuid: acc.accountUuid,
           grantedAt: acc.grantedAt,
+          replacedRefreshTokenHashes: acc.replacedRefreshTokenHashes,
           organizationId: acc.organizationId,
           accountId: acc.accountId,
           accountEmail: acc.accountEmail,
@@ -3147,6 +3150,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         pool.add(rec.alias, {
           accessToken: rec.accessToken, refreshToken: rec.refreshToken, expiresAt: rec.expiresAt,
           deviceId: rec.deviceId, accountUuid: rec.accountUuid, grantedAt: rec.grantedAt,
+          replacedRefreshTokenHashes: rec.replacedRefreshTokenHashes,
           organizationId: rec.organizationId, accountId: rec.accountId, accountEmail: rec.accountEmail,
           rateLimitTier: rec.rateLimitTier, seatTier: rec.seatTier,
         });

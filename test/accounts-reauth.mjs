@@ -229,7 +229,8 @@ header('another process holding the account file\'s lock is waited for');
 
 header('the login seat signed in again survives a restart, over an undated grant that expires later');
 {
-  check('among dario\'s records a dated grant is newer than an undated one that expires later', grantIsNewer({ expiresAt: 1, grantedAt: 5 }, { expiresAt: 9 }) === true && grantIsNewer({ expiresAt: 9 }, { expiresAt: 1, grantedAt: 5 }) === false);
+  check('a sign-in again is newer than an undated record that expires later', grantIsNewer({ expiresAt: 1, grantedAt: 5, replacedRefreshTokenHashes: ['h'] }, { expiresAt: 9 }) === true && grantIsNewer({ expiresAt: 9 }, { expiresAt: 1, grantedAt: 5, replacedRefreshTokenHashes: ['h'] }) === false);
+  check('a plain dated record against an undated one: the later expiry wins', grantIsNewer({ expiresAt: 1, grantedAt: 5 }, { expiresAt: 9 }) === false && grantIsNewer({ expiresAt: 9 }, { expiresAt: 1, grantedAt: 5 }) === true);
   // A login seat from before grant times, and credentials.json holding the same old tokens, expiring after the new sign-in will.
   const legacy = await storeSeat('login', null);
   delete legacy.grantedAt;
