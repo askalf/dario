@@ -364,10 +364,6 @@ export interface PoolAccount {
   adoptedFrom?: string;
   /** Epoch ms of the OAuth grant (refresh-grant.ts); undefined when unknown. */
   grantedAt?: number;
-  /** Set when the seat's grant is a sign-in again (accounts.ts signedInAgain). */
-  replacedRefreshTokenHashes?: string[];
-  /** When dario imported the seat's credential, if its grant time is unknown (accounts.ts). */
-  importedAt?: number;
   /**
    * Auth-failure cool-down (dario#234). Set when an upstream returns
    * 401/403 or an `authentication_error` / `permission_error` /
@@ -1434,8 +1430,6 @@ export class AccountPool {
     deviceId: string;
     accountUuid: string;
     grantedAt?: number;
-    replacedRefreshTokenHashes?: string[];
-    importedAt?: number;
     organizationId?: string;
     accountId?: string;
     accountEmail?: string;
@@ -1454,10 +1448,7 @@ export class AccountPool {
     // refresh, an admin change to another seat, a peer instance's rotation in
     // HA — keeps the live state as before. So does a record with no grantedAt
     // at all: it cannot be told apart from the same grant.
-    // A changed import time is a new credential too (an import has no grant time).
-    const regranted = existing !== undefined && (
-      (opts.grantedAt !== undefined && opts.grantedAt !== existing.grantedAt)
-      || (opts.importedAt !== undefined && opts.importedAt !== existing.importedAt));
+    const regranted = existing !== undefined && opts.grantedAt !== undefined && opts.grantedAt !== existing.grantedAt;
     const keep = regranted ? undefined : existing;
     this.accounts.set(alias, {
       alias,
@@ -1465,8 +1456,6 @@ export class AccountPool {
       refreshToken: opts.refreshToken,
       expiresAt: opts.expiresAt,
       grantedAt: opts.grantedAt ?? keep?.grantedAt,
-      replacedRefreshTokenHashes: opts.replacedRefreshTokenHashes ?? keep?.replacedRefreshTokenHashes,
-      importedAt: opts.importedAt ?? keep?.importedAt,
       organizationId: opts.organizationId ?? keep?.organizationId,
       accountId: opts.accountId ?? keep?.accountId,
       accountEmail: opts.accountEmail ?? keep?.accountEmail,
@@ -2053,8 +2042,6 @@ export interface ReconcilableAccount {
   deviceId: string;
   accountUuid: string;
   grantedAt?: number;
-  replacedRefreshTokenHashes?: string[];
-  importedAt?: number;
   organizationId?: string;
 }
 
@@ -2080,8 +2067,6 @@ export function reconcilePoolAccounts(pool: AccountPool, accounts: ReconcilableA
       deviceId: a.deviceId,
       accountUuid: a.accountUuid,
       grantedAt: a.grantedAt,
-      replacedRefreshTokenHashes: a.replacedRefreshTokenHashes,
-      importedAt: a.importedAt,
       organizationId: a.organizationId,
     });
   }

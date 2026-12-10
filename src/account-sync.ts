@@ -14,8 +14,7 @@
  * than the file there, removes the files a removal marker covers, pushes
  * every file newer than the registry's record, and hands the running pool
  * what changed, checked against the removals made here up to that moment.
- * Newer is grantIsNewer: the later grant or import (a sign-in again is newer
- * than a record with neither time), then the later expiry. A
+ * Newer is credentialsAreNewer: the later grant, then the later expiry. A
  * removal marker beats every grant made before it and loses to every grant
  * made after it, so the instances' clocks must agree (NTP) to well under the
  * time between a removal and a later login.
@@ -38,7 +37,7 @@
 
 import {
   loadAllAccounts, saveSharedAccount, removeSharedAccount, localAccountRemovals,
-  grantIsNewer, grantedAfter, isValidAccountAlias, type AccountCredentials,
+  credentialsAreNewer, grantedAfter, isValidAccountAlias, type AccountCredentials,
 } from './accounts.js';
 import { maskEmail } from './pool.js';
 import { clampTimerMs } from './timer-ms.js';
@@ -121,7 +120,7 @@ export interface AccountSyncChange<R extends SyncedCredentials = AccountCredenti
 }
 
 /** The credentials a live pool seat holds, as far as ordering them needs. */
-export type LiveSeat = { expiresAt: number; grantedAt?: number; importedAt?: number; replacedRefreshTokenHashes?: string[] };
+export type LiveSeat = { expiresAt: number; grantedAt?: number };
 
 export interface AccountSyncStatus {
   enabled: true;
@@ -211,10 +210,10 @@ export function planAccountSync<R extends SyncedCredentials>(
     const theirs = registry.get(alias);
     const mineCounts = mine !== undefined && grantedAfter(mine, removedAt);
     const theirsCount = theirs !== undefined && grantedAfter(theirs, removedAt);
-    if (theirsCount && (!mineCounts || grantIsNewer(theirs, mine))) {
+    if (theirsCount && (!mineCounts || credentialsAreNewer(theirs, mine))) {
       plan.save.push(removedAt === undefined ? { creds: theirs } : { creds: theirs, removedAt });
     } else if (mineCounts) {
-      if (!theirsCount || grantIsNewer(mine, theirs)) plan.push.push(mine);
+      if (!theirsCount || credentialsAreNewer(mine, theirs)) plan.push.push(mine);
     } else if (mine !== undefined && removedAt !== undefined) {
       plan.remove.push({ alias, removedAt });
     }
@@ -511,7 +510,7 @@ export class AccountSync<R extends SyncedCredentials = AccountCredentials> imple
       for (const [alias, rec] of kept) if (!grantedAfter(rec, removedNow.get(alias))) kept.delete(alias);
       for (const rec of kept.values()) {
         const seat = this.live(rec.alias);
-        if (!seat || grantIsNewer(rec, seat)) change.records.push(rec);
+        if (!seat || credentialsAreNewer(rec, seat)) change.records.push(rec);
       }
       // A seat whose file went another way (a CLI removal in another
       // process, or a peer on a shared accounts volume) is still in the pool.

@@ -65,14 +65,6 @@ export interface AccountCredentials {
   /** Epoch ms of the OAuth grant; see OAuthTokens.grantedAt / refresh-grant.ts. */
   grantedAt?: number;
   /**
-   * Epoch ms the operator imported this credential (`accounts add
-   * --from-keychain`), set only when its grant time is unknown. It orders
-   * records (grantIsNewer) and is never read as the grant's age. The automatic
-   * `login` back-fill does not set it: starting a replica is not a request to
-   * replace the shared account.
-   */
-  importedAt?: number;
-  /**
    * An scrypt hash (hex) of each whole refresh token a sign-in again (`--force-reauth`)
    * replaced on this seat, never the tokens themselves; every sign-in again adds
    * one. Another store (Claude Code's own) can still hold such an old grant's
@@ -190,38 +182,6 @@ export function credentialsAreNewer(
   return candidate.expiresAt > (current.expiresAt ?? 0);
 }
 
-/** Whether this record came from a sign-in again (`--force-reauth`): it lists the tokens it replaced. */
-export function signedInAgain(record: { replacedRefreshTokenHashes?: unknown }): boolean {
-  return Array.isArray(record.replacedRefreshTokenHashes) && record.replacedRefreshTokenHashes.length > 0;
-}
-
-/** When a record was granted, or else imported: what orders records dario writes and shares. */
-function orderTime(record: { grantedAt?: number; importedAt?: number }): number | null {
-  if (typeof record.grantedAt === 'number' && Number.isFinite(record.grantedAt)) return record.grantedAt;
-  if (typeof record.importedAt === 'number' && Number.isFinite(record.importedAt)) return record.importedAt;
-  return null;
-}
-
-/**
- * credentialsAreNewer for records dario writes and shares (seat files, the
- * shared registry, the lock services, the live pool). Records order by when
- * they were granted or, with no grant time, imported: a keychain import made
- * after a sign-in elsewhere is the newer. A sign-in again is newer than a
- * record with neither time, even one whose access token expires later: that
- * record is the old grant's, kept or cached somewhere. Any other record with
- * neither (from before grant times) is weighed by expiry, as before. The
- * lock services apply the same rule.
- */
-export function grantIsNewer(
-  candidate: { expiresAt: number; grantedAt?: number; importedAt?: number; replacedRefreshTokenHashes?: unknown },
-  current: { expiresAt?: number; grantedAt?: number; importedAt?: number; replacedRefreshTokenHashes?: unknown },
-): boolean {
-  const a = orderTime(candidate), b = orderTime(current);
-  if (a !== null && b !== null && a !== b) return a > b;
-  if ((a !== null) !== (b !== null) && signedInAgain(a !== null ? candidate : current)) return a !== null;
-  return credentialsAreNewer(candidate, current);
-}
-
 export async function saveAccount(creds: AccountCredentials): Promise<void> {
   const path = safeAliasPath(creds.alias);
   if (!path) throw new Error(`invalid account alias: ${creds.alias}`);
@@ -298,7 +258,7 @@ export async function saveSharedAccount(
     const removedHere = localRemovals.get(creds.alias);
     if (removedHere !== undefined && removedHere >= opts.fetchedAt) return { saved: false };
     const current = await loadAccount(creds.alias);
-    if (current && grantedAfter(current, opts.removedAt) && !grantIsNewer(creds, current)) return { saved: false };
+    if (current && grantedAfter(current, opts.removedAt) && !credentialsAreNewer(creds, current)) return { saved: false };
     await writeAccountFile(path, creds);
     return { saved: true, replaced: current ?? undefined };
   });
@@ -590,14 +550,12 @@ async function lockCall<T>(path: string, body: unknown, env = process.env): Prom
  * the same grant with a later expiry.
  */
 export async function adoptSharedCredentials(
-  local: Pick<AccountCredentials, 'alias' | 'expiresAt' | 'grantedAt' | 'importedAt' | 'replacedRefreshTokenHashes'>,
+  local: Pick<AccountCredentials, 'alias' | 'expiresAt' | 'grantedAt'>,
 ): Promise<AccountCredentials | null> {
   if (!refreshLockUrl()) return null;
   const res = await lockCall<{ credentials?: AccountCredentials }>(`/lock/${encodeURIComponent(local.alias)}/peek`, {
     currentExpiresAt: local.expiresAt,
     currentGrantedAt: local.grantedAt,
-    currentImportedAt: local.importedAt,
-    currentSignedInAgain: signedInAgain(local),
   });
   const shared = res?.credentials;
   // A lock service from before /peek answers 404, which lockCall turns into
@@ -618,11 +576,11 @@ export async function adoptSharedCredentials(
   return lockedAccountWrite(shared.alias, path, async () => {
     const current = await loadAccount(shared.alias);
     if (!current) return null;
-    if (grantIsNewer(shared, current)) {
+    if (credentialsAreNewer(shared, current)) {
       await writeAccountFile(path, shared);
       return shared;
     }
-    return grantIsNewer(current, local) ? current : null;
+    return credentialsAreNewer(current, local) ? current : null;
   });
 }
 
@@ -651,8 +609,6 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
       ttlMs: 20_000,
       currentExpiresAt: creds.expiresAt,
       currentGrantedAt: creds.grantedAt,
-      currentImportedAt: creds.importedAt,
-      currentSignedInAgain: signedInAgain(creds),
     });
 
     if (res === null) {
@@ -703,7 +659,7 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
 
 /**
  * Store `creds` unless the account file holds credentials at least as new
- * (grantIsNewer), holding the file's lock; a removed account is not
+ * (credentialsAreNewer), holding the file's lock; a removed account is not
  * brought back. Answers with the record that stands: the file's when it is
  * kept, `creds` otherwise.
  */
@@ -713,17 +669,16 @@ async function saveAccountIfNewer(creds: AccountCredentials): Promise<AccountCre
   return lockedAccountWrite(creds.alias, path, async () => {
     const current = await loadAccount(creds.alias);
     if (!current) return creds;
-    if (!grantIsNewer(creds, current)) return current;
+    if (!credentialsAreNewer(creds, current)) return current;
     await writeAccountFile(path, creds);
     return creds;
   });
 }
 
 /** Whether `a` is a later grant than `b`: a sign-in made after it, or the first grant of a record from before grant times. */
-function isLaterGrant(a: { grantedAt?: number; importedAt?: number }, b: { grantedAt?: number; importedAt?: number }): boolean {
-  const at = orderTime(a), bt = orderTime(b);
-  if (at === null) return false;
-  return bt === null || at > bt;
+function isLaterGrant(a: { grantedAt?: number }, b: { grantedAt?: number }): boolean {
+  if (typeof a.grantedAt !== 'number' || !Number.isFinite(a.grantedAt)) return false;
+  return typeof b.grantedAt !== 'number' || !Number.isFinite(b.grantedAt) || a.grantedAt > b.grantedAt;
 }
 
 /**
@@ -1219,7 +1174,13 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
 // scrypt, not a plain digest: the hash of a credential is kept on disk, so it is a slow,
 // password-grade hash. The salt is fixed so one hash can be compared with another.
 const REPLACED_TOKEN_SALT = 'dario replaced refresh token';
-export function refreshTokenHash(refreshToken: string): Promise<string> {
+/** Whether a sign-in again on `seat` replaced this refresh token. */
+async function isReplacedToken(seat: AccountCredentials, refreshToken: string): Promise<boolean> {
+  const replaced = replacedHashes(seat);
+  return replaced.length > 0 && replaced.includes(await refreshTokenHash(refreshToken));
+}
+
+function refreshTokenHash(refreshToken: string): Promise<string> {
   return new Promise((resolve, reject) => {
     scrypt(refreshToken, REPLACED_TOKEN_SALT, 32, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
   });
@@ -1254,7 +1215,8 @@ async function saveRegrantedAccount(
     // The operator asked for this grant: it goes to credentials.json whatever that holds, or a
     // later-expiring old token there would be read back over it at the next start. Inside the
     // seat's lock, so two sign-ins again publish their mirrors in the order their seats were written.
-    await mirrorLoginToCredentials(next, { force: true }).catch((err) => {
+    const mirror = next.alias === MIGRATED_LOGIN_ALIAS ? writeLoginMirror(next, { force: true }) : Promise.resolve();
+    await mirror.catch((err) => {
       console.error(`[dario] could not mirror the granted ${next.alias} token to credentials.json: ${err instanceof Error ? err.message : err}`);
     });
     return next;
@@ -1345,7 +1307,6 @@ export async function addAccountFromKeychain(alias: string, target?: string): Pr
     accountUuid: identity.accountUuid,
     identityFrom: identity.identityFrom,
     grantedAt: oauth.grantedAt,
-    ...(oauth.grantedAt === undefined ? { importedAt: Date.now() } : {}),
     ...profileFields(profile),
   };
 
@@ -1516,8 +1477,7 @@ async function resyncLoginSeat(
   // A token a sign-in again replaced never comes back, whatever its expiry: Claude Code's own
   // store keeps it until Claude Code signs in again itself, and while it is still valid it
   // looks like a fresh login. Any other token is taken by the rule above, as before.
-  const replaced = replacedHashes(loginAcc);
-  if (replaced.length > 0 && replaced.includes(await refreshTokenHash(tok.refreshToken))) {
+  if (await isReplacedToken(loginAcc, tok.refreshToken)) {
     return 'creds-stale';
   }
 
@@ -1534,8 +1494,10 @@ async function resyncLoginSeat(
     deviceId: loginAcc.deviceId,
     accountUuid: loginAcc.accountUuid,
     grantedAt: tok.grantedAt ?? loginAcc.grantedAt,
-    ...(tok.grantedAt === undefined && loginAcc.importedAt !== undefined ? { importedAt: loginAcc.importedAt } : {}),
     organizationId: loginAcc.organizationId,
+    // A known account stays known: a sign-in again on a seat with no account is taken unchecked.
+    ...(loginAcc.accountId ? { accountId: loginAcc.accountId } : {}),
+    ...(loginAcc.accountEmail ? { accountEmail: loginAcc.accountEmail } : {}),
     // The replaced tokens stay refused under the grant taken here too.
     ...(loginAcc.replacedRefreshTokenHashes ? { replacedRefreshTokenHashes: replacedHashes(loginAcc) } : {}),
   });
@@ -1568,21 +1530,38 @@ async function resyncLoginSeat(
  * `dario login --force-reauth`) just wrote a fresher family — never clobber it;
  * resyncLoginFromCredentialsIfStale pulls that direction on next startup.
  *
- * `force` (a sign-in again, which the operator asked for) mirrors without the
- * freshness check.
+ * It holds the seat's lock, as a sign-in again does while it writes the seat
+ * and its own mirror, and mirrors nothing the seat has moved past: a mirror
+ * that started before a sign-in again cannot finish after it with the old grant.
  *
  * Best-effort: a mirror failure must never fail the refresh that produced the
  * live token. Returns one of:
  *   - 'skip-not-login' : alias isn't the reserved `login` — nothing to mirror
  *   - 'mirrored'       : credentials.json updated to the pool token
  *   - 'creds-newer'    : credentials.json is newer-or-equal — left untouched
+ *   - 'seat-newer'     : the seat holds a later grant — left untouched
  */
 export async function mirrorLoginToCredentials(
   refreshed: AccountCredentials,
-  opts: { force?: boolean } = {},
-): Promise<'skip-not-login' | 'mirrored' | 'creds-newer'> {
+): Promise<'skip-not-login' | 'mirrored' | 'creds-newer' | 'seat-newer'> {
   if (refreshed.alias !== MIGRATED_LOGIN_ALIAS) return 'skip-not-login';
+  const path = safeAliasPath(MIGRATED_LOGIN_ALIAS)!;
+  return lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, async () => {
+    const seat = await loadAccount(MIGRATED_LOGIN_ALIAS);
+    if (seat && seat.refreshToken !== refreshed.refreshToken && isLaterGrant(seat, refreshed)) return 'seat-newer';
+    return writeLoginMirror(refreshed, {});
+  });
+}
 
+/**
+ * The write mirrorLoginToCredentials makes, for a caller that already holds
+ * the `login` seat's lock. `force` (a sign-in again, which the operator asked
+ * for) mirrors without the freshness check.
+ */
+async function writeLoginMirror(
+  refreshed: AccountCredentials,
+  opts: { force?: boolean },
+): Promise<'mirrored' | 'creds-newer'> {
   const creds = await loadCredentials();
   const current = creds?.claudeAiOauth;
   // Only mirror a strictly-newer pool token. Equal expiry means the files
