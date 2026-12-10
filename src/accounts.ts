@@ -20,14 +20,14 @@
 import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
-import { randomUUID, randomBytes, createHash, scrypt } from 'node:crypto';
+import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { detectCCOAuthConfig } from './cc-oauth-detect.js';
-import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry, type CredentialsFile } from './oauth.js';
+import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry } from './oauth.js';
 import { openBrowser } from './open-browser.js';
 import { redactSecrets } from './redact.js';
 import { durableWriteFile } from './durable-write.js';
-import { AccountLockedError, withAccountLock } from './account-lock.js';
+import { withAccountLock } from './account-lock.js';
 
 const MANUAL_REDIRECT_URI = 'https://platform.claude.com/oauth/code/callback';
 
@@ -64,14 +64,6 @@ export interface AccountCredentials {
   accountUuid: string;
   /** Epoch ms of the OAuth grant; see OAuthTokens.grantedAt / refresh-grant.ts. */
   grantedAt?: number;
-  /**
-   * An scrypt hash (hex) of each whole refresh token a sign-in again (`--force-reauth`)
-   * replaced on this seat, never the tokens themselves; every sign-in again adds
-   * one. Another store (Claude Code's own) can still hold such an old grant's
-   * token, and nothing else tells it apart from a fresh login there: the
-   * startup resync never takes one back.
-   */
-  replacedRefreshTokenHashes?: string[];
   /**
    * Anthropic organization behind the token (`anthropic-organization-id` on
    * responses), observed by the proxy the first time the seat serves and
@@ -169,9 +161,7 @@ function lockedAccountWrite<T>(alias: string, path: string, fn: () => Promise<T>
  * Whether `candidate` holds newer credentials than `current`. A newer grant
  * (a fresh login) wins outright, since an older grant's refreshed access
  * token can expire later. Same grant, or a grant time missing on either
- * side: the later expiry wins. This is the rule for the `login` seat against
- * credentials.json, which can hold Claude Code's own token: that never
- * carries a grant time, so its absence says nothing about its age there.
+ * side: the later expiry wins. The lock services apply the same rule.
  */
 export function credentialsAreNewer(
   candidate: { expiresAt: number; grantedAt?: number },
@@ -729,25 +719,6 @@ export async function flushSeatTokens(
   }, FLUSH_LOCK_WAIT_MS);
 }
 
-/**
- * Refresh one refresh token and answer with the pair, checked as a grant's
- * answer is (parseGrantTokens); nothing is written. A process that borrows the
- * credential read-only (DARIO_NO_TOKEN_REFRESH) refreshes nothing.
- */
-async function refreshLoginCandidate(refreshToken: string): Promise<{ accessToken: string; refreshToken: string; expiresAt: number }> {
-  if (tokenRefreshDisabled()) throw refreshDisabledError();
-  const cfg = await detectCCOAuthConfig();
-  const res = await fetch(cfg.tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: cfg.clientId }).toString(),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) throw new Error(`Refresh failed for the login candidate (${res.status})`);
-  const tokens = parseGrantTokens(await res.json());
-  return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: tokens.expiresAt };
-}
-
 async function requestAccountRefresh(creds: AccountCredentials): Promise<AccountCredentials> {
   const cfg = await detectCCOAuthConfig();
   const res = await fetch(cfg.tokenUrl, {
@@ -836,6 +807,7 @@ function generatePKCE(): { codeVerifier: string; codeChallenge: string } {
  * Saves to `~/.dario/accounts/<alias>.json` on success.
  */
 export async function addAccountViaOAuth(alias: string, opts: AddAccountOptions = {}): Promise<AccountCredentials> {
+  refuseLoginSeatReauth(alias, opts);
   const cfg = await detectCCOAuthConfig();
   const { codeVerifier, codeChallenge } = generatePKCE();
   // 32 random bytes → 43-char base64url state. Matches what CC v2.1.116+
@@ -959,6 +931,7 @@ export async function addAccountViaOAuth(alias: string, opts: AddAccountOptions 
  * full URL to the browser.
  */
 export async function addAccountViaManualOAuth(alias: string, opts: AddAccountOptions = {}): Promise<AccountCredentials> {
+  refuseLoginSeatReauth(alias, opts);
   const { authorizeUrl, codeVerifier, state } = await startAddAccount(alias);
 
   console.log('');
@@ -1025,6 +998,7 @@ export async function completeAddAccount(
   if (!safeAliasPath(alias)) {
     throw new Error(`invalid account alias "${alias}"`);
   }
+  refuseLoginSeatReauth(alias, opts);
   const cfg = await detectCCOAuthConfig();
   const tokenRes = await fetch(cfg.tokenUrl, {
     method: 'POST',
@@ -1096,6 +1070,24 @@ export interface AddAccountOptions {
    * --force-reauth`, dario#2019) instead of adding one: see saveRegrantedAccount.
    */
   reauth?: boolean;
+}
+
+/**
+ * A sign-in again (`reauth`) for the `login` seat: refused before anything is
+ * requested. That seat is kept in step with credentials.json, which Claude
+ * Code's own login also feeds, so `dario login --force-reauth` signs it in again.
+ */
+export class AccountReauthLoginSeatError extends Error {
+  readonly alias: string;
+  constructor(alias: string) {
+    super(`the "${alias}" seat is signed in again with \`dario login --force-reauth\`, not \`dario accounts add ${alias} --force-reauth\``);
+    this.name = 'AccountReauthLoginSeatError';
+    this.alias = alias;
+  }
+}
+
+function refuseLoginSeatReauth(alias: string, opts: AddAccountOptions): void {
+  if (opts.reauth && alias === MIGRATED_LOGIN_ALIAS) throw new AccountReauthLoginSeatError(alias);
 }
 
 /** A sign-in again (`reauth`) for a seat that is no longer stored: nothing is written, so the alias stays free. */
@@ -1187,29 +1179,9 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
  * The seat keeps the client identity it presents (`deviceId`/`accountUuid`),
  * since the account behind it is the same; everything else is the new grant's,
  * which restarts its ~28-day clock (refresh-grant.ts) and, on the running
- * proxy, the seat's live state (AccountPool.add). The `login` seat is mirrored
- * to credentials.json as any grant on it is.
+ * proxy, the seat's live state (AccountPool.add). The `login` seat is not
+ * signed in again here (AccountReauthLoginSeatError).
  */
-// scrypt, not a plain digest: the hash of a credential is kept on disk, so it is a slow,
-// password-grade hash. The salt is fixed so one hash can be compared with another.
-const REPLACED_TOKEN_SALT = 'dario replaced refresh token';
-/** Whether a sign-in again on `seat` replaced this refresh token. */
-async function isReplacedToken(seat: AccountCredentials, refreshToken: string): Promise<boolean> {
-  const replaced = replacedHashes(seat);
-  return replaced.length > 0 && replaced.includes(await refreshTokenHash(refreshToken));
-}
-
-function refreshTokenHash(refreshToken: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    scrypt(refreshToken, REPLACED_TOKEN_SALT, 32, (err, key) => (err ? reject(err) : resolve(key.toString('hex'))));
-  });
-}
-
-function replacedHashes(acc: AccountCredentials): string[] {
-  const list = acc.replacedRefreshTokenHashes;
-  return Array.isArray(list) ? list.filter((h): h is string => typeof h === 'string') : [];
-}
-
 async function saveRegrantedAccount(
   alias: string,
   profile: OAuthProfile | null,
@@ -1226,18 +1198,8 @@ async function saveRegrantedAccount(
         throw new AccountReauthMismatchError(alias, current.accountEmail, profile.accountEmail);
       }
     }
-    const next: AccountCredentials = {
-      ...build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom }),
-      replacedRefreshTokenHashes: [...new Set([...replacedHashes(current), await refreshTokenHash(current.refreshToken)])],
-    };
+    const next = build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom });
     await writeAccountFile(path, next);
-    // The operator asked for this grant: it goes to credentials.json whatever that holds, or a
-    // later-expiring old token there would be read back over it at the next start. Inside the
-    // seat's lock, so two sign-ins again publish their mirrors in the order their seats were written.
-    const mirror = next.alias === MIGRATED_LOGIN_ALIAS ? writeLoginMirror(next, { force: true }) : Promise.resolve();
-    await mirror.catch((err) => {
-      console.error(`[dario] could not mirror the granted ${next.alias} token to credentials.json: ${err instanceof Error ? err.message : err}`);
-    });
     return next;
   });
   return creds;
@@ -1445,37 +1407,18 @@ export async function ensureLoginCredentialsInPool(
  * back-filled snapshot.
  */
 export async function resyncLoginFromCredentialsIfStale(): Promise<
-  'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale' | 'busy' | 'unconfirmed'
+  'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale'
 > {
   const aliases = await listAccountAliases();
   if (aliases.length === 0) return 'no-pool';
   if (!aliases.includes(MIGRATED_LOGIN_ALIAS)) return 'no-login';
 
+  const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
+  if (!loginAcc) return 'no-login';
+
   const creds = await loadCredentials();
   const tok = creds?.claudeAiOauth;
   if (!tok?.accessToken || !tok?.refreshToken) return 'no-creds';
-
-  // The seat is read, compared and written holding its lock, after the credentials are read:
-  // a sign-in again in another process that lands meanwhile is what gets compared, not
-  // overwritten. A seat removed meanwhile stays removed. The profile read and the refresh
-  // below run holding it too, so a lock left by a stopped process stops them before a token
-  // is spent, and nothing can land on the seat between the check and the write.
-  const path = safeAliasPath(MIGRATED_LOGIN_ALIAS)!;
-  try {
-    return await lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, () => resyncLoginSeat(path, tok));
-  } catch (err) {
-    // Another writer held the seat past the wait: leave it as it is, as for a stale credentials.json.
-    if (err instanceof AccountLockedError) return 'busy';
-    throw err;
-  }
-}
-
-async function resyncLoginSeat(
-  path: string,
-  tok: NonNullable<CredentialsFile['claudeAiOauth']>,
-): Promise<'no-login' | 'in-sync' | 'resynced' | 'creds-stale' | 'unconfirmed'> {
-  const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
-  if (!loginAcc) return 'no-login';
 
   if (
     loginAcc.accessToken === tok.accessToken &&
@@ -1495,53 +1438,21 @@ async function resyncLoginSeat(
   if (credentialsAreNewer(loginAcc, tok)) {
     return 'creds-stale';
   }
-  // A token a sign-in again replaced never comes back, whatever its expiry: Claude Code's own
-  // store keeps it until Claude Code signs in again itself, and while it is still valid it
-  // looks like a fresh login. Any other token is taken by the rule above, as before.
-  if (await isReplacedToken(loginAcc, tok.refreshToken)) {
-    return 'creds-stale';
-  }
-  // A newer token is not proof of a rotation: Claude Code may have signed in to another account.
-  // A seat that records its account takes the token only with the account its profile names.
-  let profile: OAuthProfile | null = null;
-  // What is written: `tok`, or the pair a refresh of it gave.
-  let install = tok;
-  if (loginAcc.accountId) {
-    profile = await fetchOAuthProfile(tok.accessToken);
-    // An expired access token cannot read its profile. Its refresh token is the one the seat
-    // would take and the pool would spend at once, so it is spent here instead, and the pair it
-    // gives replaces it in credentials.json, so the rotation is kept even when the seat does not
-    // take it.
-    if (!profile && tok.expiresAt <= Date.now()) {
-      const fresh = await refreshLoginCandidate(tok.refreshToken).catch(() => null);
-      if (fresh) {
-        install = { ...tok, ...fresh };
-        await saveCredentialsTokens(install);
-        profile = await fetchOAuthProfile(fresh.accessToken);
-      }
-    }
-    // The seat is left as it is until the token's own profile names an account.
-    if (!profile) return 'unconfirmed';
-  }
 
   // credentials.json is the newer (or equal-age) token — the #235 case: the
   // single-account path refreshed it and the pool snapshot is stale. Overwrite,
   // preserving deviceId/accountUuid (they don't rotate with token refresh;
   // they're pool-internal identity).
-  await writeAccountFile(path, {
+  await saveAccount({
     alias: MIGRATED_LOGIN_ALIAS,
-    accessToken: install.accessToken,
-    refreshToken: install.refreshToken,
-    expiresAt: install.expiresAt,
-    scopes: install.scopes ?? loginAcc.scopes ?? [],
+    accessToken: tok.accessToken,
+    refreshToken: tok.refreshToken,
+    expiresAt: tok.expiresAt,
+    scopes: tok.scopes ?? loginAcc.scopes ?? [],
     deviceId: loginAcc.deviceId,
     accountUuid: loginAcc.accountUuid,
     grantedAt: tok.grantedAt ?? loginAcc.grantedAt,
-    // The account is the one the token's profile names, so a later sign-in again is checked
-    // against the account the seat really holds.
-    ...(loginAcc.accountId && profile ? profileFields(profile) : { organizationId: loginAcc.organizationId }),
-    // The replaced tokens stay refused under the grant taken here too.
-    ...(loginAcc.replacedRefreshTokenHashes ? { replacedRefreshTokenHashes: replacedHashes(loginAcc) } : {}),
+    organizationId: loginAcc.organizationId,
   });
   return 'resynced';
 }
@@ -1572,38 +1483,17 @@ async function resyncLoginSeat(
  * `dario login --force-reauth`) just wrote a fresher family — never clobber it;
  * resyncLoginFromCredentialsIfStale pulls that direction on next startup.
  *
- * It holds the seat's lock, as a sign-in again does while it writes the seat
- * and its own mirror, and mirrors nothing the seat has moved past: a mirror
- * that started before a sign-in again cannot finish after it with the old grant.
- *
  * Best-effort: a mirror failure must never fail the refresh that produced the
  * live token. Returns one of:
  *   - 'skip-not-login' : alias isn't the reserved `login` — nothing to mirror
  *   - 'mirrored'       : credentials.json updated to the pool token
  *   - 'creds-newer'    : credentials.json is newer-or-equal — left untouched
- *   - 'seat-newer'     : the seat holds a later grant — left untouched
  */
 export async function mirrorLoginToCredentials(
   refreshed: AccountCredentials,
-): Promise<'skip-not-login' | 'mirrored' | 'creds-newer' | 'seat-newer'> {
+): Promise<'skip-not-login' | 'mirrored' | 'creds-newer'> {
   if (refreshed.alias !== MIGRATED_LOGIN_ALIAS) return 'skip-not-login';
-  const path = safeAliasPath(MIGRATED_LOGIN_ALIAS)!;
-  return lockedAccountWrite(MIGRATED_LOGIN_ALIAS, path, async () => {
-    const seat = await loadAccount(MIGRATED_LOGIN_ALIAS);
-    if (seat && seat.refreshToken !== refreshed.refreshToken && isLaterGrant(seat, refreshed)) return 'seat-newer';
-    return writeLoginMirror(refreshed, {});
-  });
-}
 
-/**
- * The write mirrorLoginToCredentials makes, for a caller that already holds
- * the `login` seat's lock. `force` (a sign-in again, which the operator asked
- * for) mirrors without the freshness check.
- */
-async function writeLoginMirror(
-  refreshed: AccountCredentials,
-  opts: { force?: boolean },
-): Promise<'mirrored' | 'creds-newer'> {
   const creds = await loadCredentials();
   const current = creds?.claudeAiOauth;
   // Only mirror a strictly-newer pool token. Equal expiry means the files
@@ -1611,7 +1501,7 @@ async function writeLoginMirror(
   // is another process's fresher family we must not overwrite (#805 direction).
   // A newer grant counts as newer even with an earlier expiry: credentials
   // adopted from a peer instance after a re-login can expire first.
-  if (current && !opts.force && !credentialsAreNewer(refreshed, current)) return 'creds-newer';
+  if (current && !credentialsAreNewer(refreshed, current)) return 'creds-newer';
 
   await saveCredentialsTokens({
     accessToken: refreshed.accessToken,

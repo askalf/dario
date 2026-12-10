@@ -1454,7 +1454,8 @@ export function formatLiveAccountsListing(payload: LivePayload, port: number, no
     lines.push(`    ${alias.padEnd(20)} ${status.padEnd(26)} 5h ${(s.has5hWindow === false ? 'none' : pct(s.util5h)).padEnd(6)} 7d ${pct(s.util7d).padEnd(6)} ${age(s.utilAgeMs)}`);
     // The one-word next step (dario#1244): a parked seat wants nothing from
     // the operator; an auth-failure streak wants a re-grant.
-    const next = s.action === 'regrant' ? `next: re-grant this seat (dario accounts add ${alias} --force-reauth)`
+    const regrant = alias === MIGRATED_LOGIN_ALIAS ? 'dario login --force-reauth' : `dario accounts add ${alias} --force-reauth`;
+    const next = s.action === 'regrant' ? `next: re-grant this seat (${regrant})`
       : s.action === 'wait' ? 'next: nothing, it comes back on its own'
       : null;
     const facts = [
@@ -1652,6 +1653,10 @@ async function accounts() {
     }
     const existing = await listAccountAliases();
     const stored = reauth ? await loadAccount(alias) : null;
+    if (reauth && alias === MIGRATED_LOGIN_ALIAS) {
+      console.error(`[dario] The "${alias}" seat is signed in again with \`dario login --force-reauth\`.`);
+      process.exit(1);
+    }
     if (reauth && !stored) {
       console.error(`[dario] No account "${alias}" to sign in again. Add it with \`dario accounts add ${alias}\`.`);
       process.exit(1);
@@ -2538,6 +2543,7 @@ export const FULL_HELP = `
                              entry by its platform identifier (Linux account
                              attribute, Windows TargetName).
                              --force-reauth signs an existing NAME in again
+                             (not login: dario login --force-reauth)
                              in place, for a seat whose refresh token died:
                              same alias and client identity, and the stored
                              credentials are replaced only by a completed

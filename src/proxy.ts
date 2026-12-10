@@ -2287,14 +2287,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // the shared token lineage (dario#235). Runs after the back-fill so a freshly
   // created login.json is seen as in-sync rather than triggering a redundant
   // rewrite.
-  // Not under --no-claude-auth: the resync can read a Claude token's profile, or refresh it.
-  const resyncResult = opts.noClaudeAuth ? 'skipped' : await resyncLoginFromCredentialsIfStale();
+  const resyncResult = await resyncLoginFromCredentialsIfStale();
   if (resyncResult === 'resynced') {
     console.log('[dario] re-synced pool `login` account from current credentials.json (was stale; dario#235)');
   } else if (resyncResult === 'creds-stale') {
     console.log('[dario] kept the newer pool `login` token; credentials.json is stale — NOT overwriting (dario#805)');
-  } else if (resyncResult === 'unconfirmed') {
-    console.log('[dario] kept the pool `login` account: the account of the newer token in credentials.json could not be read, so it is not taken; it is tried again at the next start');
   }
 
   // Admin mode (#599) manages the pool over HTTP: it may legitimately start
@@ -2658,7 +2655,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           deviceId: acc.deviceId,
           accountUuid: acc.accountUuid,
           grantedAt: acc.grantedAt,
-            organizationId: acc.organizationId,
+          organizationId: acc.organizationId,
           accountId: acc.accountId,
           accountEmail: acc.accountEmail,
           rateLimitTier: acc.rateLimitTier,

@@ -16,7 +16,6 @@
  * Nothing leaves the machine.
  */
 import { spawn } from 'node:child_process';
-import { scryptSync } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,10 +75,8 @@ globalThis.fetch = async (url, init) => {
   return json(404, {});
 };
 
-const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, backfillIdentity, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
+const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, backfillIdentity, AccountReauthLoginSeatError, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
-const { _setAccountWriteHookForTest } = await import('../dist/accounts.js');
-const { resyncLoginFromCredentialsIfStale, mirrorLoginToCredentials } = await import('../dist/accounts.js');
 
 const seatPath = (alias) => join(accountsDir, `${alias}.json`);
 const readRaw = (alias) => readFile(seatPath(alias), 'utf-8').catch(() => null);
@@ -102,7 +99,6 @@ async function storeSeat(alias, who) {
   return creds;
 }
 const reauth = (alias, code) => completeAddAccount(alias, code, 'verifier', 'state', { reauth: true });
-const sha = (s) => scryptSync(s, 'dario replaced refresh token', 32).toString('hex');
 const rejects = async (p) => { try { await p; return null; } catch (err) { return err; } };
 
 header('the same account replaces the credentials and keeps the seat\'s identity');
@@ -228,118 +224,6 @@ header('another process holding the account file\'s lock is waited for');
   check('and does not bring the seat back', (await readRaw('work')) === null);
 }
 
-header('the login seat signed in again survives a restart, over an undated grant that expires later');
-{
-  // A login seat from before grant times, and credentials.json holding the same old tokens, expiring after the new sign-in will.
-  const legacy = await storeSeat('login', null);
-  delete legacy.grantedAt;
-  legacy.expiresAt = Date.now() + 20 * 3_600_000;
-  await writeFile(seatPath('login'), JSON.stringify(legacy, null, 2));
-  const credsPath = join(home, '.dario', 'credentials.json');
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: legacy.accessToken, refreshToken: legacy.refreshToken, expiresAt: legacy.expiresAt, scopes: legacy.scopes } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const fresh = await reauth('login', 'code-A');
-  _clearCredentialsCacheForTest();
-  const mirrored = JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth;
-  check('the sign-in again is mirrored to credentials.json', mirrored.refreshToken === fresh.refreshToken);
-  const resync = await resyncLoginFromCredentialsIfStale();
-  const after = await loadAccount('login');
-  check('the restart keeps the sign-in again and its account', resync !== 'resynced' && after?.refreshToken === fresh.refreshToken && after?.accountId === 'uuid-A', String(resync));
-  // The source still holds the old grant's token, expiring later, as Claude Code's own store
-  // (read by expiry) or a mirror the freshness check kept can. dario's file stands in for it,
-  // so the test never reads this machine's Claude Code file or keychain.
-  const oldGrant = { claudeAiOauth: { accessToken: legacy.accessToken, refreshToken: legacy.refreshToken, expiresAt: legacy.expiresAt, scopes: legacy.scopes } };
-  await writeFile(credsPath, JSON.stringify(oldGrant, null, 2));
-  _clearCredentialsCacheForTest();
-  const withOld = await resyncLoginFromCredentialsIfStale();
-  const afterOld = await loadAccount('login');
-  check('a restart reading the old grant\'s later-expiring token keeps the sign-in again', withOld === 'creds-stale' && afterOld?.refreshToken === fresh.refreshToken && afterOld?.accountId === 'uuid-A', String(withOld));
-  // A day later both access tokens have expired: the seat's refresh token is the one kept.
-  await writeFile(seatPath('login'), JSON.stringify({ ...afterOld, expiresAt: Date.now() - 2 * 3_600_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { ...oldGrant.claudeAiOauth, expiresAt: Date.now() - 60_000 } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const bothExpired = await resyncLoginFromCredentialsIfStale();
-  const afterBoth = await loadAccount('login');
-  check('once both access tokens have expired the seat keeps the refresh token of the sign-in again', bothExpired === 'creds-stale' && afterBoth?.refreshToken === fresh.refreshToken && afterBoth?.accountId === 'uuid-A', String(bothExpired));
-  // Between the two expiries: the seat has expired, the old grant's token has not.
-  const seatRaw = await readFile(seatPath('login'), 'utf-8');
-  check('the seat records a hash of the refresh token it replaced, not the token', JSON.stringify(afterBoth?.replacedRefreshTokenHashes) === JSON.stringify([sha(legacy.refreshToken)]) && !seatRaw.includes(legacy.refreshToken));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { ...oldGrant.claudeAiOauth, expiresAt: Date.now() + 11 * 3_600_000 } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const between = await resyncLoginFromCredentialsIfStale();
-  const afterBetween = await loadAccount('login');
-  check('between the two expiries the replaced token does not come back', between === 'creds-stale' && afterBetween?.refreshToken === fresh.refreshToken && afterBetween?.accountId === 'uuid-A', String(between));
-  // Claude Code's own token never has a grant time: a fresh one is taken over an expired dated seat.
-  await writeFile(seatPath('login'), JSON.stringify({ ...after, expiresAt: Date.now() - 60_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-A-cc', refreshToken: 'rt-cc-fresh', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const fromCc = await resyncLoginFromCredentialsIfStale();
-  check('a fresh undated token in credentials.json still replaces an expired dated seat', fromCc === 'resynced' && (await loadAccount('login'))?.refreshToken === 'rt-cc-fresh', String(fromCc));
-  await rm(seatPath('login'));
-  await rm(credsPath);
-  _clearCredentialsCacheForTest();
-}
-
-header('a second sign-in again still refuses the first one\'s old token; a seat never signed in again imports as before');
-{
-  const credsPath = join(home, '.dario', 'credentials.json');
-  const legacy = await storeSeat('login', null);
-  delete legacy.grantedAt;
-  legacy.expiresAt = Date.now() + 20 * 3_600_000;
-  await writeFile(seatPath('login'), JSON.stringify(legacy, null, 2));
-  const first = await reauth('login', 'code-A');
-  const second = await reauth('login', 'code-A');
-  const seat = await loadAccount('login');
-  check('the seat holds both replaced tokens\' hashes', JSON.stringify(seat?.replacedRefreshTokenHashes) === JSON.stringify([sha(legacy.refreshToken), sha(first.refreshToken)]));
-  // The second grant has expired; Claude Code still holds the original token, valid for hours.
-  await writeFile(seatPath('login'), JSON.stringify({ ...seat, expiresAt: Date.now() - 60_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: legacy.accessToken, refreshToken: legacy.refreshToken, expiresAt: Date.now() + 11 * 3_600_000, scopes: legacy.scopes } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const r = await resyncLoginFromCredentialsIfStale();
-  check('the original token does not come back after two sign-ins again', r === 'creds-stale' && (await loadAccount('login'))?.refreshToken === second.refreshToken, String(r));
-
-  // A dated login seat that was never signed in again: a later-expiring Claude Code login is taken, as before.
-  const plain = await storeSeat('login', 'A');
-  await writeFile(seatPath('login'), JSON.stringify({ ...plain, grantedAt: Date.now() - 3_600_000, expiresAt: Date.now() + 3_600_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-A-cc2', refreshToken: 'rt-cc-other', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const plainR = await resyncLoginFromCredentialsIfStale();
-  check('a seat never signed in again takes a later-expiring Claude Code login', plainR === 'resynced' && (await loadAccount('login'))?.refreshToken === 'rt-cc-other', String(plainR));
-  await rm(seatPath('login'));
-  await rm(credsPath);
-  _clearCredentialsCacheForTest();
-}
-
-header('a sign-in again that lands while the startup resync reads credentials is not overwritten');
-{
-  const credsPath = join(home, '.dario', 'credentials.json');
-  const old = await storeSeat('login', null);
-  delete old.grantedAt;
-  old.expiresAt = Date.now() + 3_600_000;
-  await writeFile(seatPath('login'), JSON.stringify(old, null, 2));
-  // The other store holds the same grant's refresh token, with another access token expiring later.
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-cc-same-grant', refreshToken: old.refreshToken, expiresAt: Date.now() + 20 * 3_600_000, scopes: old.scopes } }, null, 2));
-  _clearCredentialsCacheForTest();
-  let release, entered, once = true;
-  const held = new Promise((r) => { release = r; });
-  const atWrite = new Promise((r) => { entered = r; });
-  _setAccountWriteHookForTest(async () => { if (once) { once = false; entered(); await held; } });
-  const signing = reauth('login', 'code-A');
-  await atWrite;
-  const resyncing = resyncLoginFromCredentialsIfStale();
-  await new Promise((r) => setTimeout(r, 50));
-  release();
-  const fresh = await signing;
-  const r = await resyncing;
-  _setAccountWriteHookForTest(null);
-  const after = await loadAccount('login');
-  // On a slow runner the sign-in again can mirror its token before the resync reads credentials: then they agree.
-  check('the resync compares the seat the sign-in again wrote, and keeps it', (r === 'creds-stale' || r === 'in-sync') && after?.refreshToken === fresh.refreshToken && after?.accountId === 'uuid-A', String(r));
-  await rm(seatPath('login'));
-  await rm(credsPath);
-  _clearCredentialsCacheForTest();
-}
-
 header('an identity backfill saves only over the tokens its profile was read with');
 {
   const profileOf = (who) => json(200, { account: { uuid: ACCOUNTS[who].uuid, email: ACCOUNTS[who].email }, organization: { uuid: `org-${who}` } });
@@ -371,200 +255,14 @@ header('the shutdown flush does not write an old grant over a sign-in again');
   check('the same grant with a later expiry is', (await flushSeatTokens(sameSeat)) === true && (await loadAccount('work'))?.refreshToken === 'rt-old-pool');
 }
 
-header('the login seat is mirrored to credentials.json like any grant on it');
+header('the login seat is signed in again with dario login, not here');
 {
-  await storeSeat('login', 'A');
-  _clearCredentialsCacheForTest();
-  const creds = await reauth('login', 'code-A');
-  const file = JSON.parse(await readFile(join(home, '.dario', 'credentials.json'), 'utf-8')).claudeAiOauth;
-  check('credentials.json holds the new token', file?.accessToken === creds.accessToken && file.grantedAt === creds.grantedAt, JSON.stringify(file && Object.keys(file)));
-}
-
-header('the startup resync keeps the seat\'s account, so a later sign-in again is still checked');
-{
-  const credsPath = join(home, '.dario', 'credentials.json');
-  const seat = await storeSeat('login', 'A');
-  await writeFile(seatPath('login'), JSON.stringify({ ...seat, expiresAt: Date.now() + 3_600_000 }, null, 2));
-  // Claude Code rotated the seat's token: same grant, later expiry.
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-A-rot', refreshToken: 'rt-cc-rotated', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const r = await resyncLoginFromCredentialsIfStale();
-  const after = await loadAccount('login');
-  check('the rotation is taken and the account kept', r === 'resynced' && after?.refreshToken === 'rt-cc-rotated' && after?.accountId === 'uuid-A' && after?.accountEmail === 'alice@example.com', String(r));
-  const other = await rejects(reauth('login', 'code-B'));
-  check('a sign-in again for another account is still refused', other instanceof AccountReauthMismatchError && (await loadAccount('login'))?.refreshToken === 'rt-cc-rotated', String(other));
-
-  // Claude Code signed in to account B: the token is taken under B, not labelled A.
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-B-cc', refreshToken: 'rt-cc-b', expiresAt: Date.now() + 9 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const toB = await resyncLoginFromCredentialsIfStale();
-  const asB = await loadAccount('login');
-  check('a newer login to another account is stored with that account', toB === 'resynced' && asB?.refreshToken === 'rt-cc-b' && asB?.accountId === 'uuid-B' && asB?.accountEmail === 'bob@example.com' && asB?.organizationId === 'org-B', String(toB));
-  const backToA = await rejects(reauth('login', 'code-A'));
-  check('then a sign-in again is checked against B', backToA instanceof AccountReauthMismatchError, String(backToA));
-
-  // The profile cannot be read: the seat is left as it was.
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-unknown', refreshToken: 'rt-unknown', expiresAt: Date.now() + 10 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const unknown = await resyncLoginFromCredentialsIfStale();
-  check('a newer token whose account cannot be read is not taken', unknown === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-cc-b', String(unknown));
-
-  // Claude Code rotated the token while dario was stopped, and both access tokens have since expired.
-  const stale = await loadAccount('login');
-  await writeFile(seatPath('login'), JSON.stringify({ ...stale, expiresAt: Date.now() - 2 * 3_600_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-expired-cc', refreshToken: 'rt-cc-rotated-offline', expiresAt: Date.now() - 60_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const stub = globalThis.fetch;
-  let refreshedWith = null;
-  let refreshAnswer = 200;
-  globalThis.fetch = async (url, init) => {
-    const body = typeof init?.body === 'string' ? init.body : String(init?.body ?? '');
-    if (body.includes('grant_type=refresh_token')) {
-      refreshedWith = new URLSearchParams(body).get('refresh_token');
-      if (refreshAnswer !== 200) return json(refreshAnswer, { error: 'invalid_grant' });
-      return json(200, { access_token: 'at-new-B-refreshed', refresh_token: 'rt-b-refreshed', expires_in: 8 * 3600 });
-    }
-    return stub(url, init);
-  };
-  const recovered = await resyncLoginFromCredentialsIfStale();
-  const seatAfter = await loadAccount('login');
-  _clearCredentialsCacheForTest();
-  const kept = JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth;
-  check('the newer refresh token is refreshed and taken with its account', recovered === 'resynced' && refreshedWith === 'rt-cc-rotated-offline' && seatAfter?.refreshToken === 'rt-b-refreshed' && seatAfter?.accountId === 'uuid-B', String(recovered));
-  check('and the refreshed pair is kept in credentials.json', kept?.refreshToken === 'rt-b-refreshed');
-
-  // An expired older token is never refreshed: the seat is newer.
-  refreshedWith = null;
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-old-cc', refreshToken: 'rt-old-cc', expiresAt: Date.now() - 4 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const older = await resyncLoginFromCredentialsIfStale();
-  check('an older token than the seat is not refreshed', older === 'creds-stale' && refreshedWith === null, String(older));
-
-  // The refresh fails: the seat is left as it was.
-  refreshAnswer = 400;
-  await writeFile(seatPath('login'), JSON.stringify({ ...seatAfter, expiresAt: Date.now() - 2 * 3_600_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-expired-2', refreshToken: 'rt-dead-cc', expiresAt: Date.now() - 60_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const failed = await resyncLoginFromCredentialsIfStale();
-  check('a refresh that fails leaves the seat as it was', failed === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-b-refreshed', String(failed));
-
-  // A refresh that answers without a refresh token writes nothing.
-  refreshAnswer = 200;
-  const fetchBefore = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    const body = String(init?.body ?? '');
-    if (body.includes('grant_type=refresh_token')) return json(200, { access_token: 'at-new-B-partial', expires_in: 8 * 3600 });
-    return fetchBefore(url, init);
-  };
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-expired-3', refreshToken: 'rt-cc-3', expiresAt: Date.now() - 60_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const partial = await resyncLoginFromCredentialsIfStale();
-  _clearCredentialsCacheForTest();
-  check('a refresh answer without a refresh token is not stored anywhere', partial === 'unconfirmed' && (await loadAccount('login'))?.refreshToken === 'rt-b-refreshed' && JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth.refreshToken === 'rt-cc-3', String(partial));
-  globalThis.fetch = fetchBefore;
-
-  // A sign-in again started while the refresh answer is pending waits for the resync, then stands in both files.
-  let answerRefresh;
-  const refreshHeld = new Promise((r) => { answerRefresh = r; });
-  let refreshAsked;
-  const refreshSeen = new Promise((r) => { refreshAsked = r; });
-  let refreshCount = 0;
-  globalThis.fetch = async (url, init) => {
-    const body = String(init?.body ?? '');
-    if (body.includes('grant_type=refresh_token')) {
-      refreshCount++;
-      refreshAsked();
-      await refreshHeld;
-      return json(200, { access_token: 'at-new-B-late', refresh_token: 'rt-b-late', expires_in: 8 * 3600 });
-    }
-    return fetchBefore(url, init);
-  };
-  _clearCredentialsCacheForTest();
-  const racing = resyncLoginFromCredentialsIfStale();
-  await refreshSeen;
-  const signing = reauth('login', 'code-B');
-  answerRefresh();
-  const raced = await racing;
-  const signedIn = await signing;
-  _clearCredentialsCacheForTest();
-  const credsAfterRace = JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth;
-  check('the sign-in again stays on the seat', raced === 'resynced' && (await loadAccount('login'))?.refreshToken === signedIn.refreshToken, String(raced));
-  check('and in credentials.json', credsAfterRace.refreshToken === signedIn.refreshToken);
-
-  // A lock left by a stopped process stops the refresh before any token is spent.
-  const loginLock = `${seatPath('login')}.lock`;
-  await writeFile(seatPath('login'), JSON.stringify({ ...(await loadAccount('login')), expiresAt: Date.now() - 2 * 3_600_000 }, null, 2));
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-expired-4', refreshToken: 'rt-cc-4', expiresAt: Date.now() - 60_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  refreshCount = 0;
-  await writeFile(loginLock, '');
-  const waiting = resyncLoginFromCredentialsIfStale();
-  await new Promise((r) => setTimeout(r, 300));
-  check('no token request while another process holds the seat', refreshCount === 0);
-  await rm(loginLock);
-  const afterLock = await waiting;
-  check('the refresh runs once the lock is let go', afterLock === 'resynced' && refreshCount === 1, String(afterLock));
-
-  // A later-expiring login whose profile is being read: a sign-in again waits for it, then stands.
-  let answerProfile;
-  const profileHeld = new Promise((r) => { answerProfile = r; });
-  let profileAsked;
-  const profileSeen = new Promise((r) => { profileAsked = r; });
-  globalThis.fetch = async (url, init) => {
-    if (String(url).endsWith('/api/oauth/profile') && String(init?.headers?.Authorization ?? '').includes('at-new-B-ext')) {
-      profileAsked();
-      await profileHeld;
-    }
-    return fetchBefore(url, init);
-  };
-  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: { accessToken: 'at-new-B-ext', refreshToken: 'rt-b-ext', expiresAt: Date.now() + 20 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
-  _clearCredentialsCacheForTest();
-  const reading = resyncLoginFromCredentialsIfStale();
-  await profileSeen;
-  const signing2 = reauth('login', 'code-B');
-  await new Promise((r) => setTimeout(r, 200));
-  answerProfile();
-  const read = await reading;
-  const signedIn2 = await signing2;
-  _clearCredentialsCacheForTest();
-  check('a sign-in again during the profile read is not overwritten', read === 'resynced' && (await loadAccount('login'))?.refreshToken === signedIn2.refreshToken, String(read));
-  check('and stands in credentials.json too', JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth.refreshToken === signedIn2.refreshToken);
-  globalThis.fetch = stub;
-  await rm(credsPath);
-  _clearCredentialsCacheForTest();
-}
-
-header('a mirror of the login seat waits on its lock and never mirrors a grant the seat moved past');
-{
-  const credsPath = join(home, '.dario', 'credentials.json');
-  const lock = `${seatPath('login')}.lock`;
-  const seat = await storeSeat('login', 'A');
-  const refreshed = { ...seat, accessToken: 'at-mirror-1', refreshToken: 'rt-mirror-1', expiresAt: Date.now() + 8 * 3_600_000 };
-  await writeFile(seatPath('login'), JSON.stringify(refreshed, null, 2));
-  const prior = { claudeAiOauth: { accessToken: seat.accessToken, refreshToken: seat.refreshToken, expiresAt: seat.expiresAt, scopes: seat.scopes } };
-  await writeFile(credsPath, JSON.stringify(prior, null, 2));
-  _clearCredentialsCacheForTest();
-  await writeFile(lock, '');
-  const pending = mirrorLoginToCredentials(refreshed);
-  await new Promise((r) => setTimeout(r, 300));
-  check('nothing is mirrored while another process holds the seat', JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth.refreshToken === seat.refreshToken);
-  await rm(lock);
-  check('then the seat\'s own token is mirrored', (await pending) === 'mirrored' && JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth.refreshToken === 'rt-mirror-1');
-
-  // A sign-in again committed the seat while a refresh of the old grant was still to be mirrored.
-  await writeFile(credsPath, JSON.stringify(prior, null, 2));
-  _clearCredentialsCacheForTest();
-  const fresh = await reauth('login', 'code-A');
-  await writeFile(credsPath, JSON.stringify(prior, null, 2));
-  _clearCredentialsCacheForTest();
-  const late = { ...seat, accessToken: 'at-late', refreshToken: 'rt-late', expiresAt: Date.now() + 9 * 3_600_000 };
-  const r = await mirrorLoginToCredentials(late);
-  check('the old grant\'s refresh is not mirrored over the sign-in again', r === 'seat-newer' && JSON.parse(await readFile(credsPath, 'utf-8')).claudeAiOauth.refreshToken === seat.refreshToken, String(r));
-  const undated = { ...seat, refreshToken: 'rt-mirror-1', expiresAt: Date.now() + 9 * 3_600_000 };
-  delete undated.grantedAt;
-  check('nor is an undated token, the one the sign-in again replaced', fresh.refreshToken !== 'rt-mirror-1' && (await mirrorLoginToCredentials(undated)) === 'seat-newer');
-  await rm(credsPath);
-  _clearCredentialsCacheForTest();
+  const raw = JSON.stringify(await storeSeat('login', 'A'), null, 2);
+  const before = exchanges;
+  const refused = await rejects(reauth('login', 'code-A'));
+  check('a sign-in again on the login seat is refused before any exchange', refused instanceof AccountReauthLoginSeatError && exchanges === before, String(refused));
+  check('and the seat is untouched', (await readRaw('login')) === raw);
+  await rm(seatPath('login'));
 }
 
 header('without reauth an add is still a plain add');
@@ -601,6 +299,8 @@ header('cli: accounts add names the flag, and the flag needs a seat');
   check('--force-reauth for an alias with no seat exits 1', none.code === 1 && /No account "ghost" to sign in again/.test(none.stderr), none.stderr);
   const keychain = await runCli(['accounts', 'add', 'work', '--force-reauth', '--from-keychain']);
   check('--force-reauth with --from-keychain exits 1 and says to pick one', keychain.code === 1 && /--force-reauth.*--from-keychain/.test(keychain.stderr), keychain.stderr);
+  const login = await runCli(['accounts', 'add', 'login', '--force-reauth']);
+  check('--force-reauth on the login seat exits 1 and names dario login', login.code === 1 && login.stderr.includes('dario login --force-reauth'), login.stderr);
   check('the seat is untouched by all three', (await readRaw('work')) === raw);
   check('and nothing was made under the flag', (await readRaw('--force-reauth')) === null);
 }
