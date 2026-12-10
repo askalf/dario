@@ -303,11 +303,14 @@ async function fingerprintBinary(path: string): Promise<string> {
  * block present in shipped builds. Once we find the anchor, the CLIENT_ID,
  * CLAUDE_AI_AUTHORIZE_URL, TOKEN_URL, and scopes all live within a ~1.5KB
  * window after it.
+ *
+ * A build with no JS source (v2.1.341+) has no anchor; verifyBytecodeOAuthConfig
+ * takes it.
  */
 export function scanBinaryForOAuthConfig(buf: Buffer): Omit<DetectedOAuthConfig, 'source' | 'ccPath' | 'ccHash'> | null {
   const anchor = Buffer.from('BASE_API_URL:"https://api.anthropic.com"');
   const anchorIdx = buf.indexOf(anchor);
-  if (anchorIdx === -1) return null;
+  if (anchorIdx === -1) return verifyBytecodeOAuthConfig(buf);
 
   const windowStart = anchorIdx;
   // The prod config object is laid out roughly as one line of minified JS.
@@ -379,6 +382,47 @@ export function filterScopesByBinaryPresence(buf: Buffer, expected: readonly str
     if (buf.includes(needle)) out.push(scope);
   }
   return out;
+}
+
+const DEV_CLIENT_ID = '22422756-60c9-4084-8eb7-27705fd5cf9a';
+// The sign-in strings the prod client ID sits among in a bytecode build.
+const BYTECODE_OAUTH_MARKS = ['/oauth/code/callback', '/oauth/authorize'];
+const BYTECODE_WINDOW = 4096;
+
+/**
+ * The prod OAuth config of a Claude Code build that carries no JS source.
+ *
+ * From v2.1.341 the binary holds compiled code: its strings sit in a table
+ * with no keys (`BASE_API_URL:"…"` and `CLIENT_ID:"…"` are gone), the
+ * authorize URL is an opaque handle, and the table's order is the
+ * compiler's, so no client ID can be READ from it with confidence. It is
+ * VERIFIED instead: the known prod client ID must appear within
+ * BYTECODE_WINDOW bytes of a sign-in string, and the dev client ID must not
+ * appear at all. Then the known values stand, as detected. A rotated client
+ * ID drops out of the binary, this returns null, and the caller falls back,
+ * which the live test reports (its first check wants `detected`).
+ *
+ * The URLs and scopes are the known ones: neither can be read from a string
+ * table either (filterScopesByBinaryPresence matches quoted literals, which
+ * a string table does not have).
+ *
+ * Exported for unit tests.
+ */
+export function verifyBytecodeOAuthConfig(buf: Buffer): Omit<DetectedOAuthConfig, 'source' | 'ccPath' | 'ccHash'> | null {
+  if (buf.includes(Buffer.from(DEV_CLIENT_ID))) return null;
+  const id = Buffer.from(FALLBACK.clientId);
+  for (let at = buf.indexOf(id); at !== -1; at = buf.indexOf(id, at + 1)) {
+    const near = buf.subarray(Math.max(0, at - BYTECODE_WINDOW), Math.min(buf.length, at + id.length + BYTECODE_WINDOW));
+    if (BYTECODE_OAUTH_MARKS.some((m) => near.includes(Buffer.from(m)))) {
+      return {
+        clientId: FALLBACK.clientId,
+        authorizeUrl: FALLBACK.authorizeUrl,
+        tokenUrl: FALLBACK.tokenUrl,
+        scopes: FALLBACK.scopes,
+      };
+    }
+  }
+  return null;
 }
 
 async function loadCache(): Promise<{ hash: string; config: DetectedOAuthConfig } | null> {
