@@ -65,6 +65,12 @@ export interface AccountCredentials {
   /** Epoch ms of the OAuth grant; see OAuthTokens.grantedAt / refresh-grant.ts. */
   grantedAt?: number;
   /**
+   * Epoch ms dario imported this credential (a keychain import, the `login`
+   * back-fill from credentials.json), set only when its grant time is unknown.
+   * It orders records (grantIsNewer) and is never read as the grant's age.
+   */
+  importedAt?: number;
+  /**
    * An scrypt hash (hex) of each whole refresh token a sign-in again (`--force-reauth`)
    * replaced on this seat, never the tokens themselves; every sign-in again adds
    * one. Another store (Claude Code's own) can still hold such an old grant's
@@ -187,22 +193,30 @@ export function signedInAgain(record: { replacedRefreshTokenHashes?: unknown }):
   return Array.isArray(record.replacedRefreshTokenHashes) && record.replacedRefreshTokenHashes.length > 0;
 }
 
+/** When a record was granted, or else imported: what orders records dario writes and shares. */
+function orderTime(record: { grantedAt?: number; importedAt?: number }): number | null {
+  if (typeof record.grantedAt === 'number' && Number.isFinite(record.grantedAt)) return record.grantedAt;
+  if (typeof record.importedAt === 'number' && Number.isFinite(record.importedAt)) return record.importedAt;
+  return null;
+}
+
 /**
  * credentialsAreNewer for records dario writes and shares (seat files, the
- * shared registry, the lock services, the live pool). A sign-in again is
- * newer than a record without a grant time, even one whose access token
- * expires later: that record is the old grant's, kept or cached somewhere.
- * Any other record without a grant time (a keychain import, a seat from
- * before grant times) is weighed by expiry, as before. The lock services
- * apply the same rule.
+ * shared registry, the lock services, the live pool). Records order by when
+ * they were granted or, with no grant time, imported: a keychain import made
+ * after a sign-in elsewhere is the newer. A sign-in again is newer than a
+ * record with neither time, even one whose access token expires later: that
+ * record is the old grant's, kept or cached somewhere. Any other record with
+ * neither (from before grant times) is weighed by expiry, as before. The
+ * lock services apply the same rule.
  */
 export function grantIsNewer(
-  candidate: { expiresAt: number; grantedAt?: number; replacedRefreshTokenHashes?: unknown },
-  current: { expiresAt?: number; grantedAt?: number; replacedRefreshTokenHashes?: unknown },
+  candidate: { expiresAt: number; grantedAt?: number; importedAt?: number; replacedRefreshTokenHashes?: unknown },
+  current: { expiresAt?: number; grantedAt?: number; importedAt?: number; replacedRefreshTokenHashes?: unknown },
 ): boolean {
-  const datedA = typeof candidate.grantedAt === 'number' && Number.isFinite(candidate.grantedAt);
-  const datedB = typeof current.grantedAt === 'number' && Number.isFinite(current.grantedAt);
-  if (datedA !== datedB && signedInAgain(datedA ? candidate : current)) return datedA;
+  const a = orderTime(candidate), b = orderTime(current);
+  if (a !== null && b !== null && a !== b) return a > b;
+  if ((a !== null) !== (b !== null) && signedInAgain(a !== null ? candidate : current)) return a !== null;
   return credentialsAreNewer(candidate, current);
 }
 
@@ -574,12 +588,13 @@ async function lockCall<T>(path: string, body: unknown, env = process.env): Prom
  * the same grant with a later expiry.
  */
 export async function adoptSharedCredentials(
-  local: Pick<AccountCredentials, 'alias' | 'expiresAt' | 'grantedAt' | 'replacedRefreshTokenHashes'>,
+  local: Pick<AccountCredentials, 'alias' | 'expiresAt' | 'grantedAt' | 'importedAt' | 'replacedRefreshTokenHashes'>,
 ): Promise<AccountCredentials | null> {
   if (!refreshLockUrl()) return null;
   const res = await lockCall<{ credentials?: AccountCredentials }>(`/lock/${encodeURIComponent(local.alias)}/peek`, {
     currentExpiresAt: local.expiresAt,
     currentGrantedAt: local.grantedAt,
+    currentImportedAt: local.importedAt,
     currentSignedInAgain: signedInAgain(local),
   });
   const shared = res?.credentials;
@@ -634,6 +649,7 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
       ttlMs: 20_000,
       currentExpiresAt: creds.expiresAt,
       currentGrantedAt: creds.grantedAt,
+      currentImportedAt: creds.importedAt,
       currentSignedInAgain: signedInAgain(creds),
     });
 
@@ -1232,12 +1248,13 @@ async function saveRegrantedAccount(
       replacedRefreshTokenHashes: [...new Set([...replacedHashes(current), await refreshTokenHash(current.refreshToken)])],
     };
     await writeAccountFile(path, next);
+    // The operator asked for this grant: it goes to credentials.json whatever that holds, or a
+    // later-expiring old token there would be read back over it at the next start. Inside the
+    // seat's lock, so two sign-ins again publish their mirrors in the order their seats were written.
+    await mirrorLoginToCredentials(next, { force: true }).catch((err) => {
+      console.error(`[dario] could not mirror the granted ${next.alias} token to credentials.json: ${err instanceof Error ? err.message : err}`);
+    });
     return next;
-  });
-  // The operator asked for this grant: it goes to credentials.json whatever that holds, or a
-  // later-expiring old token there would be read back over it at the next start.
-  await mirrorLoginToCredentials(creds, { force: true }).catch((err) => {
-    console.error(`[dario] could not mirror the granted ${creds.alias} token to credentials.json: ${err instanceof Error ? err.message : err}`);
   });
   return creds;
 }
@@ -1325,6 +1342,7 @@ export async function addAccountFromKeychain(alias: string, target?: string): Pr
     accountUuid: identity.accountUuid,
     identityFrom: identity.identityFrom,
     grantedAt: oauth.grantedAt,
+    ...(oauth.grantedAt === undefined ? { importedAt: Date.now() } : {}),
     ...profileFields(profile),
   };
 
@@ -1400,6 +1418,7 @@ export async function ensureLoginCredentialsInPool(
     accountUuid: identity.accountUuid,
     identityFrom: cc ? 'claude-code' : 'generated',
     grantedAt: tok.grantedAt,
+    ...(tok.grantedAt === undefined ? { importedAt: Date.now() } : {}),
     ...profileFields(profile),
   });
 

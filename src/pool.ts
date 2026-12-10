@@ -366,6 +366,8 @@ export interface PoolAccount {
   grantedAt?: number;
   /** Set when the seat's grant is a sign-in again (accounts.ts signedInAgain). */
   replacedRefreshTokenHashes?: string[];
+  /** When dario imported the seat's credential, if its grant time is unknown (accounts.ts). */
+  importedAt?: number;
   /**
    * Auth-failure cool-down (dario#234). Set when an upstream returns
    * 401/403 or an `authentication_error` / `permission_error` /
@@ -1433,6 +1435,7 @@ export class AccountPool {
     accountUuid: string;
     grantedAt?: number;
     replacedRefreshTokenHashes?: string[];
+    importedAt?: number;
     organizationId?: string;
     accountId?: string;
     accountEmail?: string;
@@ -1460,6 +1463,7 @@ export class AccountPool {
       expiresAt: opts.expiresAt,
       grantedAt: opts.grantedAt ?? keep?.grantedAt,
       replacedRefreshTokenHashes: opts.replacedRefreshTokenHashes ?? keep?.replacedRefreshTokenHashes,
+      importedAt: opts.importedAt ?? keep?.importedAt,
       organizationId: opts.organizationId ?? keep?.organizationId,
       accountId: opts.accountId ?? keep?.accountId,
       accountEmail: opts.accountEmail ?? keep?.accountEmail,
@@ -2047,6 +2051,7 @@ export interface ReconcilableAccount {
   accountUuid: string;
   grantedAt?: number;
   replacedRefreshTokenHashes?: string[];
+  importedAt?: number;
   organizationId?: string;
 }
 
@@ -2073,6 +2078,7 @@ export function reconcilePoolAccounts(pool: AccountPool, accounts: ReconcilableA
       accountUuid: a.accountUuid,
       grantedAt: a.grantedAt,
       replacedRefreshTokenHashes: a.replacedRefreshTokenHashes,
+      importedAt: a.importedAt,
       organizationId: a.organizationId,
     });
   }

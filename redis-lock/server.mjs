@@ -68,24 +68,34 @@ const CREDS_KEEP_MS = 30 * 86_400_000;
 // Whether the cached credentials are newer than the caller's. A newer GRANT
 // wins outright: a re-login on one replica must not be overwritten by
 // another replica still refreshing the old grant, whose access tokens can
-// expire later. A record with a grant time is newer than one without (every
-// sign-in records one). Same grant, or no grant time on either side: the
-// later expiry wins, as it always has. Same rule in
-// cloudflare/refresh-lock/worker.mjs.
+// expire later. A record with no grant time orders by when it was imported.
+// A sign-in again (it lists the tokens it replaced) is newer than a record
+// with neither time; any other such record, and the same grant, are weighed
+// by expiry, the later winning, as it always has.
+// Same rule in cloudflare/refresh-lock/worker.mjs.
 function signedInAgain(record) {
   return !!record && Array.isArray(record.replacedRefreshTokenHashes) && record.replacedRefreshTokenHashes.length > 0;
 }
 
-function isNewer(cached, currentExpiresAt, currentGrantedAt, currentSignedInAgain) {
+// When a record was granted, or else imported (a keychain import with no grant time).
+function orderTime(grantedAt, importedAt) {
+  if (Number.isFinite(grantedAt)) return grantedAt;
+  return Number.isFinite(importedAt) ? importedAt : null;
+}
+
+// `current` is the caller's record: { expiresAt, grantedAt, importedAt, signedInAgain }.
+function isNewer(cached, current) {
   if (!cached || typeof cached !== 'object' || typeof cached.expiresAt !== 'number') return false;
-  const datedCached = Number.isFinite(cached.grantedAt), datedCurrent = Number.isFinite(currentGrantedAt);
-  if (datedCached && datedCurrent && cached.grantedAt !== currentGrantedAt) {
-    return cached.grantedAt > currentGrantedAt;
-  }
-  // A sign-in again (it lists the tokens it replaced) is newer than a record without a grant
-  // time, which holds the old grant; any other undated record is weighed by expiry.
-  if (datedCached !== datedCurrent && (datedCached ? signedInAgain(cached) : currentSignedInAgain === true)) return datedCached;
-  return !currentExpiresAt || cached.expiresAt > currentExpiresAt;
+  const a = orderTime(cached.grantedAt, cached.importedAt), b = orderTime(current.grantedAt, current.importedAt);
+  if (a !== null && b !== null && a !== b) return a > b;
+  // A sign-in again (it lists the tokens it replaced) is newer than a record with neither time,
+  // which holds the old grant; any other such record is weighed by expiry.
+  if ((a !== null) !== (b !== null) && (a !== null ? signedInAgain(cached) : current.signedInAgain === true)) return a !== null;
+  return !current.expiresAt || cached.expiresAt > current.expiresAt;
+}
+
+function callerRecord(body) {
+  return { expiresAt: body.currentExpiresAt, grantedAt: body.currentGrantedAt, importedAt: body.currentImportedAt, signedInAgain: body.currentSignedInAgain };
 }
 
 async function cachedCredentials(alias) {
@@ -95,7 +105,7 @@ async function cachedCredentials(alias) {
 }
 
 async function handleAcquire(alias, body, res) {
-  const { holder, ttlMs, currentExpiresAt, currentGrantedAt, currentSignedInAgain } = body;
+  const { holder, ttlMs } = body;
   if (!holder || typeof holder !== 'string') return json(res, 400, { error: 'holder required' });
   const ttl = Number.isFinite(ttlMs) ? Math.min(Math.max(ttlMs, 1000), 60_000) : 20_000;
 
@@ -104,7 +114,7 @@ async function handleAcquire(alias, body, res) {
   // the winner already released must adopt the fresh credentials, not
   // just see the lock free and redundantly refresh.
   const cached = await cachedCredentials(alias);
-  if (isNewer(cached, currentExpiresAt, currentGrantedAt, currentSignedInAgain)) {
+  if (isNewer(cached, callerRecord(body))) {
     return json(res, 200, { acquired: false, credentials: cached });
   }
 
@@ -135,9 +145,8 @@ async function handleRelease(alias, body, res) {
 // so a replica picks up a peer's rotation within one tick, not at its own
 // refresh window hours later.
 async function handlePeek(alias, body, res) {
-  const { currentExpiresAt, currentGrantedAt, currentSignedInAgain } = body;
   const cached = await cachedCredentials(alias);
-  return json(res, 200, isNewer(cached, currentExpiresAt, currentGrantedAt, currentSignedInAgain) ? { credentials: cached } : {});
+  return json(res, 200, isNewer(cached, callerRecord(body)) ? { credentials: cached } : {});
 }
 
 // Shared pool state (dario's src/pool-sync.ts): the readings and sticky
@@ -211,9 +220,10 @@ const ACCOUNT_PUT_SCRIPT =
   "local cur = redis.call('HGET', KEYS[1], ARGV[1]) " +
   "if cur then local c = cjson.decode(cur) local cg = tonumber(c.grantedAt) " +
   "local cs = type(c.replacedRefreshTokenHashes) == 'table' and #c.replacedRefreshTokenHashes > 0 " +
-  "if g and cg and g ~= cg then if g < cg then return 0 end " +
-  "elseif cg and not g and cs then return 0 " +
-  "elseif g and not cg and ARGV[5] == '1' then " +
+  "local a = g or tonumber(ARGV[6]) local b = cg or tonumber(c.importedAt) " +
+  "if a and b and a ~= b then if a < b then return 0 end " +
+  "elseif b and not a and cs then return 0 " +
+  "elseif a and not b and ARGV[5] == '1' then " +
   "elseif tonumber(c.expiresAt) and e <= tonumber(c.expiresAt) then return 0 end end " +
   "redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]) " +
   "if rm then redis.call('HDEL', KEYS[2], ARGV[1]) end return 1";
@@ -255,7 +265,7 @@ async function handleAccounts(m, body, res) {
     const c = body?.credentials;
     if (!validAccountRecord(alias, c)) return json(res, 400, { error: 'credentials for this alias required' });
     const granted = Number.isFinite(c.grantedAt) ? String(c.grantedAt) : '';
-    const stored = await redis.send('EVAL', ACCOUNT_PUT_SCRIPT, '2', ACCOUNTS_KEY, REMOVED_KEY, alias, JSON.stringify(c), granted, String(c.expiresAt), signedInAgain(c) ? '1' : '');
+    const stored = await redis.send('EVAL', ACCOUNT_PUT_SCRIPT, '2', ACCOUNTS_KEY, REMOVED_KEY, alias, JSON.stringify(c), granted, String(c.expiresAt), signedInAgain(c) ? '1' : '', Number.isFinite(c.importedAt) ? String(c.importedAt) : '');
     return json(res, 200, { stored: stored === 1 });
   }
   if (!body || typeof body.removedAt !== 'number' || !Number.isFinite(body.removedAt)) return json(res, 400, { error: 'removedAt required' });

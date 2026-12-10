@@ -111,6 +111,7 @@ header('valid creds + empty accounts → migrates under reserved alias');
   check('scopes copied from credentials.json', Array.isArray(migrated?.scopes) && migrated.scopes.length === 3);
   check('deviceId populated (either from CC or random UUID fallback)', typeof migrated?.deviceId === 'string' && migrated.deviceId.length > 0);
   check('accountUuid populated (either from CC or random UUID fallback)', typeof migrated?.accountUuid === 'string' && migrated.accountUuid.length > 0);
+  check('a credential with no grant time records when it was imported, not a grant time', migrated?.grantedAt === undefined && typeof migrated?.importedAt === 'number' && Math.abs(migrated.importedAt - Date.now()) < 60_000);
 }
 
 // ======================================================================
@@ -176,7 +177,7 @@ header('registry removal after the login → not back-filled; a later login → 
   check('accounts/ still empty', (await listAccountAliases()).length === 0);
   const later = await ensureLoginCredentialsInPool(MIGRATED_LOGIN_ALIAS, { removedAt: grantedAt - 1 });
   check('a login granted after the removal is back-filled', later === MIGRATED_LOGIN_ALIAS);
-  check('with its grant time', (await loadAccount(MIGRATED_LOGIN_ALIAS))?.grantedAt === grantedAt);
+  check('with its grant time', (await loadAccount(MIGRATED_LOGIN_ALIAS))?.grantedAt === grantedAt && (await loadAccount(MIGRATED_LOGIN_ALIAS))?.importedAt === undefined);
   await resetAccounts();
   await writeFakeCreds();
   _clearCredentialsCacheForTest();

@@ -42,7 +42,7 @@ export class RefreshLock {
   async acquire(request) {
     const body = await readJson(request);
     if (body instanceof Response) return body;
-    const { holder, ttlMs, currentExpiresAt, currentGrantedAt, currentSignedInAgain } = body;
+    const { holder, ttlMs } = body;
     if (!holder || typeof holder !== 'string') return json({ error: 'holder required' }, 400);
     const ttl = Number.isFinite(ttlMs) ? Math.min(Math.max(ttlMs, 1000), 60_000) : 20_000;
     const now = Date.now();
@@ -55,7 +55,7 @@ export class RefreshLock {
     // redundantly, never knowing fresher credentials were sitting cached
     // one call away.
     const cached = await this.cachedCredentials(now);
-    if (isNewer(cached, currentExpiresAt, currentGrantedAt, currentSignedInAgain)) {
+    if (isNewer(cached, callerRecord(body))) {
       return json({ acquired: false, credentials: cached });
     }
 
@@ -118,9 +118,8 @@ export class RefreshLock {
   async peek(request) {
     const body = await readJson(request);
     if (body instanceof Response) return body;
-    const { currentExpiresAt, currentGrantedAt, currentSignedInAgain } = body;
     const cached = await this.cachedCredentials(Date.now());
-    return json(isNewer(cached, currentExpiresAt, currentGrantedAt, currentSignedInAgain) ? { credentials: cached } : {});
+    return json(isNewer(cached, callerRecord(body)) ? { credentials: cached } : {});
   }
 
   async cachedCredentials(now) {
@@ -286,7 +285,7 @@ export class RefreshLock {
         const removedAt = await this.state.storage.get(removedKey);
         if (typeof removedAt === 'number' && !(Number.isFinite(c.grantedAt) && c.grantedAt > removedAt)) return false;
         const current = await this.state.storage.get(recordKey);
-        if (current && !isNewer(c, current.expiresAt, current.grantedAt, signedInAgain(current))) return false;
+        if (current && !isNewer(c, { ...current, signedInAgain: signedInAgain(current) })) return false;
         await this.state.storage.put(recordKey, c);
         if (removedAt !== undefined) await this.state.storage.delete(removedKey);
         return true;
@@ -334,23 +333,34 @@ const MAX_LOGIN_TTL_MS = 3_600_000;
 // Whether the cached credentials are newer than the caller's. A newer GRANT
 // wins outright: a re-login on one replica must not be overwritten by
 // another replica still refreshing the old grant, whose access tokens can
-// expire later. A record with a grant time is newer than one without (every
-// sign-in records one). Same grant, or no grant time on either side: the
-// later expiry wins, as it always has. Same rule in redis-lock/server.mjs.
+// expire later. A record with no grant time orders by when it was imported.
+// A sign-in again (it lists the tokens it replaced) is newer than a record
+// with neither time; any other such record, and the same grant, are weighed
+// by expiry, the later winning, as it always has.
+// Same rule in redis-lock/server.mjs.
 function signedInAgain(record) {
   return !!record && Array.isArray(record.replacedRefreshTokenHashes) && record.replacedRefreshTokenHashes.length > 0;
 }
 
-function isNewer(cached, currentExpiresAt, currentGrantedAt, currentSignedInAgain) {
+// When a record was granted, or else imported (a keychain import with no grant time).
+function orderTime(grantedAt, importedAt) {
+  if (Number.isFinite(grantedAt)) return grantedAt;
+  return Number.isFinite(importedAt) ? importedAt : null;
+}
+
+// `current` is the caller's record: { expiresAt, grantedAt, importedAt, signedInAgain }.
+function isNewer(cached, current) {
   if (!cached || typeof cached !== 'object' || typeof cached.expiresAt !== 'number') return false;
-  const datedCached = Number.isFinite(cached.grantedAt), datedCurrent = Number.isFinite(currentGrantedAt);
-  if (datedCached && datedCurrent && cached.grantedAt !== currentGrantedAt) {
-    return cached.grantedAt > currentGrantedAt;
-  }
-  // A sign-in again (it lists the tokens it replaced) is newer than a record without a grant
-  // time, which holds the old grant; any other undated record is weighed by expiry.
-  if (datedCached !== datedCurrent && (datedCached ? signedInAgain(cached) : currentSignedInAgain === true)) return datedCached;
-  return !currentExpiresAt || cached.expiresAt > currentExpiresAt;
+  const a = orderTime(cached.grantedAt, cached.importedAt), b = orderTime(current.grantedAt, current.importedAt);
+  if (a !== null && b !== null && a !== b) return a > b;
+  // A sign-in again (it lists the tokens it replaced) is newer than a record with neither time,
+  // which holds the old grant; any other such record is weighed by expiry.
+  if ((a !== null) !== (b !== null) && (a !== null ? signedInAgain(cached) : current.signedInAgain === true)) return a !== null;
+  return !current.expiresAt || cached.expiresAt > current.expiresAt;
+}
+
+function callerRecord(body) {
+  return { expiresAt: body.currentExpiresAt, grantedAt: body.currentGrantedAt, importedAt: body.currentImportedAt, signedInAgain: body.currentSignedInAgain };
 }
 
 function json(body, status = 200) {

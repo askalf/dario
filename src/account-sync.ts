@@ -14,8 +14,8 @@
  * than the file there, removes the files a removal marker covers, pushes
  * every file newer than the registry's record, and hands the running pool
  * what changed, checked against the removals made here up to that moment.
- * Newer is grantIsNewer: the later grant (a sign-in again is newer than a
- * record without a grant time), then the later expiry. A
+ * Newer is grantIsNewer: the later grant or import (a sign-in again is newer
+ * than a record with neither time), then the later expiry. A
  * removal marker beats every grant made before it and loses to every grant
  * made after it, so the instances' clocks must agree (NTP) to well under the
  * time between a removal and a later login.
@@ -121,7 +121,7 @@ export interface AccountSyncChange<R extends SyncedCredentials = AccountCredenti
 }
 
 /** The credentials a live pool seat holds, as far as ordering them needs. */
-export type LiveSeat = { expiresAt: number; grantedAt?: number; replacedRefreshTokenHashes?: string[] };
+export type LiveSeat = { expiresAt: number; grantedAt?: number; importedAt?: number; replacedRefreshTokenHashes?: string[] };
 
 export interface AccountSyncStatus {
   enabled: true;
