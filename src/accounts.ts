@@ -1445,9 +1445,9 @@ export async function resyncLoginFromCredentialsIfStale(opts: { afterLogin?: boo
   if (aliases.length === 0) return 'no-pool';
   // A proxy start re-syncs only a file listed as `login`: a seat listed under
   // another spelling can hold another account than the stored credentials.
-  // Right after `dario login` (`afterLogin`) the seat is the file `login`
-  // opens, which where the file system folds case can be a seat stored as
-  // Login.json; it keeps the alias it is stored under.
+  // Right after a sign-in by `dario login` (`afterLogin`) the seat is the file
+  // `login` opens, which where the file system folds case can be a seat stored
+  // as Login.json; it keeps the alias it is stored under.
   if (!opts.afterLogin && !aliases.includes(MIGRATED_LOGIN_ALIAS)) return 'no-login';
 
   const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);

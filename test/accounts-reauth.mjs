@@ -377,6 +377,21 @@ header('cli: accounts add names the flag, and the flag needs a seat');
   check('and nothing was made under the flag', (await readRaw('--force-reauth')) === null);
 }
 
+header('cli: dario login with valid credentials leaves a Login seat alone');
+{
+  // No sign-in happens here, so the stored credentials can be another account's: only a completed sign-in
+  // re-syncs a seat stored under another spelling of login. No request is made.
+  await storeSeat('Login', 'A');
+  const raw = await readRaw('Login');
+  const credsFile = join(home, '.dario', 'credentials.json');
+  await writeFile(credsFile, JSON.stringify({ claudeAiOauth: { accessToken: 'at-other-B', refreshToken: 'rt-other-B', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] } }, null, 2));
+  const out = await runCli(['login', '--no-proxy']);
+  check('dario login --no-proxy finds the credentials and exits 0', out.code === 0 && out.stdout.includes('Found valid credentials'), out.stdout + out.stderr);
+  check('and the Login seat is byte for byte as stored', (await readRaw('Login')) === raw);
+  await rm(seatPath('Login'));
+  await rm(credsFile);
+}
+
 await rm(home, { recursive: true, force: true }).catch(() => {});
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
