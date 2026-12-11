@@ -27,8 +27,11 @@
  * code-linux-x64 etc.). This watcher follows the package layout: if the
  * wrapper has no cli.js, it reads optionalDependencies, fetches the
  * linux-x64 tarball (~73MB compressed, ~236MB uncompressed), and scans
- * that instead. Bun compiles the binary by embedding the JS source
- * verbatim, so scanBinaryForOAuthConfig's regex anchors still match.
+ * that instead. Up to v2.1.337 Bun embedded the JS source verbatim, so
+ * scanBinaryForOAuthConfig's regex anchors matched. From v2.1.341 the binary
+ * holds compiled code with no keys in its strings; the scanner then verifies
+ * the known prod client ID among the sign-in strings instead
+ * (verifyBytecodeOAuthConfig in src/cc-oauth-detect.ts).
  *
  * Live authorize-URL probing (scripts/check-cc-authorize-probe.mjs) is a
  * separate, complementary check. It's more authoritative (talks to the
@@ -204,11 +207,10 @@ try {
   // optionalDependencies). Older CC versions had cli.js inline in the
   // wrapper and scanned fine without this detour.
   //
-  // For drift scanning it's the same deal either way: the native binary
-  // is a Bun-compiled bundle that still embeds the original JS source
-  // verbatim, so scanBinaryForOAuthConfig's regex anchors (BASE_API_URL,
-  // CLIENT_ID, etc.) match against the native binary too. We just need
-  // to resolve where the real bytes live.
+  // For drift scanning it's the same deal either way: scanBinaryForOAuthConfig
+  // reads the JS source a Bun bundle embeds (up to v2.1.337) and verifies the
+  // known prod client ID in a compiled build (v2.1.341 on). We just need to
+  // resolve where the real bytes live.
   const jsCandidates = ['cli.js', 'cli.mjs', 'dist/cli.js', 'dist/cli.mjs'];
   let cliPath = null;
   let cliSource = 'none'; // 'wrapper-js' | 'platform-native' | 'none'
