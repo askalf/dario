@@ -169,7 +169,15 @@ header('with the seat cooling, the next request goes straight to the API');
 
 header('a stateless Responses-shape client is served the same way');
 {
-  const r = await askResponses({ store: false });
+  const r = await askResponses({
+    store: false,
+    tools: [{ type: 'function', name: 'look', parameters: { type: 'object', properties: {} } }],
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'look' }] },
+      { type: 'function_call', call_id: 'call_1', name: 'look', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'nothing there' },
+    ],
+  });
   check('served by the API at /v1/responses', r.status === 200 && r.via === 'openai-api' && seen.api.at(-1)?.url === '/v1/responses', JSON.stringify(r).slice(0, 200));
   check('with the backend key', seen.api.at(-1)?.auth === `Bearer ${API_KEY}`, String(seen.api.at(-1)?.auth));
 }
@@ -183,8 +191,17 @@ header('a Responses request that may belong to a stored thread does not go to th
   check('a follow-up naming previous_response_id: 429, no fallback', followUp.status === 429 && followUp.via === null, JSON.stringify(followUp).slice(0, 200));
   const conv = await askResponses({ store: false, conversation: 'conv_seat_1' });
   check('a request naming a conversation: 429, no fallback', conv.status === 429 && conv.via === null, JSON.stringify(conv).slice(0, 200));
-  const byRef = await askResponses({ store: false, input: [{ type: 'item_reference', id: 'msg_seat_1' }, { role: 'user', content: [{ type: 'input_text', text: 'and then?' }] }] });
+  const fresh = { role: 'user', content: [{ type: 'input_text', text: 'and then?' }] };
+  const byRef = await askResponses({ store: false, input: [{ type: 'item_reference', id: 'msg_seat_1' }, fresh] });
   check('an input item by reference: 429, no fallback', byRef.status === 429 && byRef.via === null, JSON.stringify(byRef).slice(0, 200));
+  const idOnly = await askResponses({ store: false, input: [{ id: 'msg_seat_1' }, fresh] });
+  check('an input item that is only an id: 429, no fallback', idOnly.status === 429 && idOnly.via === null, JSON.stringify(idOnly).slice(0, 200));
+  const byFile = await askResponses({ store: false, input: [{ role: 'user', content: [{ type: 'input_text', text: 'see' }, { type: 'input_image', file_id: 'file_seat_1' }] }] });
+  check('an image by file id: 429, no fallback', byFile.status === 429 && byFile.via === null, JSON.stringify(byFile).slice(0, 200));
+  const sealed = await askResponses({ store: false, input: [fresh, { type: 'reasoning', summary: [], encrypted_content: 'sealed-by-the-seat' }, fresh] });
+  check('a reasoning item sealed by the seat: 429, no fallback', sealed.status === 429 && sealed.via === null, JSON.stringify(sealed).slice(0, 200));
+  const vectors = await askResponses({ store: false, tools: [{ type: 'file_search', vector_store_ids: ['vs_seat_1'] }] });
+  check('a tool bound to a vector store: 429, no fallback', vectors.status === 429 && vectors.via === null, JSON.stringify(vectors).slice(0, 200));
   // Takes no slot either: the cap check below counts on four served requests.
   const unstreamed = await askResponses({ store: false, stream: undefined });
   check('stream not set: no fallback, no slot', unstreamed.via === null && unstreamed.status !== 200, JSON.stringify(unstreamed).slice(0, 200));

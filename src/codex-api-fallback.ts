@@ -43,18 +43,44 @@ export function codexApiFallbackBackend(all: readonly BackendCredentials[]): Bac
  * there is no such backend. Its API base is kept beside the object, not in a
  * field, so a stored seat record can never carry one.
  */
+// What a /v1/responses body may hold to go to the API as written: everything in it
+// carried inline. Anything else (an item or file by id, a stored prompt, a reasoning
+// item whose encrypted content only the seat's account can read, a tool bound to a
+// vector store or container) stays on the seats, named here or not.
+const SELF_CONTAINED_TOOLS = new Set(['function', 'custom', 'local_shell', 'web_search', 'web_search_preview']);
+const TEXT_PARTS = new Set(['input_text', 'output_text']);
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function selfContainedItem(item: unknown): boolean {
+  if (!isObject(item) || item.id !== undefined) return false;
+  switch (item.type ?? 'message') {
+    case 'message':
+      return typeof item.role === 'string' && (typeof item.content === 'string'
+        || (Array.isArray(item.content) && item.content.every((p) => isObject(p) && TEXT_PARTS.has(p.type as string) && typeof p.text === 'string')));
+    case 'function_call':
+    case 'custom_tool_call':
+      return typeof item.call_id === 'string' && typeof item.name === 'string'
+        && typeof (item.type === 'function_call' ? item.arguments : item.input) === 'string';
+    case 'function_call_output':
+    case 'custom_tool_call_output':
+      return typeof item.call_id === 'string' && typeof item.output === 'string';
+    default:
+      return false;
+  }
+}
+
 /**
- * Whether a `/v1/responses` body may go to the API as written. The raw forwarder
- * sends only `stream: true` (it answers anything else with a local 400, which must
- * not take a slot), and a body naming server-side state (a `conversation`, or an
- * input item by reference) would hand the API account an id it does not own.
+ * Whether a `/v1/responses` body may go to the API as written: streamed (the raw
+ * forwarder answers anything else with a local 400, which must not take a slot),
+ * with no `conversation` or stored `prompt`, only tools that hold no account
+ * resource, and input that is a string or a list of self-contained items.
  * `store` and `previous_response_id` are judged where the stored-thread mark is set.
  */
 export function responsesBodyFitsApiFallback(body: Record<string, unknown>): boolean {
-  if (body.stream !== true || body.conversation != null) return false;
+  if (body.stream !== true || body.conversation != null || body.prompt != null) return false;
+  if (body.tools !== undefined && !(Array.isArray(body.tools) && body.tools.every((t) => isObject(t) && SELF_CONTAINED_TOOLS.has(t.type as string)))) return false;
   const input = body.input;
-  return !Array.isArray(input)
-    || !input.some((item) => typeof item === 'object' && item !== null && (item as { type?: unknown }).type === 'item_reference');
+  return typeof input === 'string' || (Array.isArray(input) && input.every(selfContainedItem));
 }
 
 export function codexApiFallbackSeat(
