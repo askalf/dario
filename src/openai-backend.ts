@@ -21,7 +21,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 const DARIO_DIR = join(homedir(), '.dario');
 const BACKENDS_DIR = join(DARIO_DIR, 'backends');
 
-export const MINIMAX_MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M3'] as const;
+export const MINIMAX_MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'] as const;
 
 /** Presets use the existing single OpenAI-compatible backend slot. */
 export function defaultBackendBaseUrl(name: string): string {

@@ -128,7 +128,7 @@ header('formatLiveCodexListing — one line of state per seat, the clock on the 
   check('names the proxy it read from', lines.includes('http://127.0.0.1:3456/codex'));
   check('ok seat', /a\s+ok\n\s+token expires in 90m, 3 requests served/.test(lines), lines);
   check('cooling seat shows the countdown and why', /b\s+cooling 13s — the backend declined it/.test(lines) && lines.includes('expired, 1 request served'), lines);
-  check('refresh-failed seat shows the endpoint answer and the remedy', lines.includes('c') && lines.includes('refresh-failed (400: invalid_grant) — re-add the seat'), lines);
+  check('refresh-failed seat shows the endpoint answer and the remedy', lines.includes('c') && lines.includes('refresh-failed (400: invalid_grant) — sign it in again: dario codex add c --force-reauth'), lines);
   const empty = formatLiveCodexListing([], 1).join('\n');
   check('empty pool says so', empty.includes('No Codex accounts.'));
 }
