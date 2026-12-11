@@ -39,7 +39,7 @@ import { loadAllAccounts, loadAccount, saveAccount, refreshAccountToken, adoptSh
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, listBackends, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
-import { codexApiFallbackBackend, codexApiFallbackSeat, codexApiFallbackCap, takeCodexApiFallbackSlot, codexApiFallbackUsedToday } from './codex-api-fallback.js';
+import { responsesBodyFitsApiFallback, codexApiFallbackBackend, codexApiFallbackSeat, codexApiFallbackCap, takeCodexApiFallbackSlot, codexApiFallbackUsedToday } from './codex-api-fallback.js';
 import { forwardToCodex, forwardResponsesToCodex, apiKeySeatBase, getCodexModelSlugs, peekCodexModelSlugs, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import type { ModelAllows, FallbackPolicy } from './claude-model.js';
 import { formatCacheTraceLine } from './cache-trace.js';
@@ -5768,10 +5768,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // OpenAI API backend under the same model name, up to the day's cap.
             // Not for a request the Claude half can pick up, nor for one that may belong to
             // a stored Responses thread (an id the API issues is unknown to the seats, and
-            // the reverse). The model it would go out as must be one the key allows.
+            // the reverse), nor for a Responses body that names other server-side state or
+            // that the raw forwarder would refuse. The model it would go out as must be one the key allows.
             const apiFallbackWire = isResponses && responsesBodyRaw ? rawModel : wireModelOf(body);
+            const apiFallbackShape = !(isResponses && responsesBodyRaw) || responsesBodyFitsApiFallback(responsesBodyRaw);
             const apiFallbackAllowed = !fallbackAllows || (apiFallbackWire.length > 0 && fallbackAllows(apiFallbackWire));
-            const apiFallback = !canDefer && !upstreamApiKey && !storedThreadRequests.has(req) && apiFallbackAllowed
+            const apiFallback = !canDefer && !upstreamApiKey && !storedThreadRequests.has(req) && apiFallbackShape && apiFallbackAllowed
               ? codexApiFallbackSeat(codexApiBackend) : null;
             if (codexApiBackend && !apiFallbackAllowed && !canDefer) {
               console.log(`[dario] #${requestCount} the key's allowlist leaves out ${apiFallbackWire || 'this request\'s model'}, so it does not go on to the OpenAI API`);

@@ -292,6 +292,23 @@ header('createResponsesTranslator — text stream');
   check('finish_reason=stop with no tool calls', done.choices[0].finish_reason === 'stop');
 }
 
+header('createResponsesTranslator: stopped at the output limit');
+{
+  const cut = [
+    { type: 'response.created', response: { id: 'resp_cut' } },
+    { type: 'response.output_text.delta', delta: 'Hal' },
+    { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage: { input_tokens: 3, output_tokens: 1 } } },
+  ];
+  const t = createResponsesTranslator('gpt-5.6-sol');
+  const frames = parseFrames(feed(t, sse(cut)));
+  check('streamed: the final frame says length', frames.at(-1).choices[0].finish_reason === 'length');
+  check('buffered: complete() says length', t.complete().choices[0].finish_reason === 'length');
+  check('not a failure', t.didFail() === false);
+  const other = createResponsesTranslator('gpt-5.6-sol');
+  parseFrames(feed(other, sse([cut[0], cut[1], { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' } } }])));
+  check('another incomplete reason stays stop', other.complete().choices[0].finish_reason === 'stop');
+}
+
 header('createResponsesTranslator — tool-call stream');
 {
   const t = createResponsesTranslator('gpt-5.6-sol');

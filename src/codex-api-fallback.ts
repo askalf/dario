@@ -43,6 +43,20 @@ export function codexApiFallbackBackend(all: readonly BackendCredentials[]): Bac
  * there is no such backend. Its API base is kept beside the object, not in a
  * field, so a stored seat record can never carry one.
  */
+/**
+ * Whether a `/v1/responses` body may go to the API as written. The raw forwarder
+ * sends only `stream: true` (it answers anything else with a local 400, which must
+ * not take a slot), and a body naming server-side state (a `conversation`, or an
+ * input item by reference) would hand the API account an id it does not own.
+ * `store` and `previous_response_id` are judged where the stored-thread mark is set.
+ */
+export function responsesBodyFitsApiFallback(body: Record<string, unknown>): boolean {
+  if (body.stream !== true || body.conversation != null) return false;
+  const input = body.input;
+  return !Array.isArray(input)
+    || !input.some((item) => typeof item === 'object' && item !== null && (item as { type?: unknown }).type === 'item_reference');
+}
+
 export function codexApiFallbackSeat(
   backend: BackendCredentials | null,
   env: NodeJS.ProcessEnv = process.env,

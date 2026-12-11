@@ -94,7 +94,7 @@ dario proxy --pool-fallback=openrouter/anthropic/claude-3.5-sonnet
 
 ### When every ChatGPT seat refuses: the API key
 
-`DARIO_CODEX_API_FALLBACK=<requests a day>` lets a GPT request that every ChatGPT seat refuses (a 429 or 5xx, or all of them cooling) go on to the backend saved under the name `openai`, under the same model name. It applies only to a request the Claude pool cannot pick up: no Claude target in the chain that the key allows, or no Claude seat. So it is for clients that must stay on GPT (a named key whose allowlist holds only `gpt-*`, say); a request that can fall back to the Claude pool still does.
+`DARIO_CODEX_API_FALLBACK=<requests a day>` lets a GPT request that every ChatGPT seat refuses (a 429 or 5xx, a sign-in that still fails after a refresh, or all of them cooling) go on to the backend saved under the name `openai`, under the same model name. It applies only to a request the Claude pool cannot pick up: no Claude target in the chain that the key allows, or no Claude seat. So it is for clients that must stay on GPT (a named key whose allowlist holds only `gpt-*`, say); a request that can fall back to the Claude pool still does.
 
 ```bash
 dario backend add openai --key=sk-...
@@ -102,7 +102,7 @@ DARIO_CODEX_API_FALLBACK=400 dario proxy
 ```
 
 - **Only the backend named `openai`.** Other compatible backends (Groq, OpenRouter) are saved the same way but do not serve the Responses API; with none named `openai`, startup says the setting is off.
-- **Both wire shapes, stateless only on `/v1/responses`.** The request goes through the same translation the seats use, to the backend's `/responses`, so a Messages-shape client is served too. A `/v1/responses` request goes only when it sets `store: false` and names no `previous_response_id`: an id the API issues is unknown to the seats, and the reverse. The key is sent as the bearer and nothing else, none of the ChatGPT account headers, and the client's output limit (`max_tokens`, `max_completion_tokens`, `max_output_tokens`) is kept.
+- **Both wire shapes, stateless only on `/v1/responses`.** The request goes through the same translation the seats use, to the backend's `/responses`, so a Messages-shape client is served too. A `/v1/responses` request goes only when it sets `store: false` and `stream: true` and names no `previous_response_id`, `conversation` or input item by reference (`item_reference`): an id the API issues is unknown to the seats, and the reverse. The key is sent as the bearer and nothing else, none of the ChatGPT account headers, and the client's output limit (`max_tokens`, `max_completion_tokens`, `max_output_tokens`) is kept; a chat completion it cut short ends with `finish_reason: "length"`.
 - **The key's allowlist applies to the model sent.** A named key's request goes only when its allowlist holds the model the API would be sent, after aliases are resolved.
 - **Seats first.** A seat that is askable again is tried before the API, even while another seat's longer wait keeps the ChatGPT lane cooling.
 - **A cap, per UTC day.** The value is the most requests a day sent this way, a whole number up to 9999999; past it, the client gets dario's 429 that every provider is rate-limited (`x-dario-upstream-rejection: all-providers-rate-limited`), and the API is not called. The count is kept in memory and starts again when dario restarts, so set a spending limit on the API account as the hard stop. A request whose client has gone takes no slot.

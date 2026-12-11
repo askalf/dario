@@ -181,6 +181,13 @@ header('a Responses request that may belong to a stored thread does not go to th
   check('store left to the default: 429, no fallback', stored.status === 429 && stored.via === null, JSON.stringify(stored).slice(0, 200));
   const followUp = await askResponses({ store: false, previous_response_id: 'resp_1' });
   check('a follow-up naming previous_response_id: 429, no fallback', followUp.status === 429 && followUp.via === null, JSON.stringify(followUp).slice(0, 200));
+  const conv = await askResponses({ store: false, conversation: 'conv_seat_1' });
+  check('a request naming a conversation: 429, no fallback', conv.status === 429 && conv.via === null, JSON.stringify(conv).slice(0, 200));
+  const byRef = await askResponses({ store: false, input: [{ type: 'item_reference', id: 'msg_seat_1' }, { role: 'user', content: [{ type: 'input_text', text: 'and then?' }] }] });
+  check('an input item by reference: 429, no fallback', byRef.status === 429 && byRef.via === null, JSON.stringify(byRef).slice(0, 200));
+  // Takes no slot either: the cap check below counts on four served requests.
+  const unstreamed = await askResponses({ store: false, stream: undefined });
+  check('stream not set: no fallback, no slot', unstreamed.via === null && unstreamed.status !== 200, JSON.stringify(unstreamed).slice(0, 200));
   check('the API was not called', seen.api.length === apiBefore, `${apiBefore} -> ${seen.api.length}`);
 }
 

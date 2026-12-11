@@ -1258,6 +1258,10 @@ export function createResponsesTranslator(model: string) {
   let nextToolIndex = 0;
   let roleSent = false;
   let failed = false;
+  // The response stopped at the output limit: 'length' to the client, never a
+  // complete-looking 'stop' (the API leg keeps the client's limit).
+  let cutAtLimit = false;
+  const finishReason = (): string => (cutAtLimit ? 'length' : toolCalls.size > 0 ? 'tool_calls' : 'stop');
 
   const frame = (delta: Record<string, unknown>, finish: string | null): string =>
     `data: ${JSON.stringify({
@@ -1367,7 +1371,8 @@ export function createResponsesTranslator(model: string) {
 
       if (isTerminalResponsesEvent(type)) {
         if (type === 'response.failed' || isFailedResponse(e.response)) failed = true;
-        const r = e.response as { usage?: ResponsesUsage } | undefined;
+        const r = e.response as { usage?: ResponsesUsage; incomplete_details?: { reason?: unknown } | null } | undefined;
+        if (r?.incomplete_details?.reason === 'max_output_tokens') cutAtLimit = true;
         const u = r?.usage;
         if (u) {
           rawUsage = u;
@@ -1390,7 +1395,7 @@ export function createResponsesTranslator(model: string) {
             })}\n\ndata: [DONE]\n\n`,
           );
         }
-        return opened(`${frame({}, toolCalls.size > 0 ? 'tool_calls' : 'stop')}data: [DONE]\n\n`);
+        return opened(`${frame({}, finishReason())}data: [DONE]\n\n`);
       }
 
       return null;
@@ -1429,7 +1434,7 @@ export function createResponsesTranslator(model: string) {
         object: 'chat.completion',
         created,
         model,
-        choices: [{ index: 0, message, finish_reason: calls.length > 0 ? 'tool_calls' : 'stop' }],
+        choices: [{ index: 0, message, finish_reason: finishReason() }],
         usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       };
     },
