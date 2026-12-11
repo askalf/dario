@@ -19,7 +19,7 @@
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -170,17 +170,18 @@ header('store: the same account replaces the seat and clears its refresh failure
   check('the remembered refresh failure is gone', getCodexRefreshFailure('work') === null);
 }
 
-header('store: a sign-in again keeps the alias the seat is stored under');
+header('store: a sign-in again takes the name the seat is listed under');
 {
-  // Where the file system folds case, `caseseat` opens the seat stored as CaseSeat. Where it keeps case
-  // apart, the same record is put in the file `caseseat` opens, so one rule is read on both kinds of volume.
-  const file = foldsCase ? 'CaseSeat' : 'caseseat';
-  await storeSeat(file, 'acct-A', { alias: 'CaseSeat' });
-  const creds = await completeAddCodexAccount('caseseat', 'code-A', 'verifier', { reauth: true });
-  const disk = await loadCodexAccount('caseseat');
-  check('the record and the answer keep the stored alias', disk?.alias === 'CaseSeat' && creds.alias === 'CaseSeat', `${disk?.alias} ${creds.alias}`);
-  check('and the record holds the new sign-in', disk?.accessToken === creds.accessToken && /^at-new-A-/.test(disk.accessToken), JSON.stringify(disk));
-  await rm(seatPath(file));
+  // Where the file system folds case, `caseseat` opens the seat listed as CaseSeat, and writing it as
+  // `caseseat` can rename its file. Where it keeps case apart, `caseseat` opens no seat. Either way
+  // the sign-in is refused and the seat is left as stored, under its listed name.
+  await storeSeat('CaseSeat', 'acct-A');
+  const raw = await readRaw('CaseSeat');
+  const err = await rejects(completeAddCodexAccount('caseseat', 'code-A', 'verifier', { reauth: true }));
+  check('a sign-in again under another spelling is refused', err?.name === 'CodexReauthSeatMissingError', err?.message);
+  if (foldsCase) check('and names the spelling the seat is listed under', err?.message.includes('listed as "CaseSeat"'), err?.message);
+  check('the seat is byte for byte as stored and still listed as CaseSeat', (await readRaw('CaseSeat')) === raw && (await readdir(seatsDir)).includes('CaseSeat.json'));
+  await rm(seatPath('CaseSeat'));
 }
 
 header('store: another account is refused and nothing changes');
@@ -367,21 +368,22 @@ header('admin: complete takes the operation from the pending login');
   check('the login, still pending, completes as an add', added.status === 200 && added.json?.status === 'added', JSON.stringify(added.json));
 }
 
-header('admin: a sign-in again finds the seat as the CLI does');
+header('admin: a sign-in again takes the listed name, as the CLI does');
 {
   _resetAdminStateForTest();
-  // Where the file system folds case, `caseseat` opens the seat stored as CaseSeat, so the admin API
-  // signs it in again as `dario codex add caseseat --force-reauth` does. Where it keeps case apart,
-  // the record is put in the file `caseseat` opens, so one rule is read on both kinds of volume.
-  const file = foldsCase ? 'CaseSeat' : 'caseseat';
-  await storeSeat(file, 'acct-A', { alias: 'CaseSeat' });
-  const start = await call('POST', '/admin/codex/login/start', { alias: 'caseseat', reauth: true });
-  check('a start for the seat under the name its file opens by', start.status === 200, JSON.stringify(start.json));
-  const done = await call('POST', '/admin/codex/login/complete', { alias: 'caseseat', code: 'code-A' });
-  check('completes as a sign-in again under the stored alias', done.status === 200 && done.json?.status === 'reauthenticated' && done.json?.alias === 'CaseSeat', JSON.stringify(done.json));
-  const disk = await loadCodexAccount('caseseat');
-  check('and the record keeps that alias with the new sign-in', disk?.alias === 'CaseSeat' && /^at-new-A-/.test(disk?.accessToken ?? ''), JSON.stringify(disk));
-  await rm(seatPath(file));
+  // The admin API judges a sign-in again by the stored names, as `dario codex add --force-reauth` does:
+  // `caseseat` is refused for the seat listed as CaseSeat on both kinds of volume, and CaseSeat starts.
+  await storeSeat('CaseSeat', 'acct-A');
+  const raw = await readRaw('CaseSeat');
+  const other = await call('POST', '/admin/codex/login/start', { alias: 'caseseat', reauth: true });
+  check('a start under another spelling is refused', other.status === 404, JSON.stringify(other.json));
+  if (foldsCase) check('and names the spelling the seat is listed under', String(other.json?.error).includes('listed as "CaseSeat"'), JSON.stringify(other.json));
+  const start = await call('POST', '/admin/codex/login/start', { alias: 'CaseSeat', reauth: true });
+  check('a start under the listed name is taken', start.status === 200, JSON.stringify(start.json));
+  const done = await call('POST', '/admin/codex/login/complete', { alias: 'CaseSeat', code: 'code-A' });
+  check('and completes as a sign-in again of that seat', done.status === 200 && done.json?.status === 'reauthenticated' && done.json?.alias === 'CaseSeat', JSON.stringify(done.json));
+  check('its file keeps its listed name', (await readdir(seatsDir)).includes('CaseSeat.json') && (await readRaw('CaseSeat')) !== raw);
+  await rm(seatPath('CaseSeat'));
   _resetAdminStateForTest();
 }
 

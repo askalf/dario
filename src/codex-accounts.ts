@@ -274,11 +274,17 @@ export async function startAddCodexAccount(
   return { authorizeUrl, codeVerifier, state };
 }
 
-/** A sign-in again (`reauth`) for a seat that is no longer stored: nothing is written, so the alias stays free. */
+/**
+ * A sign-in again (`reauth`) for a seat that is no longer stored, or that is
+ * listed under another spelling (`listedAs`): nothing is written, so the alias
+ * stays free and the stored seat is left as it was.
+ */
 export class CodexReauthSeatMissingError extends Error {
   readonly alias: string;
-  constructor(alias: string) {
-    super(`there is no Codex account "${alias}" to sign in again (it may have been removed while the sign-in ran)`);
+  constructor(alias: string, listedAs?: string) {
+    super(listedAs
+      ? `Codex account "${alias}" is listed as "${listedAs}": sign it in again under that name`
+      : `there is no Codex account "${alias}" to sign in again (it may have been removed while the sign-in ran)`);
     this.name = 'CodexReauthSeatMissingError';
     this.alias = alias;
   }
@@ -336,7 +342,9 @@ export function compareCodexIdentity(storedIdToken: string | undefined, newIdTok
  * only when its id token names the same ChatGPT account and user as the stored
  * one does (compareCodexIdentity), checked against the file inside the alias's
  * write chain. Otherwise it throws and the stored seat is left as it was.
- * The seat keeps the alias it is stored under, which the returned record names.
+ * The alias must be the seat's name as it is listed: where the file system
+ * folds case `work` opens the seat listed as `Work`, and writing it as `work`
+ * can rename its file, so that is refused as CodexReauthSeatMissingError.
  * The new login is a new grant either way, so its readings and model list start
  * fresh, as they do after a remove and add.
  */
@@ -365,14 +373,15 @@ export async function completeAddCodexAccount(
     saved = await lockedCodexWrite(alias, path, async () => {
       const current = await loadCodexAccount(alias);
       if (!current) throw new CodexReauthSeatMissingError(alias);
+      const listed = await listCodexAccountAliases();
+      if (!listed.includes(alias)) {
+        throw new CodexReauthSeatMissingError(alias, listed.find((a) => a.toLowerCase() === alias.toLowerCase()));
+      }
       const identity = compareCodexIdentity(current.idToken, creds.idToken);
       if (identity === 'mismatch') throw new CodexReauthAccountMismatchError(alias);
       if (identity === 'unconfirmed') throw new CodexReauthUnconfirmedError(alias);
-      // The record keeps the alias the seat is stored under: where the file system folds case,
-      // `work` opens the seat stored as `Work`.
-      const next = { ...creds, alias: current.alias };
-      await writeCodexFile(path, next);
-      return next;
+      await writeCodexFile(path, creds);
+      return creds;
     });
   } else {
     await saveCodexAccount(creds);

@@ -1667,6 +1667,12 @@ async function accounts() {
       console.error(`[dario] No account "${alias}" to sign in again. Add it with \`dario accounts add ${alias}\`.`);
       process.exit(1);
     }
+    // Where the file system folds case `work` opens the seat listed as `Work`; the sign-in again takes the listed name.
+    if (reauth && !existing.includes(alias)) {
+      const listedAs = existing.find((a) => a.toLowerCase() === alias.toLowerCase()) ?? alias;
+      console.error(`[dario] Account "${alias}" is listed as "${listedAs}". Sign it in again with \`dario accounts add ${listedAs} --force-reauth\`.`);
+      process.exit(1);
+    }
     if (!reauth && existing.includes(alias)) {
       const again = isLoginSeatAlias(alias) ? 'dario login --force-reauth' : `dario accounts add ${alias} --force-reauth`;
       console.error(`[dario] Account "${alias}" already exists. Sign it in again with \`${again}\`, or remove it with \`dario accounts remove ${alias}\`.`);
@@ -1990,7 +1996,14 @@ async function codex() {
       console.error(`[dario] No Codex account "${alias}" to sign in again. Add it with \`dario codex add ${alias}\`.`);
       process.exit(1);
     }
-    if (!reauth && (await listCodexAccountAliases()).includes(alias)) {
+    const listedCodex = await listCodexAccountAliases();
+    // Where the file system folds case `work` opens the seat listed as `Work`; the sign-in again takes the listed name.
+    if (reauth && !listedCodex.includes(alias)) {
+      const listedAs = listedCodex.find((a) => a.toLowerCase() === alias.toLowerCase()) ?? alias;
+      console.error(`[dario] Codex account "${alias}" is listed as "${listedAs}". Sign it in again with \`dario codex add ${listedAs} --force-reauth\`.`);
+      process.exit(1);
+    }
+    if (!reauth && listedCodex.includes(alias)) {
       console.error(`[dario] Codex account "${alias}" already exists. Sign it in again with \`dario codex add ${alias} --force-reauth\`, or remove it with \`dario codex remove ${alias}\`.`);
       process.exit(1);
     }

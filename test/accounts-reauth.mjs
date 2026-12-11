@@ -16,7 +16,7 @@
  * Nothing leaves the machine.
  */
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -309,18 +309,18 @@ header('dario login finds the login seat by the file it opens');
   _clearCredentialsCacheForTest();
 }
 
-header('a sign-in again keeps the alias the seat is stored under');
+header('a sign-in again takes the name the seat is listed under');
 {
-  // Where the file system folds case, `caseseat` opens the seat stored as CaseSeat. Where it keeps case
-  // apart, the same record is put in the file `caseseat` opens, so one rule is read on both kinds of volume.
-  const file = foldsCase ? 'CaseSeat' : 'caseseat';
-  const stored = { ...(await storeSeat(file, 'A')), alias: 'CaseSeat' };
-  await writeFile(seatPath(file), JSON.stringify(stored, null, 2));
-  const creds = await reauth('caseseat', 'code-A');
-  const disk = await loadAccount('caseseat');
-  check('the record and the answer keep the stored alias', disk?.alias === 'CaseSeat' && creds.alias === 'CaseSeat', `${disk?.alias} ${creds.alias}`);
-  check('and the record holds the new sign-in', disk?.accessToken === creds.accessToken && /^at-new-A-/.test(disk.accessToken), JSON.stringify(disk));
-  await rm(seatPath(file));
+  // Where the file system folds case, `caseseat` opens the seat listed as CaseSeat, and writing it as
+  // `caseseat` can rename its file. Where it keeps case apart, `caseseat` opens no seat. Either way
+  // the sign-in is refused and the seat is left as stored, under its listed name.
+  await storeSeat('CaseSeat', 'A');
+  const raw = await readRaw('CaseSeat');
+  const err = await rejects(reauth('caseseat', 'code-A'));
+  check('a sign-in again under another spelling is refused', err?.name === 'AccountReauthSeatMissingError', err?.message);
+  if (foldsCase) check('and names the spelling the seat is listed under', err?.message.includes('listed as "CaseSeat"'), err?.message);
+  check('the seat is byte for byte as stored and still listed as CaseSeat', (await readRaw('CaseSeat')) === raw && (await readdir(accountsDir)).includes('CaseSeat.json'));
+  await rm(seatPath('CaseSeat'));
 }
 
 header('without reauth an add is still a plain add');

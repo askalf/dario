@@ -1119,11 +1119,17 @@ function refuseLoginSeatReauth(alias: string, opts: AddAccountOptions): void {
   if (opts.reauth && isLoginSeatAlias(alias)) throw new AccountReauthLoginSeatError(alias);
 }
 
-/** A sign-in again (`reauth`) for a seat that is no longer stored: nothing is written, so the alias stays free. */
+/**
+ * A sign-in again (`reauth`) for a seat that is no longer stored, or that is
+ * listed under another spelling (`listedAs`): nothing is written, so the alias
+ * stays free and the stored seat is left as it was.
+ */
 export class AccountReauthSeatMissingError extends Error {
   readonly alias: string;
-  constructor(alias: string) {
-    super(`there is no account "${alias}" to sign in again (it may have been removed while the sign-in ran)`);
+  constructor(alias: string, listedAs?: string) {
+    super(listedAs
+      ? `account "${alias}" is listed as "${listedAs}": sign it in again under that name`
+      : `there is no account "${alias}" to sign in again (it may have been removed while the sign-in ran)`);
     this.name = 'AccountReauthSeatMissingError';
     this.alias = alias;
   }
@@ -1205,8 +1211,10 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
  * refused too, not taken unchecked. Only a seat stored before dario recorded
  * its account cannot be compared, and is not refused for it.
  *
- * The seat keeps the alias it is stored under and the client identity it
- * presents (`deviceId`/`accountUuid`), since the seat and the account behind
+ * The alias must be the seat's name as it is listed: where the file system
+ * folds case `work` opens the seat listed as `Work`, and writing it as `work`
+ * can rename its file, so that is refused as AccountReauthSeatMissingError.
+ * The seat keeps the client identity it presents (`deviceId`/`accountUuid`), since the seat and the account behind
  * it are the same; everything else is the new grant's,
  * which restarts its ~28-day clock (refresh-grant.ts) and, on the running
  * proxy, the seat's live state (AccountPool.add). The `login` seat is not
@@ -1228,9 +1236,11 @@ async function saveRegrantedAccount(
         throw new AccountReauthMismatchError(alias, current.accountEmail, profile.accountEmail);
       }
     }
-    // The record keeps the alias the seat is stored under. Where the file system folds case, `work`
-    // opens the seat stored as `Work`, and the proxy names a seat by its record (pool.add).
-    const next = { ...build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom }), alias: current.alias };
+    const listed = await listAccountAliases();
+    if (!listed.includes(alias)) {
+      throw new AccountReauthSeatMissingError(alias, listed.find((a) => a.toLowerCase() === alias.toLowerCase()));
+    }
+    const next = build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom });
     await writeAccountFile(path, next);
     return next;
   });
@@ -1447,12 +1457,12 @@ export async function resyncLoginFromCredentialsIfStale(opts: { afterLogin?: boo
   // another spelling can hold another account than the stored credentials.
   // Right after a sign-in by `dario login` (`afterLogin`) the seat is the file
   // `login` opens, which where the file system folds case can be a seat stored
-  // as Login.json; it keeps the alias it is stored under.
+  // as Login.json; it is written under the name it is listed as, so its file keeps that name.
   if (!opts.afterLogin && !aliases.includes(MIGRATED_LOGIN_ALIAS)) return 'no-login';
 
   const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
   if (!loginAcc) return 'no-login';
-  const storedAlias = typeof loginAcc.alias === 'string' && isLoginSeatAlias(loginAcc.alias) ? loginAcc.alias : MIGRATED_LOGIN_ALIAS;
+  const storedAlias = aliases.includes(MIGRATED_LOGIN_ALIAS) ? MIGRATED_LOGIN_ALIAS : aliases.find((a) => isLoginSeatAlias(a)) ?? MIGRATED_LOGIN_ALIAS;
 
   const creds = await loadCredentials();
   const tok = creds?.claudeAiOauth;
