@@ -367,6 +367,24 @@ header('admin: complete takes the operation from the pending login');
   check('the login, still pending, completes as an add', added.status === 200 && added.json?.status === 'added', JSON.stringify(added.json));
 }
 
+header('admin: a sign-in again finds the seat as the CLI does');
+{
+  _resetAdminStateForTest();
+  // Where the file system folds case, `caseseat` opens the seat stored as CaseSeat, so the admin API
+  // signs it in again as `dario codex add caseseat --force-reauth` does. Where it keeps case apart,
+  // the record is put in the file `caseseat` opens, so one rule is read on both kinds of volume.
+  const file = foldsCase ? 'CaseSeat' : 'caseseat';
+  await storeSeat(file, 'acct-A', { alias: 'CaseSeat' });
+  const start = await call('POST', '/admin/codex/login/start', { alias: 'caseseat', reauth: true });
+  check('a start for the seat under the name its file opens by', start.status === 200, JSON.stringify(start.json));
+  const done = await call('POST', '/admin/codex/login/complete', { alias: 'caseseat', code: 'code-A' });
+  check('completes as a sign-in again under the stored alias', done.status === 200 && done.json?.status === 'reauthenticated' && done.json?.alias === 'CaseSeat', JSON.stringify(done.json));
+  const disk = await loadCodexAccount('caseseat');
+  check('and the record keeps that alias with the new sign-in', disk?.alias === 'CaseSeat' && /^at-new-A-/.test(disk?.accessToken ?? ''), JSON.stringify(disk));
+  await rm(seatPath(file));
+  _resetAdminStateForTest();
+}
+
 header('admin: a sign-in again is never published to the shared service');
 {
   _resetAdminStateForTest();

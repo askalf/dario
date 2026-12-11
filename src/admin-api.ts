@@ -93,6 +93,7 @@ import {
   removeCodexAccount,
   loadAllCodexAccounts,
   listCodexAccountAliases,
+  loadCodexAccount,
   codexAccountNeedsRefresh,
   codexSeatStatus,
   parseCodexManualPaste,
@@ -558,6 +559,17 @@ async function doCompleteLogin(
   }
 }
 
+/**
+ * Whether a codex seat is stored under `alias`, judged as the CLI judges it. A sign-in again
+ * looks for the seat by opening its file, so where the file system folds case `work` finds the
+ * seat stored as `Work`, as `dario codex add work --force-reauth` does; an add looks for the
+ * alias among the stored names.
+ */
+async function codexSeatStored(alias: string, reauth: boolean): Promise<boolean> {
+  if (reauth) return (await loadCodexAccount(alias)) !== null;
+  return (await listCodexAccountAliases()).includes(alias);
+}
+
 async function doStartCodexLogin(
   alias: string,
   now: number,
@@ -568,7 +580,7 @@ async function doStartCodexLogin(
 ): Promise<StartResult> {
   if (!makeRoom(pendingCodexLogins, alias)) return { ok: false, status: 429, error: PENDING_FULL };
   // A sign-in again (dario#2019) needs the seat; a new seat needs the alias free.
-  const stored = (await listCodexAccountAliases()).includes(alias);
+  const stored = await codexSeatStored(alias, reauth);
   if (reauth && !stored) {
     return { ok: false, status: 404, error: `no codex account "${alias}" to sign in again` };
   }
@@ -632,7 +644,7 @@ async function doCompleteCodexLogin(
   // The login may have been started on an instance that lacks this alias, and without the shared
   // registry a seat is on one instance only. Checked here, before the claim, so nothing is consumed
   // and the login still completes on an instance without the seat (or, signed in again, on one with it).
-  const stored = (await listCodexAccountAliases()).includes(alias);
+  const stored = await codexSeatStored(alias, reauth);
   if (reauth && !stored) {
     return { ok: false, status: 404, error: `no codex account "${alias}" on this instance to sign in again` };
   }
