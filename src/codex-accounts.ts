@@ -68,7 +68,8 @@ export async function listCodexAccountAliases(): Promise<string[]> {
   try {
     await ensureDir();
     const entries = await readdir(CODEX_ACCOUNTS_DIR);
-    return entries.filter(f => f.endsWith('.json')).map(f => f.replace('.json', ''));
+    // Only the trailing `.json`: an alias may itself hold `.json` (`work.json-prod`).
+    return entries.filter(f => f.endsWith('.json')).map(f => f.slice(0, -'.json'.length));
   } catch {
     return [];
   }

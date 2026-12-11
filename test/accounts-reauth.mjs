@@ -323,6 +323,15 @@ header('a sign-in again takes the name the seat is listed under');
   await rm(seatPath('CaseSeat'));
 }
 
+header('a seat whose name holds .json is listed and signed in again under that name');
+{
+  await storeSeat('work.json-prod', 'A');
+  const creds = await reauth('work.json-prod', 'code-A');
+  const disk = await loadAccount('work.json-prod');
+  check('the sign-in again is taken under the stored name', creds.alias === 'work.json-prod' && disk?.accessToken === creds.accessToken && /^at-new-A-/.test(disk.accessToken), JSON.stringify(disk));
+  await rm(seatPath('work.json-prod'));
+}
+
 header('without reauth an add is still a plain add');
 {
   const creds = await completeAddAccount('fresh', 'code-B', 'verifier', 'state');

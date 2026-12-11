@@ -184,6 +184,15 @@ header('store: a sign-in again takes the name the seat is listed under');
   await rm(seatPath('CaseSeat'));
 }
 
+header('store: a seat whose name holds .json is signed in again under that name');
+{
+  await storeSeat('work.json-prod', 'acct-A');
+  const creds = await completeAddCodexAccount('work.json-prod', 'code-A', 'verifier', { reauth: true });
+  const disk = await loadCodexAccount('work.json-prod');
+  check('the sign-in again is taken under the stored name', creds.alias === 'work.json-prod' && disk?.accessToken === creds.accessToken && /^at-new-A-/.test(disk.accessToken), JSON.stringify(disk));
+  await rm(seatPath('work.json-prod'));
+}
+
 header('store: another account is refused and nothing changes');
 {
   await storeSeat('work', 'acct-A');
