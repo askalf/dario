@@ -1497,6 +1497,8 @@ export interface LiveCodexSeat {
   status: 'ok' | 'cooling' | 'refresh-failed';
   cooldownRemainingMs: number;
   lastRefreshError: { at: number; status: number; message: string } | null;
+  /** Absent from a proxy older than this field. */
+  refreshRetryInMs?: number;
   /** Absent from a proxy older than the usage reading; null until the seat has answered or been read. */
   usage?: CodexUsageView | null;
 }
@@ -1514,7 +1516,8 @@ export function formatLiveCodexListing(accounts: readonly LiveCodexSeat[], port:
     let state: string;
     if (a.status === 'refresh-failed') {
       const e = a.lastRefreshError;
-      state = `refresh-failed (${e ? `${e.status}: ${e.message}` : 'token endpoint refused'}) — sign it in again: dario codex add ${a.alias} --force-reauth`;
+      const retry = a.refreshRetryInMs === undefined ? '' : a.refreshRetryInMs > 0 ? `, next try in ${Math.ceil(a.refreshRetryInMs / 1000)}s` : ', next try on its next request';
+      state = `refresh-failed (${e ? `${e.status}: ${e.message}` : 'token endpoint refused'}${retry}) — sign it in again: dario codex add ${a.alias} --force-reauth`;
     } else if (a.status === 'cooling') {
       state = `cooling ${Math.ceil(a.cooldownRemainingMs / 1000)}s — the backend declined it; selection skips it until then`;
     } else {
