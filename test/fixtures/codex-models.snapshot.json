@@ -45,6 +45,10 @@
       "visibility": "list"
     },
     {
+      "slug": "gpt-6.3-astra",
+      "visibility": "list"
+    },
+    {
       "slug": "gpt-reserve",
       "visibility": "hide"
     }
