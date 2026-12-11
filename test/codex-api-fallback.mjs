@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // DARIO_CODEX_API_FALLBACK: a GPT request every ChatGPT seat refuses goes on to
 // the configured OpenAI API backend, under the same model name, up to the day's
-// cap, and only when the request has no Claude target to fall back to.
+// cap, and only when the request cannot fall back to the Claude pool.
 //
 // End to end through startProxy, asserted on observed traffic: which upstream
 // saw the request, with which bearer and which headers. Hermetic: mkdtemp HOME
@@ -9,7 +9,7 @@
 // stub OpenAI API, Anthropic via fetchImpl. No network, no real credentials.
 
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
@@ -27,7 +27,7 @@ const PROXY_PORT = await freePort();
 const SLUG = 'gpt-5.6-sol';
 const API_KEY = 'sk-test-api-fallback';
 
-const seen = { seat: 0, api: [] };
+const seen = { seat: 0, seatAccountId: null, api: [] };
 const sse = (res) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   res.write('data: {"type":"response.created","response":{"id":"resp_1"}}\n\n');
@@ -47,6 +47,7 @@ const codexStub = createServer((req, res) => {
     req.on('data', () => {});
     req.on('end', () => {
       seen.seat++;
+      seen.seatAccountId = req.headers['chatgpt-account-id'] ?? null;
       res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '120' });
       res.end(JSON.stringify({ error: { message: 'usage limit reached', type: 'rate_limit_error' } }));
     });
@@ -63,7 +64,11 @@ const apiStub = createServer((req, res) => {
   req.on('end', () => {
     let body = null;
     try { body = JSON.parse(raw); } catch { /* recorded as null */ }
-    seen.api.push({ url: req.url, auth: req.headers['authorization'], accountId: req.headers['chatgpt-account-id'], originator: req.headers['originator'], session: req.headers['session-id'], model: body?.model, stream: body?.stream });
+    seen.api.push({
+      url: req.url, auth: req.headers['authorization'],
+      chatgptOnly: ['chatgpt-account-id', 'originator', 'openai-beta', 'session-id', 'thread-id', 'x-codex-routing-hint'].filter((h) => req.headers[h] !== undefined),
+      model: body?.model, stream: body?.stream, maxOut: body?.max_output_tokens,
+    });
     if (req.url === '/v1/responses') { sse(res); return; }
     res.writeHead(404).end();
   });
@@ -74,7 +79,8 @@ const tmpHome = await mkdtemp(join(tmpdir(), 'dario-api-fallback-'));
 process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
-process.env.DARIO_CODEX_API_FALLBACK = '3';
+process.env.DARIO_CODEX_API_FALLBACK = '4';
+process.env.DARIO_LOG_FILE = join(tmpHome, 'requests.jsonl');
 delete process.env.DARIO_CODEX_ACCOUNT;
 delete process.env.DARIO_POOL_FALLBACK;
 
@@ -85,8 +91,10 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
   expiresAt: SIX_HOURS, scopes: ['user:inference'], deviceId: 'dev-1', accountUuid: 'uuid-1',
 }));
 await mkdir(join(tmpHome, '.dario', 'codex-accounts'), { recursive: true });
+// An ID token naming a ChatGPT account, so a header leaked from the seat onto the API leg would show.
+const idToken = `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-seat' } })).toString('base64url')}.y`;
 await writeFile(join(tmpHome, '.dario', 'codex-accounts', 'alpha.json'), JSON.stringify({
-  alias: 'alpha', accessToken: 'codex-at-alpha', refreshToken: 'codex-rt-alpha', expiresAt: SIX_HOURS,
+  alias: 'alpha', accessToken: 'codex-at-alpha', refreshToken: 'codex-rt-alpha', expiresAt: SIX_HOURS, idToken,
 }));
 await mkdir(join(tmpHome, '.dario', 'backends'), { recursive: true });
 await writeFile(join(tmpHome, '.dario', 'backends', 'openai.json'), JSON.stringify({
@@ -109,21 +117,22 @@ const anthropicFetch = async (url) => {
 await startProxy({ port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, fetchImpl: anthropicFetch });
 
 let last = null;
-const askMessages = async () => {
+const { encodeKeyModelsHeader } = await import('../dist/proxy.js');
+const askMessages = async (keyModels) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+    headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', ...(keyModels ? { 'x-dario-key-models': encodeKeyModelsHeader(keyModels) } : {}) },
     body: JSON.stringify({ model: SLUG, max_tokens: 16, messages: [{ role: 'user', content: `probe ${Math.random()}` }] }),
   });
   const text = await r.text().catch(() => '');
   last = { status: r.status, via: r.headers.get('x-dario-api-fallback'), marker: r.headers.get('x-dario-upstream-rejection'), text };
   return last;
 };
-const askResponses = async () => {
+const askResponses = async (extra) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/responses`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: SLUG, stream: true, input: [{ role: 'user', content: [{ type: 'input_text', text: 'probe' }] }] }),
+    body: JSON.stringify({ model: SLUG, stream: true, input: [{ role: 'user', content: [{ type: 'input_text', text: `probe ${Math.random()}` }] }], ...extra }),
   });
   const text = await r.text().catch(() => '');
   last = { status: r.status, via: r.headers.get('x-dario-api-fallback'), text };
@@ -139,9 +148,15 @@ header('a seat 429 is answered by the API backend in the same request');
   check('the API backend served it at /v1/responses', seen.api.length === 1 && call?.url === '/v1/responses', JSON.stringify(seen.api));
   check('with the backend key as the bearer', call?.auth === `Bearer ${API_KEY}`, String(call?.auth));
   check('under the same model name, streamed', call?.model === SLUG && call?.stream === true, JSON.stringify(call));
-  check('with no ChatGPT-only header', !call?.accountId && !call?.originator && !call?.session, JSON.stringify(call));
+  check('the seat was sent its ChatGPT account id (the fixture can show a leak)', seen.seatAccountId === 'acct-seat', String(seen.seatAccountId));
+  check('with no ChatGPT-only header', call?.chatgptOnly.length === 0, JSON.stringify(call));
+  check('keeping the client\'s output limit', call?.maxOut === 16, JSON.stringify(call));
   check('the response names the fallback', r.via === 'openai-api', String(r.via));
   check('the answer text came through', r.text.includes('ok'), r.text.slice(0, 200));
+  await new Promise((res) => setTimeout(res, 200));
+  const rows = (await readFile(process.env.DARIO_LOG_FILE, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+  const row = rows.find((x) => x.account === 'openai-api');
+  check('the request log files it as metered API use', row?.claim === 'openai_api' && row?.bucket === 'api', JSON.stringify(row));
 }
 
 header('with the seat cooling, the next request goes straight to the API');
@@ -152,18 +167,38 @@ header('with the seat cooling, the next request goes straight to the API');
   check('the cooling seat was not asked again', seen.seat === before, `${before} -> ${seen.seat}`);
 }
 
-header('a Responses-shape client is served the same way');
+header('a stateless Responses-shape client is served the same way');
 {
-  const r = await askResponses();
+  const r = await askResponses({ store: false });
   check('served by the API at /v1/responses', r.status === 200 && r.via === 'openai-api' && seen.api.at(-1)?.url === '/v1/responses', JSON.stringify(r).slice(0, 200));
   check('with the backend key', seen.api.at(-1)?.auth === `Bearer ${API_KEY}`, String(seen.api.at(-1)?.auth));
+}
+
+header('a Responses request that may belong to a stored thread does not go to the API');
+{
+  const apiBefore = seen.api.length;
+  const stored = await askResponses({});
+  check('store left to the default: 429, no fallback', stored.status === 429 && stored.via === null, JSON.stringify(stored).slice(0, 200));
+  const followUp = await askResponses({ store: false, previous_response_id: 'resp_1' });
+  check('a follow-up naming previous_response_id: 429, no fallback', followUp.status === 429 && followUp.via === null, JSON.stringify(followUp).slice(0, 200));
+  check('the API was not called', seen.api.length === apiBefore, `${apiBefore} -> ${seen.api.length}`);
+}
+
+header('the key\'s allowlist is applied to the model the API would be sent');
+{
+  const apiBefore = seen.api.length;
+  const refused = await askMessages(['gpt-other']);
+  check('a list without the model: 429, no fallback', refused.status === 429 && refused.via === null, JSON.stringify(refused).slice(0, 200));
+  check('and the API was not called', seen.api.length === apiBefore, `${apiBefore} -> ${seen.api.length}`);
+  const allowed = await askMessages(['gpt-*']);
+  check('a list that holds it: served by the API', allowed.status === 200 && allowed.via === 'openai-api', JSON.stringify(allowed).slice(0, 200));
 }
 
 header('the day\'s cap is a hard stop');
 {
   const apiBefore = seen.api.length;
   const r = await askMessages();
-  check('the 4th request past a cap of 3 is refused with 429', r.status === 429 && r.marker === 'all-providers-rate-limited', JSON.stringify(r).slice(0, 200));
+  check('the 5th request past a cap of 4 is refused with 429', r.status === 429 && r.marker === 'all-providers-rate-limited', JSON.stringify(r).slice(0, 200));
   check('and the API was not called', seen.api.length === apiBefore, `${apiBefore} -> ${seen.api.length}`);
 }
 

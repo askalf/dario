@@ -94,18 +94,21 @@ dario proxy --pool-fallback=openrouter/anthropic/claude-3.5-sonnet
 
 ### When every ChatGPT seat refuses: the API key
 
-`DARIO_CODEX_API_FALLBACK=<requests a day>` lets a GPT request that every ChatGPT seat refuses (a 429 or 5xx, or all of them cooling) go on to the OpenAI API backend added with `dario backend add`, under the same model name. It applies only to a request with no Claude target in the chain, so it is for clients that must stay on GPT (a named key whose allowlist holds only `gpt-*`, say); a request that can fall back to the Claude pool still does.
+`DARIO_CODEX_API_FALLBACK=<requests a day>` lets a GPT request that every ChatGPT seat refuses (a 429 or 5xx, or all of them cooling) go on to the backend saved under the name `openai`, under the same model name. It applies only to a request the Claude pool cannot pick up: no Claude target in the chain that the key allows, or no Claude seat. So it is for clients that must stay on GPT (a named key whose allowlist holds only `gpt-*`, say); a request that can fall back to the Claude pool still does.
 
 ```bash
 dario backend add openai --key=sk-...
 DARIO_CODEX_API_FALLBACK=400 dario proxy
 ```
 
-- **Both wire shapes.** The request goes through the same translation the seats use, to the backend's `/responses`, so a Messages-shape client is served too. The key is sent as the bearer and nothing else: none of the ChatGPT account headers.
-- **A cap, per UTC day.** The value is the most requests a day sent this way; past it, the client gets dario's 429 that every provider is rate-limited (`x-dario-upstream-rejection: all-providers-rate-limited`), and the API is not called. The count is kept in memory and starts again when dario restarts, so set a spending limit on the API account as the hard stop.
-- **Never silent.** A response it served carries `x-dario-api-fallback: openai-api`, and the request log and `/analytics` record it under the account `openai-api`.
-- **The backend's answer is final.** Its own 429 (an empty balance, say) goes to the client; nothing is tried after it.
-- Unset, `0` or anything but a whole number turns it off. A MiniMax backend is never used for it.
+- **Only the backend named `openai`.** Other compatible backends (Groq, OpenRouter) are saved the same way but do not serve the Responses API; with none named `openai`, startup says the setting is off.
+- **Both wire shapes, stateless only on `/v1/responses`.** The request goes through the same translation the seats use, to the backend's `/responses`, so a Messages-shape client is served too. A `/v1/responses` request goes only when it sets `store: false` and names no `previous_response_id`: an id the API issues is unknown to the seats, and the reverse. The key is sent as the bearer and nothing else, none of the ChatGPT account headers, and the client's output limit (`max_tokens`, `max_completion_tokens`, `max_output_tokens`) is kept.
+- **The key's allowlist applies to the model sent.** A named key's request goes only when its allowlist holds the model the API would be sent, after aliases are resolved.
+- **Seats first.** A seat that is askable again is tried before the API, even while another seat's longer wait keeps the ChatGPT lane cooling.
+- **A cap, per UTC day.** The value is the most requests a day sent this way, a whole number up to 9999999; past it, the client gets dario's 429 that every provider is rate-limited (`x-dario-upstream-rejection: all-providers-rate-limited`), and the API is not called. The count is kept in memory and starts again when dario restarts, so set a spending limit on the API account as the hard stop. A request whose client has gone takes no slot.
+- **Metered, and never silent.** A response it served carries `x-dario-api-fallback: openai-api`. The request log and `/analytics` record it under the account `openai-api` with the claim `openai_api`, in the `api` bucket, and the ledger counts it as metered.
+- **The backend's answer is final.** Its own 429 (an empty balance, say) goes to the client, and a stream that dies part way is not resumed: nothing is tried after it.
+- Unset, `0` or anything but a whole number turns it off.
 
 ## Family fallback
 

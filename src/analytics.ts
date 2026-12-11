@@ -193,6 +193,7 @@ export function billingBucketFromClaim(claim: string | null | undefined): Billin
     case 'overage':
       return 'extra_usage';
     case 'api':
+    case CODEX_API_CLAIM:
       return 'api';
     case CREDITS_CLAIM:
       return 'credits';
@@ -225,6 +226,15 @@ export const SUBSCRIPTION_CLAIMS: ReadonlySet<string> = new Set([
 
 /** The claim the proxy stamps on codex-engine requests (see above). */
 export const CODEX_CLAIM = 'chatgpt_subscription';
+
+/**
+ * The claim the proxy stamps on a GPT request every ChatGPT seat refused and
+ * the OpenAI API key served (DARIO_CODEX_API_FALLBACK). Billed per token, so
+ * its bucket is `api` and the ledger files it as metered; the overage guard
+ * leaves it alone, as it does the credits rung, because the operator armed it
+ * with a key and a daily cap.
+ */
+export const CODEX_API_CLAIM = 'openai_api';
 
 /**
  * The claim the proxy stamps on a request the credits rung served
@@ -339,6 +349,8 @@ export function isNonSubscriptionBilling(claim: string | null | undefined): bool
   // nobody asked for. The claim is still not a subscription claim, so the
   // bucket math and the ledger keep treating it as paid.
   if (claim === CREDITS_CLAIM) return false;
+  // Same for the OpenAI API key DARIO_CODEX_API_FALLBACK sends GPT requests to.
+  if (claim === CODEX_API_CLAIM) return false;
   return !SUBSCRIPTION_CLAIMS.has(claim);
 }
 
