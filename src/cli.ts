@@ -1742,7 +1742,7 @@ async function accounts() {
       const minutes = Math.round((creds.expiresAt - Date.now()) / 60000);
       console.log('');
       if (reauth) {
-        console.log(`  Signed account "${alias}" in again.`);
+        console.log(`  Signed account "${creds.alias}" in again.`);
         if (!stored?.accountId) {
           console.log('  (The seat was stored before dario recorded its Claude account, so the two could not be compared.)');
         }
@@ -2025,7 +2025,7 @@ async function codex() {
       const creds = await completeAddCodexAccount(alias, code, codeVerifier, { reauth });
       console.log('');
       if (reauth) {
-        console.log(`  Signed Codex account "${alias}" in again.`);
+        console.log(`  Signed Codex account "${creds.alias}" in again.`);
         // A seat whose stored token names nothing took the sign-in unchecked; say so.
         if (compareCodexIdentity(stored?.idToken, creds.idToken) === 'uncompared') {
           console.log('  (The stored sign-in did not name its ChatGPT account or user, so the two could not be compared.)');

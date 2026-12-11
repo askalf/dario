@@ -336,6 +336,7 @@ export function compareCodexIdentity(storedIdToken: string | undefined, newIdTok
  * only when its id token names the same ChatGPT account and user as the stored
  * one does (compareCodexIdentity), checked against the file inside the alias's
  * write chain. Otherwise it throws and the stored seat is left as it was.
+ * The seat keeps the alias it is stored under, which the returned record names.
  * The new login is a new grant either way, so its readings and model list start
  * fresh, as they do after a remove and add.
  */
@@ -358,22 +359,27 @@ export async function completeAddCodexAccount(
     idToken: tokens.idToken,
     grantedAt: Date.now(),
   };
+  let saved = creds;
   if (opts.reauth) {
     // Holding the seat file's lock: a removal in another process cannot land between the check and the write.
-    await lockedCodexWrite(alias, path, async () => {
+    saved = await lockedCodexWrite(alias, path, async () => {
       const current = await loadCodexAccount(alias);
       if (!current) throw new CodexReauthSeatMissingError(alias);
       const identity = compareCodexIdentity(current.idToken, creds.idToken);
       if (identity === 'mismatch') throw new CodexReauthAccountMismatchError(alias);
       if (identity === 'unconfirmed') throw new CodexReauthUnconfirmedError(alias);
-      await writeCodexFile(path, creds);
+      // The record keeps the alias the seat is stored under: where the file system folds case,
+      // `work` opens the seat stored as `Work`.
+      const next = { ...creds, alias: current.alias };
+      await writeCodexFile(path, next);
+      return next;
     });
   } else {
     await saveCodexAccount(creds);
   }
   // Freshly minted credentials — whatever the old ones failed with is history.
-  refreshFailures.delete(alias);
-  return creds;
+  refreshFailures.delete(saved.alias);
+  return saved;
 }
 
 /**

@@ -282,6 +282,20 @@ header('the login seat is signed in again with dario login, not here');
   await rm(seatPath('login'));
 }
 
+header('a sign-in again keeps the alias the seat is stored under');
+{
+  // Where the file system folds case, `caseseat` opens the seat stored as CaseSeat. Where it keeps case
+  // apart, the same record is put in the file `caseseat` opens, so one rule is read on both kinds of volume.
+  const file = foldsCase ? 'CaseSeat' : 'caseseat';
+  const stored = { ...(await storeSeat(file, 'A')), alias: 'CaseSeat' };
+  await writeFile(seatPath(file), JSON.stringify(stored, null, 2));
+  const creds = await reauth('caseseat', 'code-A');
+  const disk = await loadAccount('caseseat');
+  check('the record and the answer keep the stored alias', disk?.alias === 'CaseSeat' && creds.alias === 'CaseSeat', `${disk?.alias} ${creds.alias}`);
+  check('and the record holds the new sign-in', disk?.accessToken === creds.accessToken && /^at-new-A-/.test(disk.accessToken), JSON.stringify(disk));
+  await rm(seatPath(file));
+}
+
 header('without reauth an add is still a plain add');
 {
   const creds = await completeAddAccount('fresh', 'code-B', 'verifier', 'state');

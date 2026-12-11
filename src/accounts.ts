@@ -145,11 +145,15 @@ const ACCOUNT_LOCK_WAIT_MS = 35_000;
 
 /**
  * Run `fn` in the alias's write chain, holding the account file's lock
- * (account-lock.ts), for every write that depends on what the file holds and
- * every removal: a check and the write or removal after it then cannot
- * interleave with another dario process's (a `dario accounts remove`, a sign-in
- * again, a refresh), as the chain alone keeps them from interleaving in this
- * process. Always the chain first, then the lock, so the two cannot deadlock.
+ * (account-lock.ts). Its callers are the writes that weigh the file first (a
+ * sign-in again, a refresh's commit, the shared registry's writes, the shutdown
+ * flush, the identity backfill) and every removal: a check and the write or
+ * removal after it then cannot interleave with another dario process's, as the
+ * chain alone keeps them from interleaving in this process. A refresh also
+ * takes it once before its request, only to read whether the file is there.
+ * Not every writer takes it: saveAccount writes in the chain without the lock,
+ * and `dario accounts identity --fresh` reads a record and saves it that way.
+ * Always the chain first, then the lock, so the two cannot deadlock.
  */
 function lockedAccountWrite<T>(alias: string, path: string, fn: () => Promise<T>, waitMs = ACCOUNT_LOCK_WAIT_MS): Promise<T> {
   return serializeAccountWrite(alias, async () => {
@@ -1201,8 +1205,9 @@ async function storeGrant(alias: string, answer: unknown, defaultScopes: string,
  * refused too, not taken unchecked. Only a seat stored before dario recorded
  * its account cannot be compared, and is not refused for it.
  *
- * The seat keeps the client identity it presents (`deviceId`/`accountUuid`),
- * since the account behind it is the same; everything else is the new grant's,
+ * The seat keeps the alias it is stored under and the client identity it
+ * presents (`deviceId`/`accountUuid`), since the seat and the account behind
+ * it are the same; everything else is the new grant's,
  * which restarts its ~28-day clock (refresh-grant.ts) and, on the running
  * proxy, the seat's live state (AccountPool.add). The `login` seat is not
  * signed in again here (AccountReauthLoginSeatError).
@@ -1223,7 +1228,9 @@ async function saveRegrantedAccount(
         throw new AccountReauthMismatchError(alias, current.accountEmail, profile.accountEmail);
       }
     }
-    const next = build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom });
+    // The record keeps the alias the seat is stored under. Where the file system folds case, `work`
+    // opens the seat stored as `Work`, and the proxy names a seat by its record (pool.add).
+    const next = { ...build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom }), alias: current.alias };
     await writeAccountFile(path, next);
     return next;
   });

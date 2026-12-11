@@ -36,6 +36,9 @@ const tmpHome = await mkdtemp(join(tmpdir(), 'dario-codex-reauth-'));
 process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
+// Whether this volume opens another capitalization of a name as the same file (macOS and Windows do by default).
+await writeFile(join(tmpHome, 'case-probe'), '');
+const foldsCase = await readFile(join(tmpHome, 'CASE-PROBE')).then(() => true, () => false);
 
 /**
  * An id token shaped as OpenAI's (header.payload.signature) whose auth claim names `account` and whose
@@ -165,6 +168,19 @@ header('store: the same account replaces the seat and clears its refresh failure
   check('as a new grant', disk?.grantedAt >= before && disk.grantedAt > old.grantedAt);
   check('with the new id token', disk?.idToken === idToken('acct-A'));
   check('the remembered refresh failure is gone', getCodexRefreshFailure('work') === null);
+}
+
+header('store: a sign-in again keeps the alias the seat is stored under');
+{
+  // Where the file system folds case, `caseseat` opens the seat stored as CaseSeat. Where it keeps case
+  // apart, the same record is put in the file `caseseat` opens, so one rule is read on both kinds of volume.
+  const file = foldsCase ? 'CaseSeat' : 'caseseat';
+  await storeSeat(file, 'acct-A', { alias: 'CaseSeat' });
+  const creds = await completeAddCodexAccount('caseseat', 'code-A', 'verifier', { reauth: true });
+  const disk = await loadCodexAccount('caseseat');
+  check('the record and the answer keep the stored alias', disk?.alias === 'CaseSeat' && creds.alias === 'CaseSeat', `${disk?.alias} ${creds.alias}`);
+  check('and the record holds the new sign-in', disk?.accessToken === creds.accessToken && /^at-new-A-/.test(disk.accessToken), JSON.stringify(disk));
+  await rm(seatPath(file));
 }
 
 header('store: another account is refused and nothing changes');
