@@ -1258,6 +1258,10 @@ export function createResponsesTranslator(model: string) {
   let nextToolIndex = 0;
   let roleSent = false;
   let failed = false;
+  // The response stopped at the output limit: 'length' to the client, never a
+  // complete-looking 'stop' (the API leg keeps the client's limit).
+  let cutAtLimit = false;
+  const finishReason = (): string => (cutAtLimit ? 'length' : toolCalls.size > 0 ? 'tool_calls' : 'stop');
 
   const frame = (delta: Record<string, unknown>, finish: string | null): string =>
     `data: ${JSON.stringify({
@@ -1367,7 +1371,8 @@ export function createResponsesTranslator(model: string) {
 
       if (isTerminalResponsesEvent(type)) {
         if (type === 'response.failed' || isFailedResponse(e.response)) failed = true;
-        const r = e.response as { usage?: ResponsesUsage } | undefined;
+        const r = e.response as { usage?: ResponsesUsage; incomplete_details?: { reason?: unknown } | null } | undefined;
+        if (r?.incomplete_details?.reason === 'max_output_tokens') cutAtLimit = true;
         const u = r?.usage;
         if (u) {
           rawUsage = u;
@@ -1390,7 +1395,7 @@ export function createResponsesTranslator(model: string) {
             })}\n\ndata: [DONE]\n\n`,
           );
         }
-        return opened(`${frame({}, toolCalls.size > 0 ? 'tool_calls' : 'stop')}data: [DONE]\n\n`);
+        return opened(`${frame({}, finishReason())}data: [DONE]\n\n`);
       }
 
       return null;
@@ -1429,7 +1434,7 @@ export function createResponsesTranslator(model: string) {
         object: 'chat.completion',
         created,
         model,
-        choices: [{ index: 0, message, finish_reason: calls.length > 0 ? 'tool_calls' : 'stop' }],
+        choices: [{ index: 0, message, finish_reason: finishReason() }],
         usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       };
     },
@@ -1510,7 +1515,36 @@ export function sessionHeaderValue(key: string): string {
  * too, and the raw `/v1/responses` path sends it for the Codex CLI, whose
  * own headers dario does not forward.
  */
+/**
+ * The API base of a stand-in seat for an API-key backend (DARIO_CODEX_API_FALLBACK),
+ * kept beside the object rather than in a field: a stored seat record, whatever
+ * fields it carries, is always sent to the subscription backend.
+ */
+const apiKeySeatBases = new WeakMap<CodexAccountCredentials, string>();
+
+/** Marks `creds` as a stand-in for the API-key backend at `apiBase`; returns it. */
+export function markApiKeySeat(creds: CodexAccountCredentials, apiBase: string): CodexAccountCredentials {
+  apiKeySeatBases.set(creds, apiBase);
+  return creds;
+}
+
+/** The API base of a stand-in seat, undefined for a subscription seat. */
+export function apiKeySeatBase(creds: CodexAccountCredentials): string | undefined {
+  return apiKeySeatBases.get(creds);
+}
+
+/** Where a Responses request for this seat goes: the subscription backend, or an API-key backend's base. */
+export function codexResponsesUrl(creds: CodexAccountCredentials): string {
+  return `${(apiKeySeatBase(creds) ?? CODEX_BACKEND_BASE_URL).replace(/\/+$/, '')}/responses`;
+}
+
 export function buildCodexHeaders(creds: CodexAccountCredentials, request: CodexRequestHeaderInput = {}): Record<string, string> {
+  // An API-key backend takes the bearer key alone: the ChatGPT account id,
+  // originator, beta flag and session routing headers belong to the
+  // subscription backend.
+  if (apiKeySeatBase(creds) !== undefined) {
+    return { 'Content-Type': 'application/json', 'Accept': 'text/event-stream', 'Authorization': `Bearer ${creds.accessToken}` };
+  }
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'Accept': 'text/event-stream',
@@ -1677,7 +1711,7 @@ async function forwardResponsesToCodexUntracked(
       cache = { key: traceKey(key, false), ...cacheTrace.peek(traced) };
     }
   } catch { /* the trace is a reading, not a step of the request */ }
-  const target = `${CODEX_BACKEND_BASE_URL.replace(/\/$/, '')}/responses`;
+  const target = codexResponsesUrl(creds);
   const abort = new AbortController();
   let clientGone = false;
   let finished = false;
@@ -1694,7 +1728,7 @@ async function forwardResponsesToCodexUntracked(
     // it sends in the body.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
     let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
-    if (isCodexAuthFailure(upstream.status)) {
+    if (isCodexAuthFailure(upstream.status) && apiKeySeatBase(activeCreds) === undefined) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
@@ -1936,6 +1970,17 @@ async function forwardToCodexUntracked(
     ...(upstreamBody as Record<string, unknown>),
     prompt_cache_key: codexPromptCacheKey(shape, parsed, upstreamBody as Record<string, unknown>),
   });
+  // The public Responses API takes the output limit the subscription backend
+  // rejects; on a per-token key it is what keeps the bill to what the client asked for.
+  // It is never above the client's own explicit limit: the translator's reasoning
+  // headroom (max_tokens + up to 50000 at high effort) is not sent to a paid key.
+  const outputLimit = (upstreamBody as Record<string, unknown>).max_output_tokens;
+  if (apiKeySeatBase(creds) !== undefined && outputLimit !== undefined) {
+    const clientLimit = isAnthropic ? parsed.max_tokens : (parsed.max_completion_tokens ?? parsed.max_tokens);
+    scrubbed.max_output_tokens = typeof outputLimit === 'number' && typeof clientLimit === 'number' && clientLimit > 0
+      ? Math.min(outputLimit, clientLimit)
+      : outputLimit;
+  }
   // What this request shares with the previous one on its key, for the
   // analytics row and the log line (src/cache-trace.ts). Hashes only, and a
   // failure here never costs the request. Compared here, remembered only once
@@ -1951,7 +1996,7 @@ async function forwardToCodexUntracked(
       cache = { key: traceKey(key, derived), ...cacheTrace.peek(traced) };
     }
   } catch { /* the trace is a reading, not a step of the request */ }
-  const target = `${CODEX_BACKEND_BASE_URL.replace(/\/$/, '')}/responses`;
+  const target = codexResponsesUrl(creds);
 
   const abort = new AbortController();
   // Once the client is gone there is nobody left to write to, but the upstream
@@ -2001,7 +2046,7 @@ async function forwardToCodexUntracked(
     }, activeCreds);
     // An auth failure on a token the clock still trusts: refresh it once and
     // ask again, before any of the decline/report machinery below runs.
-    if (isCodexAuthFailure(upstream.status)) {
+    if (isCodexAuthFailure(upstream.status) && apiKeySeatBase(activeCreds) === undefined) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
