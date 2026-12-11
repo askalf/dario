@@ -13,6 +13,8 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+- **AI/ML API has an API-key backend preset.** `dario backend add aimlapi --key=<api-key>` stores `https://api.aimlapi.com/v1`, and the `aimlapi:` model prefix routes to the configured compatible backend: the client sends `aimlapi:openai/gpt-5-mini` and the backend receives `openai/gpt-5-mini`; the prefix does not select the AI/ML API host. The proxy still uses one compatible backend, so remove any other backend before adding this one; `--base-url` still wins over the preset URL. See [routing](https://github.com/askalf/dario/blob/master/docs/routing.md#aiml-api-api-key-backend).
+
 ## [6.28.1] - 2026-12-10
 
 - **The OAuth detector reads Claude Code builds that carry no JS source.** From Claude Code 2.1.341 the binary holds compiled code: its strings sit in a table with no keys, so the anchor `BASE_API_URL:"https://api.anthropic.com"` is gone and detection fell back to the built-in values (the right ones, so sign-in kept working, but a changed client ID would no longer have been noticed). For such a build the detector now verifies the known prod client ID: it must sit within 4 KB of a sign-in string (`/oauth/code/callback` or `/oauth/authorize`), and the dev client ID must not be in the binary. Then the known client ID, URLs and scopes are reported as detected. A rotated client ID drops out of the binary, so detection falls back and the live test reports it. Scopes and URLs cannot be read from a string table, and are the known ones.

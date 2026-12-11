@@ -2313,6 +2313,7 @@ async function backend() {
       console.error('    dario backend add groq   --key=gsk_... --base-url=https://api.groq.com/openai/v1');
       console.error('    dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1');
       console.error('    dario backend add minimax --key=<api-key>  (global; minimax-cn for China)');
+      console.error('    dario backend add aimlapi --key=<api-key>  (AI/ML API, https://api.aimlapi.com/v1)');
       console.error('');
       process.exit(1);
     }
