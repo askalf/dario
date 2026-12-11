@@ -35,7 +35,7 @@ import { OverageGuard, buildHaltErrorBody, type HaltState } from './overage-guar
 import { notify as osNotify } from './notify.js';
 import { grantAge, grantThresholds, worstGrantLevel, describeGrantAge, type GrantLevel } from './refresh-grant.js';
 import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-pin.js';
-import { loadAllAccounts, loadAccount, saveAccount, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
+import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, listBackends, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
@@ -4635,7 +4635,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         shape: 'openai' | 'anthropic',
       ): void => {
         const message = `Codex account "${err.alias}" cannot refresh its token (${err.status || 'no response'} from the OpenAI token endpoint). `
-          + `This is the ChatGPT subscription, not the Claude one — re-add it with \`dario codex add ${err.alias}\`.`;
+          + `This is the ChatGPT subscription, not the Claude one — sign it in again with \`dario codex add ${err.alias} --force-reauth\`.`;
         console.log(`[dario] #${requestCount} codex account ${err.alias} credentials unavailable — 503`);
         res.writeHead(503, { ...JSON_HEADERS, 'x-dario-upstream-rejection': 'credential_rejected' });
         res.end(JSON.stringify(
@@ -8224,17 +8224,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     flushingTokens = true;
     await Promise.all(pool.all().map(async (acc) => {
       try {
-        const disk = await loadAccount(acc.alias);
-        // Nothing on disk to merge scopes/identity from, or disk is already
-        // at least as fresh — skip (avoids clobbering a concurrent writer).
-        if (!disk) return;
-        if (disk.expiresAt >= acc.expiresAt) return;
-        await saveAccount({
-          ...disk,
-          accessToken: acc.accessToken,
-          refreshToken: acc.refreshToken,
-          expiresAt: acc.expiresAt,
-        });
+        // Skipped when there is nothing on disk to merge scopes/identity from, the
+        // disk is already at least as fresh, or it holds a later grant (a sign-in
+        // again): see flushSeatTokens, which also holds the file's lock.
+        await flushSeatTokens(acc);
       } catch { /* best-effort flush — never block shutdown on it */ }
     }));
   };

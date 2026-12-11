@@ -18,6 +18,7 @@
  * path already uses. No hardcoded client IDs here.
  */
 import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
@@ -27,6 +28,7 @@ import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseM
 import { openBrowser } from './open-browser.js';
 import { redactSecrets } from './redact.js';
 import { durableWriteFile } from './durable-write.js';
+import { withAccountLock } from './account-lock.js';
 
 const MANUAL_REDIRECT_URI = 'https://platform.claude.com/oauth/code/callback';
 
@@ -100,7 +102,8 @@ export async function listAccountAliases(): Promise<string[]> {
   try {
     await ensureDir();
     const entries = await readdir(ACCOUNTS_DIR);
-    return entries.filter(f => f.endsWith('.json')).map(f => f.replace('.json', ''));
+    // Only the trailing `.json`: an alias may itself hold `.json` (`work.json-prod`).
+    return entries.filter(f => f.endsWith('.json')).map(f => f.slice(0, -'.json'.length));
   } catch {
     return [];
   }
@@ -134,6 +137,30 @@ function serializeAccountWrite<T>(alias: string, fn: () => Promise<T>): Promise<
   accountWrites.set(alias, tail);
   void tail.then(() => { if (accountWrites.get(alias) === tail) accountWrites.delete(alias); });
   return next;
+}
+
+// How long a write waits for another process to let go of the account file's lock. A holder
+// keeps it for one read and one write, so a lock still held after this was left by a process
+// that stopped while it held it (account-lock.ts: the operator deletes it).
+const ACCOUNT_LOCK_WAIT_MS = 35_000;
+
+/**
+ * Run `fn` in the alias's write chain, holding the account file's lock
+ * (account-lock.ts). Its callers are the writes that weigh the file first (a
+ * sign-in again, a refresh's commit, the shared registry's writes, the shutdown
+ * flush, the identity backfill) and every removal: a check and the write or
+ * removal after it then cannot interleave with another dario process's, as the
+ * chain alone keeps them from interleaving in this process. A refresh also
+ * takes it once before its request, only to read whether the file is there.
+ * Not every writer takes it: saveAccount writes in the chain without the lock,
+ * and `dario accounts identity --fresh` reads a record and saves it that way.
+ * Always the chain first, then the lock, so the two cannot deadlock.
+ */
+function lockedAccountWrite<T>(alias: string, path: string, fn: () => Promise<T>, waitMs = ACCOUNT_LOCK_WAIT_MS): Promise<T> {
+  return serializeAccountWrite(alias, async () => {
+    await ensureDir();
+    return withAccountLock(path, waitMs, fn);
+  });
 }
 
 /**
@@ -189,7 +216,7 @@ export function localAccountRemovals(): ReadonlyMap<string, number> {
 export async function removeAccount(alias: string): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  return serializeAccountWrite(alias, async () => {
+  return lockedAccountWrite(alias, path, async () => {
     try {
       await unlink(path);
       localRemovals.set(alias, Date.now());
@@ -223,7 +250,7 @@ export async function saveSharedAccount(
 ): Promise<{ saved: boolean; replaced?: AccountCredentials }> {
   const path = safeAliasPath(creds.alias);
   if (!path) return { saved: false };
-  return serializeAccountWrite(creds.alias, async () => {
+  return lockedAccountWrite(creds.alias, path, async () => {
     const removedHere = localRemovals.get(creds.alias);
     if (removedHere !== undefined && removedHere >= opts.fetchedAt) return { saved: false };
     const current = await loadAccount(creds.alias);
@@ -243,7 +270,7 @@ export async function saveSharedAccount(
 export async function removeSharedAccount(alias: string, removedAt: number): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  return serializeAccountWrite(alias, async () => {
+  return lockedAccountWrite(alias, path, async () => {
     const current = await loadAccount(alias);
     if (!current || grantedAfter(current, removedAt)) return false;
     try {
@@ -542,7 +569,7 @@ export async function adoptSharedCredentials(
   // first) that is still handed back, so the caller's seat catches up.
   const path = safeAliasPath(shared.alias);
   if (!path) return null;
-  return serializeAccountWrite(shared.alias, async () => {
+  return lockedAccountWrite(shared.alias, path, async () => {
     const current = await loadAccount(shared.alias);
     if (!current) return null;
     if (credentialsAreNewer(shared, current)) {
@@ -592,10 +619,11 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
     }
     if (res.credentials) {
       // Another instance already refreshed more recently than what we're
-      // holding — adopt it, no Anthropic call needed at all.
-      await saveAccount(res.credentials);
-      if (res.credentials.expiresAt - Date.now() >= ADOPTED_MIN_LIFE_MS) return res.credentials;
-      creds = res.credentials;
+      // holding — adopt it, no Anthropic call needed at all. The file may
+      // hold something newer still (a sign-in again), which then stands.
+      const kept = await saveAccountIfNewer(res.credentials);
+      if (kept.expiresAt - Date.now() >= ADOPTED_MIN_LIFE_MS) return kept;
+      creds = kept;
       continue;
     }
     if (res.acquired) {
@@ -625,7 +653,79 @@ async function doRefreshAccountTokenDistributed(creds: AccountCredentials): Prom
   return doRefreshAccountToken(creds);
 }
 
+/**
+ * Store `creds` unless the account file holds credentials at least as new
+ * (credentialsAreNewer), holding the file's lock; a removed account is not
+ * brought back. Answers with the record that stands: the file's when it is
+ * kept, `creds` otherwise.
+ */
+async function saveAccountIfNewer(creds: AccountCredentials): Promise<AccountCredentials> {
+  const path = safeAliasPath(creds.alias);
+  if (!path) throw new Error(`invalid account alias: ${creds.alias}`);
+  return lockedAccountWrite(creds.alias, path, async () => {
+    const current = await loadAccount(creds.alias);
+    if (!current) return creds;
+    if (!credentialsAreNewer(creds, current)) return current;
+    await writeAccountFile(path, creds);
+    return creds;
+  });
+}
+
+/** Whether `a` is a later grant than `b`: a sign-in made after it, or the first grant of a record from before grant times. */
+function isLaterGrant(a: { grantedAt?: number }, b: { grantedAt?: number }): boolean {
+  if (typeof a.grantedAt !== 'number' || !Number.isFinite(a.grantedAt)) return false;
+  return typeof b.grantedAt !== 'number' || !Number.isFinite(b.grantedAt) || a.grantedAt > b.grantedAt;
+}
+
+/**
+ * Refresh `creds` and store the result. The token request takes seconds, and in
+ * that time another process can sign the seat in again (or the shared registry
+ * can write a later grant, in this one), so the result is weighed against the
+ * file holding its lock: a later grant on the file stands and is the answer,
+ * and a file removed during the request is not brought back (the refreshed pair
+ * is still returned to the caller). Anything else takes the result, as before,
+ * including a seat that had no file when the refresh began. The lock is also
+ * taken before the request, to see whether the file is there: a lock that
+ * stays held then stops the refresh before a token is rotated, not after, when
+ * the new pair could not be stored.
+ */
 async function doRefreshAccountToken(creds: AccountCredentials): Promise<AccountCredentials> {
+  const path = safeAliasPath(creds.alias);
+  if (!path) throw new Error(`invalid account alias: ${creds.alias}`);
+  const stored = await lockedAccountWrite(creds.alias, path, async () => (await loadAccount(creds.alias)) !== null);
+  const updated = await requestAccountRefresh(creds);
+  return lockedAccountWrite(creds.alias, path, async () => {
+    const current = await loadAccount(creds.alias);
+    if (!current && stored) return updated;
+    if (current && isLaterGrant(current, creds)) return current;
+    await writeAccountFile(path, updated);
+    return updated;
+  });
+}
+
+// A shutdown flush waits this long at most for another process's lock: it must not hold up the exit.
+const FLUSH_LOCK_WAIT_MS = 2_000;
+
+/**
+ * Write a pool seat's tokens over its file at shutdown (dario#790), holding the
+ * file's lock. The file keeps its own scopes and identity, and is left as it is
+ * when it is gone, holds a later grant than the seat (a sign-in again since the
+ * proxy loaded it), or an expiry at least as late. True when written.
+ */
+export async function flushSeatTokens(
+  seat: Pick<AccountCredentials, 'alias' | 'accessToken' | 'refreshToken' | 'expiresAt' | 'grantedAt'>,
+): Promise<boolean> {
+  const path = safeAliasPath(seat.alias);
+  if (!path) return false;
+  return lockedAccountWrite(seat.alias, path, async () => {
+    const disk = await loadAccount(seat.alias);
+    if (!disk || isLaterGrant(disk, seat) || disk.expiresAt >= seat.expiresAt) return false;
+    await writeAccountFile(path, { ...disk, accessToken: seat.accessToken, refreshToken: seat.refreshToken, expiresAt: seat.expiresAt });
+    return true;
+  }, FLUSH_LOCK_WAIT_MS);
+}
+
+async function requestAccountRefresh(creds: AccountCredentials): Promise<AccountCredentials> {
   const cfg = await detectCCOAuthConfig();
   const res = await fetch(cfg.tokenUrl, {
     method: 'POST',
@@ -652,20 +752,21 @@ async function doRefreshAccountToken(creds: AccountCredentials): Promise<Account
     expires_in: number;
   };
 
-  const updated: AccountCredentials = {
+  return {
     ...creds,
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
     expiresAt: Date.now() + data.expires_in * 1000,
   };
-  await saveAccount(updated);
-  return updated;
 }
 
 /**
  * Fill in `accountId` (and the profile's other fields) on a record that predates
  * them, from one profile GET; saves and returns the record, unchanged when
- * nothing could be learned. Kept OUT of the token refresh itself so the
+ * nothing could be learned. The fields are saved holding the file's lock, and
+ * only while the file still holds the tokens the profile was read with: a seat
+ * signed in again or removed during the GET is left as it is, and `creds` comes
+ * back unchanged. Kept OUT of the token refresh itself so the
  * refresh stays a single, sequenced token exchange — a caller with a mocked
  * or injected fetch sees exactly the calls it always did (dario#1263).
  */
@@ -673,9 +774,15 @@ export async function backfillIdentity(creds: AccountCredentials, fetchImpl: typ
   if (creds.accountId) return creds;
   const profile = await fetchOAuthProfile(creds.accessToken, fetchImpl);
   if (!profile) return creds;
-  const updated: AccountCredentials = { ...creds, ...profileFields(profile) };
-  await saveAccount(updated);
-  return updated;
+  const path = safeAliasPath(creds.alias);
+  if (!path) return creds;
+  return lockedAccountWrite(creds.alias, path, async () => {
+    const current = await loadAccount(creds.alias);
+    if (!current || current.accessToken !== creds.accessToken || current.refreshToken !== creds.refreshToken) return creds;
+    const updated: AccountCredentials = { ...current, ...profileFields(profile) };
+    await writeAccountFile(path, updated);
+    return updated;
+  });
 }
 
 /** Test-only — inspect the in-flight map. Production code has no business peeking. */
@@ -705,7 +812,8 @@ function generatePKCE(): { codeVerifier: string; codeChallenge: string } {
  * auto-detected CC OAuth config (same scanner the single-account path uses).
  * Saves to `~/.dario/accounts/<alias>.json` on success.
  */
-export async function addAccountViaOAuth(alias: string): Promise<AccountCredentials> {
+export async function addAccountViaOAuth(alias: string, opts: AddAccountOptions = {}): Promise<AccountCredentials> {
+  refuseLoginSeatReauth(alias, opts);
   const cfg = await detectCCOAuthConfig();
   const { codeVerifier, codeChallenge } = generatePKCE();
   // 32 random bytes → 43-char base64url state. Matches what CC v2.1.116+
@@ -773,34 +881,7 @@ export async function addAccountViaOAuth(alias: string): Promise<AccountCredenti
           throw new Error(`Token exchange failed (${tokenRes.status}): ${redactSecrets(body.slice(0, 200))}`);
         }
 
-        const tokens = await tokenRes.json() as {
-          access_token: string;
-          refresh_token: string;
-          expires_in: number;
-          scope?: string;
-        };
-
-        // Who this token is (one GET, never fatal), then which client identity
-        // the alias presents — see chooseClientIdentity.
-        const profile = await fetchOAuthProfile(tokens.access_token);
-        const others = (await loadAllAccounts()).filter((a) => a.alias !== alias);
-        const identity = await chooseClientIdentity(others, profile);
-
-        const creds: AccountCredentials = {
-          alias,
-          accessToken: tokens.access_token,
-          refreshToken: tokens.refresh_token,
-          expiresAt: Date.now() + tokens.expires_in * 1000,
-          scopes: tokens.scope?.split(' ') ?? cfg.scopes.split(' '),
-          deviceId: identity.deviceId,
-          accountUuid: identity.accountUuid,
-          identityFrom: identity.identityFrom,
-          grantedAt: Date.now(),
-          ...profileFields(profile),
-        };
-
-        await saveGrantedAccount(creds);
-        resolve(creds);
+        resolve(await storeGrant(alias, await tokenRes.json(), cfg.scopes, opts));
       } catch (err) {
         server.close();
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -855,7 +936,8 @@ export async function addAccountViaOAuth(alias: string): Promise<AccountCredenti
  * dispatch chain (rundll32 / explorer) can't be relied on to deliver the
  * full URL to the browser.
  */
-export async function addAccountViaManualOAuth(alias: string): Promise<AccountCredentials> {
+export async function addAccountViaManualOAuth(alias: string, opts: AddAccountOptions = {}): Promise<AccountCredentials> {
+  refuseLoginSeatReauth(alias, opts);
   const { authorizeUrl, codeVerifier, state } = await startAddAccount(alias);
 
   console.log('');
@@ -870,16 +952,17 @@ export async function addAccountViaManualOAuth(alias: string): Promise<AccountCr
 
   const pasted = await readLineFromStdin('  Code: ');
   const { code, state: returnedState } = parseManualPaste(pasted);
+  const rerun = `dario accounts add ${alias} --manual${opts.reauth ? ' --force-reauth' : ''}`;
 
   if (!code) {
-    throw new Error(`No authorization code entered. Re-run \`dario accounts add ${alias} --manual\`.`);
+    throw new Error(`No authorization code entered. Re-run \`${rerun}\`.`);
   }
 
   if (returnedState && returnedState !== state) {
-    throw new Error(`State mismatch — the pasted code is from a different login attempt. Re-run \`dario accounts add ${alias} --manual\` and paste the most recent code.`);
+    throw new Error(`State mismatch — the pasted code is from a different login attempt. Re-run \`${rerun}\` and paste the most recent code.`);
   }
 
-  return completeAddAccount(alias, code, codeVerifier, state);
+  return completeAddAccount(alias, code, codeVerifier, state, opts);
 }
 
 /**
@@ -916,10 +999,12 @@ export async function completeAddAccount(
   code: string,
   codeVerifier: string,
   state: string,
+  opts: AddAccountOptions = {},
 ): Promise<AccountCredentials> {
   if (!safeAliasPath(alias)) {
     throw new Error(`invalid account alias "${alias}"`);
   }
+  refuseLoginSeatReauth(alias, opts);
   const cfg = await detectCCOAuthConfig();
   const tokenRes = await fetch(cfg.tokenUrl, {
     method: 'POST',
@@ -940,31 +1025,226 @@ export async function completeAddAccount(
     throw new Error(`Token exchange failed (${tokenRes.status}): ${redactSecrets(body.slice(0, 200))}`);
   }
 
-  const tokens = await tokenRes.json() as {
-    access_token: string;
-    refresh_token: string;
-    expires_in: number;
-    scope?: string;
+  return storeGrant(alias, await tokenRes.json(), cfg.scopes, opts);
+}
+
+/** What an authorization-code exchange answers with. */
+interface GrantTokens {
+  access_token: string;
+  refresh_token: string;
+  /** Epoch ms, computed once from expires_in when the answer is read, and stored as it is. */
+  expiresAt: number;
+  scope?: string;
+}
+
+/**
+ * The exchange's answer as a grant, or a throw before anything is read or
+ * written: both tokens must be non-empty strings and the lifetime a positive
+ * number of seconds that ends on a date (expiryOf), so an answer that lacks one cannot replace a working
+ * grant with a broken one. A scope that is not a string is treated as absent.
+ * The error names the answer's fields, never their values.
+ */
+function parseGrantTokens(raw: unknown): GrantTokens {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const expiresAt = expiryOf(r.expires_in);
+  const ok = typeof r.access_token === 'string' && r.access_token.length > 0
+    && typeof r.refresh_token === 'string' && r.refresh_token.length > 0
+    && expiresAt !== null;
+  if (!ok) throw new Error(`Token exchange answered without a usable token pair (fields: ${JSON.stringify(Object.keys(r))})`);
+  return {
+    access_token: r.access_token as string,
+    refresh_token: r.refresh_token as string,
+    expiresAt,
+    ...(typeof r.scope === 'string' ? { scope: r.scope } : {}),
   };
+}
 
+// The latest time a Date holds, in epoch ms; past it toISOString throws, and an
+// infinite expiry is written to the file as null.
+const LATEST_DATE_MS = 8.64e15;
+
+/** The expiry a token lifetime in seconds gives, read from the clock once: null unless it is positive and ends on a Date. */
+function expiryOf(seconds: unknown): number | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const at = Date.now() + seconds * 1000;
+  return at <= LATEST_DATE_MS ? at : null;
+}
+
+export interface AddAccountOptions {
+  /**
+   * Sign the seat stored under the alias in again (`dario accounts add NAME
+   * --force-reauth`, dario#2019) instead of adding one: see saveRegrantedAccount.
+   */
+  reauth?: boolean;
+}
+
+/**
+ * A sign-in again (`reauth`) for the `login` seat: refused before anything is
+ * requested. That seat is kept in step with credentials.json, which Claude
+ * Code's own login also feeds, so `dario login --force-reauth` signs it in again.
+ */
+export class AccountReauthLoginSeatError extends Error {
+  readonly alias: string;
+  constructor(alias: string) {
+    super(`the "${alias}" seat is signed in again with \`dario login --force-reauth\`, not \`dario accounts add ${alias} --force-reauth\``);
+    this.name = 'AccountReauthLoginSeatError';
+    this.alias = alias;
+  }
+}
+
+/**
+ * Whether `alias` names the `login` seat's file: the name itself, or another
+ * capitalization that the file system opens as that same file (macOS and
+ * Windows fold case by default, so `Login.json` is `login.json` there). Where
+ * case is kept apart, `Login.json` is a seat of its own and is signed in again
+ * like any other. Same file means same device and inode: the name alone cannot
+ * tell the two kinds of volume apart.
+ */
+export function isLoginSeatAlias(alias: string): boolean {
+  if (alias === MIGRATED_LOGIN_ALIAS) return true;
+  if (alias.toLowerCase() !== MIGRATED_LOGIN_ALIAS) return false;
+  const named = safeAliasPath(alias);
+  const login = safeAliasPath(MIGRATED_LOGIN_ALIAS);
+  if (!named || !login) return false;
+  try {
+    const a = statSync(named, { bigint: true });
+    const b = statSync(login, { bigint: true });
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    // One of the two names opens no file, so no file is shared.
+    return false;
+  }
+}
+
+function refuseLoginSeatReauth(alias: string, opts: AddAccountOptions): void {
+  if (opts.reauth && isLoginSeatAlias(alias)) throw new AccountReauthLoginSeatError(alias);
+}
+
+/**
+ * A sign-in again (`reauth`) for a seat that is no longer stored, or that is
+ * listed under another spelling (`listedAs`): nothing is written, so the alias
+ * stays free and the stored seat is left as it was.
+ */
+export class AccountReauthSeatMissingError extends Error {
+  readonly alias: string;
+  constructor(alias: string, listedAs?: string) {
+    super(listedAs
+      ? `account "${alias}" is listed as "${listedAs}": sign it in again under that name`
+      : `there is no account "${alias}" to sign in again (it may have been removed while the sign-in ran)`);
+    this.name = 'AccountReauthSeatMissingError';
+    this.alias = alias;
+  }
+}
+
+/**
+ * A sign-in again (`reauth`) for another Claude account than the seat holds:
+ * nothing is written. Carries both emails, when known, for the caller to show
+ * masked.
+ */
+export class AccountReauthMismatchError extends Error {
+  readonly alias: string;
+  readonly heldEmail?: string;
+  readonly signedInEmail?: string;
+  constructor(alias: string, heldEmail?: string, signedInEmail?: string) {
+    super(`the sign-in is for another Claude account than account "${alias}" holds, so its credentials were left as they were`);
+    this.name = 'AccountReauthMismatchError';
+    this.alias = alias;
+    this.heldEmail = heldEmail;
+    this.signedInEmail = signedInEmail;
+  }
+}
+
+/**
+ * A sign-in again (`reauth`) whose Claude account could not be read (the
+ * profile lookup failed), for a seat that records its account: nothing is
+ * written, since writing would drop the account the seat is known by and
+ * with it the check on every later sign-in.
+ */
+export class AccountReauthUnconfirmedError extends Error {
+  readonly alias: string;
+  readonly heldEmail?: string;
+  constructor(alias: string, heldEmail?: string) {
+    super(`the Claude account of the sign-in could not be read, so it could not be confirmed as the one account "${alias}" holds, and its credentials were left as they were`);
+    this.name = 'AccountReauthUnconfirmedError';
+    this.alias = alias;
+    this.heldEmail = heldEmail;
+  }
+}
+
+/**
+ * Store a grant the code exchange just returned: as a new account, or, with
+ * `reauth`, as the new credentials of the seat already stored under `alias`.
+ */
+async function storeGrant(alias: string, answer: unknown, defaultScopes: string, opts: AddAccountOptions): Promise<AccountCredentials> {
+  const tokens = parseGrantTokens(answer);
+  // Who this token is (one GET, never fatal), then which client identity
+  // the alias presents — see chooseClientIdentity.
   const profile = await fetchOAuthProfile(tokens.access_token);
-  const others = (await loadAllAccounts()).filter((a) => a.alias !== alias);
-  const identity = await chooseClientIdentity(others, profile);
-
-  const creds: AccountCredentials = {
+  const build = (identity: { deviceId: string; accountUuid: string; identityFrom?: IdentitySource }): AccountCredentials => ({
     alias,
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
-    expiresAt: Date.now() + tokens.expires_in * 1000,
-    scopes: tokens.scope?.split(' ') ?? cfg.scopes.split(' '),
+    expiresAt: tokens.expiresAt,
+    scopes: tokens.scope?.split(' ') ?? defaultScopes.split(' '),
     deviceId: identity.deviceId,
     accountUuid: identity.accountUuid,
     identityFrom: identity.identityFrom,
     grantedAt: Date.now(),
     ...profileFields(profile),
-  };
+  });
+  if (opts.reauth) return saveRegrantedAccount(alias, profile, build);
 
+  const others = (await loadAllAccounts()).filter((a) => a.alias !== alias);
+  const creds = build(await chooseClientIdentity(others, profile));
   await saveGrantedAccount(creds);
+  return creds;
+}
+
+/**
+ * Replace a stored seat's credentials with a sign-in made for it again
+ * (dario#2019). Called only once the code exchange has succeeded, so a sign-in
+ * that fails or is abandoned leaves the seat as it was. Checked against the
+ * file inside the alias's write chain and holding its lock, so a removal in
+ * this process or another cannot land between the check and the write: the
+ * seat must still be stored, and when
+ * it records its Claude account (the OAuth profile's account uuid) the sign-in
+ * must be read as that same account. A profile that could not be read is then
+ * refused too, not taken unchecked. Only a seat stored before dario recorded
+ * its account cannot be compared, and is not refused for it.
+ *
+ * The alias must be the seat's name as it is listed: where the file system
+ * folds case `work` opens the seat listed as `Work`, and writing it as `work`
+ * can rename its file, so that is refused as AccountReauthSeatMissingError.
+ * The seat keeps the client identity it presents (`deviceId`/`accountUuid`), since the seat and the account behind
+ * it are the same; everything else is the new grant's,
+ * which restarts its ~28-day clock (refresh-grant.ts) and, on the running
+ * proxy, the seat's live state (AccountPool.add). The `login` seat is not
+ * signed in again here (AccountReauthLoginSeatError).
+ */
+async function saveRegrantedAccount(
+  alias: string,
+  profile: OAuthProfile | null,
+  build: (identity: { deviceId: string; accountUuid: string; identityFrom?: IdentitySource }) => AccountCredentials,
+): Promise<AccountCredentials> {
+  const path = safeAliasPath(alias);
+  if (!path) throw new Error(`invalid account alias "${alias}"`);
+  const creds = await lockedAccountWrite(alias, path, async () => {
+    const current = await loadAccount(alias);
+    if (!current) throw new AccountReauthSeatMissingError(alias);
+    if (current.accountId) {
+      if (!profile) throw new AccountReauthUnconfirmedError(alias, current.accountEmail);
+      if (profile.accountId !== current.accountId) {
+        throw new AccountReauthMismatchError(alias, current.accountEmail, profile.accountEmail);
+      }
+    }
+    const listed = await listAccountAliases();
+    if (!listed.includes(alias)) {
+      throw new AccountReauthSeatMissingError(alias, listed.find((a) => a.toLowerCase() === alias.toLowerCase()));
+    }
+    const next = build({ deviceId: current.deviceId, accountUuid: current.accountUuid, identityFrom: current.identityFrom });
+    await writeAccountFile(path, next);
+    return next;
+  });
   return creds;
 }
 
@@ -1137,8 +1417,8 @@ export async function ensureLoginCredentialsInPool(
  * `credentials.json` (or whichever store loadCredentials finds), and
  * re-sync if they differ. Returns one of:
  *   - 'no-pool'      : accounts/ is empty (pool inactive), nothing to do
- *   - 'no-login'     : pool active but no `login` alias — back-fill
- *                       was never run, nothing to do
+ *   - 'no-login'     : pool active but no `login` seat (see `afterLogin`):
+ *                       back-fill was never run, nothing to do
  *   - 'no-creds'     : login.json exists but no current credentials
  *                       reachable to compare against — leave alone
  *   - 'in-sync'      : tokens match; no action
@@ -1169,15 +1449,21 @@ export async function ensureLoginCredentialsInPool(
  * e.g. after `accounts remove` shrinks a migrated pool back to just the
  * back-filled snapshot.
  */
-export async function resyncLoginFromCredentialsIfStale(): Promise<
+export async function resyncLoginFromCredentialsIfStale(opts: { afterLogin?: boolean } = {}): Promise<
   'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale'
 > {
   const aliases = await listAccountAliases();
   if (aliases.length === 0) return 'no-pool';
-  if (!aliases.includes(MIGRATED_LOGIN_ALIAS)) return 'no-login';
+  // A proxy start re-syncs only a file listed as `login`: a seat listed under
+  // another spelling can hold another account than the stored credentials.
+  // Right after a sign-in by `dario login` (`afterLogin`) the seat is the file
+  // `login` opens, which where the file system folds case can be a seat stored
+  // as Login.json; it is written under the name it is listed as, so its file keeps that name.
+  if (!opts.afterLogin && !aliases.includes(MIGRATED_LOGIN_ALIAS)) return 'no-login';
 
   const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
   if (!loginAcc) return 'no-login';
+  const storedAlias = aliases.includes(MIGRATED_LOGIN_ALIAS) ? MIGRATED_LOGIN_ALIAS : aliases.find((a) => isLoginSeatAlias(a)) ?? MIGRATED_LOGIN_ALIAS;
 
   const creds = await loadCredentials();
   const tok = creds?.claudeAiOauth;
@@ -1207,7 +1493,7 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
   // preserving deviceId/accountUuid (they don't rotate with token refresh;
   // they're pool-internal identity).
   await saveAccount({
-    alias: MIGRATED_LOGIN_ALIAS,
+    alias: storedAlias,
     accessToken: tok.accessToken,
     refreshToken: tok.refreshToken,
     expiresAt: tok.expiresAt,
