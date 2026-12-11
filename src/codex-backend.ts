@@ -563,6 +563,8 @@ export interface CodexForwardOutcome {
   alias: string;
   /** What the request shared with the previous one on its cache key (src/cache-trace.ts). Absent when no key went out. */
   cache?: CodexCacheTrace;
+  /** The login the last attempt went out with, and when it was sent; the login a 2xx accepted. Absent when nothing went out. */
+  sentWith?: { expiresAt: number; grantedAt?: number; at: number };
 }
 
 /** The cache trace of one request, with the key it went out under (`traceKey()`: a caller's own key only as a digest). */
@@ -1647,10 +1649,12 @@ async function forwardResponsesToCodexUntracked(
   // the rejected attempt was the seat's time too.
   let fetchStartedAt = 0;
   let upstreamHeadersAt = 0;
+  let sentWith: CodexForwardOutcome['sentWith'];
   // `who` is the login this attempt is sent with: a retry after a forced refresh may be another login (the
   // seat replaced meanwhile), and what its answer shows is that login's, not the first attempt's.
   const timedFetch = async (input: Parameters<typeof fetch>[0], init: RequestInit, who: CodexAccountCredentials): Promise<Response> => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
+    sentWith = { expiresAt: who.expiresAt, grantedAt: who.grantedAt, at: Date.now() };
     // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
     // meanwhile makes the answer's reading stale, and room it shows counts from this read's ticket.
     const grant = codexGrantKey(who);
@@ -1684,7 +1688,7 @@ async function forwardResponsesToCodexUntracked(
     try {
       onDone({ status, latencyMs: Date.now() - startedAt, upstreamTtfbMs: ttfbMs(), upstreamMs: upstreamMsNow(), inputTokens: usage?.input ?? 0, outputTokens: usage?.output ?? 0,
         cacheReadTokens: usage?.cacheRead ?? 0, cacheCreateTokens: usage?.cacheCreate ?? 0, reasoningTokens: usage?.reasoning ?? 0,
-        stream: true, model, alias: creds.alias, cache });
+        stream: true, model, alias: creds.alias, cache, sentWith });
     } catch { /* never break a served request */ }
   };
   if (body.stream !== true) {
@@ -1894,10 +1898,12 @@ async function forwardToCodexUntracked(
   // the rejected attempt was the seat's time too.
   let fetchStartedAt = 0;
   let upstreamHeadersAt = 0;
+  let sentWith: CodexForwardOutcome['sentWith'];
   // `who` is the login this attempt is sent with: a retry after a forced refresh may be another login (the
   // seat replaced meanwhile), and what its answer shows is that login's, not the first attempt's.
   const timedFetch = async (input: Parameters<typeof fetch>[0], init: RequestInit, who: CodexAccountCredentials): Promise<Response> => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
+    sentWith = { expiresAt: who.expiresAt, grantedAt: who.grantedAt, at: Date.now() };
     // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
     // meanwhile makes the answer's reading stale, and room it shows counts from this read's ticket.
     const grant = codexGrantKey(who);
@@ -1933,7 +1939,7 @@ async function forwardToCodexUntracked(
         inputTokens: usage?.input ?? 0, outputTokens: usage?.output ?? 0,
         cacheReadTokens: usage?.cacheRead ?? 0, cacheCreateTokens: usage?.cacheCreate ?? 0,
         reasoningTokens: usage?.reasoning ?? 0,
-        stream, model, alias: creds.alias, cache,
+        stream, model, alias: creds.alias, cache, sentWith,
       });
     }
     catch { /* a reporting failure must never break a served request */ }

@@ -1516,7 +1516,7 @@ export function formatLiveCodexListing(accounts: readonly LiveCodexSeat[], port:
     let state: string;
     if (a.status === 'refresh-failed') {
       const e = a.lastRefreshError;
-      const retry = a.refreshRetryInMs === undefined ? '' : a.refreshRetryInMs > 0 ? `, next try in ${Math.ceil(a.refreshRetryInMs / 1000)}s` : ', next try on its next request';
+      const retry = a.refreshRetryInMs === undefined ? '' : a.refreshRetryInMs > 0 ? `, next try in ${Math.ceil(a.refreshRetryInMs / 1000)}s` : ', may try again now';
       state = `refresh-failed (${e ? `${e.status}: ${e.message}` : 'token endpoint refused'}${retry}) — sign it in again: dario codex add ${a.alias} --force-reauth`;
     } else if (a.status === 'cooling') {
       state = `cooling ${Math.ceil(a.cooldownRemainingMs / 1000)}s — the backend declined it; selection skips it until then`;
