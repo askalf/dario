@@ -72,12 +72,15 @@ try {
     assert.equal(saved.provider, 'openai');
     const base = await start({ modelAliases: { saved: 'minimax:MiniMax-M2.7' } });
     const catalog = await (await realFetch(`${base}/v1/models`)).json();
-    assert.deepEqual(catalog.data.filter(m => m.owned_by === 'minimax').map(m => m.id), ['MiniMax-M3.1-Flash', 'MiniMax-M3']);
+    assert.deepEqual(catalog.data.filter(m => m.owned_by === 'minimax').map(m => m.id), ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3']);
     assert(catalog.data.some(m => m.id === 'saved'), 'saved aliases remain visible');
     const defaultRequest = await ask(base, { model: 'minimax', messages });
     assert.equal(defaultRequest.url, `${endpoint}/chat/completions`);
     assert.equal(defaultRequest.headers.Authorization, 'Bearer fixture-key');
     assert.deepEqual(defaultRequest.body, { model: 'MiniMax-M3.1-Flash', messages }, 'default relies on upstream adaptive/max defaults');
+    const m4 = await ask(base, { model: 'MiniMax-M4', messages, reasoning_effort: 'xhigh' });
+    assert.equal(m4.url, `${endpoint}/chat/completions`);
+    assert.deepEqual(m4.body, { model: 'MiniMax-M4', messages, reasoning_effort: 'xhigh' });
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
       const body = { model: 'MiniMax-M3.1-Flash', messages, thinking: { type: 'adaptive' }, reasoning_effort: effort, stream: true,
         tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }] };
