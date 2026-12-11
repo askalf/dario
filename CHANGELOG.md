@@ -13,6 +13,10 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.29.1] - 2026-12-11
+
+- **The bundled `Agent` and `Bash` tool definitions changed.** With the capture from Claude Code 2.1.341: `Agent` (input schema) and `Bash` (input schema).
+
 - **dario asks the ChatGPT backend for its model list as Codex CLI 0.177.1.** It asked as 0.167.0. The backend answers per client version, and `gpt-6.3-astra` is listed only from a newer one, so a request for it was refused as a model no provider lists. `gpt-6.3-astra` has its own row in the price table, at OpenAI's published rate ($8 in, $40 out, $0.40 cached per million tokens).
 
 ## [6.29.0] - 2026-12-11
