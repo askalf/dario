@@ -72,6 +72,10 @@ header('pricing: OpenAI rows, provider split, suffixes, fallbacks');
   check('the 6.2 pair has rows of its own, not gpt-6-astra\'s or the terra fallback',
     Object.hasOwn(OPENAI_PRICING, 'gpt-6.2-astra') && Object.hasOwn(OPENAI_PRICING, 'gpt-6.2-sol')
     && JSON.stringify(astra62) !== JSON.stringify(pricingRateFor('gpt-6-astra', T)));
+  const astra63 = pricingRateFor('gpt-6.3-astra:high', T);
+  check('gpt-6.3-astra has its own published rate ($8 in / $40 out, $0.40 cached, $10 cache write), effort suffix or not',
+    Object.hasOwn(OPENAI_PRICING, 'gpt-6.3-astra')
+    && astra63.input === 8 && astra63.output === 40 && astra63.cacheRead === 0.4 && astra63.cacheCreate === 10, JSON.stringify(astra63));
   const lunaCost = costOfTokens('gpt-6-luna', T, { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheCreateTokens: 0 });
   check('costOfTokens: 1M in + 1M out on gpt-6-luna = $0.60', Math.abs(lunaCost - 0.6) < 1e-9, lunaCost);
   const c = costOfTokens('claude-opus-5', T, { inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 });
