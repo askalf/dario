@@ -18,6 +18,7 @@
  * path already uses. No hardcoded client IDs here.
  */
 import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
@@ -1087,11 +1088,27 @@ export class AccountReauthLoginSeatError extends Error {
 }
 
 /**
- * Whether `alias` names the `login` seat's file. Any capitalization does: on a
- * case-insensitive file system (macOS by default) `Login.json` is `login.json`.
+ * Whether `alias` names the `login` seat's file: the name itself, or another
+ * capitalization that the file system opens as that same file (macOS and
+ * Windows fold case by default, so `Login.json` is `login.json` there). Where
+ * case is kept apart, `Login.json` is a seat of its own and is signed in again
+ * like any other. Same file means same device and inode: the name alone cannot
+ * tell the two kinds of volume apart.
  */
 export function isLoginSeatAlias(alias: string): boolean {
-  return alias.toLowerCase() === MIGRATED_LOGIN_ALIAS;
+  if (alias === MIGRATED_LOGIN_ALIAS) return true;
+  if (alias.toLowerCase() !== MIGRATED_LOGIN_ALIAS) return false;
+  const named = safeAliasPath(alias);
+  const login = safeAliasPath(MIGRATED_LOGIN_ALIAS);
+  if (!named || !login) return false;
+  try {
+    const a = statSync(named, { bigint: true });
+    const b = statSync(login, { bigint: true });
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    // One of the two names opens no file, so no file is shared.
+    return false;
+  }
 }
 
 function refuseLoginSeatReauth(alias: string, opts: AddAccountOptions): void {

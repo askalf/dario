@@ -1425,8 +1425,11 @@ export interface LiveSeat {
 export interface LivePayload { mode?: string; accounts?: LiveSeat[]; distinctWindows?: number }
 
 /**
- * Render the live pool listing. Pure — returns the lines rather than printing
- * them, so a legacy payload can be driven straight through it in a test.
+ * Render the live pool listing. Returns the lines rather than printing them, so
+ * a legacy payload can be driven straight through it in a test. It works from
+ * its arguments alone, with one exception: for a seat named by another
+ * capitalization of `login`, isLoginSeatAlias looks on disk for whether that is
+ * the login seat's file, to name the command that signs it in again.
  */
 export function formatLiveAccountsListing(payload: LivePayload, port: number, now: number): string[] {
   const seats = Array.isArray(payload.accounts) ? payload.accounts : [];

@@ -37,6 +37,9 @@ process.env.USERPROFILE = home;
 process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
 const accountsDir = join(home, '.dario', 'accounts');
 await mkdir(accountsDir, { recursive: true });
+// Whether this volume opens another capitalization of a name as the same file (macOS and Windows do by default).
+await writeFile(join(home, 'case-probe'), '');
+const foldsCase = await readFile(join(home, 'CASE-PROBE')).then(() => true, () => false);
 
 // The code names the account the sign-in is for (code-A, code-B); anything else is refused. The profile
 // lookup answers for the access token the exchange gave out, or 404 when `profileDown` is set.
@@ -262,8 +265,20 @@ header('the login seat is signed in again with dario login, not here');
   const refused = await rejects(reauth('login', 'code-A'));
   check('a sign-in again on the login seat is refused before any exchange', refused instanceof AccountReauthLoginSeatError && exchanges === before, String(refused));
   check('and the seat is untouched', (await readRaw('login')) === raw);
-  const capital = await rejects(reauth('Login', 'code-A'));
-  check('so is the same seat under another capitalization', capital instanceof AccountReauthLoginSeatError && exchanges === before, String(capital));
+  if (foldsCase) {
+    // Here Login.json is login.json: the same seat.
+    const capital = await rejects(reauth('Login', 'code-A'));
+    check('so is the same file under another capitalization', capital instanceof AccountReauthLoginSeatError && exchanges === before, String(capital));
+    check('and the seat is still untouched', (await readRaw('login')) === raw);
+  } else {
+    // Here Login.json is a file of its own: a seat like any other.
+    const old = await storeSeat('Login', 'A');
+    const creds = await reauth('Login', 'code-A');
+    const disk = await loadAccount('Login');
+    check('a separate seat named Login is signed in again like any other', exchanges === before + 1 && disk?.accessToken === creds.accessToken && disk.deviceId === old.deviceId, JSON.stringify(disk));
+    check('and the login seat is untouched by it', (await readRaw('login')) === raw);
+    await rm(seatPath('Login'));
+  }
   await rm(seatPath('login'));
 }
 
@@ -303,9 +318,17 @@ header('cli: accounts add names the flag, and the flag needs a seat');
   check('--force-reauth with --from-keychain exits 1 and says to pick one', keychain.code === 1 && /--force-reauth.*--from-keychain/.test(keychain.stderr), keychain.stderr);
   const login = await runCli(['accounts', 'add', 'login', '--force-reauth']);
   check('--force-reauth on the login seat exits 1 and names dario login', login.code === 1 && login.stderr.includes('dario login --force-reauth'), login.stderr);
-  const loginCap = await runCli(['accounts', 'add', 'Login', '--force-reauth']);
-  check('and under another capitalization', loginCap.code === 1 && loginCap.stderr.includes('dario login --force-reauth'), loginCap.stderr);
   await storeSeat('login', 'A');
+  const loginCap = await runCli(['accounts', 'add', 'Login', '--force-reauth']);
+  if (foldsCase) {
+    check('so does another capitalization of the same file', loginCap.code === 1 && loginCap.stderr.includes('dario login --force-reauth'), loginCap.stderr);
+  } else {
+    check('where case is kept apart, another capitalization is an alias with no seat', loginCap.code === 1 && /No account "Login" to sign in again/.test(loginCap.stderr) && !loginCap.stderr.includes('dario login --force-reauth'), loginCap.stderr);
+    await storeSeat('Login', 'A');
+    const capDup = await runCli(['accounts', 'add', 'Login']);
+    check('and a stored seat named Login is told to sign in again under its own name', capDup.code === 1 && capDup.stderr.includes('dario accounts add Login --force-reauth') && !capDup.stderr.includes('dario login --force-reauth'), capDup.stderr);
+    await rm(seatPath('Login'));
+  }
   const loginDup = await runCli(['accounts', 'add', 'login']);
   check('an add on the stored login seat names dario login to sign it in again', loginDup.code === 1 && loginDup.stderr.includes('dario login --force-reauth') && !loginDup.stderr.includes('accounts add login --force-reauth'), loginDup.stderr);
   await rm(seatPath('login'));
