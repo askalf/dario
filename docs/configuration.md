@@ -58,16 +58,16 @@ Halts the proxy when an upstream response reports `representative-claim: overage
 | Variable | Flag | Default | Notes |
 |---|---|---|---|
 | `DARIO_CODEX_USAGE_POLL_MS` | none | `1800000` (30 min) | how often the proxy checks for ChatGPT seats to re-read from `/backend-api/wham/usage` (no model call): a seat with no reading, or one older than this when checked, is read. It is a cadence, not a bound on age: a reading can be up to about twice this old before it is replaced. A seat that is serving is read from every answer, and from the endpoint only when its reset counts (`usage.resetCredits`, which answers never carry) are due; boot reads each seat once. `0` turns the background reads off and leaves the per-answer headers; the reset route and `GET /admin/codex/accounts?refresh=1` still read on demand. Floored at one minute |
-| `DARIO_CODEX_USAGE_URL` | — | derived from `DARIO_CODEX_BASE_URL` | the usage endpoint; `…/backend-api/wham/usage` beside the Responses base |
-| `DARIO_CODEX_RESET_CREDITS_URL` | — | derived from `DARIO_CODEX_BASE_URL` | the one-time reset list; `…/backend-api/wham/rate-limit-reset-credits` beside the Responses base, with `/consume` under it. Set apart from `DARIO_CODEX_USAGE_URL`, which it does not follow |
-| `DARIO_CODEX_CLIENT_VERSION` | — | `0.177.1` | the Codex CLI version dario names when it asks the ChatGPT backend which models an account may use. The backend answers per version: a model the plan includes is missing from `/v1/models` when the list is asked for as a CLI older than the one the model shipped with. Set it to the current `@openai/codex` release when a new model does not appear, and restart |
+| `DARIO_CODEX_USAGE_URL` | none | derived from `DARIO_CODEX_BASE_URL` | the usage endpoint; `…/backend-api/wham/usage` beside the Responses base |
+| `DARIO_CODEX_RESET_CREDITS_URL` | none | derived from `DARIO_CODEX_BASE_URL` | the one-time reset list; `…/backend-api/wham/rate-limit-reset-credits` beside the Responses base, with `/consume` under it. Set apart from `DARIO_CODEX_USAGE_URL`, which it does not follow |
+| `DARIO_CODEX_CLIENT_VERSION` | none | `0.177.1` | the Codex CLI version dario names when it asks the ChatGPT backend which models an account may use. The backend answers per version: a model the plan includes is missing from `/v1/models` when the list is asked for as a CLI older than the one the model shipped with. Set it to the current `@openai/codex` release when a new model does not appear, and restart |
 
 ## Multi-instance
 
 | Variable | Flag | Default | Notes |
 |---|---|---|---|
-| `DARIO_REFRESH_LOCK_URL` | — | unset | refresh-lock service; unset = single-instance behaviour. See [multi-instance.md](./multi-instance.md) |
-| `DARIO_REFRESH_LOCK_TOKEN` | — | unset | bearer for the lock service |
+| `DARIO_REFRESH_LOCK_URL` | none | unset | refresh-lock service; unset = single-instance behaviour. See [multi-instance.md](./multi-instance.md) |
+| `DARIO_REFRESH_LOCK_TOKEN` | none | unset | bearer for the lock service |
 | `DARIO_POOL_SHARED_STATE` | `--pool-shared-state` | off | share rate-limit readings and sticky bindings with the other instances through the lock service; fails open |
 | `DARIO_POOL_SHARED_STATE_INTERVAL_MS` | `--pool-shared-state-interval=MS` | `2000` | how often to pull peers' readings |
 | `DARIO_POOL_SHARED_ACCOUNTS` | `--pool-shared-accounts` | off | keep one list of Claude accounts across the instances through the lock service, merged at startup and every 15s, so a new replica starts with its peers' accounts and adds and removals reach every instance; the registry holds every seat's credentials; fails open ([details](./multi-instance.md#sharing-the-account-list)) |
@@ -153,15 +153,15 @@ The pool-strategy, fallback-model, alias and upstream-proxy vars live in [`comma
 
 | Variable | Flag | Notes |
 |---|---|---|
-| `DARIO_SUSPENDED_MODELS` | — | Filters families from `/v1/models` so it never advertises a model that 404s. |
+| `DARIO_SUSPENDED_MODELS` | none | Filters families from `/v1/models` so it never advertises a model that 404s. |
 | `DARIO_SKIP_FIELDS` | `--skip-fields=CSV` | Drop named fields from the outbound body. |
 
 ## Networking and caches
 
 | Variable | Flag | Default | Notes |
 |---|---|---|---|
-| `DARIO_DNS_RESULT_ORDER` | — | `ipv4first` | `verbatim` uses the resolver's own order. IPv4-first because an IPv6 answer is not universally routable. |
-| `DARIO_MODEL_CATALOG_TTL_MS` | — | `3600000` (1h) | How long `/v1/models` caches Anthropic's live catalog. Model launches are rare; shorten it if you are chasing one. |
+| `DARIO_DNS_RESULT_ORDER` | none | `ipv4first` | `verbatim` uses the resolver's own order. IPv4-first because an IPv6 answer is not universally routable. |
+| `DARIO_MODEL_CATALOG_TTL_MS` | none | `3600000` (1h) | How long `/v1/models` caches Anthropic's live catalog. Model launches are rare; shorten it if you are chasing one. |
 | `DARIO_USAGE_PORT` | `--port=N` | `3456` | Which proxy the `dario usage` subcommand queries. |
 
 ## Escape hatches
