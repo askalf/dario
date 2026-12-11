@@ -92,6 +92,21 @@ dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/ap
 dario proxy --pool-fallback=openrouter/anthropic/claude-3.5-sonnet
 ```
 
+### When every ChatGPT seat refuses: the API key
+
+`DARIO_CODEX_API_FALLBACK=<requests a day>` lets a GPT request that every ChatGPT seat refuses (a 429 or 5xx, or all of them cooling) go on to the OpenAI API backend added with `dario backend add`, under the same model name. It applies only to a request with no Claude target in the chain, so it is for clients that must stay on GPT (a named key whose allowlist holds only `gpt-*`, say); a request that can fall back to the Claude pool still does.
+
+```bash
+dario backend add openai --key=sk-...
+DARIO_CODEX_API_FALLBACK=400 dario proxy
+```
+
+- **Both wire shapes.** The request goes through the same translation the seats use, to the backend's `/responses`, so a Messages-shape client is served too. The key is sent as the bearer and nothing else: none of the ChatGPT account headers.
+- **A cap, per UTC day.** The value is the most requests a day sent this way; past it, the client gets dario's 429 that every provider is rate-limited (`x-dario-upstream-rejection: all-providers-rate-limited`), and the API is not called. The count is kept in memory and starts again when dario restarts, so set a spending limit on the API account as the hard stop.
+- **Never silent.** A response it served carries `x-dario-api-fallback: openai-api`, and the request log and `/analytics` record it under the account `openai-api`.
+- **The backend's answer is final.** Its own 429 (an empty balance, say) goes to the client; nothing is tried after it.
+- Unset, `0` or anything but a whole number turns it off. A MiniMax backend is never used for it.
+
 ## Family fallback
 
 `--family-fallback=<family=model,...>` (env `DARIO_FAMILY_FALLBACK`, config `familyFallback`) is for a pool that has room, but not for the family a request asks for. Fable is the case it was written for: it is metered on a seat's included credit (the `7d_oi` bucket), so once that credit is spent every Fable request is refused while the same seat still serves Opus. Without a fallback, Fable requests get `429` until the credit resets.

@@ -47,6 +47,14 @@ export interface CodexAccountCredentials {
    * it existed has none, which reads as older than any removal.
    */
   grantedAt?: number;
+  /**
+   * Set only on the stand-in a GPT request is sent through when every ChatGPT
+   * seat is out (DARIO_CODEX_API_FALLBACK): the OpenAI-compatible base the
+   * Responses request goes to, with `accessToken` holding that backend's API
+   * key. Never stored, so it is never a pool seat, never refreshed and never
+   * polled for usage.
+   */
+  apiBase?: string;
 }
 
 /** Same alias charset/traversal guard as accounts.ts's safeAliasPath. */

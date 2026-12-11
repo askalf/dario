@@ -1510,7 +1510,18 @@ export function sessionHeaderValue(key: string): string {
  * too, and the raw `/v1/responses` path sends it for the Codex CLI, whose
  * own headers dario does not forward.
  */
+/** Where a Responses request for this seat goes: the subscription backend, or an API-key backend's base. */
+export function codexResponsesUrl(creds: Pick<CodexAccountCredentials, 'apiBase'>): string {
+  return `${(creds.apiBase ?? CODEX_BACKEND_BASE_URL).replace(/\/+$/, '')}/responses`;
+}
+
 export function buildCodexHeaders(creds: CodexAccountCredentials, request: CodexRequestHeaderInput = {}): Record<string, string> {
+  // An API-key backend takes the bearer key alone: the ChatGPT account id,
+  // originator, beta flag and session routing headers belong to the
+  // subscription backend.
+  if (creds.apiBase) {
+    return { 'Content-Type': 'application/json', 'Accept': 'text/event-stream', 'Authorization': `Bearer ${creds.accessToken}` };
+  }
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'Accept': 'text/event-stream',
@@ -1677,7 +1688,7 @@ async function forwardResponsesToCodexUntracked(
       cache = { key: traceKey(key, false), ...cacheTrace.peek(traced) };
     }
   } catch { /* the trace is a reading, not a step of the request */ }
-  const target = `${CODEX_BACKEND_BASE_URL.replace(/\/$/, '')}/responses`;
+  const target = codexResponsesUrl(creds);
   const abort = new AbortController();
   let clientGone = false;
   let finished = false;
@@ -1694,7 +1705,7 @@ async function forwardResponsesToCodexUntracked(
     // it sends in the body.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
     let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
-    if (isCodexAuthFailure(upstream.status)) {
+    if (isCodexAuthFailure(upstream.status) && !activeCreds.apiBase) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
@@ -1951,7 +1962,7 @@ async function forwardToCodexUntracked(
       cache = { key: traceKey(key, derived), ...cacheTrace.peek(traced) };
     }
   } catch { /* the trace is a reading, not a step of the request */ }
-  const target = `${CODEX_BACKEND_BASE_URL.replace(/\/$/, '')}/responses`;
+  const target = codexResponsesUrl(creds);
 
   const abort = new AbortController();
   // Once the client is gone there is nobody left to write to, but the upstream
@@ -2001,7 +2012,7 @@ async function forwardToCodexUntracked(
     }, activeCreds);
     // An auth failure on a token the clock still trusts: refresh it once and
     // ask again, before any of the decline/report machinery below runs.
-    if (isCodexAuthFailure(upstream.status)) {
+    if (isCodexAuthFailure(upstream.status) && !activeCreds.apiBase) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {

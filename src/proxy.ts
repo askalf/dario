@@ -39,6 +39,7 @@ import { loadAllAccounts, loadAccount, saveAccount, refreshAccountToken, adoptSh
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
+import { codexApiFallbackSeat, codexApiFallbackCap, takeCodexApiFallbackSlot, codexApiFallbackUsedToday } from './codex-api-fallback.js';
 import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import type { ModelAllows, FallbackPolicy } from './claude-model.js';
 import { formatCacheTraceLine } from './cache-trace.js';
@@ -5749,12 +5750,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               console.log(`[dario] #${requestCount} the key's allowlist holds no model in the Claude half of the fallback chain, so this request does not fail over to the Claude pool`);
             }
             const canDefer = claudeTarget !== null && pool.size > 0 && !upstreamApiKey;
+            // DARIO_CODEX_API_FALLBACK: with no Claude target for this request, a
+            // GPT request every ChatGPT seat refuses goes on to the configured
+            // OpenAI API backend under the same model name, up to the day's cap.
+            const apiFallback = claudeTarget === null && !upstreamApiKey ? codexApiFallbackSeat(openaiBackend) : null;
+            const seatsMayDecline = canDefer || apiFallback !== null;
             // DEV-f66b131c: an account still inside its 429 cool-down is not
             // asked again. Skipping straight to the Claude half of the chain is
             // the whole saving — the doomed attempt was spending quota on BOTH
             // accounts to rediscover a limit the previous request already found.
             const codexAvailable = canAttempt('codex', attemptedProviders, providerCooldowns);
-            if (!codexAvailable && !canDefer) {
+            if (!codexAvailable && !seatsMayDecline) {
               // Nothing else in the chain can pick this up, so an attempt could
               // only rediscover the limit. One verdict, no upstream request.
               writeAllProvidersRateLimited(['codex']);
@@ -5892,14 +5898,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     rawRes, withResponsesEffort({ ...responsesBodyRaw, model: rawModel }, effortForCodex(requestEffort ?? keyDefaultEffort)),
                     codexSeat, corsOrigin, SECURITY_HEADERS,
                     upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
-                    codexOnDecline, canDefer || codexPeer !== null,
+                    codexOnDecline, seatsMayDecline || codexPeer !== null,
                     { queueMs, arrivedAt },
                   );
                 } else {
                   served = await forwardToCodex(
                     req, res, body, codexSeat, corsOrigin, SECURITY_HEADERS,
                     upstreamTimeoutMs, verbose, isOpenAI ? 'openai' : 'anthropic',
-                    codexFetch, canDefer || codexPeer !== null,
+                    codexFetch, seatsMayDecline || codexPeer !== null,
                     codexOnDone,
                     codexOnDecline,
                     // dario#1260 — the effort named by the model-name suffix stripped
@@ -5923,6 +5929,35 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             if (served) {
               // A provider that just served is not rate-limited.
               providerCooldowns.clear('codex');
+              return;
+            }
+            if (apiFallback) {
+              if (!takeCodexApiFallbackSlot()) {
+                console.log(`[dario] #${codexReq} every codex seat declined and the API fallback's ${codexApiFallbackCap()} requests for today are spent`);
+                writeAllProvidersRateLimited(['codex']);
+                return;
+              }
+              console.log(`[dario] #${codexReq} every codex seat declined -> ${apiFallback.alias} (${apiFallback.apiBase}) as ${rawModel}, ${codexApiFallbackUsedToday()} of ${codexApiFallbackCap()} today`);
+              res.setHeader('x-dario-api-fallback', apiFallback.alias);
+              // No decline here: the backend's own answer, a 429 included, is the client's.
+              if (isResponses && responsesBodyRaw) {
+                await forwardResponsesToCodex(
+                  rawRes, withResponsesEffort({ ...responsesBodyRaw, model: rawModel }, effortForCodex(requestEffort ?? keyDefaultEffort)),
+                  apiFallback, corsOrigin, SECURITY_HEADERS,
+                  upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
+                  undefined, false,
+                  { queueMs, arrivedAt },
+                );
+              } else {
+                await forwardToCodex(
+                  req, res, body, apiFallback, corsOrigin, SECURITY_HEADERS,
+                  upstreamTimeoutMs, verbose, isOpenAI ? 'openai' : 'anthropic',
+                  codexFetch, false, codexOnDone, undefined,
+                  effortForCodex(requestEffort ?? codexKeyEffort),
+                  codexGuard,
+                  { queueMs, arrivedAt },
+                );
+              }
               return;
             }
             if (codexAvailable) attemptedProviders.add('codex');
