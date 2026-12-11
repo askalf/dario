@@ -286,19 +286,23 @@ header('dario login finds the login seat by the file it opens');
 {
   // The refusal above sends a Login seat to dario login. Where the file system folds case, a seat first
   // added as Login is the file login opens, and dario login re-syncs it; where it keeps case apart,
-  // Login.json is a seat of its own and dario login leaves it alone.
+  // Login.json is a seat of its own and dario login leaves it alone. A proxy start re-syncs only a file
+  // listed as login on either kind of volume: the stored credentials here are another account's.
   const old = await storeSeat('Login', 'A');
+  const raw = await readRaw('Login');
   const fresh = { accessToken: 'at-login-fresh', refreshToken: 'rt-login-fresh', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'] };
   const credsFile = join(home, '.dario', 'credentials.json');
   await writeFile(credsFile, JSON.stringify({ claudeAiOauth: fresh }, null, 2));
   _clearCredentialsCacheForTest();
-  const result = await resyncLoginFromCredentialsIfStale();
+  const atStart = await resyncLoginFromCredentialsIfStale();
+  check('a proxy start leaves a seat listed as Login alone', atStart === 'no-login' && (await readRaw('Login')) === raw, atStart);
+  const result = await resyncLoginFromCredentialsIfStale({ afterLogin: true });
   const disk = await loadAccount('Login');
   if (foldsCase) {
-    check('a seat stored as Login.json takes the fresh login', result === 'resynced' && disk?.refreshToken === 'rt-login-fresh', `${result} ${JSON.stringify(disk)}`);
+    check('after dario login a seat stored as Login.json takes the fresh login', result === 'resynced' && disk?.refreshToken === 'rt-login-fresh', `${result} ${JSON.stringify(disk)}`);
     check('and keeps the alias it is stored under', disk?.alias === 'Login', disk?.alias);
   } else {
-    check('a separate seat named Login is not the login seat', result === 'no-login' && disk?.refreshToken === old.refreshToken, `${result} ${JSON.stringify(disk)}`);
+    check('a separate seat named Login is not the login seat after dario login either', result === 'no-login' && disk?.refreshToken === old.refreshToken, `${result} ${JSON.stringify(disk)}`);
   }
   await rm(seatPath('Login'));
   await rm(credsFile);

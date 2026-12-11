@@ -122,7 +122,7 @@ async function materializeLoginPool(): Promise<void> {
     // move accounts/login.json aside for dario to rebuild it). Re-sync the
     // snapshot from the fresh credentials.json so login updates the pool store
     // for the matching account.
-    const resync = await resyncLoginFromCredentialsIfStale();
+    const resync = await resyncLoginFromCredentialsIfStale({ afterLogin: true });
     if (resync === 'resynced') {
       console.log('  Pool: re-synced the `login` account with the fresh credentials.');
     }

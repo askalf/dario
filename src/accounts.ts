@@ -1406,7 +1406,7 @@ export async function ensureLoginCredentialsInPool(
  * `credentials.json` (or whichever store loadCredentials finds), and
  * re-sync if they differ. Returns one of:
  *   - 'no-pool'      : accounts/ is empty (pool inactive), nothing to do
- *   - 'no-login'     : pool active but no seat file that `login` opens:
+ *   - 'no-login'     : pool active but no `login` seat (see `afterLogin`):
  *                       back-fill was never run, nothing to do
  *   - 'no-creds'     : login.json exists but no current credentials
  *                       reachable to compare against — leave alone
@@ -1438,14 +1438,18 @@ export async function ensureLoginCredentialsInPool(
  * e.g. after `accounts remove` shrinks a migrated pool back to just the
  * back-filled snapshot.
  */
-export async function resyncLoginFromCredentialsIfStale(): Promise<
+export async function resyncLoginFromCredentialsIfStale(opts: { afterLogin?: boolean } = {}): Promise<
   'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale'
 > {
   const aliases = await listAccountAliases();
   if (aliases.length === 0) return 'no-pool';
+  // A proxy start re-syncs only a file listed as `login`: a seat listed under
+  // another spelling can hold another account than the stored credentials.
+  // Right after `dario login` (`afterLogin`) the seat is the file `login`
+  // opens, which where the file system folds case can be a seat stored as
+  // Login.json; it keeps the alias it is stored under.
+  if (!opts.afterLogin && !aliases.includes(MIGRATED_LOGIN_ALIAS)) return 'no-login';
 
-  // The seat is the file `login` opens. Where the file system folds case that
-  // can be a seat stored as Login.json, which keeps the alias it is stored under.
   const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
   if (!loginAcc) return 'no-login';
   const storedAlias = typeof loginAcc.alias === 'string' && isLoginSeatAlias(loginAcc.alias) ? loginAcc.alias : MIGRATED_LOGIN_ALIAS;
