@@ -118,11 +118,11 @@ await startProxy({ port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthro
 
 let last = null;
 const { encodeKeyModelsHeader } = await import('../dist/proxy.js');
-const askMessages = async (keyModels) => {
+const askMessages = async (keyModels, extra) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', ...(keyModels ? { 'x-dario-key-models': encodeKeyModelsHeader(keyModels) } : {}) },
-    body: JSON.stringify({ model: SLUG, max_tokens: 16, messages: [{ role: 'user', content: `probe ${Math.random()}` }] }),
+    body: JSON.stringify({ model: SLUG, max_tokens: 16, messages: [{ role: 'user', content: `probe ${Math.random()}` }], ...extra }),
   });
   const text = await r.text().catch(() => '');
   last = { status: r.status, via: r.headers.get('x-dario-api-fallback'), marker: r.headers.get('x-dario-upstream-rejection'), text };
@@ -162,9 +162,12 @@ header('a seat 429 is answered by the API backend in the same request');
 header('with the seat cooling, the next request goes straight to the API');
 {
   const before = seen.seat;
-  const r = await askMessages();
+  // High reasoning effort: the seats' translation adds 50000 tokens of headroom,
+  // which must not reach the paid key.
+  const r = await askMessages(undefined, { max_tokens: 1024, thinking: { type: 'enabled', budget_tokens: 20000 } });
   check('served', r.status === 200 && r.via === 'openai-api', JSON.stringify(r).slice(0, 200));
   check('the cooling seat was not asked again', seen.seat === before, `${before} -> ${seen.seat}`);
+  check('with high reasoning effort, the client\'s output limit is kept', seen.api.at(-1)?.maxOut === 1024, JSON.stringify(seen.api.at(-1)));
 }
 
 header('a stateless Responses-shape client is served the same way');
@@ -198,6 +201,8 @@ header('a Responses request that may belong to a stored thread does not go to th
   check('an input item that is only an id: 429, no fallback', idOnly.status === 429 && idOnly.via === null, JSON.stringify(idOnly).slice(0, 200));
   const byFile = await askResponses({ store: false, input: [{ role: 'user', content: [{ type: 'input_text', text: 'see' }, { type: 'input_image', file_id: 'file_seat_1' }] }] });
   check('an image by file id: 429, no fallback', byFile.status === 429 && byFile.via === null, JSON.stringify(byFile).slice(0, 200));
+  const cited = await askResponses({ store: false, input: [fresh, { role: 'assistant', content: [{ type: 'output_text', text: 'see the file', annotations: [{ type: 'file_citation', file_id: 'file_seat_1', index: 0 }] }] }, fresh] });
+  check('a replayed answer citing a file: 429, no fallback', cited.status === 429 && cited.via === null, JSON.stringify(cited).slice(0, 200));
   const sealed = await askResponses({ store: false, input: [fresh, { type: 'reasoning', summary: [], encrypted_content: 'sealed-by-the-seat' }, fresh] });
   check('a reasoning item sealed by the seat: 429, no fallback', sealed.status === 429 && sealed.via === null, JSON.stringify(sealed).slice(0, 200));
   const vectors = await askResponses({ store: false, tools: [{ type: 'file_search', vector_store_ids: ['vs_seat_1'] }] });

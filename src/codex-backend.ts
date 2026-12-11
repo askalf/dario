@@ -1972,8 +1972,15 @@ async function forwardToCodexUntracked(
   });
   // The public Responses API takes the output limit the subscription backend
   // rejects; on a per-token key it is what keeps the bill to what the client asked for.
+  // It is never above the client's own explicit limit: the translator's reasoning
+  // headroom (max_tokens + up to 50000 at high effort) is not sent to a paid key.
   const outputLimit = (upstreamBody as Record<string, unknown>).max_output_tokens;
-  if (apiKeySeatBase(creds) !== undefined && outputLimit !== undefined) scrubbed.max_output_tokens = outputLimit;
+  if (apiKeySeatBase(creds) !== undefined && outputLimit !== undefined) {
+    const clientLimit = isAnthropic ? parsed.max_tokens : (parsed.max_completion_tokens ?? parsed.max_tokens);
+    scrubbed.max_output_tokens = typeof outputLimit === 'number' && typeof clientLimit === 'number' && clientLimit > 0
+      ? Math.min(outputLimit, clientLimit)
+      : outputLimit;
+  }
   // What this request shares with the previous one on its key, for the
   // analytics row and the log line (src/cache-trace.ts). Hashes only, and a
   // failure here never costs the request. Compared here, remembered only once

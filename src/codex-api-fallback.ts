@@ -50,13 +50,21 @@ export function codexApiFallbackBackend(all: readonly BackendCredentials[]): Bac
 const SELF_CONTAINED_TOOLS = new Set(['function', 'custom', 'local_shell', 'web_search', 'web_search_preview']);
 const TEXT_PARTS = new Set(['input_text', 'output_text']);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isEmptyList = (v: unknown): boolean => v === undefined || (Array.isArray(v) && v.length === 0);
+
+// A text part carries its text and nothing else: an annotation (a file citation,
+// say) can name a resource of the seat's account, so a part with any is not inline.
+function inlineTextPart(p: unknown): boolean {
+  if (!isObject(p) || !TEXT_PARTS.has(p.type as string) || typeof p.text !== 'string') return false;
+  return Object.keys(p).every((k) => k === 'type' || k === 'text' || ((k === 'annotations' || k === 'logprobs') && isEmptyList(p[k])));
+}
 
 function selfContainedItem(item: unknown): boolean {
   if (!isObject(item) || item.id !== undefined) return false;
   switch (item.type ?? 'message') {
     case 'message':
       return typeof item.role === 'string' && (typeof item.content === 'string'
-        || (Array.isArray(item.content) && item.content.every((p) => isObject(p) && TEXT_PARTS.has(p.type as string) && typeof p.text === 'string')));
+        || (Array.isArray(item.content) && item.content.every(inlineTextPart)));
     case 'function_call':
     case 'custom_tool_call':
       return typeof item.call_id === 'string' && typeof item.name === 'string'
