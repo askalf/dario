@@ -1438,14 +1438,27 @@ export async function ensureLoginCredentialsInPool(
  * e.g. after `accounts remove` shrinks a migrated pool back to just the
  * back-filled snapshot.
  */
-export async function resyncLoginFromCredentialsIfStale(): Promise<
+export async function resyncLoginFromCredentialsIfStale(opts: {
+  /**
+   * Also take a seat listed under another spelling of `login` that opens the
+   * same file (isLoginSeatAlias: `Login.json` where the file system folds
+   * case), keeping the name it is stored under. Only `dario login
+   * --force-reauth` asks for it, the recovery `accounts add Login
+   * --force-reauth` points to; startup and the other login paths look for
+   * `login` alone, so they never put credentials.json under another name.
+   */
+  foldedSpelling?: boolean;
+} = {}): Promise<
   'no-pool' | 'no-login' | 'no-creds' | 'in-sync' | 'resynced' | 'creds-stale'
 > {
   const aliases = await listAccountAliases();
   if (aliases.length === 0) return 'no-pool';
-  if (!aliases.includes(MIGRATED_LOGIN_ALIAS)) return 'no-login';
+  const stored = aliases.includes(MIGRATED_LOGIN_ALIAS)
+    ? MIGRATED_LOGIN_ALIAS
+    : opts.foldedSpelling ? aliases.find((a) => isLoginSeatAlias(a)) : undefined;
+  if (!stored) return 'no-login';
 
-  const loginAcc = await loadAccount(MIGRATED_LOGIN_ALIAS);
+  const loginAcc = await loadAccount(stored);
   if (!loginAcc) return 'no-login';
 
   const creds = await loadCredentials();
@@ -1476,7 +1489,7 @@ export async function resyncLoginFromCredentialsIfStale(): Promise<
   // preserving deviceId/accountUuid (they don't rotate with token refresh;
   // they're pool-internal identity).
   await saveAccount({
-    alias: MIGRATED_LOGIN_ALIAS,
+    alias: stored,
     accessToken: tok.accessToken,
     refreshToken: tok.refreshToken,
     expiresAt: tok.expiresAt,

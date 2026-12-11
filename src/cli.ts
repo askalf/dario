@@ -107,7 +107,7 @@ const command = positionalArgs[0] ?? DEFAULT_COMMAND;
 // the token lineage (see ensureLoginCredentialsInPool). Best-effort — a failure
 // here shouldn't fail an otherwise-successful login; the proxy back-fills again
 // at startup.
-async function materializeLoginPool(): Promise<void> {
+async function materializeLoginPool(opts: { forceReauth?: boolean } = {}): Promise<void> {
   try {
     const alias = await ensureLoginCredentialsInPool();
     if (alias) {
@@ -122,7 +122,9 @@ async function materializeLoginPool(): Promise<void> {
     // move accounts/login.json aside for dario to rebuild it). Re-sync the
     // snapshot from the fresh credentials.json so login updates the pool store
     // for the matching account.
-    const resync = await resyncLoginFromCredentialsIfStale();
+    // After --force-reauth the login seat is also found where it is listed as `Login`
+    // on a case-folding volume (the seat `accounts add Login --force-reauth` refuses).
+    const resync = await resyncLoginFromCredentialsIfStale({ foldedSpelling: opts.forceReauth === true });
     if (resync === 'resynced') {
       console.log('  Pool: re-synced the `login` account with the fresh credentials.');
     }
@@ -210,7 +212,7 @@ async function login() {
 
     console.log('  Login successful!');
     console.log(`  Token expires in ${expiresIn} minutes (auto-refreshes).`);
-    await materializeLoginPool();
+    await materializeLoginPool({ forceReauth });
     console.log('');
     if (noProxy) {
       console.log('  (--no-proxy / --manual: credentials saved, proxy not started.)');

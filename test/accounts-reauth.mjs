@@ -16,7 +16,7 @@
  * Nothing leaves the machine.
  */
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,7 +78,7 @@ globalThis.fetch = async (url, init) => {
   return json(404, {});
 };
 
-const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, backfillIdentity, AccountReauthLoginSeatError, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
+const { completeAddAccount, loadAccount, refreshAccountToken, flushSeatTokens, backfillIdentity, resyncLoginFromCredentialsIfStale, AccountReauthLoginSeatError, AccountReauthMismatchError, AccountReauthSeatMissingError, AccountReauthUnconfirmedError } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
 
 const seatPath = (alias) => join(accountsDir, `${alias}.json`);
@@ -280,6 +280,37 @@ header('the login seat is signed in again with dario login, not here');
     await rm(seatPath('Login'));
   }
   await rm(seatPath('login'));
+}
+
+header('dario login --force-reauth reaches a login seat stored as Login');
+{
+  // The recovery the refusal above names: dario login writes credentials.json, then the resync updates the
+  // reserved seat. Here the directory entry is spelled Login.json, as for a seat first added as `Login`.
+  await storeSeat('Login', 'A');
+  const entries = await readdir(accountsDir);
+  const credsPath = join(home, '.dario', 'credentials.json');
+  const fresh = { accessToken: 'at-login-again', refreshToken: 'rt-login-again', expiresAt: Date.now() + 8 * 3_600_000, scopes: ['user:inference'], grantedAt: Date.now() };
+  await writeFile(credsPath, JSON.stringify({ claudeAiOauth: fresh }, null, 2));
+  _clearCredentialsCacheForTest();
+  // Startup (and every login path but --force-reauth) asks for `login` alone: newer credentials of
+  // whatever account Claude Code holds are not put under a seat listed as Login.
+  const raw = await readRaw('Login');
+  const atStartup = await resyncLoginFromCredentialsIfStale();
+  check('a resync without the explicit recovery leaves a seat listed as Login alone', atStartup === 'no-login' && (await readRaw('Login')) === raw, atStartup);
+  const result = await resyncLoginFromCredentialsIfStale({ foldedSpelling: true });
+  const disk = JSON.parse((await readRaw('Login')) ?? '{}');
+  if (foldsCase) {
+    check('the directory entry is spelled Login.json', entries.includes('Login.json') && !entries.includes('login.json'), JSON.stringify(entries));
+    check('the resync after dario login --force-reauth finds it as the login seat', result === 'resynced', result);
+    check('and stores the new sign-in under the alias it is stored as', disk.refreshToken === 'rt-login-again' && disk.alias === 'Login' && disk.deviceId === 'device-Login', JSON.stringify(disk));
+    check('which keeps its directory entry', (await readdir(accountsDir)).includes('Login.json'));
+  } else {
+    // Where case is kept apart, Login.json is a seat of its own and not the login seat.
+    check('a separate seat named Login is not the login seat', result === 'no-login' && disk.refreshToken === 'rt-old-Login', `${result} ${JSON.stringify(disk)}`);
+  }
+  await rm(seatPath('Login'));
+  await rm(credsPath);
+  _clearCredentialsCacheForTest();
 }
 
 header('a sign-in again keeps the alias the seat is stored under');
