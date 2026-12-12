@@ -114,8 +114,34 @@ header('maxTested is read only from the one declaration');
       && maxTestedOf(`if (useShell && /[&"'\`]/.test(bin)) f();\n${plain}`) === '2.1.346'
       && maxTestedOf(`const re = /a\\/*b/g;\n${plain}`) === '2.1.346');
   check('a division followed by a string is a division', maxTestedOf(`const x = a / b + '/';\nconst y = (a) / 2;\n${plain}`) === '2.1.346');
-  check('a / after ) or } that reads two ways around a quote: null',
-    maxTestedOf(`if (x) /'/.test(y);\n${plain}`) === null && maxTestedOf(`{ }\n/"/.test(y);\n${plain}`) === null);
+  check("a quote in a regular expression after if (...) is the expression's, and a / after } that could close as one is null",
+    maxTestedOf(`if (x) /'/.test(y);\n${plain}`) === '2.1.346' && maxTestedOf(`{ }\n/"/.test(y);\n${plain}`) === null);
+  // #2061's second review: after any `)` the scan chose division, so in `if (true) /[/*]/` it read
+  // the expression's `/*` as a comment, which ran into a string and showed the copy there.
+  const afterSlash = (prefix, rest = ".test('');") => `${prefix}/[/*]/${rest}\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }; /*"; // */\n`;
+  check('a / after the ) of if, while or for opens a regular expression',
+    ['if (true) ', 'while (false) ', 'for (;false;) ', 'for await (const z of y) '].every((p) => maxTestedOf(afterSlash(p)) === '2.1.400'), String(maxTestedOf(afterSlash('if (true) '))));
+  check('after any other ) on its line, a division',
+    maxTestedOf(`const s = Date.now() / 1000; // seconds, /*\n${plain}`) === '2.1.346' && maxTestedOf(`const q = x.if(1) / 2; // /*\n${plain}`) === '2.1.346');
+  check('a / that may open a statement after a line break (a type annotation, a bare let, an import) and could close as a regular expression: null',
+    ['let x: string\n', 'let x\n', "import a from 'b'\n"].every((p) => maxTestedOf(afterSlash(p)) === null));
+  check('so is one after }, a > that is not => (a cast), or of, void, await or yield',
+    ['{}\n', 'const q = <RegExp>', 'void ', 'await '].every((p) => maxTestedOf(afterSlash(p, ';')) === null)
+      && maxTestedOf(afterSlash('for (const m of ', ".exec('') ?? []) f(m);")) === null
+      && maxTestedOf(afterSlash('function* g() { yield ', '; }')) === null);
+  check('a division that starts a line is null where a regular expression would close on that line too, and read where none would',
+    maxTestedOf(`${plain}const r = total\n  / count; // per item\n`) === null && maxTestedOf(`${plain}const r = total\n  / count;\n`) === '2.1.346');
+  check('after export default a / opens a regular expression, and after a property named default it divides',
+    maxTestedOf(afterSlash('export default ', ';')) === '2.1.400' && maxTestedOf(`const q = mod.default / 2; // /*\n${plain}`) === '2.1.346');
+  check('after a prefix ! or ++ a / opens a regular expression, and after a postfix one it divides',
+    maxTestedOf(afterSlash('if (!', ".test('')) f();")) === '2.1.400' && maxTestedOf(afterSlash('x\n++', '.lastIndex;')) === '2.1.400'
+      && maxTestedOf(`const q = x! / 2; // /*\n${plain}`) === '2.1.346' && maxTestedOf(`x++ / 2; // /*\n${plain}`) === '2.1.346');
+  const bang = `#! /*\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' }; // */ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };\n`;
+  check('a hashbang line is a comment, after a byte order mark or none', maxTestedOf(bang) === '2.1.400' && maxTestedOf(`\uFEFF${bang}`) === '2.1.400');
+  check('a merge conflict marker: null', maxTestedOf(`${plain}<<<<<<< HEAD\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> branch\n`) === null);
+  check('a declaration inside a function, a block or a namespace is not the export: null',
+    maxTestedOf(`function f() {\n${plain}}\n`) === null && maxTestedOf(`{\n${plain}}\n`) === null && maxTestedOf(`namespace N {\n${plain}}\n`) === null);
+  check('an unmatched ): null', maxTestedOf(`${plain}f(x));\n`) === null);
   check('a backslash in code (an escaped identifier): null',
     maxTestedOf(`${plain}export const SUPPORTED_CC_R\\u0041NGE_COPY = 1;\n`) === null
       && maxTestedOf(decl("  min: '1.0.0',\n  maxTested: '2.1.346',").replace('SUPPORTED_CC_RANGE', 'SUPPORTED_CC_R\\u0041NGE')) === null);

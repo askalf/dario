@@ -22,8 +22,16 @@ export const isPlainVersion = (v) => typeof v === 'string' && /^\d+\.\d+\.\d+(?!
 // hold an unescaped CR or LF, so a scanner that knows only LF reads past where TypeScript stops.
 const isLineTerminator = (c) => c === '\n' || c === '\r' || c === '\u2028' || c === '\u2029';
 const isWordChar = (c) => /[\w$]/.test(c) || (c > '\x7f' && !/\s/.test(c));
-// After one of these words a `/` starts a regular expression; after any other word, a division.
-const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+// What a `/` straight after a word is. After these keywords it opens a regular expression.
+const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'instanceof', 'in', 'new', 'delete', 'throw', 'case', 'do', 'else', 'default', 'extends']);
+// Each of these is an operator in one place and a name (or, for `void`, a type) in another, so a
+// `/` after it can be either. After any other word, and after a property name, it divides.
+const EITHER_AFTER_WORD = new Set(['of', 'await', 'yield', 'void']);
+// A `)` that closes the parenthesis after one of these ends a statement's head, so a statement,
+// which a regular expression can open, follows it.
+const HEAD_WORDS = new Set(['if', 'while', 'for', 'with']);
+// A merge conflict marker at the start of a line, whose fenced lines TypeScript skips.
+const CONFLICT_MARKER = /(?:^|[\n\r\u2028\u2029])(?:<{7}|\|{7}|={7}|>{7})/;
 
 /**
  * The source split into what TypeScript reads as code and what it reads as
@@ -35,8 +43,9 @@ const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 
  *              expressions kept), so a name found in it is a name in code
  *   ambiguous  true when the scan met something it cannot place for certain:
  *              an unterminated comment or literal, a backslash in code (an
- *              escaped identifier), or a `/` after `)` or `}` that reads one way
- *              as a division and another as a regular expression
+ *              escaped identifier), an unmatched `)`, a merge conflict marker,
+ *              or a `/` that TypeScript's grammar may read either as a division
+ *              or as a regular expression, where both readings fit the line
  *
  * Line terminators are kept in both, so every offset into either is an offset
  * into the source.
@@ -44,16 +53,28 @@ const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 
 export function scanSource(source) {
   let code = '';
   let mask = '';
-  let ambiguous = false;
+  let ambiguous = CONFLICT_MARKER.test(source);
   const keep = (s) => { code += s; mask += s; };
   const comment = (s) => { const b = s.replace(/[^\n\r\u2028\u2029]/g, ' '); code += b; mask += b; };
   const literal = (s) => { code += s; mask += s.replace(/[^\n\r\u2028\u2029]/g, ' '); };
   const n = source.length;
   // The brace depth inside each `${` still open, innermost last.
   const templates = [];
-  // The last significant token of code, for telling a regular expression from a division.
-  let last = { kind: 'punct', text: '(' };
+  // For each `(` still open, whether it opens a statement's head.
+  const parens = [];
+  // The last two tokens of code. `slash` is what a `/` straight after the last would be, on its
+  // line (see the `/` branch below).
+  let last = { kind: 'punct', text: ';', slash: 'regex' };
+  let before = last;
+  // Whether a line terminator stands between the last token and the scan.
+  let newline = false;
   let i = 0;
+  const token = (kind, text, slash, extra) => { before = last; last = { kind, text, slash, ...extra }; newline = false; };
+  const slashHere = () => (last.slash === 'division' && newline ? 'either' : last.slash);
+  // A `++`, `--` or `!` straight after an operand on its line is postfix (`!` is TypeScript's
+  // non-null), and divides like one; after a line break, or where a `/` would open a regular
+  // expression, it is prefix, and an expression follows it.
+  const prefixOrPostfix = () => (last.slash === 'division' && newline ? 'regex' : last.slash);
 
   // A template literal's text, from just after its opening backtick or a `}` that closes one of
   // its expressions, to its closing backtick or the next `${`.
@@ -64,8 +85,8 @@ export function scanSource(source) {
     literal(source.slice(i, j));
     i = j;
     if (i >= n) { ambiguous = true; return; }
-    if (source[i] === '`') { keep('`'); i += 1; last = { kind: 'literal' }; }
-    else { keep('${'); i += 2; templates.push(0); last = { kind: 'punct', text: '(' }; }
+    if (source[i] === '`') { keep('`'); i += 1; token('literal', '`', 'division'); }
+    else { keep('${'); i += 2; templates.push(0); token('punct', '${', 'regex'); }
   };
 
   // The end of a regular expression literal opening at `start`: the offset of its closing `/`, or
@@ -82,6 +103,17 @@ export function scanSource(source) {
     return -1;
   };
 
+  // A hashbang, which TypeScript reads as a comment, opens the file or follows its byte order mark.
+  const hashbang = /^\uFEFF?#!/.exec(source);
+  if (hashbang) {
+    i = hashbang[0].length - 2;
+    keep(source.slice(0, i));
+    let j = i;
+    while (j < n && !isLineTerminator(source[j])) j++;
+    comment(source.slice(i, j));
+    i = j;
+  }
+
   while (i < n) {
     const c = source[i];
     const d = source[i + 1];
@@ -94,6 +126,7 @@ export function scanSource(source) {
       const e = source.indexOf('*/', i + 2);
       if (e < 0) ambiguous = true;
       const j = e < 0 ? n : e + 2;
+      if (/[\n\r\u2028\u2029]/.test(source.slice(i, j))) newline = true;
       comment(source.slice(i, j));
       i = j;
     } else if (c === "'" || c === '"') {
@@ -104,7 +137,7 @@ export function scanSource(source) {
       literal(source.slice(i + 1, j));
       if (j < n && source[j] === c) keep(c);
       i = Math.min(j + 1, n);
-      last = { kind: 'literal' };
+      token('literal', c, 'division');
     } else if (c === '`') {
       keep('`');
       i += 1;
@@ -118,25 +151,35 @@ export function scanSource(source) {
       if (templates.length > 0) templates[templates.length - 1] += c === '{' ? 1 : -1;
       keep(c);
       i += 1;
-      last = { kind: 'punct', text: c };
+      // A `}` ends a block (a statement follows) or an object or function expression (an
+      // operator follows), and only the grammar says which.
+      token('punct', c, c === '{' ? 'regex' : 'either');
     } else if (c === '/') {
-      const division = last.kind === 'number' || last.kind === 'literal'
-        || (last.kind === 'word' && !REGEX_AFTER_WORD.has(last.text))
-        || (last.kind === 'punct' && [')', ']', '}', '++', '--'].includes(last.text));
+      // A `/` divides after an operand and opens a regular expression anywhere else, and the two
+      // readings part on what follows: a quote, `/*` or `//` inside one is a literal or a comment
+      // in the other. Each token notes what a `/` straight after it, on its line, would be:
+      //   division  after a number, a literal, a name, a property name, `]`, a `)` that does not
+      //             close a statement's head, and a postfix `++`, `--` or `!` (non-null)
+      //   regex     after any other punctuator, `=>`, the `)` of `if (...)`, `while (...)`,
+      //             `for (...)` or `with (...)`, a prefix `++`, `--` or `!`, and the keywords
+      //             in REGEX_AFTER_WORD
+      //   either    after `}`, a `>` that is not `=>` (a comparison, or the end of type
+      //             arguments), and the words in EITHER_AFTER_WORD
+      // A line break turns division into either: a statement can end there (`let x: string`,
+      // an import, `let x`), and the `/` then opens the next one. Where it is either and a
+      // regular expression would close on the line, the scan cannot tell which TypeScript reads;
+      // where none would, a division is the only reading that parses.
       const end = regexEnd(i);
-      if (division) {
-        // After `)` or `}` a regular expression can also start (`if (x) /re/`, a block, then
-        // /re/). The two readings part only where the regex reading's body holds a quote or a
-        // backtick, which the division reading would open as a literal.
-        if ((last.text === ')' || last.text === '}') && end > i && /['"`]/.test(source.slice(i + 1, end))) ambiguous = true;
+      let reading = slashHere();
+      if (reading === 'either') {
+        if (end > i) ambiguous = true;
+        reading = 'division';
+      }
+      if (reading === 'division' || end < 0) {
+        if (reading !== 'division') ambiguous = true;
         keep('/');
         i += 1;
-        last = { kind: 'punct', text: '/' };
-      } else if (end < 0) {
-        ambiguous = true;
-        keep('/');
-        i += 1;
-        last = { kind: 'punct', text: '/' };
+        token('punct', '/', 'regex');
       } else {
         keep('/');
         literal(source.slice(i + 1, end));
@@ -146,7 +189,7 @@ export function scanSource(source) {
         while (j < n && isWordChar(source[j])) j++;
         keep(source.slice(i, j));
         i = j;
-        last = { kind: 'literal' };
+        token('literal', '/', 'division');
       }
     } else if (c === '\\') {
       // Outside a literal or a comment a backslash can only start an escaped identifier, which a
@@ -160,18 +203,42 @@ export function scanSource(source) {
       const word = source.slice(i, j);
       keep(word);
       i = j;
-      last = /^\d/.test(word) ? { kind: 'number' } : { kind: 'word', text: word };
+      if (/^\d/.test(word)) token('number', word, 'division');
+      else {
+        // After `.` (not the `...` of a spread) a word is a property name, keyword or not.
+        const property = last.text === '.' && before.text !== '.';
+        const slash = property ? 'division' : REGEX_AFTER_WORD.has(word) ? 'regex' : EITHER_AFTER_WORD.has(word) ? 'either' : 'division';
+        token('word', word, slash, { property });
+      }
     } else if (/\s/.test(c)) {
+      if (isLineTerminator(c)) newline = true;
       keep(c);
       i += 1;
     } else if ((c === '+' || c === '-') && d === c) {
       keep(c + d);
       i += 2;
-      last = { kind: 'punct', text: c + d };
+      token('punct', c + d, prefixOrPostfix());
+    } else if (c === '(') {
+      const head = last.kind === 'word' && !last.property
+        && (HEAD_WORDS.has(last.text) || (last.text === 'await' && before.kind === 'word' && before.text === 'for' && !before.property));
+      parens.push(head);
+      keep(c);
+      i += 1;
+      token('punct', c, 'regex');
+    } else if (c === ')') {
+      if (parens.length === 0) ambiguous = true;
+      const head = parens.pop() === true;
+      keep(c);
+      i += 1;
+      token('punct', c, head ? 'regex' : 'division');
     } else {
       keep(c);
       i += 1;
-      last = { kind: 'punct', text: c };
+      let slash = 'regex';
+      if (c === ']') slash = 'division';
+      else if (c === '!') slash = prefixOrPostfix();
+      else if (c === '>' && source[i - 2] !== '=') slash = 'either';
+      token('punct', c, slash);
     }
   }
   if (templates.length > 0) ambiguous = true;
@@ -200,7 +267,7 @@ const RANGE_ENTRY = /^\s*([A-Za-z_$][\w$]*)\s*:\s*(['"])([^'"\\\n\r\u2028\u2029]
  * treats as the failing side, for anything else. The scan (scanSource) must
  * place every character for certain. In code, outside every comment and
  * literal, the source must hold exactly one `export const SUPPORTED_CC_RANGE =
- * { ... }`, every other mention of the name must read a property
+ * { ... }`, at the top of the module, every other mention of the name must read a property
  * (`SUPPORTED_CC_RANGE.min`) and write nothing, and the object may hold only
  * `key: 'string'` entries with plain keys, each key once, maxTested among them.
  * A copy of the claim in a comment or a string is not read at all. What it
@@ -213,6 +280,11 @@ export function maxTestedEntry(source) {
   if (ambiguous) return null;
   const declared = [...mask.matchAll(RANGE_DECLARATION)];
   if (declared.length !== 1) return null;
+  // Only a declaration at the top of the module is its export: one inside a block, a function or
+  // a namespace is not. Every bracket left in mask is code, so their count is the depth.
+  let depth = 0;
+  for (const ch of mask.slice(0, declared[0].index)) depth += '{(['.includes(ch) ? 1 : ')]}'.includes(ch) ? -1 : 0;
+  if (depth !== 0) return null;
   const at = declared[0].index + declared[0][0].indexOf(RANGE_NAME);
   for (const use of mask.matchAll(RANGE_USE)) {
     if (use.index === at) continue;

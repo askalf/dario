@@ -113,6 +113,9 @@ header('patchMaxTested — patches the entry the gates read');
   const cr = `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.100' };";\n`;
   check('after a CR-ended comment, the declaration is patched, not the copy in a string',
     patchMaxTested(cr, null, '2.1.118').patched === cr.replace("'2.1.117'", "'2.1.118'"));
+  const classed = `if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.100' }; /*"; // */\n`;
+  check('after a regular expression holding /* in a class, the declaration is patched, not the copy in a string',
+    patchMaxTested(classed, null, '2.1.118').patched === classed.replace("'2.1.117'", "'2.1.118'"));
 }
 
 header('patchMaxTested — stale report version tolerated');

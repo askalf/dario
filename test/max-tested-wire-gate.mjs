@@ -54,6 +54,10 @@ header('raisedClaim');
   const crHead = `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`;
   const cr = raisedClaim(source('2.1.341'), crHead);
   check('a raise after a CR-ended comment, under a copy in a string, is a raise', cr.raises === true && cr.to === '2.1.400', JSON.stringify(cr));
+  // #2061's second review: the scan read the `/*` in a regular expression's class after `if (...)`
+  // as a comment, which ran into a string and showed an unchanged copy there.
+  const classed = raisedClaim(source('2.1.341'), `if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }; /*"; // */\n`);
+  check('a raise after a regular expression holding /* in a class is a raise', classed.raises === true && classed.to === '2.1.400', JSON.stringify(classed));
 }
 
 header('noLiveTestVerdict');
@@ -72,6 +76,9 @@ header('noLiveTestVerdict');
   check('a raise under an old claim in a comment fails', noLiveTestVerdict(source('2.1.341'), `// maxTested: '2.1.341'\n${source('2.1.400')}`).pass === false);
   check('a raise after a CR-ended comment, under a copy in a string, fails',
     noLiveTestVerdict(source('2.1.341'), `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`).pass === false);
+  const classedVerdict = noLiveTestVerdict(source('2.1.341'), `if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }; /*"; // */\n`);
+  check('a raise after a regular expression holding /* in a class fails',
+    classedVerdict.pass === false && /maxTested moves from 2\.1\.341 to 2\.1\.400/.test(classedVerdict.line), classedVerdict.line);
 }
 
 header('parseWireReport');
@@ -362,6 +369,9 @@ header('ci.yml no-live-test step, run in bash in a scratch checkout');
     const crStep = runStep(`// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`);
     check('a raise after a CR-ended comment, under a copy in a string, fails the step',
       crStep.status === 1 && /maxTested moves from 2\.1\.341 to 2\.1\.400/.test(crStep.stderr), crStep.all);
+    const classedStep = runStep(`if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }; /*"; // */\n`);
+    check('a raise after a regular expression holding /* in a class fails the step',
+      classedStep.status === 1 && /maxTested moves from 2\.1\.341 to 2\.1\.400/.test(classedStep.stderr), classedStep.all);
     const gone = runStep(null);
     check('a head with no live-fingerprint.ts fails', gone.status === 1 && /no decision/.test(gone.stderr), gone.all);
   } finally {
