@@ -43,7 +43,7 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
 }));
 
 const { carriesCCBillingLine } = await import('../dist/cc-template.js');
-const { claudeCodeOnlyRefusal, claudeCodeOnlyFromEnv } = await import('../dist/claude-code-only.js');
+const { claudeCodeOnlyRefusal, claudeCodeOnlyFromEnv, isClaudeCodeQuotaProbe } = await import('../dist/claude-code-only.js');
 const { createKey, emptyKeysFile, writeKeysFile, parseKeysFile, publicKey, setKeyClaudeCodeOnly } = await import('../dist/keys.js');
 const { startProxy } = await import('../dist/proxy.js');
 
@@ -58,6 +58,15 @@ const MAIN = ccBody(CLI_IDENTITY);
 const SUBAGENT = ccBody("You are an agent for Claude Code, Anthropic's official CLI for Claude. Given the user's message, use the tools available.");
 const CUSTOM_AGENT = ccBody('You review pull requests for the payments team. Be terse.');
 const SDK = { model: 'claude-sonnet-5', max_tokens: 16, system: 'You are a helpful assistant.', messages: [{ role: 'user', content: 'ping' }] };
+// Claude Code's quota probe, sent once per interactive start without a billing
+// line (seen from a live Claude Code 2.1.346). The metadata here is a stand-in.
+const PROBE = { model: 'claude-sonnet-5', max_tokens: 1, messages: [{ role: 'user', content: 'quota' }], metadata: { user_id: 'test-user' } };
+const NEAR_MISSES = [
+  ['max_tokens 2', { ...PROBE, max_tokens: 2 }],
+  ['content "quota!"', { ...PROBE, messages: [{ role: 'user', content: 'quota!' }] }],
+  ['a system block present', { ...PROBE, system: [{ type: 'text', text: 'You are a helpful assistant.' }] }],
+  ['tools present', { ...PROBE, tools: [{ name: 'run', description: 'run a command', input_schema: { type: 'object', properties: {} } }] }],
+];
 const SDK_ARRAY = { model: 'claude-sonnet-5', max_tokens: 16, system: [{ type: 'text', text: CLI_IDENTITY }], messages: [{ role: 'user', content: 'ping' }] };
 
 // ── the pure pieces ──
@@ -78,6 +87,32 @@ header('recognition and verdict');
   check('proxy guard wins the message when both are on', proxyMsg.includes('--claude-code-only') && proxyMsg.includes('DARIO_CLAUDE_CODE_ONLY'), proxyMsg);
   check('env: 1/true/yes/on', ['1', 'true', 'YES', 'on'].every((v) => claudeCodeOnlyFromEnv({ DARIO_CLAUDE_CODE_ONLY: v })));
   check('env: unset / 0 / off are off', !claudeCodeOnlyFromEnv({}) && !claudeCodeOnlyFromEnv({ DARIO_CLAUDE_CODE_ONLY: '0' }) && !claudeCodeOnlyFromEnv({ DARIO_CLAUDE_CODE_ONLY: 'off' }));
+}
+
+header('quota probe: exempt, exactly');
+{
+  check('the probe matches', isClaudeCodeQuotaProbe(PROBE));
+  const { metadata, ...bare } = PROBE;
+  check('without metadata too', isClaudeCodeQuotaProbe(bare));
+  const misses = [
+    ...NEAR_MISSES,
+    ['a string system', { ...PROBE, system: 'x' }],
+    ['two messages', { ...PROBE, messages: [{ role: 'user', content: 'quota' }, { role: 'user', content: 'quota' }] }],
+    ['content as a text block', { ...PROBE, messages: [{ role: 'user', content: [{ type: 'text', text: 'quota' }] }] }],
+    ['an assistant message', { ...PROBE, messages: [{ role: 'assistant', content: 'quota' }] }],
+    ['an extra message field', { ...PROBE, messages: [{ role: 'user', content: 'quota', cache_control: { type: 'ephemeral' } }] }],
+    ['an extra top-level key', { ...PROBE, stream: true }],
+    ['thinking', { ...PROBE, thinking: { type: 'enabled', budget_tokens: 1024 } }],
+    ['max_tokens "1"', { ...PROBE, max_tokens: '1' }],
+    ['no model', { max_tokens: 1, messages: PROBE.messages }],
+    ['metadata not an object', { ...PROBE, metadata: 'x' }],
+  ];
+  for (const [name, body] of misses) check(`not the probe: ${name}`, !isClaudeCodeQuotaProbe(body));
+  check('null / array are not the probe', !isClaudeCodeQuotaProbe(null) && !isClaudeCodeQuotaProbe([]));
+  check('proxy guard serves the probe', claudeCodeOnlyRefusal(PROBE, { proxyOn: true }) === null);
+  check('key guard serves the probe', claudeCodeOnlyRefusal(PROBE, { proxyOn: false, keyName: 'cc' }) === null);
+  check('proxy guard refuses every near miss', NEAR_MISSES.every(([, b]) => typeof claudeCodeOnlyRefusal(b, { proxyOn: true }) === 'string'));
+  check('key guard refuses every near miss', NEAR_MISSES.every(([, b]) => typeof claudeCodeOnlyRefusal(b, { proxyOn: false, keyName: 'cc' }) === 'string'));
 }
 
 header('keys file: the per-key flag');
@@ -196,6 +231,17 @@ header('--claude-code-only: exemptions');
   check('/accounts unaffected', a.status === 200, String(a.status));
 }
 
+header('--claude-code-only: the quota probe is served, its near misses are not');
+{
+  await served('quota probe', ON_PORT, '/v1/messages', PROBE);
+  const before = anthropic.calls;
+  for (const [name, body] of NEAR_MISSES) {
+    const r = await post(ON_PORT, '/v1/messages', body);
+    check(`${name} → 403`, refused(r), show(r));
+  }
+  check('no near miss went upstream', anthropic.calls === before, `calls ${before} → ${anthropic.calls}`);
+}
+
 header('DARIO_CLAUDE_CODE_ONLY=1 turns it on');
 {
   const r = await post(ENV_PORT, '/v1/messages', SDK);
@@ -214,6 +260,13 @@ header('per key: only the key that carries it');
   await served('cc key + Claude Code request', KEY_PORT, '/v1/messages', MAIN, ccKey);
   await served('other key + plain SDK request', KEY_PORT, '/v1/messages', SDK, otherKey);
   await served('no key + plain SDK request (loopback, no root key)', KEY_PORT, '/v1/messages', SDK);
+  await served('cc key + quota probe', KEY_PORT, '/v1/messages', PROBE, ccKey);
+  const beforeMiss = anthropic.calls;
+  for (const [name, body] of NEAR_MISSES) {
+    const r = await post(KEY_PORT, '/v1/messages', body, ccKey);
+    check(`cc key + ${name} → 403`, refused(r), show(r));
+  }
+  check('no near miss went upstream on the key', anthropic.calls === beforeMiss, `calls ${beforeMiss} → ${anthropic.calls}`);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

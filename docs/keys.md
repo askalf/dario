@@ -152,7 +152,13 @@ requests a session sends, sub-agents and custom agents included. A plain SDK
 call, an OpenAI-shaped or a Responses request carries none and is refused, in
 its own wire shape, with `x-dario-upstream-rejection: claude_code_only` and a
 message that says which setting refused it and how to turn it off.
-`count_tokens` is exempt: it spends no usage. `dario keys list` shows `only` in
+`count_tokens` is exempt: it spends no usage. So is Claude Code's quota probe,
+the one request a session sends without the billing line (checked against
+Claude Code 2.1.346): on every interactive start it asks for one token on the
+prompt `quota`, with no system and no tools. Only that exact shape passes
+(`max_tokens` 1, a single user message whose content is the string `quota`,
+nothing but `model`, `max_tokens`, `messages` and `metadata`), so it buys a
+caller one output token and nothing else. `dario keys list` shows `only` in
 the CC column for a key that carries the guard.
 
 This catches an accident, not an attacker. The billing line is request text,

@@ -3180,7 +3180,8 @@ export const FULL_HELP = `
                              spend the subscription. Not access
                              control: the line is request text. Use
                              DARIO_API_KEY or named keys for that.
-                             count_tokens is exempt. Per key:
+                             count_tokens and Claude Code's quota
+                             probe are exempt. Per key:
                              dario keys claude-code-only <name> on.
                              Env: DARIO_CLAUDE_CODE_ONLY.
 

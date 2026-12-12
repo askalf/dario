@@ -1541,8 +1541,9 @@ interface ProxyOptions {
    * Claude Code clients only (dario#2039): the model endpoints refuse, with
    * 403 and nothing sent upstream, a request that carries no Claude Code
    * billing line. Against a tool that inherited ANTHROPIC_BASE_URL by
-   * accident, not access control (claude-code-only.ts). count_tokens is
-   * exempt. A named key can carry the same guard on its own.
+   * accident, not access control (claude-code-only.ts). count_tokens and
+   * Claude Code's quota probe are exempt. A named key can carry the same
+   * guard on its own.
    *
    * Env: DARIO_CLAUDE_CODE_ONLY=1.
    */
@@ -2004,7 +2005,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const codexFetch: typeof fetch = chaosCut && chaosState ? chaosCutFetch(fetch, chaosCut, chaosState) : fetch;
   const upstreamApiKey = (opts.upstreamApiKey ?? process.env.ANTHROPIC_UPSTREAM_API_KEY ?? '').trim();
   const claudeCodeOnly = opts.claudeCodeOnly ?? claudeCodeOnlyFromEnv();
-  if (claudeCodeOnly) console.log('[dario] claude-code-only: requests without a Claude Code billing line are refused with 403 (count_tokens exempt)');
+  if (claudeCodeOnly) console.log('[dario] claude-code-only: requests without a Claude Code billing line are refused with 403 (count_tokens and the quota probe exempt)');
   // The credits rung's key (credits-rung.ts). Read once here; whether it is
   // ever used depends on the chain naming a `credits:<model>` entry.
   const creditsApiKey = (opts.creditsApiKey ?? process.env.DARIO_CREDITS_API_KEY ?? '').trim();

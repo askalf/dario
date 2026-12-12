@@ -16,6 +16,9 @@
  * (DARIO_API_KEY, or a named key) is.
  *
  * count_tokens is exempt: it spends no usage, so refusing it guards nothing.
+ * So is Claude Code's quota probe (isClaudeCodeQuotaProbe), the one request a
+ * session sends without the billing line: checked against a live Claude Code
+ * 2.1.346, every other request it sent carried the line.
  */
 
 import { carriesCCBillingLine } from './cc-template.js';
@@ -25,6 +28,32 @@ export const CLAUDE_CODE_ONLY_REFUSED = 'claude_code_only';
 
 /** Where the guard came from, for the message: the whole proxy, or one named key. */
 export type ClaudeCodeOnlySource = { kind: 'proxy' } | { kind: 'key'; name: string };
+
+/** The only keys the quota probe's body may hold. */
+const QUOTA_PROBE_KEYS = new Set(['model', 'max_tokens', 'messages', 'metadata']);
+
+/**
+ * Claude Code's quota probe: on every interactive start it sends
+ * `{"model": <main model>, "max_tokens": 1, "messages": [{"role": "user",
+ * "content": "quota"}], "metadata": {...}}`, with no system and no tools, so
+ * no billing line. Refusing it costs Claude Code its quota reading and logs a
+ * refusal on every start. Matched exactly, so the exemption buys a caller one
+ * output token on a one-word prompt and nothing else: max_tokens 1, a string
+ * model, a single user message whose content is the string "quota", and no
+ * key beyond those four (system, tools, a second message, "quota!" or
+ * max_tokens 2 are all refused).
+ */
+export function isClaudeCodeQuotaProbe(body: Record<string, unknown> | null | undefined): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  if (!Object.keys(body).every((k) => QUOTA_PROBE_KEYS.has(k))) return false;
+  if (typeof body.model !== 'string' || body.max_tokens !== 1) return false;
+  if (body.metadata !== undefined && (body.metadata === null || typeof body.metadata !== 'object' || Array.isArray(body.metadata))) return false;
+  const messages = body.messages;
+  if (!Array.isArray(messages) || messages.length !== 1) return false;
+  const only = messages[0] as { role?: unknown; content?: unknown } | null;
+  if (!only || typeof only !== 'object' || Object.keys(only).some((k) => k !== 'role' && k !== 'content')) return false;
+  return only.role === 'user' && only.content === 'quota';
+}
 
 /**
  * The guard's verdict on one request: null to serve it, or the message to
@@ -40,7 +69,7 @@ export function claudeCodeOnlyRefusal(
     ? { kind: 'proxy' }
     : opts.keyName ? { kind: 'key', name: opts.keyName } : null;
   if (!source) return null;
-  if (carriesCCBillingLine(body)) return null;
+  if (carriesCCBillingLine(body) || isClaudeCodeQuotaProbe(body)) return null;
   return claudeCodeOnlyMessage(source);
 }
 
