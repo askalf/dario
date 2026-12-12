@@ -68,6 +68,7 @@ import { listAntigravityAccountAliases, loadAntigravityAccount, addAntigravityAc
 import { startAntigravitySignIn, exchangeAntigravityCode, ANTIGRAVITY_CLIENT_ID } from './antigravity-oauth.js';
 import { loadAntigravityProject } from './antigravity-backend.js';
 import { listBackends, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
+import { presetExamples } from './backend-presets.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
 
@@ -2422,10 +2423,7 @@ async function backend() {
       console.error('  Usage: dario backend add <name> --key=<api-key> [--base-url=<url>]');
       console.error('');
       console.error('  Examples:');
-      console.error('    dario backend add openai --key=sk-proj-...');
-      console.error('    dario backend add groq   --key=gsk_... --base-url=https://api.groq.com/openai/v1');
-      console.error('    dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1');
-      console.error('    dario backend add minimax --key=<api-key>  (global; minimax-cn for China)');
+      for (const example of presetExamples()) console.error(`    ${example}`);
       console.error('');
       process.exit(1);
     }

@@ -43,6 +43,31 @@ adaptive thinking and default to `reasoning_effort: "max"`. Both accept `low`,
 or remove image/video content parts, tool calls, or reasoning history.
 See the [MiniMax API reference](https://platform.minimax.io/docs/api-reference/text-openai-api).
 
+## Adding a provider
+
+An OpenAI-compatible provider is one entry in `BACKEND_PRESETS` (`src/backend-presets.ts`). Nothing else in dario names a provider: the `<name>:` prefix, the base URL `dario backend add <name>` saves, the `/v1/models` catalog and the usage line of `dario backend add` are all read from the entry.
+
+| Field | Gives |
+|---|---|
+| `name` | `dario backend add <name>` and the `<name>:<model>` prefix. The prefix sends a request to the saved compatible backend; it does not pick the host |
+| `prefixAliases` | more prefixes with the same route |
+| `baseUrl` | the URL `dario backend add <name>` saves without `--base-url`. Leave it out and the name saves OpenAI's URL, as any unlisted name does |
+| `regions` | more `backend add` names for another endpoint of the same provider (`minimax-cn`). A region name is not a prefix |
+| `catalog` | models a direct endpoint serves: listed in `/v1/models` under `owner`, routed bare when they match `bareModel`, and with `shorthand` the bare model `<name>` picks the first. It applies only on `baseUrl`, a region's URL or one in `alsoDirect`, so a custom gateway keeps its own model ids |
+| `example` | the line `dario backend add` prints in its usage |
+
+An entry for a provider whose model ids are its own and that publishes no fixed catalog needs a name, a base URL and a usage line:
+
+```ts
+{
+  name: 'example',
+  baseUrl: 'https://api.example.com/v1',
+  example: 'dario backend add example --key=<api-key>',
+},
+```
+
+`test/backend-presets.mjs` checks every entry: names, aliases and regions unique, lower case and not a built-in prefix (`claude`, `anthropic`, `codex`, `chatgpt`); URLs `https` with no trailing slash; a catalog non-empty, with each model matching `bareModel`, and reached from the entry's own URLs. Add the new prefix to its routing pins, and its usage line to the usage pin, then a doc section like the MiniMax one above. Accounts that sign in instead of taking a key (Codex, [Grok](grok.md), [Antigravity](antigravity.md)) are routes of their own, not presets.
+
 ---
 
 [← README](../README.md) · [all reference docs](../README.md#reference)
