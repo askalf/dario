@@ -1,5 +1,4 @@
-# Every file has the same owners: the maintainer and the two review accounts. Redline
-# (sprayberry-redline) reads every pull request, and its second lens (sprayberry-secondread)
-# reads it again for security once Redline approves. One owner's approval satisfies
+# Every file has the same owners: the maintainer and the two review accounts
+# (sprayberry-redline and sprayberry-secondread). One owner's approval satisfies
 # code-owner review; the branch ruleset separately requires two approvals.
 * @askalf @sprayberry-redline @sprayberry-secondread
