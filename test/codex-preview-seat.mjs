@@ -50,11 +50,11 @@ header('fill-first with both seats above the floor: the first alias, not the mos
   usage.recordCodexUsage('bravo', reading(5));
   setCodexRouting({ strategy: 'fill-first', floor: 0.05 });
   const preview = await previewCodexSeat();
-  check('preview names alpha', preview === 'alpha', preview);
+  check('preview names alpha', preview === 'alpha');
   check('selection agrees', (await selectCodexAccount())?.alias === preview);
   setCodexRouting({ strategy: 'headroom', floor: 0.05 });
   const byRoom = await previewCodexSeat();
-  check('under headroom it names the seat with more room', byRoom === 'bravo', byRoom);
+  check('under headroom it names the seat with more room', byRoom === 'bravo');
   check('selection agrees', (await selectCodexAccount())?.alias === byRoom);
 }
 
