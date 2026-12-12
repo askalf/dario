@@ -62,7 +62,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   setCodexRouting,
 } from './codex-accounts.js';
@@ -3293,7 +3293,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // A seat that actually SERVED is not rate-limited. Keyed on a 2xx, never on
       // forwardToCodex returning true: that means "I wrote a response", which is
       // equally true when it wrote the upstream 429.
-      if (o.status >= 200 && o.status < 300) clearCodexDecline(o.alias);
+      if (o.status >= 200 && o.status < 300) {
+        clearCodexDecline(o.alias);
+        // And the login it was sent with works: a refresh failure on that login, or an older one, is over.
+        if (o.sentWith) noteCodexSeatServed(o.alias, o.sentWith);
+      }
     }
     analytics.record({
       timestamp: Date.now(),
@@ -4113,12 +4117,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         models: peekCodexModelSlugs(a.alias) ?? [],
         requestCount: codexRequestCounts.get(a.alias) ?? 0,
         // Why an account that LOOKS present is serving nothing (dario#1343):
-        // `status` is what the proxy will do with the seat, `cooldownRemainingMs`
-        // how long selection skips it after the backend declined it, and
-        // `lastRefreshError` the token-endpoint rejection remembered in-process
-        // for a minute (DEV-179a412f). Read from memory only — a status read
-        // never spends or exposes a credential, so there is no token in any of it.
-        ...codexSeatStatus(a.alias),
+        // `status` is what the proxy knows of the seat, `cooldownRemainingMs`
+        // how long selection skips it after the backend declined it,
+        // `lastRefreshError` the token-endpoint rejection that nothing has yet
+        // shown to be over, and `refreshRetryInMs` how long the proxy still
+        // waits before it asks that endpoint again (dario#2034). Read from
+        // memory and from the stored seat's dates only: a status read never
+        // spends or exposes a credential, so there is no token in any of it.
+        ...codexSeatStatus(a.alias, now, a),
         usage: codexUsageView(a.alias, now, codexGrantKey(a)),
       }));
       res.writeHead(200, JSON_HEADERS);

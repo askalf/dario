@@ -13,6 +13,8 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+- **A Codex seat whose sign-in was refused stays `refresh-failed` until it works again (#2034).** It used to read `ok` once the 60-second retry wait ended. And a request that found the seat's token unexpired took that for a recovery, so the forced refresh after the backend's next 401 called the token endpoint again on every request. The failure now stays until a refresh succeeds, newer credentials are stored for the seat, or the backend accepts a request sent with those credentials or newer ones, and no request calls the token endpoint for the seat while the wait runs. The seat lists in `GET /codex` and `GET /admin/codex/accounts` add `refreshRetryInMs`, the time left before the next try, and `dario codex list --live` prints it; the dashboard no longer calls such a seat's token ok.
+
 ## [6.29.3] - 2026-12-12
 
 - **Claude Code 2.1.346 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.341.
