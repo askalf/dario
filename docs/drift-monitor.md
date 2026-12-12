@@ -224,11 +224,14 @@ had been brought up to it.
   a readable head version fails `live-test` with the helper's error: it never
   reads as "no raise". The claim is read from the text, before any build
   (`maxTestedOf` in `scripts/_max-tested-source.mjs`): from the one `export
-  const SUPPORTED_CC_RANGE = { ... }`, comments ignored, so an old value left
-  in a comment is not read. A source it cannot read exactly has no readable
-  claim: a second declaration, a key written twice, an entry that is not
-  `key: 'string'`, or any use of the object past the declaration other than
-  reading a property. The bump the drift bot drafts and a rebake carries is
+  const SUPPORTED_CC_RANGE = { ... }` in code. The scan tells comments,
+  strings, templates and regular expressions apart as TypeScript does, all
+  four line terminators included, so a copy of the claim in a comment or a
+  string is not read. A source it cannot read exactly has no readable claim:
+  anything the scan cannot place for certain (an unterminated literal, an
+  escaped identifier, a `/` after `)` or `}` that reads two ways), a second
+  declaration, a key written twice, an entry that is not `key: 'string'`, or
+  any use of the object past the declaration other than reading a property. The bump the drift bot drafts and a rebake carries is
   written at the same entry (`patchMaxTested`, beside the reader in
   `scripts/_max-tested-source.mjs`), so it lands where every gate reads it. The
   unit suite holds the text's claim to the value the built module exports. The helper runs in the scrubbed environment, without the

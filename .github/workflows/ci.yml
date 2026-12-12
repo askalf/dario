@@ -88,11 +88,12 @@ jobs:
       # A maxTested raise is vouched for by live-test.yml's wire stage, and live-test's pull_request
       # run skips a fork's PR and a Dependabot PR. GitHub counts the skipped job as a pass, so on
       # those PRs the required check alone let a raise through unmeasured (review on #2053); a
-      # dispatched live-test lands its check run on master, not the PR. Here, on those PRs, a raise
-      # fails. The condition is live-test's own, negated, less its draft clause: a draft cannot
-      # merge, and marking it ready runs live-test. The script and the base claim are master's,
-      # read out of the base commit, so a PR's edit to the helper cannot pass its own raise. The
-      # cc-drift bot raises maxTested from a branch of this repository, where the stage runs.
+      # dispatched live-test lands its check run on the ref it was dispatched on, not on the PR.
+      # Here, on those PRs, a raise fails. The condition is live-test's own, negated, less its
+      # draft clause: a draft cannot merge, and marking it ready runs live-test. The script and the
+      # base claim are master's, read out of the base commit, so a PR's edit to the helper cannot
+      # pass its own raise. The cc-drift bot raises maxTested from a branch of this repository,
+      # where the stage runs.
       - name: maxTested — a PR live-test does not run may not raise it
         if: >-
           github.event_name == 'pull_request' &&

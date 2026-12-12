@@ -104,6 +104,15 @@ header('patchMaxTested — patches the entry the gates read');
   const refused = patchMaxTested(twice, null, '2.1.118');
   check('a source the gates cannot read is not patched', refused.patched === null && refused.before === null, JSON.stringify(refused));
   check('a bare property with no declaration is not patched', patchMaxTested(`  maxTested: '2.1.117',`, null, '2.1.118').patched === null);
+  // #2061's review: the reader refuses an empty value, and the writer has to as well, or
+  // isOlderThan('', '2.1.347') would let it write one.
+  for (const v of ['', 'latest', '2.1']) {
+    const r = patchMaxTested(`export const SUPPORTED_CC_RANGE = {\n  maxTested: '${v}',\n};`, null, '2.1.347');
+    check(`a value that is not X.Y.Z ('${v}') is not patched`, r.patched === null && r.before === null, JSON.stringify(r));
+  }
+  const cr = `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.100' };";\n`;
+  check('after a CR-ended comment, the declaration is patched, not the copy in a string',
+    patchMaxTested(cr, null, '2.1.118').patched === cr.replace("'2.1.117'", "'2.1.118'"));
 }
 
 header('patchMaxTested — stale report version tolerated');

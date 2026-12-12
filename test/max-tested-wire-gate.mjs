@@ -49,6 +49,11 @@ header('raisedClaim');
   check('an old claim in a comment does not hide a raise', shadowed.raises === true && shadowed.to === '2.1.400', JSON.stringify(shadowed));
   const twice = raisedClaim(source('2.1.341'), source('2.1.341').replace("maxTested: '2.1.341',", "maxTested: '2.1.341',\n  maxTested: '2.1.400',"));
   check('a head that writes the key twice has no readable claim', twice.to === null && twice.raises === false, JSON.stringify(twice));
+  // #2061's review: a CR ended the comment for TypeScript but not for the scan, which then read a
+  // copy of the declaration inside a string.
+  const crHead = `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`;
+  const cr = raisedClaim(source('2.1.341'), crHead);
+  check('a raise after a CR-ended comment, under a copy in a string, is a raise', cr.raises === true && cr.to === '2.1.400', JSON.stringify(cr));
 }
 
 header('noLiveTestVerdict');
@@ -65,6 +70,8 @@ header('noLiveTestVerdict');
     noHead.pass === false && /no decision: the head has no readable maxTested/.test(noHead.line), noHead.line);
   check('an unreadable base counts as a raise, and fails', noLiveTestVerdict(null, source('2.1.346')).pass === false);
   check('a raise under an old claim in a comment fails', noLiveTestVerdict(source('2.1.341'), `// maxTested: '2.1.341'\n${source('2.1.400')}`).pass === false);
+  check('a raise after a CR-ended comment, under a copy in a string, fails',
+    noLiveTestVerdict(source('2.1.341'), `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`).pass === false);
 }
 
 header('parseWireReport');
@@ -352,6 +359,9 @@ header('ci.yml no-live-test step, run in bash in a scratch checkout');
     const shadowed = runStep(`// maxTested: '2.1.341'\n${source('2.1.346')}`);
     check('a raise under an old claim in a comment fails the step',
       shadowed.status === 1 && /maxTested moves from 2\.1\.341 to 2\.1\.346/.test(shadowed.stderr), shadowed.all);
+    const crStep = runStep(`// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`);
+    check('a raise after a CR-ended comment, under a copy in a string, fails the step',
+      crStep.status === 1 && /maxTested moves from 2\.1\.341 to 2\.1\.400/.test(crStep.stderr), crStep.all);
     const gone = runStep(null);
     check('a head with no live-fingerprint.ts fails', gone.status === 1 && /no decision/.test(gone.stderr), gone.all);
   } finally {
