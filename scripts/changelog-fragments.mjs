@@ -62,6 +62,8 @@ export const FRAGMENT_DIR = 'changelog.d';
 export const GUIDE = 'README.md';
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
 const UNRELEASED = /^## \[Unreleased\][ \t]*$/;
+/** A release heading as this repo writes them: `## [6.0.23] - 2026-09-05`. */
+export const RELEASE_HEADING = /^## \[\d+\.\d+\.\d+\](?:\s+-\s+\d{4}-\d{2}-\d{2})?$/;
 
 /** Why `path` (repo-relative) cannot be an entry, or null when it can. */
 export function fragmentPathProblem(path) {
@@ -178,7 +180,7 @@ export function foldFragments(changelog, fragments, { inFlight = false } = {}) {
   // and with inFlight the release section just below it.
   let stop = u + 1;
   while (stop < lines.length && !/^## /.test(lines[stop])) stop++;
-  if (inFlight && stop < lines.length) {
+  if (inFlight && stop < lines.length && RELEASE_HEADING.test(lines[stop].trim())) {
     stop++;
     while (stop < lines.length && !/^## /.test(lines[stop])) stop++;
   }
@@ -206,19 +208,20 @@ export function foldFragments(changelog, fragments, { inFlight = false } = {}) {
  * Read and check every entry in the changelog.d/ next to `changelogPath` and
  * compute the changelog with them folded under `## [Unreleased]`, writing
  * nothing. Throws when the directory holds anything the fold will not read,
- * when an entry breaks the rule, or when entries wait and the changelog has
- * no `## [Unreleased]`. A release-prep script plans before it writes any
- * release file, so a refusal leaves them all as they were.
+ * when an entry breaks the rule, when entries wait and the changelog has no
+ * `## [Unreleased]`, or when the changelog cannot be read. A release-prep
+ * script plans before it writes any release file, so a refusal leaves them
+ * all as they were. `missingOk` reads a missing changelog as empty (the
+ * drift draft opens its PR without a changelog entry then); a waiting entry
+ * still has nowhere to go, so the fold refuses.
  * @returns {{ path: string, before: string, text: string, deletions: string[], moved: number, already: string[] }}
  */
-export function planFragmentFold(changelogPath, { inFlight = false } = {}) {
+export function planFragmentFold(changelogPath, { inFlight = false, missingOk = false } = {}) {
   const dir = join(dirname(changelogPath), FRAGMENT_DIR);
   const fragments = readFragments(dir);
-  // A missing changelog reads as empty: with no entry waiting the plan is
-  // empty too, and with one the fold refuses (no `## [Unreleased]`).
   let before;
   try { before = readFileSync(changelogPath, 'utf-8'); } catch (err) {
-    if (!(err && err.code === 'ENOENT')) throw err;
+    if (!(missingOk && err && err.code === 'ENOENT')) throw err;
     before = '';
   }
   const plan = { path: changelogPath, before, text: before, deletions: [], moved: 0, already: [] };

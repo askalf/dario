@@ -29,7 +29,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
-import { listFragmentDir } from './changelog-fragments.mjs';
+import { listFragmentDir, fragmentProblem, FRAGMENT_DIR } from './changelog-fragments.mjs';
 
 const FALLBACK = '(no changelog section found for this version)';
 
@@ -75,6 +75,8 @@ export function extractReleaseNotes(md, version) {
  * The release body for `version`: its CHANGELOG section, plus whatever was
  * still under `## [Unreleased]` in the tree being released, minus bullets the
  * previous GitHub Release already announced. Null when all of that is empty.
+ * A bullet is compared whole, with its further lines: two notes that open
+ * with the same line and go on differently are two notes.
  *
  * Why the Unreleased part. The release job builds, tags and publishes master
  * as it stands, not the commit that bumped the version, so a contribution that
@@ -101,17 +103,39 @@ export function extractReleaseNotes(md, version) {
  */
 export const ALSO_IN_THIS_BUILD = '### Also in this build';
 
-/** Bullets the previous release announced under "Also in this build", trimmed. */
+/**
+ * Whether `line` opens a bullet: `- ` at the start of the line, or, outside a
+ * bullet, after indentation.
+ */
+function opensBullet(line, inBullet) {
+  return line.startsWith('- ') || (!inBullet && line.trim().startsWith('- '));
+}
+
+/** A bullet's key: its lines trimmed, joined by `\n`. */
+function bulletKey(lines) {
+  return lines.map((l) => l.trim()).join('\n');
+}
+
+/**
+ * Bullets the previous release announced under "Also in this build", each
+ * whole: its lines (the bullet and the non-blank lines that follow it)
+ * trimmed and joined by `\n`.
+ */
 export function alsoInThisBuild(previousBody) {
   const lines = String(previousBody).split(/\r?\n/);
   const at = lines.findIndex((l) => l.trim() === ALSO_IN_THIS_BUILD);
   const out = new Set();
   if (at === -1) return out;
+  let bullet = null;
+  const end = () => { if (bullet) out.add(bulletKey(bullet)); bullet = null; };
   for (const line of lines.slice(at + 1)) {
     // The block ends at the next heading or the release footer's rule.
     if (/^#{1,6} /.test(line) || /^---\s*$/.test(line)) break;
-    if (line.trim().startsWith('- ')) out.add(line.trim());
+    if (opensBullet(line, bullet !== null)) { end(); bullet = [line]; continue; }
+    if (bullet && line.trim() !== '') { bullet.push(line); continue; }
+    end();
   }
+  end();
   return out;
 }
 
@@ -120,12 +144,17 @@ export function composeReleaseNotes(md, version, previousBody = '', fragments = 
   const withoutAnnounced = (text) => {
     if (!text) return '';
     const kept = [];
-    let skipping = false;
+    // A bullet is held until it ends, then kept unless the previous release
+    // announced it whole.
+    let bullet = null;
+    const end = () => { if (bullet && !announced.has(bulletKey(bullet))) kept.push(...bullet); bullet = null; };
     for (const line of text.split('\n')) {
-      if (line.startsWith('- ')) skipping = announced.has(line.trim());
-      else if (line.trim() === '' || /^#{1,6} /.test(line)) skipping = false;
-      if (!skipping) kept.push(line);
+      if (opensBullet(line, bullet !== null)) { end(); bullet = [line]; continue; }
+      if (bullet && line.trim() !== '' && !/^#{1,6} /.test(line)) { bullet.push(line); continue; }
+      end();
+      kept.push(line);
     }
+    end();
     // A subsection whose every bullet was dropped loses its heading too.
     const out = kept.filter((line, i) => {
       if (!/^#{3,6} /.test(line)) return true;
@@ -151,6 +180,35 @@ export function composeReleaseNotes(md, version, previousBody = '', fragments = 
     parts.push(ALSO_IN_THIS_BUILD + '\n\nMerged after this release was drafted; CHANGELOG.md lists these under the next version.\n\n' + pending);
   }
   return parts.length ? parts.join('\n\n') : null;
+}
+
+/**
+ * The texts of the entries waiting in `dir`, in file name order, read as the
+ * fold reads them: a linked directory or entry is not followed, and each
+ * entry is read and checked (fragmentProblem) on its own. What the fold would
+ * refuse, and a file that cannot be read, is named through `warn` and left
+ * out alone; the rest still ship. Never throws: a release is not failed for
+ * its notes. `read` is for the test.
+ */
+export function waitingEntries(dir, { warn = () => {}, read = (p) => readFileSync(p, 'utf-8') } = {}) {
+  let listed;
+  try { listed = listFragmentDir(dir); } catch (err) {
+    warn(`left out ${FRAGMENT_DIR}/: it cannot be read (${err.message})`);
+    return [];
+  }
+  for (const p of listed.problems) warn(`left out ${p}`);
+  const out = [];
+  for (const name of listed.entries) {
+    let text;
+    try { text = read(join(dir, name)); } catch (err) {
+      warn(`left out ${FRAGMENT_DIR}/${name}: it cannot be read (${err.message})`);
+      continue;
+    }
+    const problem = fragmentProblem(text);
+    if (problem) { warn(`left out ${FRAGMENT_DIR}/${name}: ${problem}`); continue; }
+    out.push(text);
+  }
+  return out;
 }
 
 /**
@@ -189,21 +247,11 @@ function runCli(argv) {
   if (prevIdx >= 0 && args[prevIdx + 1]) {
     try { previous = readFileSync(args[prevIdx + 1], 'utf-8'); } catch { previous = ''; }
   }
-  // --fragments <dir>: entries waiting there, read as the fold reads them (a
-  // linked directory or entry is not followed). What the fold would refuse is
-  // named on stderr and left out, never a reason to fail the release.
+  // --fragments <dir>: entries waiting there (waitingEntries).
   let fragments = [];
   const fragIdx = args.indexOf('--fragments');
   if (fragIdx >= 0 && args[fragIdx + 1]) {
-    const dir = args[fragIdx + 1];
-    try {
-      const { entries, problems } = listFragmentDir(dir);
-      for (const p of problems) process.stderr.write(`extract-release-notes: left out: ${p}\n`);
-      fragments = entries.map((n) => readFileSync(join(dir, n), 'utf-8'));
-    } catch (err) {
-      process.stderr.write(`extract-release-notes: cannot read ${dir}: ${err.message}\n`);
-      fragments = [];
-    }
+    fragments = waitingEntries(args[fragIdx + 1], { warn: (m) => process.stderr.write(`extract-release-notes: ${m}\n`) });
   }
   const section = composeReleaseNotes(md, version, previous, fragments);
   process.stdout.write(section ?? FALLBACK);

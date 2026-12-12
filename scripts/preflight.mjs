@@ -23,7 +23,7 @@
  * Usage:  node scripts/preflight.mjs [--fix-hint]
  * Exit 0 = clean, 1 = at least one finding (each printed with its file).
  */
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,6 +33,17 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 let findings = 0;
 const fail = (file, msg) => { console.error(`  ✗ ${file}: ${msg}`); findings++; };
 const ok = (msg) => console.log(`  ✓ ${msg}`);
+
+/**
+ * Whether a tracked path is a regular file in the checkout, read without
+ * following a link. The scans below read only those: a link's target can sit
+ * anywhere on the runner (a fork can commit `changelog.d/x.md` pointing
+ * outside the checkout), and the file it names, when tracked, is read on its
+ * own.
+ */
+function isRegularFile(p) {
+  try { return lstatSync(p).isFile(); } catch { return false; }
+}
 
 /** Tracked files, via git — never walks node_modules or untracked scratch. */
 function trackedFiles() {
@@ -53,7 +64,7 @@ function trackedFiles() {
   for (const f of trackedFiles()) {
     if (skip.test(f)) continue;
     const p = join(repoRoot, f);
-    if (!existsSync(p)) continue;
+    if (!isRegularFile(p)) continue;
     let text;
     try { text = readFileSync(p, 'utf8'); } catch { continue; }
     // A file may hold marker-shaped text on purpose — the resolver's own test
@@ -76,7 +87,7 @@ function trackedFiles() {
   for (const f of trackedFiles()) {
     if (!f.endsWith('.json')) continue;
     const p = join(repoRoot, f);
-    if (!existsSync(p)) continue;
+    if (!isRegularFile(p)) continue;
     try { JSON.parse(readFileSync(p, 'utf8')); }
     catch (e) { fail(f, `invalid JSON — ${String(e.message).slice(0, 90)}`); bad++; }
   }

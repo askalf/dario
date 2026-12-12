@@ -22,9 +22,8 @@
 // PR does. Every entry file a PR adds or changes must read as one
 // (fragmentProblem), src/ or not, so the fold that moves it at release time
 // never meets one it cannot print. The notes already waiting at BASE, in
-// `## [Unreleased]` and in changelog.d/, are the baseline the count starts
-// from (review on #2054): renaming an entry, or a bump that folds entries
-// other PRs left, moves notes without adding one.
+// `## [Unreleased]` and in changelog.d/, are the baseline: moving a note
+// (renaming its entry, or a bump folding it into the release) adds none.
 //
 // Runs on pull_request only (a push to master has no diff base to judge).
 // Inputs via env so it is trivially runnable by hand:
@@ -35,14 +34,14 @@
 //   PR_LABELS comma-separated label names (may be empty)
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { FRAGMENT_DIR, fragmentPathProblem, fragmentProblem, isFragmentPath } from './changelog-fragments.mjs';
+import { FRAGMENT_DIR, RELEASE_HEADING, fragmentPathProblem, fragmentProblem, isFragmentPath } from './changelog-fragments.mjs';
 
 const CHANGELOG = 'CHANGELOG.md';
 const UNRELEASED = /^## \[unreleased\]/i;
 /** A release heading as this repo writes them: `## [6.0.23] - 2026-09-05`. Only
  *  these (when new at HEAD) count as a place to file release notes — an
  *  arbitrary new `## Notes` heading is not a release section (review on #1217). */
-export const RELEASE = /^## \[\d+\.\d+\.\d+\](?:\s+-\s+\d{4}-\d{2}-\d{2})?$/;
+export const RELEASE = RELEASE_HEADING;
 const HEADING = /^## /;
 const BULLET = /^- /;
 
@@ -57,28 +56,46 @@ function fileAt(sha, path) {
 }
 
 /**
- * Section heading → set of bullet lines (trimmed, first line of each bullet
- * only — a multi-line bullet's continuation lines are not bullets).
- * Exported for the unit test.
+ * The bullets of a text by section: heading (null before the first) → set of
+ * bullets, each the whole bullet with its further lines (every line trimmed,
+ * joined by `\n`). A further line is an indented line straight after the
+ * bullet; a blank line, another bullet or any other line ends it. Two bullets
+ * that open with the same line and go on differently are two bullets.
  */
-export function sectionsOf(text) {
-  const out = new Map();
+function bulletsBySection(text) {
+  const out = new Map([[null, new Set()]]);
   let current = null;
-  for (const raw of text.split(/\r?\n/)) {
+  let bullet = null;
+  const end = () => { if (bullet !== null) out.get(current).add(bullet.join('\n')); bullet = null; };
+  for (const raw of String(text).split(/\r?\n/)) {
     const line = raw.trimEnd();
     if (HEADING.test(line)) {
+      end();
       current = line.trim();
       if (!out.has(current)) out.set(current, new Set());
       continue;
     }
-    if (current !== null && BULLET.test(line)) out.get(current).add(line.trim());
+    if (BULLET.test(line)) { end(); bullet = [line.trim()]; continue; }
+    if (bullet !== null && /^\s+\S/.test(line)) { bullet.push(line.trim()); continue; }
+    end();
   }
+  end();
   return out;
 }
 
-/** The bullets (first lines, trimmed) an entry's text lists, once each. */
+/**
+ * Section heading → set of bullets, each with its further lines (see
+ * bulletsBySection). Exported for the unit test.
+ */
+export function sectionsOf(text) {
+  const out = bulletsBySection(text);
+  out.delete(null);
+  return out;
+}
+
+/** The bullets an entry's text lists, each with its further lines, once each. */
 function entryBullets(text) {
-  return new Set(String(text).split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => BULLET.test(l)).map((l) => l.trim()));
+  return bulletsBySection(text).get(null);
 }
 
 /**
@@ -90,34 +107,35 @@ function entryBullets(text) {
  * not a release note at all. `baseEntries` and `headEntries` are the texts of
  * the changelog.d/ entries at each commit: the ones waiting at BASE are notes
  * already pending, like BASE's `## [Unreleased]`, so an entry renamed, or
- * folded into the release a bump cuts, adds nothing (review on #2054).
+ * folded into the release a bump cuts, adds nothing. Each side is one set of
+ * distinct bullets (sectionsOf: a bullet with its further lines) across all
+ * of its places, so a bullet counts once wherever it sits and however many
+ * times it is listed, and the two sides are counted alike.
  */
 export function newReleaseNoteBullets(baseText, headText, baseEntries = [], headEntries = []) {
   const base = sectionsOf(baseText);
   const head = sectionsOf(headText);
   // Every note pending at BASE: what its Unreleased lists, and its entries.
-  const pending = [];
-  for (const [h, bullets] of base) if (UNRELEASED.test(h)) for (const b of bullets) pending.push(b);
-  for (const t of baseEntries) for (const b of entryBullets(t)) pending.push(b);
-  const pendingText = new Set(pending);
+  const pending = new Set();
+  for (const [h, bullets] of base) if (UNRELEASED.test(h)) for (const b of bullets) pending.add(b);
+  for (const t of baseEntries) for (const b of entryBullets(t)) pending.add(b);
   // Every bullet at HEAD in a place this PR may write release notes into.
-  const eligible = [];
+  const eligible = new Set();
   for (const [h, bullets] of head) {
     const writable = UNRELEASED.test(h) || (RELEASE.test(h) && !base.has(h));
     if (!writable) continue;
-    for (const b of bullets) eligible.push(b);
+    for (const b of bullets) eligible.add(b);
   }
-  for (const t of headEntries) for (const b of entryBullets(t)) eligible.push(b);
+  for (const t of headEntries) for (const b of entryBullets(t)) eligible.add(b);
   // The gate is a COUNT, not a string comparison (third review on #1217):
   // rewording an existing Unreleased bullet changes its text without adding a
   // note, and by text alone that reads as "new". A bump PR that only MOVES the
   // pending bullets under the freshly cut heading keeps the count equal too,
   // and so does renaming an entry, so they add nothing, while a bump that
   // carries its own bullet grows it.
-  if (eligible.length <= pending.length) return [];
-  // The ones that are textually new: none when the count grew only by a copy
-  // of a pending note, which describes nothing new either.
-  return eligible.filter((b) => !pendingText.has(b));
+  if (eligible.size <= pending.size) return [];
+  // The ones that are textually new, for the log line.
+  return [...eligible].filter((b) => !pending.has(b));
 }
 
 /**
@@ -299,7 +317,7 @@ export function main(env = process.env) {
     : [];
   if (added.length > 0) {
     console.log(`check-changelog: ${shipping.length} src/ file(s) changed; ${added.length} new release-note bullet(s) found${entries.files.length ? ` (${FRAGMENT_DIR} entries changed: ${entries.files.join(', ')})` : ''}: ok.`);
-    for (const b of added) console.log(`  ${b.slice(0, 100)}`);
+    for (const b of added) console.log(`  ${b.split('\n')[0].slice(0, 100)}`);
     return 0;
   }
 

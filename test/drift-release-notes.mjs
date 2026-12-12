@@ -2,7 +2,7 @@
 // the CHANGELOG bullet it files (the release note users read) is read back.
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, cpSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, cpSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,7 +42,7 @@ function runBot(script, args, stage) {
   }));
   if (stage) stage(root);
   const r = spawnSync(process.execPath, [join(root, 'scripts', script), ...args], { cwd: root, encoding: 'utf8' });
-  const lines = readFileSync(join(root, 'CHANGELOG.md'), 'utf8').split('\n');
+  const lines = (existsSync(join(root, 'CHANGELOG.md')) ? readFileSync(join(root, 'CHANGELOG.md'), 'utf8') : '').split('\n');
   const at = lines.findIndex((l) => l.startsWith('## [6.11.4]'));
   const bullet = at === -1 ? '' : lines.slice(at + 1).find((l) => l.startsWith('- ')) ?? '';
   const end = at === -1 ? -1 : lines.findIndex((l, i) => i > at && l.startsWith('## ['));
@@ -111,6 +111,30 @@ for (const [script, args] of [
       check('names the entry', run.stderr.includes(name), run.stderr);
     }
   }
+}
+
+// A missing CHANGELOG.md, with no entry waiting: label-sync and the rebake
+// prep fail as they always did (they have a release to note and nowhere to
+// note it), now before they write anything; the drift draft still opens its
+// PR without a changelog entry, as it always did.
+for (const [script, args] of [['label-sync.mjs', ['2.1.281']], ['rebake-release-prep.mjs', []]]) {
+  header(`${script} with no CHANGELOG.md`);
+  let before = {};
+  const files = RELEASE_FILES.filter((f) => f !== 'CHANGELOG.md');
+  const run = runBot(script, args, (r) => {
+    rmSync(join(r, 'CHANGELOG.md'));
+    before = Object.fromEntries(files.map((f) => [f, readFileSync(join(r, f), 'utf8')]));
+  });
+  check('exits non-zero and names CHANGELOG.md', run.status !== 0 && run.stderr.includes('CHANGELOG.md'), run.stderr);
+  const changed = files.filter((f) => readFileSync(join(run.root, f), 'utf8') !== before[f]);
+  check('the release files are unchanged', changed.length === 0, changed.join(', '));
+}
+{
+  header('auto-draft-drift-fix.mjs with no CHANGELOG.md');
+  const run = runBot('auto-draft-drift-fix.mjs', ['drift-report.json'], (r) => rmSync(join(r, 'CHANGELOG.md')));
+  let verdict = {};
+  try { verdict = JSON.parse(run.stdout); } catch { /* checked below */ }
+  check('still drafts, without a changelog entry', run.status === 0 && verdict.fixed === true && !verdict.changedFiles.includes('CHANGELOG.md') && !existsSync(join(run.root, 'CHANGELOG.md')), run.stdout + run.stderr);
 }
 
 for (const [script, args, expectVersions] of [

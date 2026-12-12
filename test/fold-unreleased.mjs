@@ -6,7 +6,7 @@
 import { mkdtemp, rm, writeFile, mkdir, readFile, readdir, symlink, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 let pass = 0, fail = 0;
@@ -54,6 +54,8 @@ header('nothing to do, or nowhere to put it');
   check('an empty Unreleased is a no-op', foldUnreleased(clean).moved === 0 && foldUnreleased(clean).text === clean);
   check('no Unreleased heading → release null', foldUnreleased('# Changelog\n\n' + OLD).release === null);
   check('no release below Unreleased → release null', foldUnreleased('# Changelog\n\n## [Unreleased]\n\n- x\n').release === null);
+  const notes = '# Changelog\n\n## [Unreleased]\n\n- x\n\n## Notes\n\n- about\n\n' + OLD;
+  check('a non-release heading below Unreleased → release null, nothing moved', (() => { const r = foldUnreleased(notes); return r.release === null && r.moved === 0 && r.text === notes; })());
   const crlf = (HEAD + '## [Unreleased]\n\n- x\n\n## [6.12.8] - 2026-09-27\n\n- own\n\n' + OLD).replace(/\n/g, '\r\n');
   const r = foldUnreleased(crlf);
   check('CRLF files keep CRLF', r.moved === 1 && !/[^\r]\n/.test(r.text));
@@ -152,6 +154,12 @@ header('the CLI: fold-unreleased.mjs folds changelog.d too, and deletes the file
   r = run(script, ['CHANGELOG.md'], dir);
   check('no release to fold into: exit 1 and the entry is not deleted',
     r.code === 1 && (await readFile(join(dir, 'CHANGELOG.md'), 'utf-8')) === unreleasedOnly && (await readdir(join(dir, 'changelog.d'))).join(',') === 'a.md');
+  const notesBelow = '# Changelog\n\n## [Unreleased]\n\n- x\n\n## Notes\n\n- about\n\n' + OLD;
+  await writeFile(join(dir, 'CHANGELOG.md'), notesBelow);
+  r = run(script, ['CHANGELOG.md'], dir);
+  check('`## Notes` below Unreleased is no release: exit 1, nothing written, the entry left',
+    r.code === 1 && r.out.includes('release heading') && (await readFile(join(dir, 'CHANGELOG.md'), 'utf-8')) === notesBelow && (await readdir(join(dir, 'changelog.d'))).join(',') === 'a.md');
+  await writeFile(join(dir, 'CHANGELOG.md'), unreleasedOnly);
   r = run(fragScript, ['fold', 'CHANGELOG.md'], dir);
   check('changelog-fragments.mjs fold moves it under Unreleased alone',
     r.code === 0 && (await readFile(join(dir, 'CHANGELOG.md'), 'utf-8')) === '# Changelog\n\n## [Unreleased]\n\n- **A.** One.\n- x\n'
@@ -245,14 +253,43 @@ header('changelog.d stays in the checkout: a link is refused, never followed');
       && (await readFile(join(dir, 'CHANGELOG.md'), 'utf-8')) === release
       && (await readdir(outside)).join(',') === 'outside-secret.md');
   }
-  // preflight, run from a copy of the scripts whose checkout links changelog.d out.
-  await mkdir(join(dir, 'scripts'));
-  await copyFile(preflight, join(dir, 'scripts', 'preflight.mjs'));
-  await copyFile(fragScript, join(dir, 'scripts', 'changelog-fragments.mjs'));
-  const pf = run(join(dir, 'scripts', 'preflight.mjs'), [], dir);
-  check('preflight: a linked changelog.d is a finding, and the target is not listed',
-    pf.code === 1 && pf.out.includes('changelog.d: changelog.d is a symbolic link') && !pf.out.includes('outside-secret'));
   await rm(dir, { recursive: true, force: true });
+
+  // preflight, on a checkout that tracks the link, run from a copy of its
+  // scripts. Each target is a named pipe: opening one to read blocks until
+  // something writes to it, so a preflight that reads a target anywhere in
+  // its run never finishes, and the timeout below fails the case.
+  const pipes = await mkdtemp(join(tmpdir(), 'dario-pipes-'));
+  execFileSync('mkfifo', [join(pipes, 'entry-pipe.md')]);
+  await mkdir(join(pipes, 'dir'));
+  execFileSync('mkfifo', [join(pipes, 'dir', 'outside-secret.md')]);
+  execFileSync('mkfifo', [join(pipes, 'dir-pipe')]);
+  const tracked = async (label, lay, expect) => {
+    const repo = await mkdtemp(join(tmpdir(), 'dario-preflight-'));
+    const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    g('init', '-q');
+    await mkdir(join(repo, 'scripts'));
+    await copyFile(preflight, join(repo, 'scripts', 'preflight.mjs'));
+    await copyFile(fragScript, join(repo, 'scripts', 'changelog-fragments.mjs'));
+    await writeFile(join(repo, 'CHANGELOG.md'), release);
+    await lay(repo);
+    g('add', '-A');
+    g('commit', '-q', '-m', 'fixture');
+    const linkTracked = String(g('ls-files', '-s')).split('\n').some((l) => l.startsWith('120000 '));
+    const r = spawnSync(process.execPath, [join(repo, 'scripts', 'preflight.mjs')], { cwd: repo, encoding: 'utf8', timeout: 20000 });
+    const out = `${r.stdout}${r.stderr}`;
+    check(`preflight: ${label}: a finding, the run finishes and never reads or names the target`,
+      linkTracked && r.status === 1 && r.signal === null && out.includes(expect) && !out.includes('outside-secret') && !out.includes(pipes), out || `signal ${r.signal}`);
+    await rm(repo, { recursive: true, force: true });
+  };
+  await tracked('a tracked changelog.d linked to a directory', (repo) => symlink(join(pipes, 'dir'), join(repo, 'changelog.d')), 'changelog.d: changelog.d is a symbolic link');
+  await tracked('a tracked changelog.d linked to a pipe', (repo) => symlink(join(pipes, 'dir-pipe'), join(repo, 'changelog.d')), 'changelog.d: changelog.d is a symbolic link');
+  await tracked('a tracked entry linked to a pipe', async (repo) => {
+    await mkdir(join(repo, 'changelog.d'));
+    await writeFile(join(repo, 'changelog.d', 'good.md'), '- **Good.** Waiting.\n');
+    await symlink(join(pipes, 'entry-pipe.md'), join(repo, 'changelog.d', 'linked.md'));
+  }, 'changelog.d/linked.md: changelog.d/ holds regular files only');
+  await rm(pipes, { recursive: true, force: true });
 
   // An entry that is a link, a subdirectory, and a changelog.d that is a file.
   dir = await mkdtemp(join(tmpdir(), 'dario-fold-'));

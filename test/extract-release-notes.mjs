@@ -11,7 +11,7 @@
 //
 // Run: `node test/extract-release-notes.mjs` (or via npm test).
 
-import { extractReleaseNotes, composeReleaseNotes, alsoInThisBuild } from '../scripts/extract-release-notes.mjs';
+import { extractReleaseNotes, composeReleaseNotes, alsoInThisBuild, waitingEntries } from '../scripts/extract-release-notes.mjs';
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -320,6 +320,47 @@ header('composeReleaseNotes: changelog.d entries still in the tree ship in this 
   const nextBody = composeReleaseNotes(next, '6.10.4', body);
   check('a folded entry the previous release announced is not repeated, further lines included',
     !nextBody.includes('Entry A') && !nextBody.includes('two lines') && !nextBody.includes('Entry B') && nextBody.includes('- **Own.** New.'));
+}
+
+header('composeReleaseNotes: a bullet is announced whole, further lines included');
+{
+  // Two releases can open a note with the same line and list different fixes
+  // below it: only the one the previous release printed is left out.
+  const prevBody = composeReleaseNotes('# Changelog\n\n## [Unreleased]\n\n## [6.10.3] - 2026-09-22\n\n- **Own.** X.\n', '6.10.3', '',
+    ['- **Streaming fixes.** Two of them:\n  the pool drains.\n']);
+  check('alsoInThisBuild keeps the bullet with its further line',
+    alsoInThisBuild(prevBody).has('- **Streaming fixes.** Two of them:\nthe pool drains.'));
+  const next = '# Changelog\n\n## [Unreleased]\n\n## [6.10.4] - 2026-09-23\n\n- **Streaming fixes.** Two of them:\n  the pool drains.\n- **Own.** Y.\n';
+  const nextBody = composeReleaseNotes(next, '6.10.4', prevBody, ['- **Streaming fixes.** Two of them:\n  the doctor reports.\n']);
+  check('the folded bullet the previous release printed is left out', !nextBody.includes('the pool drains'), nextBody);
+  check('a waiting note that opens alike and goes on differently ships', nextBody.includes('- **Streaming fixes.** Two of them:\n  the doctor reports.'), nextBody);
+  const ownTwin = next.replace('- **Own.** Y.\n', '- **Streaming fixes.** Two of them:\n  the doctor reports.\n');
+  check('in its own section too', composeReleaseNotes(ownTwin, '6.10.4', prevBody).includes('the doctor reports.'));
+}
+
+header('waitingEntries: each entry is read and checked on its own');
+{
+  const root = mkdtempSync(join(tmpdir(), 'dario-extract-'));
+  mkdirSync(join(root, 'changelog.d'));
+  writeFileSync(join(root, 'changelog.d', 'a-good.md'), '- **Good.** Ships.\n');
+  writeFileSync(join(root, 'changelog.d', 'b-hidden.md'), '- **Hides.** <!-- the rest\n');
+  writeFileSync(join(root, 'changelog.d', 'c-good.md'), '- **Also good.** Ships too.\n');
+  const warned = [];
+  const texts = waitingEntries(join(root, 'changelog.d'), { warn: (m) => warned.push(m) });
+  check('a malformed entry (an unclosed HTML comment) is left out and named, its siblings kept',
+    texts.length === 2 && texts[0].includes('Good.') && texts[1].includes('Also good.') && warned.length === 1 && warned[0].includes('b-hidden.md') && warned[0].includes('HTML comment'), JSON.stringify({ texts, warned }));
+  const warned2 = [];
+  const read = (p) => { if (p.endsWith('c-good.md')) throw new Error('EIO: i/o error'); return readFileSync(p, 'utf-8'); };
+  const texts2 = waitingEntries(join(root, 'changelog.d'), { warn: (m) => warned2.push(m), read });
+  check('a file that cannot be read is left out alone and named',
+    texts2.length === 1 && texts2[0].includes('Good.') && warned2.some((m) => m.includes('c-good.md') && m.includes('cannot be read')), JSON.stringify({ texts2, warned2 }));
+  check('a missing directory holds none and warns nothing', (() => { const w = []; return waitingEntries(join(root, 'nope'), { warn: (m) => w.push(m) }).length === 0 && w.length === 0; })());
+  // Through the CLI, as the release job runs it.
+  writeFileSync(join(root, 'CHANGELOG.md'), '# Changelog\n\n## [Unreleased]\n\n## [6.10.3] - 2026-09-22\n\n- **Own.** X.\n');
+  const r = spawnSync(process.execPath, [join(__dirname, '..', 'scripts', 'extract-release-notes.mjs'), '6.10.3', '--file', 'CHANGELOG.md', '--fragments', 'changelog.d'], { cwd: root, encoding: 'utf8' });
+  check('the CLI ships the good entries, leaves out the bad one and names it on stderr',
+    r.status === 0 && r.stdout.includes('- **Good.** Ships.') && r.stdout.includes('- **Also good.** Ships too.') && !r.stdout.includes('Hides') && r.stderr.includes('b-hidden.md'), r.stdout + r.stderr);
+  rmSync(root, { recursive: true, force: true });
 }
 
 header('the CLI: --fragments reads entries as the fold does, and never fails the release');

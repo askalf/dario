@@ -307,6 +307,19 @@ header('newReleaseNoteBullets: entries waiting at base are notes already pending
   const foldedOwn = folded.replace('- **A.** One.\n', '- **A.** One.\n- **Mine.** New.\n');
   check('a bump that folds a waiting entry and carries its own note adds one', newReleaseNoteBullets(BASE_LOG, foldedOwn, [A], []).length === 1);
   check('a second entry beside a waiting one adds one', newReleaseNoteBullets(BASE_LOG, BASE_LOG, [A], [A, B]).length === 1);
+  // Two waiting entries that open alike and go on differently are two notes
+  // on both sides: the bump that folds both and adds its own adds one.
+  const S1 = '- **Fixed streaming.** In two places:\n  the pool.\n';
+  const S2 = '- **Fixed streaming.** In two places:\n  the doctor.\n';
+  const foldedTwins = BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n' + S1 + S2 + '- **Mine.** New.\n');
+  check('a bump folding two entries with one first line, plus its own note, adds one',
+    newReleaseNoteBullets(BASE_LOG, foldedTwins, [S1, S2], []).length === 1);
+  check('the same bump without its own note adds none',
+    newReleaseNoteBullets(BASE_LOG, foldedTwins.replace('- **Mine.** New.\n', ''), [S1, S2], []).length === 0);
+  check('the same two as one entry, folded with an own note, adds one',
+    newReleaseNoteBullets(BASE_LOG, foldedTwins, [S1 + S2], []).length === 1);
+  check('a continuation changed on a waiting entry is a reword, not a new note',
+    newReleaseNoteBullets(BASE_LOG, BASE_LOG, [S1], ['- **Fixed streaming.** In two places:\n  the pool, again.\n']).length === 0);
 }
 
 header('end-to-end: an entry in changelog.d satisfies the gate');
@@ -384,6 +397,39 @@ header('releaseNoteProblems: a bump folds every waiting entry');
     await writeFile(join(dir, 'CHANGELOG.md'), log);
     if (src) await writeFile(join(dir, 'src', 'a.ts'), 'export const a = 2;\n');
     if (!keep) git(dir, ['rm', '-q', 'changelog.d/theirs.md']);
+    git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'bump']);
+    const base = git(dir, ['rev-parse', 'HEAD~1']);
+    const head = git(dir, ['rev-parse', 'HEAD']);
+    const prev = process.cwd(); process.chdir(dir);
+    const origLog = console.log, origErr = console.error; console.log = () => {}; console.error = () => {};
+    let code;
+    try { code = main({ BASE_SHA: base, HEAD_SHA: head, PR_LABELS: '' }); }
+    finally { console.log = origLog; console.error = origErr; process.chdir(prev); }
+    check(`${label} → exit ${expect}`, code === expect);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+{
+  // Two waiting entries that open with the same line: a src bump that folds
+  // both and carries its own note passes; without its own note it fails.
+  const S1 = '- **Fixed streaming.** In two places:\n  the pool.\n';
+  const S2 = '- **Fixed streaming.** In two places:\n  the doctor.\n';
+  const cut = (own) => BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n' + S1 + S2 + own);
+  for (const [label, log, expect] of [
+    ['src bump folding two entries with one first line, with its own note', cut('- **Mine.** The src change.\n'), 0],
+    ['src bump folding two entries with one first line, without its own note', cut(''), 1],
+  ]) {
+    const { dir } = await repo();
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.22' }) + '\n');
+    await mkdir(join(dir, 'changelog.d'));
+    await writeFile(join(dir, 'changelog.d', 'pool.md'), S1);
+    await writeFile(join(dir, 'changelog.d', 'doctor.md'), S2);
+    git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'base with two entries']);
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.23' }) + '\n');
+    await writeFile(join(dir, 'CHANGELOG.md'), log);
+    await writeFile(join(dir, 'src', 'a.ts'), 'export const a = 2;\n');
+    git(dir, ['rm', '-q', 'changelog.d/pool.md', 'changelog.d/doctor.md']);
     git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'bump']);
     const base = git(dir, ['rev-parse', 'HEAD~1']);
     const head = git(dir, ['rev-parse', 'HEAD']);

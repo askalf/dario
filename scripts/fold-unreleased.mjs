@@ -34,7 +34,7 @@
 // Exit 0 = folded or nothing to fold (file rewritten only when it changed).
 // Exit 1 = no `## [Unreleased]` or no release heading below it.
 import { pathToFileURL } from 'node:url';
-import { foldFragmentFiles } from './changelog-fragments.mjs';
+import { foldFragmentFiles, RELEASE_HEADING } from './changelog-fragments.mjs';
 
 const UNRELEASED = /^## \[Unreleased\]\s*$/;
 const H2 = /^## /;
@@ -75,7 +75,9 @@ function renderBody({ loose, subs }) {
 /**
  * @returns {{ text: string, moved: number, release: string | null }}
  *   `moved` counts the non-blank lines folded; `release` is the heading they
- *   went under (null when there was nothing to fold into).
+ *   went under (null when there was nothing to fold into). Only a release
+ *   heading (`## [x.y.z] - YYYY-MM-DD`) is one: under a `## Notes` the notes
+ *   would ship in no version's release notes, so that is null too.
  */
 export function foldUnreleased(changelog) {
   const eol = changelog.includes('\r\n') ? '\r\n' : '\n';
@@ -84,7 +86,7 @@ export function foldUnreleased(changelog) {
   if (u === -1) return { text: changelog, moved: 0, release: null };
   let r = u + 1;
   while (r < lines.length && !H2.test(lines[r])) r++;
-  if (r >= lines.length) return { text: changelog, moved: 0, release: null };
+  if (r >= lines.length || !RELEASE_HEADING.test(lines[r].trim())) return { text: changelog, moved: 0, release: null };
   let end = r + 1;
   while (end < lines.length && !H2.test(lines[end])) end++;
 
@@ -120,7 +122,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     // Nothing is written or deleted unless there is a release to fold into.
     deleted = foldFragmentFiles(path, (text) => {
       const r = foldUnreleased(text);
-      if (r.release === null) throw new Error(`${path} has no \`## [Unreleased]\` with a release heading below it, so nothing to fold into.`);
+      if (r.release === null) throw new Error(`${path} has no \`## [Unreleased]\` with a release heading (\`## [x.y.z] - YYYY-MM-DD\`) right below it, so nothing to fold into.`);
       ({ moved, release } = r);
       return r.text;
     }, { inFlight: true });

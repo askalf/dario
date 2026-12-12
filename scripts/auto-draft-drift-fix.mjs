@@ -163,7 +163,7 @@ if (!patched) {
 const changelogPath = join(repoRoot, 'CHANGELOG.md');
 let fold;
 try {
-  fold = planFragmentFold(changelogPath);
+  fold = planFragmentFold(changelogPath, { missingOk: true });
 } catch (err) {
   emit({
     fixed: false,
