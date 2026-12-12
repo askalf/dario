@@ -38,7 +38,8 @@ import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-p
 import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
-import { getOpenAIBackend, listBackends, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
+import { getOpenAIBackend, listBackends, isOpenAIModel, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
+import { PROVIDER_PREFIXES, SHORTHAND_PRESETS, type ProviderRoute } from './backend-presets.js';
 import { responsesBodyFitsApiFallback, codexApiFallbackBackend, codexApiFallbackSeat, codexApiFallbackCap, takeCodexApiFallbackSlot, codexApiFallbackUsedToday } from './codex-api-fallback.js';
 import { forwardToCodex, forwardResponsesToCodex, apiKeySeatBase, getCodexModelSlugs, peekCodexModelSlugs, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import type { ModelAllows, FallbackPolicy } from './claude-model.js';
@@ -445,7 +446,7 @@ export function budgetModelsFor(
   },
 ): string[] {
   const out = new Set<string>();
-  const aliased = miniMaxShorthand(applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel, ctx.compatBackend ?? null);
+  const aliased = presetShorthand(applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel, ctx.compatBackend ?? null);
   const prefix = parseProviderPrefix(aliased);
   if (prefix) {
     out.add(prefix.provider === 'claude' ? resolveClaudeAlias(parseEffortSuffix(prefix.model).model) : prefix.model);
@@ -463,21 +464,9 @@ export function budgetModelsFor(
 
 // Provider prefix in the `model` field — `<provider>:<model>`. Forces
 // routing regardless of model-name regex. Only recognized prefixes are
-// parsed, so ollama-style `llama3:8b` (without a recognized prefix)
-// passes through untouched and reaches the configured openai-compat
-// backend as-is.
-const PROVIDER_PREFIXES: Record<string, 'openai' | 'claude' | 'codex'> = {
-  openai: 'openai',
-  openrouter: 'openai',
-  groq: 'openai',
-  minimax: 'openai',
-  compat: 'openai',
-  local: 'openai',
-  codex: 'codex',
-  chatgpt: 'codex',
-  claude: 'claude',
-  anthropic: 'claude',
-};
+// parsed (PROVIDER_PREFIXES, built from src/backend-presets.ts), so
+// ollama-style `llama3:8b` (without a recognized prefix) passes through
+// untouched and reaches the configured openai-compat backend as-is.
 
 /**
  * Rebuild an OpenAI-shape request body with the model swapped to the pool-
@@ -496,28 +485,34 @@ export function buildPoolFallbackBody(body: Buffer, fallbackModel: string): Buff
   }
 }
 
-/** Which kind of OpenAI-compatible backend is configured: a direct MiniMax endpoint, any other gateway, or none. */
-export type CompatBackendKind = 'minimax' | 'gateway' | null;
+/**
+ * Which kind of OpenAI-compatible backend is configured: the name of the preset whose direct
+ * endpoint it is (one with a catalog, such as `minimax`), `gateway` for any other endpoint, or
+ * null for none.
+ */
+export type CompatBackendKind = string | null;
 
 export function compatBackendKind(backend: BackendCredentials | null): CompatBackendKind {
   if (!backend) return null;
-  return isMiniMaxBackend(backend) ? 'minimax' : 'gateway';
+  return catalogPresetFor(backend)?.name ?? 'gateway';
 }
 
 /**
- * The bare `minimax` model. On a direct MiniMax endpoint it is the shorthand for
- * MiniMax-M3.1-Flash. On a custom gateway it is that gateway's own model id: the request goes
- * to the gateway with the name unchanged (dario#1649 review). With no compatible backend it is
- * left alone. `minimax:<model>` is explicit and always honored by the prefix parser.
+ * A bare preset name used as the model, for presets whose catalog has `shorthand` (`minimax`).
+ * On that preset's direct endpoint it selects the catalog's first model (MiniMax-M3.1-Flash). On
+ * any other endpoint it is that endpoint's own model id: the request goes to it with the name
+ * unchanged (dario#1649 review). With no compatible backend it is left alone. `<name>:<model>`
+ * is explicit and always honored by the prefix parser.
  */
-export function miniMaxShorthand(model: string, backend: CompatBackendKind): string {
-  if (model.toLowerCase() !== 'minimax') return model;
-  if (backend === 'minimax') return `minimax:${MINIMAX_MODELS[0]}`;
-  if (backend === 'gateway') return `openai:${model}`;
+export function presetShorthand(model: string, backend: CompatBackendKind): string {
+  const preset = SHORTHAND_PRESETS.get(model.toLowerCase());
+  if (!preset) return model;
+  if (backend === preset.name) return `${preset.name}:${preset.catalog.models[0]}`;
+  if (backend !== null) return `openai:${model}`;
   return model;
 }
 
-export function parseProviderPrefix(model: string): { provider: 'openai' | 'claude' | 'codex'; model: string } | null {
+export function parseProviderPrefix(model: string): { provider: ProviderRoute; model: string } | null {
   const idx = model.indexOf(':');
   if (idx <= 0) return null;
   const prefix = model.slice(0, idx).toLowerCase();
@@ -2720,14 +2715,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // Parse --model once at startup. Supports `<provider>:<model>` to force
   // a backend for every request (e.g. `--model=openai:gpt-4o`). Back-compat:
   // bare names like `opus` resolve via MODEL_ALIASES.
-  const modelPrefix = opts.model ? parseProviderPrefix(miniMaxShorthand(opts.model, compatBackendKind(openaiBackend))) : null;
+  const modelPrefix = opts.model ? parseProviderPrefix(presetShorthand(opts.model, compatBackendKind(openaiBackend))) : null;
   const cliModelRaw = modelPrefix ? modelPrefix.model : opts.model;
   const cliProviderOverride: 'openai' | 'claude' | 'codex' | null = modelPrefix ? modelPrefix.provider : null;
   const modelOverride = cliModelRaw ? resolveClaudeAlias(cliModelRaw) : null;
   // --fast-model: the model that Haiku-tier (Claude Code sub-agent) requests
   // route to instead of the forced `--model`, so sub-agents stay cheap. Parsed
   // like --model (alias + optional provider prefix). Null = disabled.
-  const fastModelPrefix = opts.fastModel ? parseProviderPrefix(miniMaxShorthand(opts.fastModel, compatBackendKind(openaiBackend))) : null;
+  const fastModelPrefix = opts.fastModel ? parseProviderPrefix(presetShorthand(opts.fastModel, compatBackendKind(openaiBackend))) : null;
   const fastModelRaw = fastModelPrefix ? fastModelPrefix.model : opts.fastModel;
   const fastModelOverride = fastModelRaw ? resolveClaudeAlias(fastModelRaw) : null;
   const identity = loadClaudeIdentity();
@@ -4392,8 +4387,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // User aliases are advertised after the real ids so pickers offer
       // them; already-advertised names aren't duplicated (an alias that
       // shadows a real id still applies at request time).
-      const minimaxNames = isMiniMaxBackend(openaiBackend) ? [...MINIMAX_MODELS] : [];
-      const advertised = withLongContextVariants(catalog.bases).concat(minimaxNames);
+      // A preset's direct endpoint lists the preset's catalog (src/backend-presets.ts).
+      const presetCatalog = catalogPresetFor(openaiBackend)?.catalog ?? null;
+      const presetNames = presetCatalog ? [...presetCatalog.models] : [];
+      const advertised = withLongContextVariants(catalog.bases).concat(presetNames);
       const aliasNames = Object.keys(modelAliases).filter((n) => !advertised.includes(n));
       // Codex/ChatGPT-subscription slugs the backend lists for the stored
       // account (dario#1010), so a client's model picker can discover the
@@ -4411,8 +4408,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // Codex slugs are served by the ChatGPT subscription, not Anthropic, so
       // they advertise `owned_by: "openai"` (dario#1137).
       const codexOwners = Object.fromEntries(codexNames.map((s) => [s, 'openai']));
-      const minimaxOwners = Object.fromEntries(minimaxNames.map((s) => [s, 'minimax']));
-      const body = JSON.stringify(buildOpenAIModelsList(advertised.concat(aliasNames, codexNames), { ...codexOwners, ...minimaxOwners }));
+      const presetOwners = Object.fromEntries(presetNames.map((s) => [s, presetCatalog!.owner]));
+      const body = JSON.stringify(buildOpenAIModelsList(advertised.concat(aliasNames, codexNames), { ...codexOwners, ...presetOwners }));
       res.writeHead(200, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
       res.end(body);
       return;
@@ -5587,7 +5584,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           }
           const rawModel = (parsed.model as string | undefined) ?? '';
-          const prefix = parseProviderPrefix(miniMaxShorthand(rawModel, compatBackendKind(openaiBackend)));
+          const prefix = parseProviderPrefix(presetShorthand(rawModel, compatBackendKind(openaiBackend)));
           if (prefix) {
             forcedProvider = prefix.provider;
             // dario#419 — optional effort suffix (model:high / model-high). Claude
@@ -5614,9 +5611,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // route below sees the CLI-chosen model.
             parsed.model = cliModelRaw;
             body = Buffer.from(JSON.stringify(parsed));
-          } else if (isOpenAI && forcedProvider === null && isMiniMaxBackend(openaiBackend) && /^MiniMax-M/i.test(rawModel)) {
-            // Direct MiniMax text IDs, including saved legacy IDs, use the
-            // compatible backend unchanged. Gateway IDs still need a prefix.
+          } else if (isOpenAI && forcedProvider === null && catalogPresetFor(openaiBackend)?.catalog.bareModel?.test(rawModel)) {
+            // On a preset's direct endpoint, its own model ids (MiniMax-M*, including
+            // saved legacy ids) use the compatible backend unchanged. Gateway ids still
+            // need a prefix.
             forcedProvider = 'openai';
           } else if (!isOpenAIModel(rawModel) && forcedProvider !== 'openai') {
             // dario#419 — bare Claude model name carrying an effort suffix with no

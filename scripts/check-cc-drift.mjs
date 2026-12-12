@@ -342,7 +342,7 @@ try {
         category: 'tools.bytecode',
         severity: 'info',
         message:
-          `CC v${ccVersion} is a compiled build, so tool names and scopes were found by substring search: a name that also occurs inside another string (Read inside Readable, Glob inside Global) cannot read as removed here. cc-drift-template-watch.yml sees only the tools its live capture shows; the platform-only, interactive-only, config-scoped and deferred tools it restores from the bundle are verified by neither check.`,
+          `CC v${ccVersion} is a compiled build, so tool names and scopes were found by substring search: a name that also occurs inside another string (Read inside Readable, Glob inside Global) cannot read as removed here. The substring search still checks every pinned name, so a distinctive one (EnterWorktree) that drops out of the binary is reported. What it cannot show is whether a tool is still offered: cc-drift-template-watch.yml sees only the tools its live capture shows, and for the platform-only, interactive-only, config-scoped and deferred tools it restores from the bundle, neither check confirms that Claude Code still offers them.`,
       });
     }
 
