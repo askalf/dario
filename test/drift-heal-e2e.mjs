@@ -211,6 +211,22 @@ console.log('\n=== an entry master brought in changelog.d is folded into the hea
   check('the entry file is deleted on A, the guide kept', files === 'changelog.d/README.md', files);
 }
 
+console.log('\n=== an entry the fold refuses leaves the PR for a human, unpushed ===');
+{
+  const fx = fixture();
+  const a = draft(fx, 'bot/cc-drift-a', fx.old, '1.0.5', 'change a');
+  releaseMaster(fx, '1.0.5');
+  commitOnMaster(fx, 'an entry the release cannot print', () => {
+    mkdirSync(join(fx.work, 'changelog.d'), { recursive: true });
+    writeFileSync(join(fx.work, 'changelog.d', 'contrib.md'), '- **One.** A.\n\n- **Two.** B.\n');
+  });
+  const r = heal(fx, { prs: [pr(11, 'bot/cc-drift-a', a, 'DIRTY')], runs: [] });
+  check('the run ends cleanly and counts A refused', r.status === 0 && /healed=0 refused=1/.test(r.out), r.out);
+  // The fold's own reason goes to stderr, which this harness prints after stdout.
+  check('A is refused with the fold\'s reason and its branch is not pushed',
+    /REFUSED: the notes merged since drafting could not be folded/.test(section(r.out, 11)) && /fold-unreleased: .*\n\s*changelog\.d\/contrib\.md: line 2 is blank/.test(r.out) && tipOf(fx, 'bot/cc-drift-a') === a, r.out);
+}
+
 console.log('\n=== an older queued review behind 100 newer ones is still found ===');
 {
   const fx = fixture();

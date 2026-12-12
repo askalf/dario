@@ -24,19 +24,37 @@
 // first moves the waiting entries to the top of `## [Unreleased]`, in file
 // name order, and deletes their files in the same commit:
 // fold-unreleased.mjs, rebake-release-prep.mjs, label-sync.mjs and
-// auto-draft-drift-fix.mjs all call foldFragmentFiles. check-changelog.mjs
-// fails a version bump that leaves one behind, and extract-release-notes.mjs
-// lists any still in the tree a release is built from under "Also in this
-// build", as it does for `## [Unreleased]`.
+// auto-draft-drift-fix.mjs. Each plans the fold (planFragmentFold: read and
+// check every entry, compute the new changelog) before it writes anything,
+// so one bad entry leaves the release files as they were, then applies it
+// (applyFragmentFold: write the changelog, then delete the files).
+// check-changelog.mjs fails a version bump that leaves one behind, and
+// extract-release-notes.mjs lists any still in the tree a release is built
+// from under "Also in this build", as it does for `## [Unreleased]`.
+//
+// Staying in the checkout. changelog.d/ is read only when it is a real
+// directory (lstat, so a symlink is refused, never followed), and each file
+// in it only when it is a regular file: a fork could otherwise point the
+// directory or an entry elsewhere on the runner, and the fold deletes what it
+// read. Anything there but the guide and well-named entries stops the fold,
+// so a mistyped name is never left behind while the fold reports success.
+//
+// A retry. The changelog is written before the files are deleted, so a fold
+// cut off between the two leaves entries whose text is already in the
+// changelog. A retry recognises an entry whose lines already stand together
+// in `## [Unreleased]` (and, for fold-unreleased.mjs, in the release in
+// flight just below it) as folded: it deletes the file and does not add the
+// lines twice.
 //
 // CLI:
 //   node scripts/changelog-fragments.mjs fold [CHANGELOG.md]
 //     Moves the entries in changelog.d/ next to the file into its
 //     `## [Unreleased]` and deletes them. Prints each deleted path.
-//     Exit 1 when an entry is malformed (nothing is moved or deleted).
+//     Exit 1, moving and deleting nothing, when changelog.d/ holds anything
+//     but the guide and well-formed entries.
 //   node scripts/changelog-fragments.mjs check <file>...
 //     Exit 1 when a named entry's name or text breaks the rules above.
-import { readFileSync, writeFileSync, readdirSync, existsSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, lstatSync, unlinkSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -72,6 +90,9 @@ export function fragmentProblem(text) {
   const s = String(text);
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s)) return 'it holds a control character other than tab and line ends';
+  // A CR on its own ends a line for Markdown but not for this check, so the
+  // lines after it would go unread.
+  if (/\r(?!\n)/.test(s)) return 'it holds a carriage return that does not end a line (CR LF and LF are the line ends)';
   if (/<!--/.test(s)) return 'it holds an HTML comment, which would hide what follows it';
   const lines = entryLines(s);
   if (lines.length === 0) return 'it is empty';
@@ -94,32 +115,83 @@ export function fragmentBullets(text) {
 }
 
 /**
+ * What `dir` holds, read without following a link: { entries, problems }.
+ * `entries` are the well-named regular files in file name order; `problems`
+ * names everything else that is there (a symlinked or non-directory
+ * changelog.d, a subdirectory, a link, a name that breaks the rule), and
+ * nothing in a directory refused as a whole is listed. A directory that does
+ * not exist holds nothing and is no problem.
+ */
+export function listFragmentDir(dir) {
+  let st;
+  try { st = lstatSync(dir); } catch (err) {
+    if (err && err.code === 'ENOENT') return { entries: [], problems: [] };
+    throw err;
+  }
+  if (st.isSymbolicLink()) return { entries: [], problems: [`${FRAGMENT_DIR} is a symbolic link; it must be a directory in the checkout (not followed)`] };
+  if (!st.isDirectory()) return { entries: [], problems: [`${FRAGMENT_DIR} is not a directory`] };
+  const entries = [];
+  const problems = [];
+  for (const d of readdirSync(dir, { withFileTypes: true })) {
+    const rel = `${FRAGMENT_DIR}/${d.name}`;
+    // A Dirent describes the child itself: a link reads as a link, not as
+    // what it points to.
+    if (!d.isFile()) { problems.push(`${rel}: ${FRAGMENT_DIR}/ holds regular files only`); continue; }
+    if (d.name === GUIDE) continue;
+    const pathProblem = fragmentPathProblem(rel);
+    if (pathProblem) { problems.push(pathProblem); continue; }
+    entries.push(d.name);
+  }
+  entries.sort();
+  return { entries, problems };
+}
+
+/**
  * The entries waiting in `dir`, in file name order, as { name, text }.
- * A directory that does not exist holds none.
+ * Throws when the directory holds anything else (listFragmentDir), so no
+ * caller folds some entries and leaves another behind. A directory that does
+ * not exist holds none.
  */
 export function readFragments(dir) {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir, { withFileTypes: true })
-    .filter((d) => d.isFile() && d.name !== GUIDE && NAME.test(d.name))
-    .map((d) => d.name)
-    .sort()
-    .map((name) => ({ name, text: readFileSync(join(dir, name), 'utf-8') }));
+  const { entries, problems } = listFragmentDir(dir);
+  if (problems.length) throw new Error(`${FRAGMENT_DIR}/ holds what the fold will not read:\n` + problems.map((p) => `  ${p}`).join('\n'));
+  return entries.map((name) => ({ name, text: readFileSync(join(dir, name), 'utf-8') }));
 }
 
 /**
  * Move `fragments` to the top of `## [Unreleased]`, in the order given, ahead
- * of what is already there. Lines move as written. Returns the changelog
- * unchanged, with `moved` 0, when there is nothing to move or no
- * `## [Unreleased]` heading to move it under (`unreleased` false then).
- * @returns {{ text: string, moved: number, unreleased: boolean }}
+ * of what is already there. Lines move as written. An entry whose lines
+ * already stand together in `## [Unreleased]` (with `inFlight`, also in the
+ * release section below it) is named in `already` and not moved again: a
+ * fold cut off before its deletes is finished by a retry, not doubled.
+ * Returns the changelog unchanged, with `moved` 0, when there is nothing to
+ * move or no `## [Unreleased]` heading to move it under (`unreleased` false
+ * then).
+ * @returns {{ text: string, moved: number, unreleased: boolean, already: string[] }}
  */
-export function foldFragments(changelog, fragments) {
+export function foldFragments(changelog, fragments, { inFlight = false } = {}) {
   const eol = changelog.includes('\r\n') ? '\r\n' : '\n';
   const lines = changelog.replace(/\r\n/g, '\n').split('\n');
   const u = lines.findIndex((l) => UNRELEASED.test(l));
-  if (u === -1) return { text: changelog, moved: 0, unreleased: false };
-  const incoming = fragments.flatMap((f) => entryLines(f.text));
-  if (incoming.length === 0) return { text: changelog, moved: 0, unreleased: true };
+  if (u === -1) return { text: changelog, moved: 0, unreleased: false, already: [] };
+  // Where a fold cut off before its deletes left the entries: Unreleased,
+  // and with inFlight the release section just below it.
+  let stop = u + 1;
+  while (stop < lines.length && !/^## /.test(lines[stop])) stop++;
+  if (inFlight && stop < lines.length) {
+    stop++;
+    while (stop < lines.length && !/^## /.test(lines[stop])) stop++;
+  }
+  const region = `\n${lines.slice(u + 1, stop).join('\n')}\n`;
+  const already = [];
+  const toMove = [];
+  for (const f of fragments) {
+    const block = entryLines(f.text).join('\n');
+    if (block && region.includes(`\n${block}\n`)) already.push(f.name);
+    else toMove.push(f);
+  }
+  const incoming = toMove.flatMap((f) => entryLines(f.text));
+  if (incoming.length === 0) return { text: changelog, moved: 0, unreleased: true, already };
   let next = u + 1;
   while (next < lines.length && lines[next].trim() === '') next++;
   // What follows: the existing Unreleased list (kept tight under the new
@@ -127,28 +199,30 @@ export function foldFragments(changelog, fragments) {
   const tail = lines.slice(next);
   const joinTight = next < lines.length && lines[next].startsWith('- ');
   const out = [...lines.slice(0, u + 1), '', ...incoming, ...(joinTight ? [] : ['']), ...tail];
-  return { text: out.join('\n').replace(/\n/g, eol), moved: fragments.length, unreleased: true };
+  return { text: out.join('\n').replace(/\n/g, eol), moved: toMove.length, unreleased: true, already };
 }
 
 /**
- * Fold the entries in the changelog.d/ next to `changelogPath` into it and
- * delete their files. `then`, when given, takes the changelog with the entries
- * under `## [Unreleased]` and returns the text to write (fold-unreleased.mjs
- * moves them on into the release there); it may throw to stop the fold. Throws,
- * changing nothing, when an entry is malformed or the changelog has no
- * `## [Unreleased]` while entries wait.
- * @returns {string[]} the deleted entries' paths, relative to the changelog's directory
+ * Read and check every entry in the changelog.d/ next to `changelogPath` and
+ * compute the changelog with them folded under `## [Unreleased]`, writing
+ * nothing. Throws when the directory holds anything the fold will not read,
+ * when an entry breaks the rule, or when entries wait and the changelog has
+ * no `## [Unreleased]`. A release-prep script plans before it writes any
+ * release file, so a refusal leaves them all as they were.
+ * @returns {{ path: string, before: string, text: string, deletions: string[], moved: number, already: string[] }}
  */
-export function foldFragmentFiles(changelogPath, then = (text) => text) {
-  const root = dirname(changelogPath);
-  const dir = join(root, FRAGMENT_DIR);
+export function planFragmentFold(changelogPath, { inFlight = false } = {}) {
+  const dir = join(dirname(changelogPath), FRAGMENT_DIR);
   const fragments = readFragments(dir);
-  if (fragments.length === 0) {
-    const before = readFileSync(changelogPath, 'utf-8');
-    const after = then(before);
-    if (after !== before) writeFileSync(changelogPath, after, 'utf-8');
-    return [];
+  // A missing changelog reads as empty: with no entry waiting the plan is
+  // empty too, and with one the fold refuses (no `## [Unreleased]`).
+  let before;
+  try { before = readFileSync(changelogPath, 'utf-8'); } catch (err) {
+    if (!(err && err.code === 'ENOENT')) throw err;
+    before = '';
   }
+  const plan = { path: changelogPath, before, text: before, deletions: [], moved: 0, already: [] };
+  if (fragments.length === 0) return plan;
   const bad = fragments
     .map((f) => [f.name, fragmentProblem(f.text)])
     .filter(([, p]) => p !== null);
@@ -156,16 +230,35 @@ export function foldFragmentFiles(changelogPath, then = (text) => text) {
     throw new Error(`${FRAGMENT_DIR}/ holds entries the release cannot print as written:\n` +
       bad.map(([n, p]) => `  ${FRAGMENT_DIR}/${n}: ${p}`).join('\n'));
   }
-  const before = readFileSync(changelogPath, 'utf-8');
-  const { text, unreleased } = foldFragments(before, fragments);
+  const { text, unreleased, moved, already } = foldFragments(before, fragments, { inFlight });
   if (!unreleased) throw new Error(`${basename(changelogPath)} has no \`## [Unreleased]\` heading to fold ${fragments.length} entr${fragments.length === 1 ? 'y' : 'ies'} into`);
-  writeFileSync(changelogPath, then(text), 'utf-8');
-  const deleted = [];
-  for (const f of fragments) {
-    unlinkSync(join(dir, f.name));
-    deleted.push(`${FRAGMENT_DIR}/${f.name}`);
-  }
-  return deleted;
+  return { ...plan, text, moved, already, deletions: fragments.map((f) => `${FRAGMENT_DIR}/${f.name}`) };
+}
+
+/**
+ * Carry out a plan: write `finalText` (the plan's text, or what the caller
+ * made of it) to the changelog when it changed, then delete the entry files.
+ * The write comes first: cut off between the two, the entries are in the
+ * changelog and a retry recognises them (foldFragments `already`).
+ * @returns {string[]} the deleted entries' paths, relative to the changelog's directory
+ */
+export function applyFragmentFold(plan, finalText = plan.text) {
+  if (finalText !== plan.before) writeFileSync(plan.path, finalText, 'utf-8');
+  const root = dirname(plan.path);
+  for (const d of plan.deletions) unlinkSync(join(root, d));
+  return plan.deletions;
+}
+
+/**
+ * Plan and apply in one step. `then`, when given, takes the planned changelog
+ * and returns the text to write (fold-unreleased.mjs moves the entries on
+ * into the release there); it may throw to stop the fold before anything is
+ * written.
+ * @returns {string[]} the deleted entries' paths
+ */
+export function foldFragmentFiles(changelogPath, then = (text) => text, opts = {}) {
+  const plan = planFragmentFold(changelogPath, opts);
+  return applyFragmentFold(plan, then(plan.text));
 }
 
 function runCli(argv) {

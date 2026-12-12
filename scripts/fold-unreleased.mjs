@@ -18,6 +18,10 @@
 // the same release, so they are folded first: moved to the top of
 // `## [Unreleased]` and their files deleted, then moved on with the rest.
 // Stage the deletions with the CHANGELOG (`git add CHANGELOG.md changelog.d`).
+// Nothing is written or deleted when an entry is refused or there is no
+// release to fold into (exit 1). A run cut off between the write and the
+// deletes is finished by running it again: an entry already in
+// `## [Unreleased]` or the release in flight is deleted, not added twice.
 //
 // Rule: the first release heading below `## [Unreleased]` is the release in
 // flight. Unreleased's text is folded into it, subsection by subsection: a
@@ -119,7 +123,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (r.release === null) throw new Error(`${path} has no \`## [Unreleased]\` with a release heading below it, so nothing to fold into.`);
       ({ moved, release } = r);
       return r.text;
-    });
+    }, { inFlight: true });
   } catch (err) {
     console.error(`fold-unreleased: ${err.message}`);
     process.exit(1);

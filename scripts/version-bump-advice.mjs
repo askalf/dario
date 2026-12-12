@@ -68,6 +68,9 @@ const EXEMPT_PREFIXES = [
   'reviews/',
   'cloudflare/',
   'redis-lock/',
+  // Changelog entries waiting for a release: they reach users only as the
+  // release notes of a bump that ships something else.
+  'changelog.d/',
 ];
 
 const EXEMPT_FILES = new Set([

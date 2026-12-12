@@ -12,7 +12,9 @@
 // Run: `node test/extract-release-notes.mjs` (or via npm test).
 
 import { extractReleaseNotes, composeReleaseNotes, alsoInThisBuild } from '../scripts/extract-release-notes.mjs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -318,6 +320,31 @@ header('composeReleaseNotes: changelog.d entries still in the tree ship in this 
   const nextBody = composeReleaseNotes(next, '6.10.4', body);
   check('a folded entry the previous release announced is not repeated, further lines included',
     !nextBody.includes('Entry A') && !nextBody.includes('two lines') && !nextBody.includes('Entry B') && nextBody.includes('- **Own.** New.'));
+}
+
+header('the CLI: --fragments reads entries as the fold does, and never fails the release');
+{
+  const script = join(__dirname, '..', 'scripts', 'extract-release-notes.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'dario-extract-'));
+  const outside = mkdtempSync(join(tmpdir(), 'dario-outside-'));
+  writeFileSync(join(outside, 'outside-secret.md'), '- **Outside.** Not ours.\n');
+  writeFileSync(join(root, 'CHANGELOG.md'), '# Changelog\n\n## [Unreleased]\n\n## [6.10.3] - 2026-09-22\n\n- **Own.** X.\n');
+  const run = () => spawnSync(process.execPath, [script, '6.10.3', '--file', 'CHANGELOG.md', '--fragments', 'changelog.d'], { cwd: root, encoding: 'utf8' });
+  mkdirSync(join(root, 'changelog.d'));
+  writeFileSync(join(root, 'changelog.d', 'README.md'), '# guide\n');
+  writeFileSync(join(root, 'changelog.d', 'a.md'), '- **Entry A.** Waiting.\n');
+  writeFileSync(join(root, 'changelog.d', 'notes.txt'), '- **Typo.** Misnamed.\n');
+  symlinkSync(join(outside, 'outside-secret.md'), join(root, 'changelog.d', 'linked.md'));
+  let r = run();
+  check('well-named entries ship, the misnamed one and the link are left out and named',
+    r.status === 0 && r.stdout.includes('- **Entry A.** Waiting.') && !r.stdout.includes('Typo') && !r.stdout.includes('Outside')
+    && r.stderr.includes('notes.txt') && r.stderr.includes('linked.md'), r.stdout + r.stderr);
+  rmSync(join(root, 'changelog.d'), { recursive: true, force: true });
+  symlinkSync(outside, join(root, 'changelog.d'));
+  r = run();
+  check('a linked changelog.d is not followed', r.status === 0 && !r.stdout.includes('Outside') && !r.stderr.includes('outside-secret') && r.stderr.includes('symbolic link'), r.stdout + r.stderr);
+  rmSync(root, { recursive: true, force: true });
+  rmSync(outside, { recursive: true, force: true });
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);

@@ -411,8 +411,17 @@ jobs:
             # the PR otherwise; 6.8.7 and 6.10.3 shipped with them stranded).
             # Entries master brought in changelog.d/ are folded the same way,
             # and their files deleted, so changelog.d is staged too (when the
-            # tree has one: git refuses a path that matches nothing).
-            if node scripts/fold-unreleased.mjs && ! git diff --quiet -- CHANGELOG.md changelog.d; then
+            # tree has one: git refuses a path that matches nothing). A fold
+            # that refuses (an entry it cannot print, no release heading to
+            # fold into) writes nothing and leaves this PR for a human: pushed
+            # as it is, it would fail check-changelog on the notes left behind.
+            if ! node scripts/fold-unreleased.mjs; then
+              echo "  REFUSED: the notes merged since drafting could not be folded into this release (reason above); leaving for a human"
+              git reset -q --hard "origin/$head"
+              refused=$((refused + 1))
+              continue
+            fi
+            if ! git diff --quiet -- CHANGELOG.md changelog.d; then
               git add CHANGELOG.md
               if [ -d changelog.d ] || git ls-files --error-unmatch changelog.d >/dev/null 2>&1; then git add -A changelog.d; fi
               git commit -q -m "chore: fold notes merged since drafting into this release"

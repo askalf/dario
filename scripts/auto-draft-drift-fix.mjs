@@ -41,7 +41,7 @@
  * on, not the exit code.
  */
 
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -58,7 +58,7 @@ import {
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
 import { compareRelease } from './_cc-release.mjs';
-import { foldFragmentFiles } from './changelog-fragments.mjs';
+import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -156,6 +156,23 @@ if (!patched) {
   process.exit(0);
 }
 
+// Entries waiting in changelog.d/ ship in this release. Read and check them,
+// and compute the changelog with them folded under `## [Unreleased]`, before
+// any file is written: one the fold refuses stops the draft with the tree as
+// it was (a release that drops a note is worse than none).
+const changelogPath = join(repoRoot, 'CHANGELOG.md');
+let fold;
+try {
+  fold = planFragmentFold(changelogPath);
+} catch (err) {
+  emit({
+    fixed: false,
+    changedFiles: [],
+    reason: `could not fold changelog.d into CHANGELOG.md: ${(err instanceof Error ? err.message : String(err))}`,
+  });
+  process.exit(1);
+}
+
 writeFileSync(absPath, patched, 'utf-8');
 
 // Carry the bundled template's version label along. The label (`_version`,
@@ -239,28 +256,9 @@ try {
 //      the top-of-file HTML comment since v3.31.10).
 //   2. Append the drift-fix bullet under the NEW version heading, so
 //      a reader of the released changelog sees the one-line summary.
-const changelogPath = join(repoRoot, 'CHANGELOG.md');
-// Entries waiting in changelog.d/ ship in this release: fold them under
-// `## [Unreleased]` before it is promoted, and delete their files, which
-// changedFiles then lists so the workflow stages the deletions. One the fold
-// refuses stops the draft: a release that drops a note is worse than none.
-let foldedFragments = [];
-try {
-  foldedFragments = existsSync(changelogPath) ? foldFragmentFiles(changelogPath) : [];
-} catch (err) {
-  emit({
-    fixed: false,
-    changedFiles: [],
-    reason: `could not fold changelog.d into CHANGELOG.md: ${(err instanceof Error ? err.message : String(err))}`,
-  });
-  process.exit(1);
-}
-let changelog;
-try {
-  changelog = readFileSync(changelogPath, 'utf-8');
-} catch {
-  changelog = '';
-}
+// The changelog planned above, with the waiting entries folded (empty when
+// CHANGELOG.md is missing).
+const changelog = fold.text;
 
 const today = new Date().toISOString().slice(0, 10);
 const promoted = promoteUnreleased(changelog, newDarioVersion, today);
@@ -276,11 +274,10 @@ const changelogUpdated = appendUnreleased(
 );
 // An unreadable CHANGELOG.md, or one without a `## [Unreleased]` heading, gets no entry; the PR body
 // and changedFiles follow whether the entry was written.
-let changelogWritten = false;
-if (changelogUpdated !== changelog) {
-  writeFileSync(changelogPath, changelogUpdated, 'utf-8');
-  changelogWritten = true;
-}
+// applyFragmentFold writes the changelog and deletes the entry files, which
+// changedFiles lists so the workflow stages the deletions.
+const changelogWritten = changelogUpdated !== fold.before;
+const foldedFragments = applyFragmentFold(fold, changelogUpdated);
 
 // Add the new version to test/compat-pinned.json: the range case reads maxTested itself, so it
 // still passes with the bump reverted, and only a case naming the version catches that. A file that

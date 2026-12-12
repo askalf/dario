@@ -21,7 +21,10 @@
 // bullet in CHANGELOG.md conflicts with every release that merges before the
 // PR does. Every entry file a PR adds or changes must read as one
 // (fragmentProblem), src/ or not, so the fold that moves it at release time
-// never meets one it cannot print.
+// never meets one it cannot print. The notes already waiting at BASE, in
+// `## [Unreleased]` and in changelog.d/, are the baseline the count starts
+// from (review on #2054): renaming an entry, or a bump that folds entries
+// other PRs left, moves notes without adding one.
 //
 // Runs on pull_request only (a push to master has no diff base to judge).
 // Inputs via env so it is trivially runnable by hand:
@@ -32,7 +35,7 @@
 //   PR_LABELS comma-separated label names (may be empty)
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { FRAGMENT_DIR, fragmentPathProblem, fragmentProblem, fragmentBullets, isFragmentPath } from './changelog-fragments.mjs';
+import { FRAGMENT_DIR, fragmentPathProblem, fragmentProblem, isFragmentPath } from './changelog-fragments.mjs';
 
 const CHANGELOG = 'CHANGELOG.md';
 const UNRELEASED = /^## \[unreleased\]/i;
@@ -73,33 +76,48 @@ export function sectionsOf(text) {
   return out;
 }
 
+/** The bullets (first lines, trimmed) an entry's text lists, once each. */
+function entryBullets(text) {
+  return new Set(String(text).split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => BULLET.test(l)).map((l) => l.trim()));
+}
+
 /**
- * Bullets present at HEAD that BASE lacked, counting only sections a PR is
- * allowed to write release notes into: `## [Unreleased]`, or a RELEASE heading
- * (`## [x.y.z] - date`) that is new at HEAD (the version a bump PR just cut).
- * A bullet added to an OLD release's section is a history edit, and a bullet
- * under some other new heading (`## Notes`) is not a release note at all.
+ * Bullets present at HEAD that BASE lacked, counting only places a PR is
+ * allowed to write release notes into: `## [Unreleased]`, a RELEASE heading
+ * (`## [x.y.z] - date`) that is new at HEAD (the version a bump PR just cut),
+ * or an entry file in changelog.d/. A bullet added to an OLD release's section
+ * is a history edit, and a bullet under some other new heading (`## Notes`) is
+ * not a release note at all. `baseEntries` and `headEntries` are the texts of
+ * the changelog.d/ entries at each commit: the ones waiting at BASE are notes
+ * already pending, like BASE's `## [Unreleased]`, so an entry renamed, or
+ * folded into the release a bump cuts, adds nothing (review on #2054).
  */
-export function newReleaseNoteBullets(baseText, headText) {
+export function newReleaseNoteBullets(baseText, headText, baseEntries = [], headEntries = []) {
   const base = sectionsOf(baseText);
   const head = sectionsOf(headText);
-  const baseUnreleased = new Set();
-  for (const [h, bullets] of base) if (UNRELEASED.test(h)) for (const b of bullets) baseUnreleased.add(b);
-  // Every bullet at HEAD in a section this PR may write release notes into.
+  // Every note pending at BASE: what its Unreleased lists, and its entries.
+  const pending = [];
+  for (const [h, bullets] of base) if (UNRELEASED.test(h)) for (const b of bullets) pending.push(b);
+  for (const t of baseEntries) for (const b of entryBullets(t)) pending.push(b);
+  const pendingText = new Set(pending);
+  // Every bullet at HEAD in a place this PR may write release notes into.
   const eligible = [];
   for (const [h, bullets] of head) {
     const writable = UNRELEASED.test(h) || (RELEASE.test(h) && !base.has(h));
     if (!writable) continue;
     for (const b of bullets) eligible.push(b);
   }
+  for (const t of headEntries) for (const b of entryBullets(t)) eligible.push(b);
   // The gate is a COUNT, not a string comparison (third review on #1217):
   // rewording an existing Unreleased bullet changes its text without adding a
   // note, and by text alone that reads as "new". A bump PR that only MOVES the
-  // Unreleased bullets under the freshly cut heading keeps the count equal too,
-  // so it adds nothing — while a bump that carries its own bullet grows it.
-  if (eligible.length <= baseUnreleased.size) return [];
-  // Report the ones that are textually new, for the log line.
-  return eligible.filter((b) => !baseUnreleased.has(b));
+  // pending bullets under the freshly cut heading keeps the count equal too,
+  // and so does renaming an entry, so they add nothing, while a bump that
+  // carries its own bullet grows it.
+  if (eligible.length <= pending.length) return [];
+  // The ones that are textually new: none when the count grew only by a copy
+  // of a pending note, which describes nothing new either.
+  return eligible.filter((b) => !pendingText.has(b));
 }
 
 /**
@@ -150,42 +168,77 @@ export function releaseNoteProblems(headText, version, waiting = []) {
   return problems;
 }
 
-/** The entry files in changelog.d/ at a commit, by name. */
+/** A git file mode for a regular file (not a link or a submodule). */
+const REGULAR = /^100(?:644|755)$/;
+
+/**
+ * The entry files in changelog.d/ at a commit, by name: regular files with an
+ * entry's name. Read with -z, so git quotes no name.
+ */
 function fragmentsAt(sha) {
-  try {
-    return git(['ls-tree', '--name-only', `${sha}:${FRAGMENT_DIR}`])
-      .split('\n').map((s) => s.trim()).filter((n) => n && isFragmentPath(`${FRAGMENT_DIR}/${n}`));
-  } catch { return []; }
+  let out;
+  try { out = execFileSync('git', ['ls-tree', '-z', `${sha}:${FRAGMENT_DIR}`], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return []; }
+  const names = [];
+  for (const rec of out.split('\0')) {
+    // `<mode> <type> <object>\t<name>`
+    const tab = rec.indexOf('\t');
+    if (tab === -1) continue;
+    const [mode, type] = rec.slice(0, tab).split(' ');
+    const name = rec.slice(tab + 1);
+    if (type === 'blob' && REGULAR.test(mode) && isFragmentPath(`${FRAGMENT_DIR}/${name}`)) names.push(name);
+  }
+  return names;
 }
 
 /**
- * The problems with the entry files a PR adds or changes, and the bullets the
- * ones it adds carry. `changes` is `git diff --name-status` output; `read`
- * returns a path's text at HEAD. Exported for the unit test.
+ * Parse `git diff -z --raw` output into { status, mode, path } records, one
+ * per file, `path` being where the file is at HEAD (a rename's or copy's
+ * destination) and `mode` its mode there. With -z git quotes no path, so a
+ * name with a space or a non-ASCII byte reads as written. Exported for the
+ * unit test.
+ */
+export function parseRawZ(raw) {
+  const tokens = String(raw).split('\0');
+  const out = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!t.startsWith(':')) continue;
+    // `:<old mode> <new mode> <old sha> <new sha> <status>`, then one path,
+    // or two (from, to) for a rename or copy.
+    const [, mode, , , status] = t.slice(1).split(' ');
+    const two = /^[RC]/.test(status);
+    const path = tokens[i + (two ? 2 : 1)];
+    i += two ? 2 : 1;
+    if (path === undefined) break;
+    out.push({ status, mode, path });
+  }
+  return out;
+}
+
+/**
+ * The problems with the entry files a PR adds or changes, and the entry files
+ * it adds or changes. `changes` is parseRawZ's records; `read` returns a
+ * path's text at HEAD. Whether they add a note is newReleaseNoteBullets's
+ * call, which counts them against what was already waiting. Exported for the
+ * unit test.
  */
 export function fragmentChanges(changes, read) {
   const problems = [];
-  let added = 0;
   const files = [];
-  for (const line of changes.split('\n')) {
-    const cols = line.split('\t');
-    const status = (cols[0] || '').trim();
+  for (const { status, mode, path } of changes) {
     if (!status || status.startsWith('D')) continue;
-    // A rename or copy lists the old path, then the new one.
-    const path = cols[cols.length - 1].trim();
+    // changelog.d itself turned into a file or a link: nothing in it is read.
+    if (path === FRAGMENT_DIR) { problems.push(`${FRAGMENT_DIR} is not a directory: it holds the entries, and the fold does not follow a link`); continue; }
     if (!path.startsWith(`${FRAGMENT_DIR}/`)) continue;
     const pathProblem = fragmentPathProblem(path);
     if (pathProblem) { problems.push(pathProblem); continue; }
+    if (!REGULAR.test(mode)) { problems.push(`${path}: ${FRAGMENT_DIR}/ holds regular files only (not a link or a submodule)`); continue; }
     if (!isFragmentPath(path)) continue;
-    const text = read(path);
-    const problem = fragmentProblem(text);
+    const problem = fragmentProblem(read(path));
     if (problem) { problems.push(`${path}: ${problem}`); continue; }
-    if (status.startsWith('A') || status.startsWith('R') || status.startsWith('C')) {
-      added += fragmentBullets(text);
-      files.push(path);
-    }
+    files.push(path);
   }
-  return { problems, added, files };
+  return { problems, files };
 }
 
 function versionAt(sha) {
@@ -218,7 +271,7 @@ export function main(env = process.env) {
 
   // An entry file must read as one whatever else the PR does or is labelled:
   // the release folds it as written.
-  const entries = fragmentChanges(git(['diff', '--name-status', from, head]), (p) => fileAt(head, p));
+  const entries = fragmentChanges(parseRawZ(git(['diff', '-z', '--raw', from, head])), (p) => fileAt(head, p));
   if (entries.problems.length > 0) {
     console.error(`FAIL: ${entries.problems.length} ${FRAGMENT_DIR}/ entr${entries.problems.length === 1 ? 'y' : 'ies'} the release could not print as written:`);
     for (const p of entries.problems) console.error(`  ${p}`);
@@ -232,23 +285,20 @@ export function main(env = process.env) {
     return 0;
   }
 
-  const files = git(['diff', '--name-only', from, head]).split('\n').map((s) => s.trim()).filter(Boolean);
+  const files = git(['diff', '-z', '--name-only', from, head]).split('\0').filter(Boolean);
   const shipping = files.filter((f) => f.startsWith('src/'));
   if (shipping.length === 0) {
     console.log('check-changelog: no src/ changes — nothing to record.');
     return 0;
   }
 
-  if (entries.added > 0) {
-    console.log(`check-changelog: ${shipping.length} src/ file(s) changed; ${entries.added} bullet(s) in ${entries.files.join(', ')}: ok.`);
-    return 0;
-  }
-
-  const added = files.includes(CHANGELOG)
-    ? newReleaseNoteBullets(fileAt(from, CHANGELOG), fileAt(head, CHANGELOG))
+  const touched = files.includes(CHANGELOG) || files.some((f) => f.startsWith(`${FRAGMENT_DIR}/`));
+  const entriesAt = (sha) => fragmentsAt(sha).map((n) => fileAt(sha, `${FRAGMENT_DIR}/${n}`));
+  const added = touched
+    ? newReleaseNoteBullets(fileAt(from, CHANGELOG), fileAt(head, CHANGELOG), entriesAt(from), entriesAt(head))
     : [];
   if (added.length > 0) {
-    console.log(`check-changelog: ${shipping.length} src/ file(s) changed; ${added.length} new release-note bullet(s) found — ok.`);
+    console.log(`check-changelog: ${shipping.length} src/ file(s) changed; ${added.length} new release-note bullet(s) found${entries.files.length ? ` (${FRAGMENT_DIR} entries changed: ${entries.files.join(', ')})` : ''}: ok.`);
     for (const b of added) console.log(`  ${b.slice(0, 100)}`);
     return 0;
   }
@@ -256,9 +306,9 @@ export function main(env = process.env) {
   console.error(`FAIL: ${shipping.length} shipping file(s) changed with no new changelog entry:`);
   for (const f of shipping) console.error(`  ${f}`);
   console.error('');
-  if (files.includes(CHANGELOG)) {
-    console.error('CHANGELOG.md was edited, but nothing new was added under `## [Unreleased]` (or a new release heading).');
-    console.error('Editing an older entry does not describe this change.');
+  if (touched) {
+    console.error(`CHANGELOG.md or ${FRAGMENT_DIR}/ was edited, but no note was added to the ones already waiting.`);
+    console.error('Editing an older entry, renaming an entry, or folding the entries other PRs left does not describe this change.');
   }
   console.error(`Add ${FRAGMENT_DIR}/<branch>.md holding a bullet that describes the user-visible change`);
   console.error(`(${FRAGMENT_DIR}/README.md), or apply the \`no-changelog\` label if there genuinely is none`);

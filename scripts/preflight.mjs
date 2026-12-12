@@ -23,11 +23,11 @@
  * Usage:  node scripts/preflight.mjs [--fix-hint]
  * Exit 0 = clean, 1 = at least one finding (each printed with its file).
  */
-import { readFileSync, existsSync, readdirSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FRAGMENT_DIR, GUIDE, fragmentPathProblem, fragmentProblem } from './changelog-fragments.mjs';
+import { FRAGMENT_DIR, listFragmentDir, fragmentProblem } from './changelog-fragments.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 let findings = 0;
@@ -164,21 +164,23 @@ let pkgVersion = null;
 // changelog.d/: every file there but the guide is an entry the next release
 // folds as written (scripts/changelog-fragments.mjs). check-changelog.mjs reads
 // the ones a PR adds; this reads them all, so a bad one on master shows too.
+// listFragmentDir lstats the directory first: a changelog.d that is a link is
+// refused without being followed, so nothing outside the checkout is listed.
 {
-  const dir = join(repoRoot, FRAGMENT_DIR);
-  if (existsSync(dir)) {
-    let entries = 0;
-    let bad = 0;
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const rel = `${FRAGMENT_DIR}/${d.name}`;
-      if (!d.isFile()) { fail(rel, `${FRAGMENT_DIR}/ holds files only`); bad++; continue; }
-      if (d.name === GUIDE) continue;
-      const problem = fragmentPathProblem(rel) ?? fragmentProblem(readFileSync(join(dir, d.name), 'utf8'));
-      if (problem) { fail(rel, problem.startsWith(rel) ? problem.slice(rel.length + 2) : problem); bad++; continue; }
-      entries++;
-    }
-    if (bad === 0) ok(`${FRAGMENT_DIR}/ holds ${entries} entr${entries === 1 ? 'y' : 'ies'}, each one the release can fold`);
+  const { entries, problems } = listFragmentDir(join(repoRoot, FRAGMENT_DIR));
+  for (const p of problems) {
+    const at = p.indexOf(': ');
+    if (at !== -1 && p.startsWith(`${FRAGMENT_DIR}/`)) fail(p.slice(0, at), p.slice(at + 2));
+    else fail(FRAGMENT_DIR, p);
   }
+  let bad = problems.length;
+  for (const name of entries) {
+    const rel = `${FRAGMENT_DIR}/${name}`;
+    const problem = fragmentProblem(readFileSync(join(repoRoot, rel), 'utf8'));
+    if (problem) { fail(rel, problem); bad++; }
+  }
+  if (bad === 0 && entries.length) ok(`${FRAGMENT_DIR}/ holds ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}, each one the release can fold`);
+  else if (bad === 0) ok(`${FRAGMENT_DIR}/ holds no entry`);
 }
 
 console.log('');

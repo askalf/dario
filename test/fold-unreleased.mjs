@@ -3,7 +3,7 @@
 // entries in changelog.d/ are folded first. Pure functions, then the CLI on a
 // temporary directory; no git, no network.
 
-import { mkdtemp, rm, writeFile, mkdir, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readFile, readdir, symlink, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -59,7 +59,7 @@ header('nothing to do, or nowhere to put it');
   check('CRLF files keep CRLF', r.moved === 1 && !/[^\r]\n/.test(r.text));
 }
 
-const { foldFragments, foldFragmentFiles, readFragments } = await import('../scripts/changelog-fragments.mjs');
+const { foldFragments, foldFragmentFiles, readFragments, listFragmentDir } = await import('../scripts/changelog-fragments.mjs');
 
 header('foldFragments: entries move to the top of Unreleased as written');
 {
@@ -90,6 +90,17 @@ header('foldFragments: entries move to the top of Unreleased as written');
   const promoted = foldUnreleased(foldFragments(HEAD + '## [Unreleased]\n\n## [6.12.8] - 2026-09-27\n\n- **Own.** X.\n\n' + OLD, [{ name: 'a.md', text: '- **A.** One.\n' }]).text);
   check('fragments then Unreleased: the entry ends up in the release in flight',
     /## \[Unreleased\]\n\n## \[6\.12\.8\] - 2026-09-27\n\n- \*\*A\.\*\* One\.\n\n- \*\*Own\.\*\* X\./.test(promoted.text));
+  const again = foldFragments(one.text, [{ name: 'a.md', text: '- **A.** One,\n  two.\n' }]);
+  check('an entry already under Unreleased is not moved twice (a retry)', again.moved === 0 && again.already.join(',') === 'a.md' && again.text === one.text);
+  const inFlight = HEAD + '## [Unreleased]\n\n## [6.12.8] - 2026-09-27\n\n- **A.** One.\n- **Own.** X.\n\n' + OLD;
+  check('an entry already in the release in flight is recognised with inFlight',
+    foldFragments(inFlight, [{ name: 'a.md', text: '- **A.** One.\n' }], { inFlight: true }).already.join(',') === 'a.md');
+  check('without inFlight only Unreleased counts',
+    foldFragments(inFlight, [{ name: 'a.md', text: '- **A.** One.\n' }]).moved === 1);
+  check('an entry in an older release is not taken for folded',
+    foldFragments(HEAD + '## [Unreleased]\n\n## [6.12.8] - 2026-09-27\n\n- **Own.** X.\n\n' + OLD, [{ name: 'a.md', text: '- old\n' }], { inFlight: true }).moved === 1);
+  check('a part of an entry already there is not the entry',
+    foldFragments(one.text, [{ name: 'a.md', text: '- **A.** One,\n  two.\n- **A2.** Three.\n' }]).moved === 1);
 }
 
 header('the CLI: fold-unreleased.mjs folds changelog.d too, and deletes the files');
@@ -152,11 +163,116 @@ header('the CLI: fold-unreleased.mjs folds changelog.d too, and deletes the file
   await writeFile(join(dir, 'changelog.d', 'z.md'), '- z\n');
   await writeFile(join(dir, 'changelog.d', 'a.md'), '- a\n');
   await writeFile(join(dir, 'changelog.d', 'README.md'), 'guide\n');
-  await writeFile(join(dir, 'changelog.d', 'notes.txt'), 'x\n');
-  check('readFragments lists entries by name, without the guide or other files', readFragments(join(dir, 'changelog.d')).map((f) => f.name).join(',') === 'a.md,z.md');
+  check('readFragments lists entries by name, without the guide', readFragments(join(dir, 'changelog.d')).map((f) => f.name).join(',') === 'a.md,z.md');
   check('readFragments of a missing directory is empty', readFragments(join(dir, 'nope')).length === 0);
+  await writeFile(join(dir, 'changelog.d', 'notes.txt'), 'x\n');
+  check('readFragments refuses a mistyped name rather than skip it', (() => { try { readFragments(join(dir, 'changelog.d')); return false; } catch (e) { return e.message.includes('notes.txt'); } })());
   void foldFragmentFiles;
   await rm(dir, { recursive: true, force: true });
+
+  // A mistyped name stops the fold: no success while a note stays behind.
+  dir = await mkdtemp(join(tmpdir(), 'dario-fold-'));
+  await writeFile(join(dir, 'CHANGELOG.md'), release);
+  await mkdir(join(dir, 'changelog.d'));
+  await writeFile(join(dir, 'changelog.d', 'good.md'), '- **G.** Good.\n');
+  await writeFile(join(dir, 'changelog.d', 'fix-typo.md.txt'), '- **T.** Typo.\n');
+  r = run(script, ['CHANGELOG.md'], dir);
+  check('a mistyped entry name stops the fold: exit 1, nothing written or deleted',
+    r.code === 1 && r.out.includes('fix-typo.md.txt') && (await readFile(join(dir, 'CHANGELOG.md'), 'utf-8')) === release
+    && (await readdir(join(dir, 'changelog.d'))).sort().join(',') === 'fix-typo.md.txt,good.md');
+  r = run(fragScript, ['fold', 'CHANGELOG.md'], dir);
+  check('changelog-fragments.mjs fold refuses it too', r.code === 1 && (await readFile(join(dir, 'CHANGELOG.md'), 'utf-8')) === release);
+  await rm(dir, { recursive: true, force: true });
+
+  // A bare CR stops the fold.
+  dir = await mkdtemp(join(tmpdir(), 'dario-fold-'));
+  await writeFile(join(dir, 'CHANGELOG.md'), release);
+  await mkdir(join(dir, 'changelog.d'));
+  await writeFile(join(dir, 'changelog.d', 'cr.md'), '- **C.** One.\r## [9.9.9] - 2026-01-01\r');
+  r = run(script, ['CHANGELOG.md'], dir);
+  check('an entry with a bare CR stops the fold', r.code === 1 && r.out.includes('carriage return') && (await readdir(join(dir, 'changelog.d'))).join(',') === 'cr.md');
+  await rm(dir, { recursive: true, force: true });
+
+  // A retry after a fold cut off between its write and its deletes.
+  for (const [label, cmd, args, start] of [
+    ['fold-unreleased.mjs', script, ['CHANGELOG.md'], release],
+    ['changelog-fragments.mjs fold', fragScript, ['fold', 'CHANGELOG.md'], release],
+  ]) {
+    const whole = await mkdtemp(join(tmpdir(), 'dario-fold-'));
+    await writeFile(join(whole, 'CHANGELOG.md'), start);
+    await mkdir(join(whole, 'changelog.d'));
+    await writeFile(join(whole, 'changelog.d', 'a-one.md'), '- **A.** One,\n  more.\n');
+    await writeFile(join(whole, 'changelog.d', 'b-two.md'), '- **B.** Two.\n');
+    run(cmd, args, whole);
+    const done = await readFile(join(whole, 'CHANGELOG.md'), 'utf-8');
+    // The cut-off run: the changelog written, a-one.md deleted, b-two.md not.
+    const cut = await mkdtemp(join(tmpdir(), 'dario-fold-'));
+    await writeFile(join(cut, 'CHANGELOG.md'), done);
+    await mkdir(join(cut, 'changelog.d'));
+    await writeFile(join(cut, 'changelog.d', 'b-two.md'), '- **B.** Two.\n');
+    r = run(cmd, args, cut);
+    check(`${label}: a retry deletes the entry already folded and adds nothing twice`,
+      r.code === 0 && (await readFile(join(cut, 'CHANGELOG.md'), 'utf-8')) === done
+      && (await readdir(join(cut, 'changelog.d'))).length === 0 && done.split('- **B.** Two.').length === 2);
+    await rm(whole, { recursive: true, force: true });
+    await rm(cut, { recursive: true, force: true });
+  }
+}
+
+header('changelog.d stays in the checkout: a link is refused, never followed');
+{
+  const script = fileURLToPath(new URL('../scripts/fold-unreleased.mjs', import.meta.url));
+  const fragScript = fileURLToPath(new URL('../scripts/changelog-fragments.mjs', import.meta.url));
+  const preflight = fileURLToPath(new URL('../scripts/preflight.mjs', import.meta.url));
+  const run = (cmd, args, cwd) => { try { return { code: 0, out: execFileSync('node', [cmd, ...args], { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }) }; } catch (e) { return { code: e.status, out: String(e.stdout) + String(e.stderr) }; } };
+  const release = HEAD + '## [Unreleased]\n\n## [6.12.8] - 2026-09-27\n\n- **Own.** X.\n\n' + OLD;
+
+  // Outside the checkout: a directory holding a well-formed entry, and a file.
+  const outside = await mkdtemp(join(tmpdir(), 'dario-outside-'));
+  await writeFile(join(outside, 'outside-secret.md'), '- **Outside.** Not ours.\n');
+
+  let dir = await mkdtemp(join(tmpdir(), 'dario-fold-'));
+  await writeFile(join(dir, 'CHANGELOG.md'), release);
+  await symlink(outside, join(dir, 'changelog.d'));
+  const listed = listFragmentDir(join(dir, 'changelog.d'));
+  check('listFragmentDir: a linked changelog.d is a problem and nothing in it is listed',
+    listed.entries.length === 0 && listed.problems.length === 1 && listed.problems[0].includes('symbolic link') && !listed.problems[0].includes('outside-secret'));
+  check('readFragments refuses it', (() => { try { readFragments(join(dir, 'changelog.d')); return false; } catch (e) { return e.message.includes('symbolic link'); } })());
+  for (const [label, cmd, args] of [['fold-unreleased.mjs', script, ['CHANGELOG.md']], ['changelog-fragments.mjs fold', fragScript, ['fold', 'CHANGELOG.md']]]) {
+    const r = run(cmd, args, dir);
+    check(`${label}: a linked changelog.d stops the fold, the target untouched and unnamed`,
+      r.code === 1 && r.out.includes('symbolic link') && !r.out.includes('outside-secret')
+      && (await readFile(join(dir, 'CHANGELOG.md'), 'utf-8')) === release
+      && (await readdir(outside)).join(',') === 'outside-secret.md');
+  }
+  // preflight, run from a copy of the scripts whose checkout links changelog.d out.
+  await mkdir(join(dir, 'scripts'));
+  await copyFile(preflight, join(dir, 'scripts', 'preflight.mjs'));
+  await copyFile(fragScript, join(dir, 'scripts', 'changelog-fragments.mjs'));
+  const pf = run(join(dir, 'scripts', 'preflight.mjs'), [], dir);
+  check('preflight: a linked changelog.d is a finding, and the target is not listed',
+    pf.code === 1 && pf.out.includes('changelog.d: changelog.d is a symbolic link') && !pf.out.includes('outside-secret'));
+  await rm(dir, { recursive: true, force: true });
+
+  // An entry that is a link, a subdirectory, and a changelog.d that is a file.
+  dir = await mkdtemp(join(tmpdir(), 'dario-fold-'));
+  await writeFile(join(dir, 'CHANGELOG.md'), release);
+  await mkdir(join(dir, 'changelog.d'));
+  await symlink(join(outside, 'outside-secret.md'), join(dir, 'changelog.d', 'linked.md'));
+  let r = run(script, ['CHANGELOG.md'], dir);
+  check('an entry that is a link stops the fold and its target stays',
+    r.code === 1 && r.out.includes('changelog.d/linked.md') && (await readdir(outside)).join(',') === 'outside-secret.md'
+    && (await readFile(join(dir, 'CHANGELOG.md'), 'utf-8')) === release);
+  await rm(join(dir, 'changelog.d'), { recursive: true, force: true });
+  await mkdir(join(dir, 'changelog.d', 'sub.md'), { recursive: true });
+  r = run(script, ['CHANGELOG.md'], dir);
+  check('a subdirectory in changelog.d stops the fold', r.code === 1 && r.out.includes('changelog.d/sub.md'));
+  await rm(join(dir, 'changelog.d'), { recursive: true, force: true });
+  await writeFile(join(dir, 'changelog.d'), '- **x.** y.\n');
+  r = run(script, ['CHANGELOG.md'], dir);
+  check('a changelog.d that is a file stops the fold', r.code === 1 && r.out.includes('not a directory'));
+  await rm(dir, { recursive: true, force: true });
+  await rm(outside, { recursive: true, force: true });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

@@ -50,12 +50,24 @@ import {
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
 import { describeBundleChange, formatRebakeChangelog, formatRebakeSummary } from './drift-report.mjs';
-import { foldFragmentFiles } from './changelog-fragments.mjs';
+import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pkgPath = join(repoRoot, 'package.json');
 const changelogPath = join(repoRoot, 'CHANGELOG.md');
 const lockPath = join(repoRoot, 'package-lock.json');
+
+// Entries waiting in changelog.d/ ship in this release. Read and check them,
+// and compute the changelog with them folded, before any file is written: one
+// the fold refuses leaves package.json, the lockfile and the range as they
+// were.
+let fold;
+try {
+  fold = planFragmentFold(changelogPath);
+} catch (err) {
+  console.error(`[rebake-release-prep] error: ${err.message}`);
+  process.exit(1);
+}
 
 const { content: bumpedPkg, before, after } = bumpPackageJsonPatch(readFileSync(pkgPath, 'utf-8'));
 writeFileSync(pkgPath, bumpedPkg, 'utf-8');
@@ -128,19 +140,15 @@ writeFileSync(
   'utf-8',
 );
 
-// Entries waiting in changelog.d/ ship in this release: fold them under
-// `## [Unreleased]` before it is promoted, and delete their files (the
-// workflow stages changelog.d with the CHANGELOG).
-const folded = foldFragmentFiles(changelogPath);
-const promoted = promoteUnreleased(readFileSync(changelogPath, 'utf-8'), after, today);
+// The planned changelog (entries folded under `## [Unreleased]`) is promoted,
+// written, and the entry files deleted (the workflow stages changelog.d).
+const promoted = promoteUnreleased(fold.text, after, today);
 const updated = appendUnreleased(
   promoted,
   bullet,
   new RegExp(`^## \\[${after}\\] - ${today}\\s*$`, 'm'),
 );
-if (updated !== promoted) {
-  writeFileSync(changelogPath, updated, 'utf-8');
-}
+const folded = applyFragmentFold(fold, updated === promoted ? fold.text : updated);
 
 console.error(`[rebake-release-prep] package.json ${before} → ${after}; CHANGELOG promoted${folded.length ? ` with ${folded.length} changelog.d entr${folded.length === 1 ? 'y' : 'ies'}` : ''}${range ? `; maxTested ${range.before} → ${range.after}` : ''}`);
 process.stdout.write(after + '\n');

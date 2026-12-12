@@ -77,21 +77,40 @@ for (const [script, args] of [
     check('changedFiles names the deleted entries, so the workflow stages them', changed.includes('changelog.d/contrib-a.md') && changed.includes('changelog.d/contrib-b.md'), JSON.stringify(changed));
   }
 }
-{
-  header('a malformed entry stops a bot release');
-  const { status, root } = runBot('label-sync.mjs', ['2.1.281'], (r) => {
-    mkdirSync(join(r, 'changelog.d'));
-    writeFileSync(join(r, 'changelog.d', 'bad.md'), 'not a bullet\n');
-  });
-  check('label-sync exits non-zero', status !== 0);
-  check('and leaves the entry in place', existsSync(join(root, 'changelog.d', 'bad.md')));
-  const draft = runBot('auto-draft-drift-fix.mjs', ['drift-report.json'], (r) => {
-    mkdirSync(join(r, 'changelog.d'));
-    writeFileSync(join(r, 'changelog.d', 'bad.md'), '- **x.** y.\n\n- **z.** w.\n');
-  });
-  let verdict = {};
-  try { verdict = JSON.parse(draft.stdout); } catch { /* checked below */ }
-  check('auto-draft reports fixed: false with the reason', verdict.fixed === false && /changelog\.d/.test(verdict.reason ?? ''), draft.stdout);
+// A bad entry stops a bot release before it writes anything: the bot reads
+// and checks the entries, and computes the changelog, before its first write,
+// so the run can be repeated on the same checkout once the entry is fixed
+// (review on #2054: label-sync had already moved the label and the version).
+const RELEASE_FILES = ['package.json', 'package-lock.json', 'CHANGELOG.md', 'src/live-fingerprint.ts', 'src/cc-template-data.json'];
+for (const [script, args] of [
+  ['auto-draft-drift-fix.mjs', ['drift-report.json']],
+  ['label-sync.mjs', ['2.1.281']],
+  ['rebake-release-prep.mjs', []],
+]) {
+  for (const [what, name, text] of [
+    ['a malformed entry', 'bad.md', '- **x.** y.\n\n- **z.** w.\n'],
+    ['a mistyped entry name', 'fix-typo.txt', '- **x.** y.\n'],
+  ]) {
+    header(`${what} stops ${script} before it writes`);
+    let before = {};
+    const run = runBot(script, args, (r) => {
+      mkdirSync(join(r, 'changelog.d'));
+      writeFileSync(join(r, 'changelog.d', 'good.md'), '- **Good.** Waiting.\n');
+      writeFileSync(join(r, 'changelog.d', name), text);
+      before = Object.fromEntries(RELEASE_FILES.map((f) => [f, readFileSync(join(r, f), 'utf8')]));
+    });
+    check('exits non-zero', run.status !== 0, run.stderr);
+    const changed = RELEASE_FILES.filter((f) => readFileSync(join(run.root, f), 'utf8') !== before[f]);
+    check('the release files are unchanged', changed.length === 0, changed.join(', '));
+    check('both entries stay in place', existsSync(join(run.root, 'changelog.d', name)) && existsSync(join(run.root, 'changelog.d', 'good.md')));
+    if (script === 'auto-draft-drift-fix.mjs') {
+      let verdict = {};
+      try { verdict = JSON.parse(run.stdout); } catch { /* checked below */ }
+      check('reports fixed: false with the reason', verdict.fixed === false && /changelog\.d/.test(verdict.reason ?? ''), run.stdout);
+    } else {
+      check('names the entry', run.stderr.includes(name), run.stderr);
+    }
+  }
 }
 
 for (const [script, args, expectVersions] of [

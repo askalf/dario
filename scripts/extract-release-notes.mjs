@@ -28,7 +28,8 @@
 
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { readFragments } from './changelog-fragments.mjs';
+import { join } from 'node:path';
+import { listFragmentDir } from './changelog-fragments.mjs';
 
 const FALLBACK = '(no changelog section found for this version)';
 
@@ -188,11 +189,21 @@ function runCli(argv) {
   if (prevIdx >= 0 && args[prevIdx + 1]) {
     try { previous = readFileSync(args[prevIdx + 1], 'utf-8'); } catch { previous = ''; }
   }
-  // --fragments <dir>: entries waiting there. Unreadable means none, as above.
+  // --fragments <dir>: entries waiting there, read as the fold reads them (a
+  // linked directory or entry is not followed). What the fold would refuse is
+  // named on stderr and left out, never a reason to fail the release.
   let fragments = [];
   const fragIdx = args.indexOf('--fragments');
   if (fragIdx >= 0 && args[fragIdx + 1]) {
-    try { fragments = readFragments(args[fragIdx + 1]).map((f) => f.text); } catch { fragments = []; }
+    const dir = args[fragIdx + 1];
+    try {
+      const { entries, problems } = listFragmentDir(dir);
+      for (const p of problems) process.stderr.write(`extract-release-notes: left out: ${p}\n`);
+      fragments = entries.map((n) => readFileSync(join(dir, n), 'utf-8'));
+    } catch (err) {
+      process.stderr.write(`extract-release-notes: cannot read ${dir}: ${err.message}\n`);
+      fragments = [];
+    }
   }
   const section = composeReleaseNotes(md, version, previous, fragments);
   process.stdout.write(section ?? FALLBACK);
