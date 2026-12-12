@@ -113,9 +113,12 @@ jobs:
         run: |
           set +e -uo pipefail   # GitHub runs bash -e; stages record their own exit codes
           WT_HOME="$(mktemp -d)"; echo "WT_HOME=$WT_HOME" >> "$GITHUB_ENV"
-          # Every command that runs code from the PR checkout goes through run(): an empty
-          # environment, the throwaway HOME, no GH_TOKEN. DARIO_CC_PATH is read when run() is
-          # called, so it carries the binary chosen below.
+          # The gate helpers and the stages below (stage(), doctor and the wire check) go through
+          # run(): an empty environment, the throwaway HOME, no GH_TOKEN. The verified fetch and
+          # the fetched build's version check have their own env -i with that HOME; nothing else in
+          # this step runs a fetched build outside run(). The runner's own installed CC is asked its
+          # version with the job's environment. DARIO_CC_PATH is read when run() is called, so it
+          # carries the binary chosen below.
           run() { env -i PATH="$PATH" HOME="$WT_HOME" TMPDIR="$WT_HOME" LANG=C.UTF-8 DARIO_IGNORE_CC_CREDENTIALS=1 DARIO_CC_PATH="${CC_PATH:-}" CI=1 "$@"; }
           # The scrubbed HOME hides every HOME-relative place the CC OAuth
           # detector looks, and this runner's CC is under /usr/lib/node_modules
@@ -127,6 +130,7 @@ jobs:
           # exercises exactly the CC this PR claims to support.
           CC_PATH="$(readlink -f "$(command -v claude 2>/dev/null)" 2>/dev/null || true)"
           runner_cc="$(claude --version 2>/dev/null | head -1 | awk '{print $1}' || true)"
+          cc_version="$runner_cc"   # the version of the binary in CC_PATH, as measured
           # The runner's global CC is raised to the claimed maxTested only after a merge
           # (compat-test-self-hosted.yml, push to master), so a PR claiming a newer
           # maxTested gets that build fetched into this run's throwaway HOME, never
@@ -147,7 +151,8 @@ jobs:
           claim="$(run node scripts/max-tested-wire-gate.mjs claim "$WT_HOME/base-live-fingerprint.ts" src/live-fingerprint.ts 2> "$WT_HOME/claim.err")"; crc=$?
           raises="" claimed="" reason="" claim_fail=""
           read -r raises claimed reason <<< "$claim"
-          if [ "$crc" -ne 0 ] || ! [[ "$raises" =~ ^(true|false)$ ]] || ! [[ "$claimed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          # One line only: read takes the first, so a second line would go unjudged.
+          if [ "$crc" -ne 0 ] || [[ "$claim" == *$'\n'* ]] || ! [[ "$raises" =~ ^(true|false)$ ]] || ! [[ "$claimed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             claim_fail="the maxTested comparison failed (exit ${crc}): $(head -c 300 "$WT_HOME/claim.err" 2>/dev/null | tr -d '\r\n')${claim:+; it printed: ${claim:0:200}}"
             echo "::error::${claim_fail}"
             raises="" claimed=""
@@ -174,7 +179,7 @@ jobs:
               installed="$(env -i PATH="$PATH" HOME="$WT_HOME" "$fetched" --version 2>/dev/null | head -1 | awk '{print $1}' || true)"
             fi
             if [ -n "$fetched" ] && [ "$installed" = "$claimed" ]; then
-              CC_PATH="$(readlink -f "$fetched")"
+              CC_PATH="$(readlink -f "$fetched")"; cc_version="$installed"
               echo "runner CC ${runner_cc:-<none>} is not the claimed maxTested ${claimed}: testing against ${claimed}, fetched and verified into this run's HOME"
             elif [ -z "$fetched" ]; then
               cc_fail="claude-code@${claimed} could not be fetched and verified: $(head -c 200 "$WT_HOME/cc-fetch.err" 2>/dev/null | tr -d '\r\n')"
@@ -185,7 +190,8 @@ jobs:
             fi
           fi
           echo "CC_PATH=$CC_PATH" >> "$GITHUB_ENV"
-          echo "runner CC: ${CC_PATH:-<none>} ($("${CC_PATH:-claude}" --version 2>/dev/null | head -1 || echo unknown))"
+          # The version measured above, not asked again: a fetched build runs only in a scrubbed environment.
+          echo "runner CC: ${CC_PATH:-<none>} (${cc_version:-unknown})"
           report="$WT_HOME/report.txt"; : > "$report"
           fail=""
           if [ -n "$claim_fail" ]; then

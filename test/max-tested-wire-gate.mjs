@@ -189,6 +189,8 @@ header('live-test.yml claim block, run in bash');
     check('a head version that is not X.Y.Z fails', notPlain.claim_fail !== '' && notPlain.claimed === '', notPlain.all);
     const silent = runBlock('run() { :; }');
     check('a helper that prints nothing fails, even with exit 0', silent.claim_fail !== '' && silent.raises === '', silent.all);
+    const twoLines = runBlock('run() { echo "false 2.1.346 unchanged"; echo "true 2.1.346 maxTested moves"; }');
+    check('two decision lines fail, even with exit 0', twoLines.claim_fail !== '' && twoLines.raises === '' && twoLines.claimed === '', twoLines.all);
     const stub = runBlock('run() { echo "true 2.1.400 maxTested moves from 2.1.341 to 2.1.400"; }');
     check("a raise takes the helper's version, not the source's", stub.raises === 'true' && stub.claimed === '2.1.400' && stub.claim_fail === '', stub.all);
   } finally {
@@ -209,6 +211,9 @@ header('live-test.yml wiring');
   check('a raise fetches the claimed build whenever the runner holds another version',
     /\[ "\$claimed" != "\$runner_cc" \][^\n]*\n[^\n]*\{ \[ "\$raises" = true \] \|\|/.test(wf));
   check('runs the wire check only on a raise, after the earlier stages pass', /if \[ -z "\$fail" \] && \[ "\$raises" = true \]; then/.test(wf));
+  check('the runner CC log line prints the measured version and runs no binary',
+    /echo "runner CC: \$\{CC_PATH:-<none>\} \(\$\{cc_version:-unknown\}\)"/.test(wf) && !/"\$\{CC_PATH:-claude\}" --version/.test(wf));
+  check('a fetched build is recorded at the version its scrubbed check measured', /CC_PATH="\$\(readlink -f "\$fetched"\)"; cc_version="\$installed"/.test(wf));
   check('points the wire check at the measured binary', /DARIO_CLAUDE_BIN="\$\{CC_PATH:-claude\}" node scripts\/check-wire-drift\.mjs/.test(wf));
   check('the wire check runs in the scrubbed environment', /run timeout 300 env DARIO_CLAUDE_BIN=/.test(wf));
   check('judges the run against the claim, in the scrubbed environment', /run node scripts\/max-tested-wire-gate\.mjs verdict "\$claimed"/.test(wf));
