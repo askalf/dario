@@ -35,6 +35,7 @@ on its next request, no restart.
 | `--budget=$5/day` | A daily cap on the API-equivalent price of the key's traffic. See **Budgets**. |
 | `--budget-tokens=2M/day` | A daily cap on tokens, every bucket counted. See **Budgets**. |
 | `--effort=low` | The effort this key's requests run at when they name none themselves (no model-name suffix, no effort field). `low`, `medium`, `high`, `xhigh` or `max`. See **Default effort**. |
+| `--claude-code-only` | Refuse this key's requests that are not shaped like Claude Code's with `403`. Against a tool that picked the key up by accident, not access control. See **Claude Code requests only**. |
 
 `dario keys models <name> --models=a,b` replaces an existing key's allowlist, and
 `--clear` lifts it (any model); the running proxy sees the change on the next request.
@@ -131,6 +132,34 @@ fields (an empty body clears), audited as `key_budget`.
 - A request whose client went away before the answer finished leaves no record. The request log still has it.
 
 Read them with `GET /analytics/transcripts` and `--transcript-token=<secret>` (or `DARIO_TRANSCRIPT_TOKEN`). Nothing else opens that route: not the root key, not a named key, not the analytics token. Walk it by handing back `next` as `?after=`: each record comes once, oldest first, and a place that has since been pruned still holds. A record that is pruned before it is read is gone, which is how `left` can fall without a read.
+
+## Claude Code requests only
+
+A script or SDK started from a shell that exports `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_API_KEY` for Claude Code reaches dario too, and spends the
+subscription ([#2039](https://github.com/askalf/dario/issues/2039)). The guard
+refuses such a request with `403` before anything goes upstream:
+
+```bash
+dario proxy --claude-code-only               # every request (DARIO_CLAUDE_CODE_ONLY=1, or "claudeCodeOnly": true in ~/.dario/config.json)
+dario keys create claude-code --claude-code-only
+dario keys claude-code-only claude-code on   # an existing key; off lifts it
+```
+
+A request passes when its first system block carries Claude Code's billing
+line (`x-anthropic-billing-header: ...`), which Claude Code puts on the
+requests a session sends, sub-agents and custom agents included. A plain SDK
+call, an OpenAI-shaped or a Responses request carries none and is refused, in
+its own wire shape, with `x-dario-upstream-rejection: claude_code_only` and a
+message that says which setting refused it and how to turn it off.
+`count_tokens` is exempt: it spends no usage. `dario keys list` shows `only` in
+the CC column for a key that carries the guard.
+
+This catches an accident, not an attacker. The billing line is request text,
+and a client that copies it gets through. What keeps other clients out is a
+credential only Claude Code holds: `DARIO_API_KEY`, or a named key set in
+Claude Code's own settings (`env` in `~/.claude/settings.json`) instead of
+your shell, so nothing else started from that shell sees it.
 
 ## Where it shows
 

@@ -81,6 +81,7 @@ import { upstreamDeadline, type UpstreamDeadline } from './upstream-deadline.js'
 import { redactSecrets } from './redact.js';
 import { parseRequestLogQuery, readRequestLog } from './request-log.js';
 import { parseTranscriptQuery, pruneTranscripts, readTranscripts, writeTranscript } from './transcripts.js';
+import { claudeCodeOnlyRefusal, claudeCodeOnlyFromEnv, CLAUDE_CODE_ONLY_REFUSED } from './claude-code-only.js';
 import { BAKED_BASE_MODELS, withLongContextVariants, buildOpenAIModelsList, getModelCatalog, getCachedBases, resolveAliasAgainst, prewarmModelCatalog, retryModelCatalogNow, isSuspendedModel, type CatalogDeps } from './model-catalog.js';
 import { classifyUpstreamRejection, diagnosticSnippet, POOL_PARKED } from './upstream-rejection.js';
 import {
@@ -1537,6 +1538,16 @@ interface ProxyOptions {
    */
   honorClientThinking?: boolean;
   /**
+   * Claude Code clients only (dario#2039): the model endpoints refuse, with
+   * 403 and nothing sent upstream, a request that carries no Claude Code
+   * billing line. Against a tool that inherited ANTHROPIC_BASE_URL by
+   * accident, not access control (claude-code-only.ts). count_tokens is
+   * exempt. A named key can carry the same guard on its own.
+   *
+   * Env: DARIO_CLAUDE_CODE_ONLY=1.
+   */
+  claudeCodeOnly?: boolean;
+  /**
    * When set, the client body's `output_config.format` (Anthropic's native
    * structured-output JSON schema) is carried through to the upstream instead
    * of being dropped during the CC rebuild. dario rebuilds `output_config`
@@ -1992,6 +2003,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const upstreamFetch: typeof fetch = chaosCut && chaosState ? chaosCutFetch(opts.fetchImpl ?? fetch, chaosCut, chaosState) : (opts.fetchImpl ?? fetch);
   const codexFetch: typeof fetch = chaosCut && chaosState ? chaosCutFetch(fetch, chaosCut, chaosState) : fetch;
   const upstreamApiKey = (opts.upstreamApiKey ?? process.env.ANTHROPIC_UPSTREAM_API_KEY ?? '').trim();
+  const claudeCodeOnly = opts.claudeCodeOnly ?? claudeCodeOnlyFromEnv();
+  if (claudeCodeOnly) console.log('[dario] claude-code-only: requests without a Claude Code billing line are refused with 403 (count_tokens exempt)');
   // The credits rung's key (credits-rung.ts). Read once here; whether it is
   // ever used depends on the chain naming a `credits:<model>` entry.
   const creditsApiKey = (opts.creditsApiKey ?? process.env.DARIO_CREDITS_API_KEY ?? '').trim();
@@ -5082,6 +5095,34 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             isOpenAI
               ? { error: { message: msg, type: 'permission_error', param: 'model', code: 'model_not_allowed' } }
               : { type: 'error', error: { type: 'permission_error', message: msg } },
+          ));
+          return;
+        }
+      }
+
+      // Claude Code clients only (dario#2039), proxy-wide or on this request's
+      // named key: refused here, in the request's own wire shape, before
+      // routing, so nothing goes to any provider. Keyed on the body as it
+      // arrived; an OpenAI-shaped or Responses body never carries the line.
+      {
+        const refusal = claudeCodeOnlyRefusal(parsedBody, {
+          proxyOn: claudeCodeOnly,
+          keyName: requestAuth.key?.claudeCodeOnly ? requestAuth.key.name : null,
+          countTokens: isCountTokens,
+        });
+        if (refusal !== null) {
+          requestCount++;
+          console.log(`[dario] #${requestCount} refused: not a Claude Code request (${requestAuth.key?.claudeCodeOnly && !claudeCodeOnly ? `key "${requestAuth.key.name}" is` : 'this proxy is'} claude-code-only)`);
+          writeLogLine(logFileStream, {
+            ts: new Date().toISOString(), req: requestCount,
+            method: req.method ?? '', path: urlPath, status: 403, reject: 'claude-code-only',
+            ...(requestAuth.key ? { consumer: requestAuth.key.name } : {}),
+          });
+          res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': CLAUDE_CODE_ONLY_REFUSED });
+          res.end(JSON.stringify(
+            isOpenAI
+              ? { error: { message: refusal, type: 'permission_error', param: null, code: CLAUDE_CODE_ONLY_REFUSED } }
+              : { type: 'error', error: { type: 'permission_error', message: refusal } },
           ));
           return;
         }
