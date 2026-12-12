@@ -614,15 +614,17 @@ function noteRefreshRecovered(alias: string, how: string): void {
  * The backend accepted a request from `alias` sent with credentials of
  * `sent.expiresAt` / `sent.grantedAt` at `sent.at` (ms epoch). A remembered
  * failure is over when those credentials are newer than the ones it failed on,
- * or are those very credentials sent after the failure: the backend takes them.
+ * or are those very credentials sent strictly after the failure: the backend
+ * takes them.
  */
 export function noteCodexSeatServed(alias: string, sent: { expiresAt: number; grantedAt?: number; at: number }): void {
   const remembered = refreshFailures.get(alias);
   if (!remembered) return;
   // Newer credentials than the failed ones end it whenever they were sent. The
-  // failed credentials themselves only when sent after the failure. An older
-  // login, still in flight from before a new sign-in, says nothing about the new one.
-  if (credentialsAreNewer(sent, remembered) || (sent.at >= remembered.at && !credentialsAreNewer(remembered, sent))) {
+  // failed credentials themselves only when sent after the failure: a send in
+  // the same millisecond may have gone out before it. An older login, still in
+  // flight from before a new sign-in, says nothing about the new one.
+  if (credentialsAreNewer(sent, remembered) || (sent.at > remembered.at && !credentialsAreNewer(remembered, sent))) {
     noteRefreshRecovered(alias, 'the backend accepted a request');
   }
 }

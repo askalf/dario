@@ -174,7 +174,7 @@ header('an unexpired token is not a recovery');
     console.log = realLog;
     console.error = realError;
   }
-  check('each request still gets the stored credentials (the backend decides; its 401 cools the seat)', thrown.join(',') === 'returned,returned,returned', thrown.join(','));
+  check('each request still gets the stored credentials (the backend decides)', thrown.join(',') === 'returned,returned,returned', thrown.join(','));
   check('the token endpoint was asked once for the four forced refreshes inside the wait', tokenPosts - before === 1, String(tokenPosts - before));
   check('the seat stayed refresh-failed throughout', codexSeatStatus('fleet').status === 'refresh-failed');
   check('one line for the outage, and no recovery line', logged.filter((l) => l.includes('token refresh failed')).length === 1 && !logged.some((l) => l.includes('recovered')), JSON.stringify(logged));
@@ -202,6 +202,8 @@ header('what does end a refresh failure');
   noteCodexSeatServed('fleet', { expiresAt: seat.expiresAt, at: at - 1 });
   check('the failed credentials, accepted on a request sent before the failure: still refresh-failed', codexSeatStatus('fleet').status === 'refresh-failed');
   noteCodexSeatServed('fleet', { expiresAt: seat.expiresAt, at });
+  check('sent in the same millisecond as the failure: still refresh-failed (it may have gone out first)', codexSeatStatus('fleet').status === 'refresh-failed');
+  noteCodexSeatServed('fleet', { expiresAt: seat.expiresAt, at: at + 1 });
   check('the failed credentials, accepted on a request sent after it: ok', codexSeatStatus('fleet').status === 'ok' && getCodexRefreshFailure('fleet') === null);
   noteCodexSeatServed('fleet', { expiresAt: seat.expiresAt, at: Date.now() });
   check('a served seat with nothing remembered stays ok', codexSeatStatus('fleet').status === 'ok');

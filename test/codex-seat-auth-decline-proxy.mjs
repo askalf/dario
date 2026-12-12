@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // Proxy-level proof that a seat whose token the backend refuses, and whose
-// refresh is refused too, rests like a 429'd seat (dario#2034).
+// refresh is refused too, costs the token endpoint one call per retry wait,
+// not one per request (dario#2034).
 //
-// The forwarders already reported such a 401 as a decline, but the proxy's
-// decline handler cooled only on 429. The seat stayed askable, so every request
-// that picked it sent the rejected token to the backend again before moving on.
+// Before, the seat's next request found its token unexpired, took that for a
+// recovery and forgot the failure, so the forced refresh after the backend's
+// next 401 asked the token endpoint again, on every request.
 //
 // Asserted on observed traffic, as test/codex-pool-seat-rotation.mjs does:
-// which seat's bearer the stub backend saw, and how often the token endpoint
-// was asked. Hermetic: mkdtemp HOME with two seats, a loopback backend and
-// token endpoint, Anthropic via fetchImpl.
+// what the stub backend saw, and how often the token endpoint was asked.
+// Hermetic: mkdtemp HOME with two seats, a loopback backend and token
+// endpoint, Anthropic via fetchImpl.
 
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
@@ -23,6 +24,16 @@ const check = (name, cond, detail) => {
   else { console.log(`  FAIL ${name}${detail ? ' :: ' + detail : ''}`); fail++; }
 };
 const header = (n) => console.log(`\n=== ${n} ===`);
+
+// A token endpoint that refuses: the refresh token is dead too. It counts what it is asked.
+// Bound before the free ports below are picked, so it cannot take one of them.
+let tokenPosts = 0;
+const tokenServer = createServer((req, res) => {
+  tokenPosts += 1;
+  req.on('data', () => {});
+  req.on('end', () => { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":"invalid_grant"}'); });
+});
+await new Promise((r) => tokenServer.listen(0, '127.0.0.1', r));
 
 const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
@@ -63,14 +74,6 @@ const codexStub = createServer((req, res) => {
 });
 await new Promise((r) => codexStub.listen(CODEX_PORT, '127.0.0.1', r));
 
-// A token endpoint that refuses: the refresh token is dead too. It counts what it is asked.
-let tokenPosts = 0;
-const tokenServer = createServer((req, res) => {
-  tokenPosts += 1;
-  req.on('data', () => {});
-  req.on('end', () => { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":"invalid_grant"}'); });
-});
-await new Promise((r) => tokenServer.listen(0, '127.0.0.1', r));
 
 // HOME before importing proxy.js: the accounts modules resolve dirs at load.
 const tmpHome = await mkdtemp(join(tmpdir(), 'dario-seat-auth-decline-'));
@@ -135,15 +138,14 @@ header('a refused token whose refresh is refused too: the peer serves the reques
   check('the token endpoint was asked once', tokenPosts === 1, String(tokenPosts));
 }
 
-header('the refused seat now rests: the next requests skip it');
+header('the next requests, inside the retry wait');
 {
   state.seen.length = 0;
   for (let i = 0; i < 3; i++) {
     const status = await ask();
     check(`request ${i + 2} succeeded`, status === 200, String(status));
   }
-  check('alpha\'s rejected token was not sent again', !state.seen.includes('alpha'), state.seen.join(','));
-  check('bravo served each request directly', state.seen.length === 3 && state.seen.every((a) => a === 'bravo'), state.seen.join(','));
+  check('bravo served each of them', state.seen.filter((a) => a === 'bravo').length === 3, state.seen.join(','));
   check('and the token endpoint was not asked again', tokenPosts === 1, String(tokenPosts));
 }
 

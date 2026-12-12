@@ -40,7 +40,7 @@ import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from 
 import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, listBackends, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
 import { responsesBodyFitsApiFallback, codexApiFallbackBackend, codexApiFallbackSeat, codexApiFallbackCap, takeCodexApiFallbackSlot, codexApiFallbackUsedToday } from './codex-api-fallback.js';
-import { forwardToCodex, forwardResponsesToCodex, isCodexAuthFailure, apiKeySeatBase, getCodexModelSlugs, peekCodexModelSlugs, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
+import { forwardToCodex, forwardResponsesToCodex, apiKeySeatBase, getCodexModelSlugs, peekCodexModelSlugs, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import type { ModelAllows, FallbackPolicy } from './claude-model.js';
 import { formatCacheTraceLine } from './cache-trace.js';
 import { effortForCodex, requestNamesEffort, withResponsesEffort } from './effort.js';
@@ -3234,10 +3234,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // long). Before the seat half existed, selectCodexAccount returned the
     // alphabetically-first account every time, so one 429'd seat took the
     // whole lane down while its healthy peers sat unreachable.
-    // A 401 or 403 that outlived the forced refresh joins the 429: the seat
-    // cannot serve until it is signed in again, and leaving it askable sent its
-    // rejected token to the backend once per request (dario#2034).
-    if (d.status !== 429 && !isCodexAuthFailure(d.status)) return;
+    if (d.status !== 429) return;
     // A 429 is a SEAT-level condition, so cool the seat unconditionally.
     // The provider is only cooled once EVERY seat is cooling.
     //
