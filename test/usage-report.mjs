@@ -122,6 +122,17 @@ header('a Claude response with a weekly reset and no weekly utilization');
   const seat = claudeSeatUsage({ alias: 'p', status: 'allowed', rateLimit: only }, Date.now());
   check('report: no 7d window and no pace from that response', !seat.windows.some((w) => w.name === '7d') && seat.pace7d === null && seat.pace7dReason === 'no-weekly-window', seat);
   check('report: the 5h measurement is listed', seat.windows.length === 1 && seat.windows[0].usedPercent === 10);
+  check('merge: the stated weekly reset is kept for a later reading', withKnownWindows(EMPTY_SNAPSHOT, only).stated7dReset === Number(reset7d));
+  // A minute later the week is measured under a five_hour claim, without 7d-reset again.
+  const realNow = Date.now;
+  const later = realNow() + 60_000;
+  let utilOnly;
+  try { Date.now = () => later; utilOnly = parseRateLimits(h({ 'status': 'allowed', 'representative-claim': 'five_hour', '5h-utilization': '0.11', '7d-utilization': '0.40' })); } finally { Date.now = realNow; }
+  const paired = withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, only), utilOnly);
+  const pacedSeat = claudeSeatUsage({ alias: 'p', status: 'allowed', rateLimit: paired }, later);
+  check('merge: the later weekly reading takes the reset stated before it', paired.measured7d?.util === 0.4 && paired.measured7d.reset === Number(reset7d), paired.measured7d);
+  check('report: and has its pace', pacedSeat.windows.find((w) => w.name === '7d')?.resetAt === Number(reset7d) * 1000
+    && pacedSeat.pace7dReason === null && Math.abs(pacedSeat.pace7d - 52.5) < 0.5, pacedSeat);
 
   const empty = parseRateLimits(h({ '5h-utilization': '', '7d-utilization': '' }));
   check('parse: an empty header is not a measurement', empty.measured5h === undefined && empty.measured7d === undefined);
@@ -272,6 +283,17 @@ header('a reading keeps the reset of the window it was taken in');
   check('a later stated reset closing the reading\'s window is paired with it', withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, bare), statesNoon).measured5h?.reset === noon);
   const statesFive = at(T11 + 2 * 3_600_000, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-reset': String(five), '7d-utilization': '0.40', '7d-reset': String(reset7d) });
   check('one closing a later window is not', withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, bare), statesFive).measured5h?.reset === undefined);
+
+  // The other order: the reset is stated first, the reading comes later without it.
+  const resetFirst = at(T11, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-reset': String(noon), '7d-utilization': '0.40', '7d-reset': String(reset7d) });
+  const readingLater = at(T11 + 10 * 60_000, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-utilization': '0.60', '7d-utilization': '0.40', '7d-reset': String(reset7d) });
+  const w5 = claudeSeatUsage({ alias: 'o', status: 'allowed', rateLimit: withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, resetFirst), readingLater) }, T11 + 10 * 60_000).windows.find((x) => x.name === '5h');
+  check('a five-hour reading after a reset-only response takes that reset', w5?.usedPercent === 60 && w5.resetAt === noon * 1000, w5);
+  // After a reset-only rollover the paired 11:00 reading keeps noon, and a 13:05 reading takes 17:00.
+  const after1305 = at(T11 + 2 * 3_600_000 + 5 * 60_000, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-utilization': '0.02', '7d-utilization': '0.41', '7d-reset': String(reset7d) });
+  const chain = withKnownWindows(rolled, after1305);
+  check('a reading after a reset-only rollover takes the new window\'s reset', chain.measured5h?.util === 0.02 && chain.measured5h.reset === five, chain.measured5h);
+  check('while the rollover itself left the paired reading as it was', rolled.measured5h?.util === 0.95 && rolled.measured5h.reset === noon, rolled.measured5h);
 }
 
 header('a Claude response stating its 5h reset under a seven_day claim');

@@ -75,6 +75,16 @@ export interface RateLimitSnapshot {
    * reset that goes with a reading is `measured5h.reset` (dario#2000).
    */
   reset5h?: number;
+  /**
+   * Epoch SECONDS: the latest reset a response stated for the five-hour and
+   * the 7-day window, by the window's own header or as the representative
+   * reset when the claim is that window, carried across responses that state
+   * none (`withKnownWindows`, dario#2000). A reading taken with no reset of
+   * its own is paired with it when it falls inside the window it closes,
+   * whichever of the two responses came first.
+   */
+  stated5hReset?: number;
+  stated7dReset?: number;
   overageUtil: number;
   claim: string;
   reset: number;
@@ -883,15 +893,20 @@ export function withBoundBuckets(prev: RateLimitSnapshot, next: RateLimitSnapsho
  * not state them: a response that leaves a header out does not invalidate
  * what an earlier one stated. Each measurement keeps the reset of the window
  * it was taken in (`MeasuredUtil.reset`), apart from routing's current claim
- * and reset. One that has none takes a reset stated elsewhere only when it was
- * taken inside the window that reset closes: a newer reading takes the reset
- * of the reading before it, a kept reading takes the reset `next` states. A
- * reset that closes some other window is never paired with it.
+ * and reset, and a reading already paired with its reset keeps it. The latest
+ * reset stated for each window is carried too (`stated5hReset`,
+ * `stated7dReset`). A reading with no reset of its own takes that one, or
+ * else the reset of the reading before it, and only a reset that closes the
+ * window the reading falls in: never one that closes some other window.
  */
 export function withKnownWindows(prev: RateLimitSnapshot, next: RateLimitSnapshot): RateLimitSnapshot {
   let out = next.has5h === undefined && prev.has5h !== undefined ? { ...next, has5h: prev.has5h } : next;
-  const m5 = knownMeasurement(prev.measured5h, next.measured5h, statedReset(next, '5h'), FIVE_HOUR_WINDOW_MS);
-  const m7 = knownMeasurement(prev.measured7d, next.measured7d, statedReset(next, '7d'), WEEK_WINDOW_MS);
+  const s5 = statedReset(next, '5h') || (prev.stated5hReset ?? 0);
+  const s7 = statedReset(next, '7d') || (prev.stated7dReset ?? 0);
+  if (s5 > 0) out = { ...out, stated5hReset: s5 };
+  if (s7 > 0) out = { ...out, stated7dReset: s7 };
+  const m5 = knownMeasurement(prev.measured5h, next.measured5h, s5, FIVE_HOUR_WINDOW_MS);
+  const m7 = knownMeasurement(prev.measured7d, next.measured7d, s7, WEEK_WINDOW_MS);
   if (m5 !== next.measured5h) out = { ...out, measured5h: m5 };
   if (m7 !== next.measured7d) out = { ...out, measured7d: m7 };
   return out;
@@ -913,16 +928,16 @@ function statedReset(s: { reset5h?: number; reset7d?: number; claim: string; res
 
 /**
  * The newer of two measurements of one window, with the reset of the window it
- * was taken in. A measurement with no reset of its own takes `stated`
- * (for a kept reading) or the other reading's reset (for a newer one), and
- * only when that reset closes the window the measurement falls in.
+ * was taken in. A measurement with no reset of its own takes `stated` (the
+ * latest reset stated for the window), or else the previous reading's reset,
+ * whichever first closes the window the measurement falls in.
  */
 function knownMeasurement(prev: MeasuredUtil | undefined, next: MeasuredUtil | undefined, stated: number, windowMs: number): MeasuredUtil | undefined {
   const m = newerMeasurement(prev, next);
   if (!m || (m.reset ?? 0) > 0) return m;
-  const other = m === next ? prev?.reset ?? 0 : stated;
-  const closes = other > 0 && m.at >= other * 1000 - windowMs && m.at < other * 1000;
-  return closes ? { ...m, reset: other } : m;
+  const candidates = m === next ? [stated, prev?.reset ?? 0] : [stated];
+  const reset = candidates.find((r) => r > 0 && m.at >= r * 1000 - windowMs && m.at < r * 1000);
+  return reset ? { ...m, reset } : m;
 }
 
 /** The later of two measurements of one window; either may be absent. */
