@@ -670,7 +670,7 @@ async function doCompleteCodexLogin(
 async function listCodexAccountRecords(snapshot?: Awaited<ReturnType<typeof loadAllCodexAccounts>>): Promise<AdminCodexAccountRecord[]> {
   const all = snapshot ?? await loadAllCodexAccounts();
   return all
-    .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias), usage: codexUsageView(a.alias, Date.now(), codexGrantKey(a)) }))
+    .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias, Date.now(), a), usage: codexUsageView(a.alias, Date.now(), codexGrantKey(a)) }))
     .sort((x, y) => x.alias.localeCompare(y.alias));
 }
 
