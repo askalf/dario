@@ -14,13 +14,13 @@
  * Scope-ARRAY recovery is not possible from the binary: the scope list is
  * stored as a variable-reference tuple (e.g. `n36 = [A, B, C]` where A..C
  * are named constants defined far away) that no regex can resolve in order.
- * Individual scope LITERALS ("user:inference" etc.) do appear as plain
- * quoted strings, so we detect drift in the direction that matters —
- * disappearance of an expected scope. The reverse (unexpected scope
- * appears) is NOT checked here: a string constant can exist in the binary
- * without CC actually using it in the active scope array (confirmed in
- * v2.1.114, where org:create_api_key is still present as a string even
- * though the live server rejects it).
+ * Individual scope LITERALS ("user:inference" etc.) do appear as strings,
+ * so we detect drift in the direction that matters — disappearance of an
+ * expected scope. The reverse (unexpected scope appears) is NOT checked
+ * here: a string constant can exist in the binary without CC actually
+ * using it in the active scope array (confirmed in v2.1.114, where
+ * org:create_api_key is still present as a string even though the live
+ * server rejects it).
  *
  * CC v2.1.114+ dropped the JS cli bundle in favor of a native binary that
  * lives in a platform-specific sibling package (@anthropic-ai/claude-
@@ -31,7 +31,10 @@
  * scanBinaryForOAuthConfig's regex anchors matched. From v2.1.341 the binary
  * holds compiled code with no keys in its strings; the scanner then verifies
  * the known prod client ID among the sign-in strings instead
- * (verifyBytecodeOAuthConfig in src/cc-oauth-detect.ts).
+ * (verifyBytecodeOAuthConfig in src/cc-oauth-detect.ts). The same change
+ * moves the tool-name and scope checks below off quoted literals: a
+ * compiled build packs its strings end to end with no quotes, so it is
+ * searched for the bare names.
  *
  * Live authorize-URL probing (scripts/check-cc-authorize-probe.mjs) is a
  * separate, complementary check. It's more authoritative (talks to the
@@ -316,40 +319,64 @@ try {
     });
   }
 
-  // Quoted-string set checks. Work against either the wrapper-js cli.js
-  // or the Bun-compiled native binary (which embeds the same JS source
-  // with its string literals intact).
+  // Tool-name and scope-literal checks.
+  //
+  // A build that embeds its JS source (the wrapper cli.js, or a Bun binary up
+  // to v2.1.337) carries each name as a quoted literal, and matching `"Glob"`
+  // keeps a short name from matching inside a longer one ("Global").
+  //
+  // A compiled build (v2.1.341+, no BASE_API_URL anchor, the same test
+  // scanBinaryForOAuthConfig uses) holds its strings in a table packed end to
+  // end with no quotes and no separators (`org:create_api_keyuser:profileuser:`),
+  // so every quoted test fails: #2029 and #2044 reported every pinned tool and
+  // five of six scopes as removed while each name was still in the binary.
+  // There the bare name is searched instead. That still catches a distinctive name
+  // dropping out (EnterWorktree, user:file_upload), but a short one (Read,
+  // Glob) also occurs inside other strings and can never read as missing, so
+  // the authority on the tool set is cc-drift-template-watch.yml, which
+  // captures a live request from this CC and compares its tool names with the
+  // bundle. An info item says so; it does not flip `drift`.
   if (cliPath) {
-    const binText = buf.toString('latin1');
+    const sourceBuild = buf.includes(Buffer.from('BASE_API_URL:"https://api.anthropic.com"'));
+    const present = sourceBuild
+      ? (name) => buf.includes(Buffer.from(`"${name}"`))
+      : (name) => buf.includes(Buffer.from(name));
+    const how = sourceBuild ? 'searched as quoted literals' : 'searched as bare names in its string table';
 
-    const missingTools = PINNED_TOOL_NAMES.filter((name) => !binText.includes(`"${name}"`));
+    const missingTools = PINNED_TOOL_NAMES.filter((name) => !present(name));
     if (missingTools.length > 0) {
       items.push({
         category: 'tools.removed',
         severity: 'high',
         message:
-          `Tools expected by dario but absent from CC v${ccVersion} binary: ${missingTools.join(', ')}. Update TOOL_MAP / CC_TOOL_DEFINITIONS (src/cc-template.ts) and re-capture cc-template-data.json before the next dario release.`,
+          `Tools expected by dario but absent from CC v${ccVersion} binary (${how}): ${missingTools.join(', ')}. Update TOOL_MAP / CC_TOOL_DEFINITIONS (src/cc-template.ts) and re-capture cc-template-data.json before the next dario release.`,
+      });
+    }
+    if (!sourceBuild) {
+      items.push({
+        category: 'tools.bytecode',
+        severity: 'info',
+        message:
+          `CC v${ccVersion} is a compiled build: tool names were matched without quotes, so a short name (Read, Glob) cannot read as removed here. cc-drift-template-watch.yml compares the tool names of a live capture with the bundle and is the check of record for the tool set.`,
       });
     }
 
-    // Scope-literal scan. Each expected scope appears as a quoted literal
-    // where the constant is defined (e.g. `"user:inference"` shows up in
-    // the OAuth config block). The reverse direction — "forbidden scopes
-    // must not appear" — is NOT checked: org:create_api_key is still a
-    // string in the v2.1.114 binary even though the live server rejects
-    // it, because the string constant can exist without CC actually using
-    // it in the active scope array. That's the whole point of the comment
-    // in cc-oauth-detect.ts. The authorize-probe is the only source of
-    // truth for "which scopes does the server currently accept".
-    const missingScopes = OAUTH_SCOPES_EXPECTED.filter(
-      (s) => !binText.includes(`"${s}"`),
-    );
+    // Scope-literal scan. Each expected scope appears as a literal where the
+    // constant is defined (quoted in a source build, in the string table of a
+    // compiled one). The reverse direction — "forbidden scopes must not
+    // appear" — is NOT checked: org:create_api_key is still a string in the
+    // v2.1.114 binary even though the live server rejects it, because the
+    // string constant can exist without CC actually using it in the active
+    // scope array. That's the whole point of the comment in
+    // cc-oauth-detect.ts. The authorize-probe is the only source of truth for
+    // "which scopes does the server currently accept".
+    const missingScopes = OAUTH_SCOPES_EXPECTED.filter((s) => !present(s));
     if (missingScopes.length > 0) {
       items.push({
         category: 'oauth.scopes.removed',
         severity: 'high',
         message:
-          `Scope literals expected by dario's FALLBACK.scopes but absent from CC v${ccVersion} binary: ${missingScopes.join(', ')}. ` +
+          `Scope literals expected by dario's FALLBACK.scopes but absent from CC v${ccVersion} binary (${how}): ${missingScopes.join(', ')}. ` +
           `This is the dario #42 pattern — Anthropic drops a scope from CC's binary to match a server-side policy change. ` +
           `Run scripts/check-cc-authorize-probe.mjs locally to confirm against the live authorize endpoint, ` +
           `then update FALLBACK.scopes in src/cc-oauth-detect.ts and bump the CACHE_PATH suffix so existing users regenerate.`,
