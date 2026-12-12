@@ -29,7 +29,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
-import { listFragmentDir, fragmentProblem, FRAGMENT_DIR } from './changelog-fragments.mjs';
+import { listFragmentDir, fragmentProblem, FRAGMENT_DIR, CONTINUATION } from './changelog-fragments.mjs';
 
 const FALLBACK = '(no changelog section found for this version)';
 
@@ -118,8 +118,10 @@ function bulletKey(lines) {
 
 /**
  * Bullets the previous release announced under "Also in this build", each
- * whole: its lines (the bullet and the non-blank lines that follow it)
- * trimmed and joined by `\n`.
+ * whole: its lines (the bullet and the indented lines that follow it)
+ * trimmed and joined by `\n`. An unindented line ends the bullet, so the
+ * sponsor paragraph the release appends right after the last note is not
+ * read as part of it.
  */
 export function alsoInThisBuild(previousBody) {
   const lines = String(previousBody).split(/\r?\n/);
@@ -132,7 +134,7 @@ export function alsoInThisBuild(previousBody) {
     // The block ends at the next heading or the release footer's rule.
     if (/^#{1,6} /.test(line) || /^---\s*$/.test(line)) break;
     if (opensBullet(line, bullet !== null)) { end(); bullet = [line]; continue; }
-    if (bullet && line.trim() !== '') { bullet.push(line); continue; }
+    if (bullet && CONTINUATION.test(line)) { bullet.push(line); continue; }
     end();
   }
   end();
@@ -150,7 +152,7 @@ export function composeReleaseNotes(md, version, previousBody = '', fragments = 
     const end = () => { if (bullet && !announced.has(bulletKey(bullet))) kept.push(...bullet); bullet = null; };
     for (const line of text.split('\n')) {
       if (opensBullet(line, bullet !== null)) { end(); bullet = [line]; continue; }
-      if (bullet && line.trim() !== '' && !/^#{1,6} /.test(line)) { bullet.push(line); continue; }
+      if (bullet && CONTINUATION.test(line)) { bullet.push(line); continue; }
       end();
       kept.push(line);
     }

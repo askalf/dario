@@ -338,6 +338,35 @@ header('composeReleaseNotes: a bullet is announced whole, further lines included
   check('in its own section too', composeReleaseNotes(ownTwin, '6.10.4', prevBody).includes('the doctor reports.'));
 }
 
+header('composeReleaseNotes: the sponsor paragraph after the last note is not part of it');
+{
+  // The CLI writes its notes with no trailing newline, and the release
+  // workflow appends the thank-you with printf '\n%s\n': the paragraph lands
+  // on the line right after the final waiting entry.
+  const thanks = '**Thanks to the sponsors behind this release:** @a, @b. [Sponsor dario](https://github.com/sponsors/askalf).';
+  const md = '# Changelog\n\n## [Unreleased]\n\n## [6.10.3] - 2026-09-22\n\n- **Own.** X.\n';
+  for (const [label, entry, key] of [
+    ['a one-line entry', '- **Entry A.** Waiting.\n', '- **Entry A.** Waiting.'],
+    ['an entry with a further line', '- **Entry B.** Waiting,\n  two lines.\n', '- **Entry B.** Waiting,\ntwo lines.'],
+  ]) {
+    const notes = composeReleaseNotes(md, '6.10.3', '', [entry]);
+    const prevBody = notes + '\n' + thanks + '\n';
+    check(`${label}: the body has the paragraph on the line after the entry`, prevBody.includes(entry.trimEnd() + '\n' + thanks));
+    const set = alsoInThisBuild(prevBody);
+    check(`${label}: alsoInThisBuild reads the entry alone`, set.has(key) && set.size === 1, JSON.stringify([...set]));
+    const next = '# Changelog\n\n## [Unreleased]\n\n## [6.10.4] - 2026-09-23\n\n' + entry + '- **Own.** New.\n';
+    const nextBody = composeReleaseNotes(next, '6.10.4', prevBody);
+    check(`${label}: folded by the next bump, it is not announced again`, !nextBody.includes('Entry') && nextBody.includes('- **Own.** New.'), nextBody);
+    const stillWaiting = composeReleaseNotes(next.replace(entry, ''), '6.10.4', prevBody, [entry]);
+    check(`${label}: still waiting at the next bump, it is not announced again`, !stillWaiting.includes('Entry') && stillWaiting.includes('- **Own.** New.'), stillWaiting);
+  }
+  // On the other path, an unindented line after a pending bullet ends it too.
+  const loose = '# Changelog\n\n## [Unreleased]\n\n- **Entry A.** Waiting.\nLoose line.\n\n## [6.10.4] - 2026-09-23\n\n- **Own.** New.\n';
+  const prevA = composeReleaseNotes(md, '6.10.3', '', ['- **Entry A.** Waiting.\n']) + '\n' + thanks + '\n';
+  const looseBody = composeReleaseNotes(loose, '6.10.4', prevA);
+  check('a pending bullet followed by an unindented line is still recognised as announced', !looseBody.includes('Entry A') && looseBody.includes('Loose line.'), looseBody);
+}
+
 header('waitingEntries: each entry is read and checked on its own');
 {
   const root = mkdtempSync(join(tmpdir(), 'dario-extract-'));

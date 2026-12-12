@@ -81,6 +81,9 @@ export function isFragmentPath(path) {
 }
 
 /** The entry's lines, without trailing blank lines and with LF endings. */
+/** A further line of a bullet: indented, and not blank. */
+export const CONTINUATION = /^[ \t]+\S/;
+
 function entryLines(text) {
   const lines = String(text).replace(/\r\n/g, '\n').split('\n');
   while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
@@ -164,8 +167,10 @@ export function readFragments(dir) {
  * Move `fragments` to the top of `## [Unreleased]`, in the order given, ahead
  * of what is already there. Lines move as written. An entry whose lines
  * already stand together in `## [Unreleased]` (with `inFlight`, also in the
- * release section below it) is named in `already` and not moved again: a
- * fold cut off before its deletes is finished by a retry, not doubled.
+ * release section below it), ending where a bullet ends, is named in
+ * `already` and not moved again: a fold cut off before its deletes is
+ * finished by a retry, not doubled. Lines followed there by a further
+ * (indented) line are the start of a longer bullet, not the entry.
  * Returns the changelog unchanged, with `moved` 0, when there is nothing to
  * move or no `## [Unreleased]` heading to move it under (`unreleased` false
  * then).
@@ -184,12 +189,18 @@ export function foldFragments(changelog, fragments, { inFlight = false } = {}) {
     stop++;
     while (stop < lines.length && !/^## /.test(lines[stop])) stop++;
   }
-  const region = `\n${lines.slice(u + 1, stop).join('\n')}\n`;
+  const region = lines.slice(u + 1, stop);
+  const standsWhole = (block) => {
+    for (let i = 0; i + block.length <= region.length; i++) {
+      if (block.every((l, j) => region[i + j] === l) && !CONTINUATION.test(region[i + block.length] ?? '')) return true;
+    }
+    return false;
+  };
   const already = [];
   const toMove = [];
   for (const f of fragments) {
-    const block = entryLines(f.text).join('\n');
-    if (block && region.includes(`\n${block}\n`)) already.push(f.name);
+    const block = entryLines(f.text);
+    if (block.length && standsWhole(block)) already.push(f.name);
     else toMove.push(f);
   }
   const incoming = toMove.flatMap((f) => entryLines(f.text));
