@@ -32,9 +32,8 @@
  * holds compiled code with no keys in its strings; the scanner then verifies
  * the known prod client ID among the sign-in strings instead
  * (verifyBytecodeOAuthConfig in src/cc-oauth-detect.ts). The same change
- * moves the tool-name and scope checks below off quoted literals: a
- * compiled build packs its strings end to end with no quotes, so it is
- * searched for the bare names.
+ * leaves no quoted literals for the tool-name and scope checks below, so a
+ * compiled build is searched for substrings instead (scripts/cc-drift-names.mjs).
  *
  * Live authorize-URL probing (scripts/check-cc-authorize-probe.mjs) is a
  * separate, complementary check. It's more authoritative (talks to the
@@ -52,6 +51,7 @@ import { scanBinaryForOAuthConfig } from '../dist/cc-oauth-detect.js';
 import { SUPPORTED_CC_RANGE, compareVersions } from '../dist/live-fingerprint.js';
 import { findUserPathHits } from '../dist/scrub-template.js';
 import { CCH_SEEDS } from '../dist/cch.js';
+import { isSourceBuild, missingNames } from './cc-drift-names.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -319,31 +319,16 @@ try {
     });
   }
 
-  // Tool-name and scope-literal checks.
-  //
-  // A build that embeds its JS source (the wrapper cli.js, or a Bun binary up
-  // to v2.1.337) carries each name as a quoted literal, and matching `"Glob"`
-  // keeps a short name from matching inside a longer one ("Global").
-  //
-  // A compiled build (v2.1.341+, no BASE_API_URL anchor, the same test
-  // scanBinaryForOAuthConfig uses) holds its strings in a table packed end to
-  // end with no quotes and no separators (`org:create_api_keyuser:profileuser:`),
-  // so every quoted test fails: #2029 and #2044 reported every pinned tool and
-  // five of six scopes as removed while each name was still in the binary.
-  // There the bare name is searched instead. That still catches a distinctive name
-  // dropping out (EnterWorktree, user:file_upload), but a short one (Read,
-  // Glob) also occurs inside other strings and can never read as missing, so
-  // the authority on the tool set is cc-drift-template-watch.yml, which
-  // captures a live request from this CC and compares its tool names with the
-  // bundle. An info item says so; it does not flip `drift`.
+  // Tool-name and scope-literal checks. A source build is matched on quoted
+  // literals; a compiled build packs its strings end to end with no quotes or
+  // separators, so it is searched for substrings, and a name that also occurs
+  // inside another string (Read, Glob) cannot read as missing there
+  // (scripts/cc-drift-names.mjs).
   if (cliPath) {
-    const sourceBuild = buf.includes(Buffer.from('BASE_API_URL:"https://api.anthropic.com"'));
-    const present = sourceBuild
-      ? (name) => buf.includes(Buffer.from(`"${name}"`))
-      : (name) => buf.includes(Buffer.from(name));
-    const how = sourceBuild ? 'searched as quoted literals' : 'searched as bare names in its string table';
+    const sourceBuild = isSourceBuild(buf, cliSource);
+    const how = sourceBuild ? 'matched as quoted literals' : 'substring search of a compiled build';
 
-    const missingTools = PINNED_TOOL_NAMES.filter((name) => !present(name));
+    const missingTools = missingNames(buf, PINNED_TOOL_NAMES, sourceBuild);
     if (missingTools.length > 0) {
       items.push({
         category: 'tools.removed',
@@ -357,7 +342,7 @@ try {
         category: 'tools.bytecode',
         severity: 'info',
         message:
-          `CC v${ccVersion} is a compiled build: tool names were matched without quotes, so a short name (Read, Glob) cannot read as removed here. cc-drift-template-watch.yml compares the tool names of a live capture with the bundle and is the check of record for the tool set.`,
+          `CC v${ccVersion} is a compiled build, so tool names and scopes were found by substring search: a name that also occurs inside another string (Read inside Readable, Glob inside Global) cannot read as removed here. cc-drift-template-watch.yml sees only the tools its live capture shows; the platform-only, interactive-only, config-scoped and deferred tools it restores from the bundle are verified by neither check.`,
       });
     }
 
@@ -370,7 +355,7 @@ try {
     // scope array. That's the whole point of the comment in
     // cc-oauth-detect.ts. The authorize-probe is the only source of truth for
     // "which scopes does the server currently accept".
-    const missingScopes = OAUTH_SCOPES_EXPECTED.filter((s) => !present(s));
+    const missingScopes = missingNames(buf, OAUTH_SCOPES_EXPECTED, sourceBuild);
     if (missingScopes.length > 0) {
       items.push({
         category: 'oauth.scopes.removed',
