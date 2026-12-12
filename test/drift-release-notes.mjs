@@ -22,7 +22,7 @@ function runBot(script, args, stage) {
   const root = mkdtempSync(join(tmpdir(), 'dario-drift-notes-'));
   mkdirSync(join(root, 'scripts'));
   mkdirSync(join(root, 'src'));
-  for (const f of ['_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-report.mjs', script]) copyFileSync(join(SCRIPTS, f), join(root, 'scripts', f));
+  for (const f of ['_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-report.mjs', 'changelog-fragments.mjs', script]) copyFileSync(join(SCRIPTS, f), join(root, 'scripts', f));
   // The rebake prep reads the variant families from the build, as it does in the workflow.
   if (script === 'rebake-release-prep.mjs') cpSync(join(SCRIPTS, '..', 'dist'), join(root, 'dist'), { recursive: true });
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@askalf/dario', version: '6.11.3' }, null, 2) + '\n');
@@ -49,6 +49,49 @@ function runBot(script, args, stage) {
   const bullets = at === -1 ? [] : lines.slice(at + 1, end === -1 ? undefined : end).filter((l) => l.startsWith('- '));
   const summary = existsSync(join(root, 'rebake-summary.md')) ? readFileSync(join(root, 'rebake-summary.md'), 'utf8') : '';
   return { status: r.status, stderr: r.stderr, stdout: r.stdout, bullet, bullets, summary, root };
+}
+
+// Every bot release folds the entries waiting in changelog.d/ into the version it
+// cuts and deletes their files, so no release ships code whose note sits nowhere.
+for (const [script, args] of [
+  ['auto-draft-drift-fix.mjs', ['drift-report.json']],
+  ['label-sync.mjs', ['2.1.281']],
+  ['rebake-release-prep.mjs', []],
+]) {
+  header(`${script} folds changelog.d`);
+  const { status, stderr, stdout, bullets, root } = runBot(script, args, (r) => {
+    mkdirSync(join(r, 'changelog.d'));
+    writeFileSync(join(r, 'changelog.d', 'README.md'), '# guide\n');
+    writeFileSync(join(r, 'changelog.d', 'contrib-a.md'), '- **Contribution A.** Merged before the bump.\n');
+    writeFileSync(join(r, 'changelog.d', 'contrib-b.md'), '- **Contribution B.** Also merged,\n  on two lines.\n');
+  });
+  check('exits 0', status === 0, stderr);
+  check('both entries are under the promoted version', bullets.includes('- **Contribution A.** Merged before the bump.') && bullets.includes('- **Contribution B.** Also merged,'), bullets.join(' | '));
+  const log = readFileSync(join(root, 'CHANGELOG.md'), 'utf8');
+  check('Unreleased is left empty', /## \[Unreleased\]\n\n## \[6\.11\.4\]/.test(log), log.slice(0, 200));
+  check('the further line moved with its bullet', log.includes('- **Contribution B.** Also merged,\n  on two lines.'));
+  check('the entry files are deleted, the guide kept', !existsSync(join(root, 'changelog.d', 'contrib-a.md')) && !existsSync(join(root, 'changelog.d', 'contrib-b.md')) && existsSync(join(root, 'changelog.d', 'README.md')));
+  if (script === 'auto-draft-drift-fix.mjs') {
+    let changed = [];
+    try { changed = JSON.parse(stdout).changedFiles; } catch { /* checked below */ }
+    check('changedFiles names the deleted entries, so the workflow stages them', changed.includes('changelog.d/contrib-a.md') && changed.includes('changelog.d/contrib-b.md'), JSON.stringify(changed));
+  }
+}
+{
+  header('a malformed entry stops a bot release');
+  const { status, root } = runBot('label-sync.mjs', ['2.1.281'], (r) => {
+    mkdirSync(join(r, 'changelog.d'));
+    writeFileSync(join(r, 'changelog.d', 'bad.md'), 'not a bullet\n');
+  });
+  check('label-sync exits non-zero', status !== 0);
+  check('and leaves the entry in place', existsSync(join(root, 'changelog.d', 'bad.md')));
+  const draft = runBot('auto-draft-drift-fix.mjs', ['drift-report.json'], (r) => {
+    mkdirSync(join(r, 'changelog.d'));
+    writeFileSync(join(r, 'changelog.d', 'bad.md'), '- **x.** y.\n\n- **z.** w.\n');
+  });
+  let verdict = {};
+  try { verdict = JSON.parse(draft.stdout); } catch { /* checked below */ }
+  check('auto-draft reports fixed: false with the reason', verdict.fixed === false && /changelog\.d/.test(verdict.reason ?? ''), draft.stdout);
 }
 
 for (const [script, args, expectVersions] of [

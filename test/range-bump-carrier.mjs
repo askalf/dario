@@ -306,7 +306,7 @@ header('the workflows hold the design together');
   check('the flag is passed to the release prep', step.includes('new_version=$(node scripts/rebake-release-prep.mjs "${carry[@]}")'));
   const known = ['upstream=$(node -p', 'wire_exit=$?', 'cc_version=$(node -p "require(\'./src/cc-template-data.json\')._version")'];
   check('the upstream check, the wire-drift check and the baked version are all known by then', known.every((k) => step.indexOf(k) > 0 && step.indexOf(k) < decide), known.map((k) => step.indexOf(k)).join(','));
-  check('the files the bump changes are staged', /git add src\/cc-template-data\.json package\.json package-lock\.json CHANGELOG\.md src\/live-fingerprint\.ts test\/compat-pinned\.json\n/.test(rebake ?? ''));
+  check('the files the bump changes are staged, with the changelog.d entries it folded', /git add src\/cc-template-data\.json package\.json package-lock\.json CHANGELOG\.md src\/live-fingerprint\.ts test\/compat-pinned\.json changelog\.d\n/.test(rebake ?? ''));
   check('the step is told whether a CC version PR is open', (rebake ?? '').includes('RANGE_PR_OPEN: ${{ steps.range_pr.outputs.open }}'));
 
   const label = stepOf(template, 'Label-sync + open PR');

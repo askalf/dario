@@ -18,6 +18,8 @@
 // CLI:
 //   node scripts/extract-release-notes.mjs <version> < CHANGELOG.md
 //   node scripts/extract-release-notes.mjs <version> --file <path>
+//   ... --fragments changelog.d   entries still waiting there ship in this
+//                                 build and are listed with the Unreleased ones
 //
 // Stdin/file is the CHANGELOG markdown source. Stdout is the trimmed
 // section body (or a "(no changelog section …)" sentinel if the
@@ -26,6 +28,7 @@
 
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { readFragments } from './changelog-fragments.mjs';
 
 const FALLBACK = '(no changelog section found for this version)';
 
@@ -89,6 +92,11 @@ export function extractReleaseNotes(md, version) {
  * bullet, so matching the whole body would publish the second with no notes.
  * Pass '' when it could not be read:
  * repeating a note beats losing one.
+ *
+ * `fragments` are the texts of entries still waiting in changelog.d/ in that
+ * tree (scripts/changelog-fragments.mjs). They are in this build for the same
+ * reason as the Unreleased bullets, and the next bump folds them the same way,
+ * so they join that block, after the Unreleased bullets.
  */
 export const ALSO_IN_THIS_BUILD = '### Also in this build';
 
@@ -106,7 +114,7 @@ export function alsoInThisBuild(previousBody) {
   return out;
 }
 
-export function composeReleaseNotes(md, version, previousBody = '') {
+export function composeReleaseNotes(md, version, previousBody = '', fragments = []) {
   const announced = alsoInThisBuild(previousBody);
   const withoutAnnounced = (text) => {
     if (!text) return '';
@@ -131,8 +139,9 @@ export function composeReleaseNotes(md, version, previousBody = '') {
 
   const own = withoutAnnounced(extractReleaseNotes(md, version) ?? '');
   const m = /(?:^|\n)## \[Unreleased\][^\n]*\n([\s\S]*?)(?=\n## \[|$)/i.exec(String(md));
+  const waiting = fragments.map((t) => String(t).replace(/\r\n/g, '\n').trim()).filter(Boolean);
   const pending = withoutAnnounced(
-    (m ? m[1] : '').split('\n').filter((l) => !/^#{3,6} /.test(l)).join('\n'),
+    [(m ? m[1] : '').split('\n').filter((l) => !/^#{3,6} /.test(l)).join('\n').trim(), ...waiting].filter(Boolean).join('\n'),
   );
 
   const parts = [];
@@ -152,7 +161,7 @@ function runCli(argv) {
   const args = argv.slice(2);
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
     process.stderr.write(
-      'Usage: extract-release-notes.mjs <version> [--file CHANGELOG.md] [--previous prev-release.md]\n' +
+      'Usage: extract-release-notes.mjs <version> [--file CHANGELOG.md] [--previous prev-release.md] [--fragments changelog.d]\n' +
       '  Reads stdin if --file is not given.\n' +
       '  Always exits 0; prints fallback sentinel if the version section is missing or empty.\n'
     );
@@ -179,7 +188,13 @@ function runCli(argv) {
   if (prevIdx >= 0 && args[prevIdx + 1]) {
     try { previous = readFileSync(args[prevIdx + 1], 'utf-8'); } catch { previous = ''; }
   }
-  const section = composeReleaseNotes(md, version, previous);
+  // --fragments <dir>: entries waiting there. Unreadable means none, as above.
+  let fragments = [];
+  const fragIdx = args.indexOf('--fragments');
+  if (fragIdx >= 0 && args[fragIdx + 1]) {
+    try { fragments = readFragments(args[fragIdx + 1]).map((f) => f.text); } catch { fragments = []; }
+  }
+  const section = composeReleaseNotes(md, version, previous, fragments);
   process.stdout.write(section ?? FALLBACK);
   return 0;
 }

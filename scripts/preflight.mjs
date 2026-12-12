@@ -23,10 +23,11 @@
  * Usage:  node scripts/preflight.mjs [--fix-hint]
  * Exit 0 = clean, 1 = at least one finding (each printed with its file).
  */
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { FRAGMENT_DIR, GUIDE, fragmentPathProblem, fragmentProblem } from './changelog-fragments.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 let findings = 0;
@@ -157,6 +158,26 @@ let pkgVersion = null;
     const rel = heads.filter((h) => h !== 'Unreleased');
     const dupes = rel.filter((h, i) => rel.indexOf(h) !== i);
     if (dupes.length) fail('CHANGELOG.md', `duplicate release heading(s): ${[...new Set(dupes)].join(', ')}`);
+  }
+}
+
+// changelog.d/: every file there but the guide is an entry the next release
+// folds as written (scripts/changelog-fragments.mjs). check-changelog.mjs reads
+// the ones a PR adds; this reads them all, so a bad one on master shows too.
+{
+  const dir = join(repoRoot, FRAGMENT_DIR);
+  if (existsSync(dir)) {
+    let entries = 0;
+    let bad = 0;
+    for (const d of readdirSync(dir, { withFileTypes: true })) {
+      const rel = `${FRAGMENT_DIR}/${d.name}`;
+      if (!d.isFile()) { fail(rel, `${FRAGMENT_DIR}/ holds files only`); bad++; continue; }
+      if (d.name === GUIDE) continue;
+      const problem = fragmentPathProblem(rel) ?? fragmentProblem(readFileSync(join(dir, d.name), 'utf8'));
+      if (problem) { fail(rel, problem.startsWith(rel) ? problem.slice(rel.length + 2) : problem); bad++; continue; }
+      entries++;
+    }
+    if (bad === 0) ok(`${FRAGMENT_DIR}/ holds ${entries} entr${entries === 1 ? 'y' : 'ies'}, each one the release can fold`);
   }
 }
 

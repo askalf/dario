@@ -291,5 +291,34 @@ header('composeReleaseNotes — only "Also in this build" is excluded, never a r
   check('no block → nothing excluded', alsoInThisBuild('- **x.** y.\n').size === 0);
 }
 
+header('composeReleaseNotes: changelog.d entries still in the tree ship in this build');
+{
+  const md = [
+    '# Changelog', '',
+    '## [Unreleased]', '',
+    '- **Pending.** Under Unreleased.', '',
+    '## [6.10.3] - 2026-09-22', '',
+    '- **CC drift patch.** maxTested bumped.', '',
+  ].join('\n');
+  const body = composeReleaseNotes(md, '6.10.3', '', ['- **Entry A.** Waiting,\n  two lines.\n', '- **Entry B.** Waiting.\r\n']);
+  check('entries join "Also in this build" after the Unreleased bullets',
+    body.includes('### Also in this build') && /- \*\*Pending\.\*\* Under Unreleased\.\n- \*\*Entry A\.\*\* Waiting,\n  two lines\.\n- \*\*Entry B\.\*\* Waiting\./.test(body));
+  const onlyEntries = composeReleaseNotes(md.replace('- **Pending.** Under Unreleased.\n\n', ''), '6.10.3', '', ['- **Entry A.** Waiting.\n']);
+  check('entries alone open the block', onlyEntries.includes('### Also in this build') && onlyEntries.includes('- **Entry A.** Waiting.'));
+  check('no entries change nothing', composeReleaseNotes(md, '6.10.3', '') === composeReleaseNotes(md, '6.10.3', '', []));
+  // The next bump folds them into its own section: not announced twice.
+  const next = [
+    '# Changelog', '',
+    '## [Unreleased]', '',
+    '## [6.10.4] - 2026-09-23', '',
+    '- **Entry A.** Waiting,', '  two lines.',
+    '- **Entry B.** Waiting.',
+    '- **Own.** New.', '',
+  ].join('\n');
+  const nextBody = composeReleaseNotes(next, '6.10.4', body);
+  check('a folded entry the previous release announced is not repeated, further lines included',
+    !nextBody.includes('Entry A') && !nextBody.includes('two lines') && !nextBody.includes('Entry B') && nextBody.includes('- **Own.** New.'));
+}
+
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail === 0 ? 0 : 1);

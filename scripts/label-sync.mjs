@@ -25,6 +25,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { foldFragmentFiles } from './changelog-fragments.mjs';
 
 import {
   bumpTemplateLabels,
@@ -78,6 +79,10 @@ const today = new Date().toISOString().slice(0, 10);
 // The note the drift bot writes for a label move too (labelNote), word for word.
 const bullet = labelNote(result);
 
+// Entries waiting in changelog.d/ ship in this release: fold them under
+// `## [Unreleased]` before it is promoted, and delete their files (the
+// workflow stages changelog.d with the CHANGELOG).
+const folded = foldFragmentFiles(changelogPath);
 const promoted = promoteUnreleased(readFileSync(changelogPath, 'utf-8'), pkgAfter, today);
 const updated = appendUnreleased(
   promoted,
@@ -88,5 +93,5 @@ if (updated !== promoted) {
   writeFileSync(changelogPath, updated, 'utf-8');
 }
 
-console.error(`[label-sync] package.json ${pkgBefore} → ${pkgAfter}; CHANGELOG promoted`);
+console.error(`[label-sync] package.json ${pkgBefore} → ${pkgAfter}; CHANGELOG promoted${folded.length ? ` with ${folded.length} changelog.d entr${folded.length === 1 ? 'y' : 'ies'}` : ''}`);
 process.stdout.write(pkgAfter + '\n');

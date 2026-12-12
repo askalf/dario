@@ -14,6 +14,11 @@
 // one-command fix, and drift-pr-heal runs it after merging master into a bot
 // release PR.
 //
+// Entries waiting in changelog.d/ (scripts/changelog-fragments.mjs) ship in
+// the same release, so they are folded first: moved to the top of
+// `## [Unreleased]` and their files deleted, then moved on with the rest.
+// Stage the deletions with the CHANGELOG (`git add CHANGELOG.md changelog.d`).
+//
 // Rule: the first release heading below `## [Unreleased]` is the release in
 // flight. Unreleased's text is folded into it, subsection by subsection: a
 // bullet under `### Fixed` joins that release's `### Fixed` (created when
@@ -24,8 +29,8 @@
 //   node scripts/fold-unreleased.mjs [CHANGELOG.md]
 // Exit 0 = folded or nothing to fold (file rewritten only when it changed).
 // Exit 1 = no `## [Unreleased]` or no release heading below it.
-import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { foldFragmentFiles } from './changelog-fragments.mjs';
 
 const UNRELEASED = /^## \[Unreleased\]\s*$/;
 const H2 = /^## /;
@@ -104,16 +109,25 @@ export function foldUnreleased(changelog) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const path = process.argv[2] ?? 'CHANGELOG.md';
-  const before = readFileSync(path, 'utf-8');
-  const { text, moved, release } = foldUnreleased(before);
-  if (release === null) {
-    console.error(`fold-unreleased: ${path} has no \`## [Unreleased]\` with a release heading below it — nothing to fold into.`);
+  let moved = 0;
+  let release = null;
+  let deleted;
+  try {
+    // Nothing is written or deleted unless there is a release to fold into.
+    deleted = foldFragmentFiles(path, (text) => {
+      const r = foldUnreleased(text);
+      if (r.release === null) throw new Error(`${path} has no \`## [Unreleased]\` with a release heading below it, so nothing to fold into.`);
+      ({ moved, release } = r);
+      return r.text;
+    });
+  } catch (err) {
+    console.error(`fold-unreleased: ${err.message}`);
     process.exit(1);
   }
+  for (const d of deleted) console.log(`fold-unreleased: folded and deleted ${d}`);
   if (moved === 0) {
     console.log(`fold-unreleased: \`## [Unreleased]\` is already empty — ${release} unchanged.`);
   } else {
-    writeFileSync(path, text, 'utf-8');
     console.log(`fold-unreleased: moved ${moved} line(s) from \`## [Unreleased]\` into ${release}.`);
   }
 }

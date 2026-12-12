@@ -7,14 +7,21 @@
 // CHANGELOG.md's header and in the PR template, and four of six PRs skipped
 // it anyway — advice is not a gate. This is the gate.
 //
-// Rule: if the PR diff touches anything under src/, CHANGELOG.md at HEAD must
-// carry at least one bullet that BASE did not have, either under
+// Rule: if the PR diff touches anything under src/, the PR must add a note:
+// a new entry file in changelog.d/ (scripts/changelog-fragments.mjs), or a
+// bullet in CHANGELOG.md that BASE did not have, either under
 // `## [Unreleased]` or under a release heading that did not exist at BASE
 // (a version-bump PR renames Unreleased to the new version and files its
 // bullets there). Merely touching the file is not enough — fixing a typo in
 // an old entry, or deleting text, does not describe the change (review
 // finding on #1217). Escape hatch: the `no-changelog` label, for refactors
 // and test-only shuffles that genuinely change nothing a user can observe.
+//
+// The entry file is the way to add one: it conflicts with nothing, while a
+// bullet in CHANGELOG.md conflicts with every release that merges before the
+// PR does. Every entry file a PR adds or changes must read as one
+// (fragmentProblem), src/ or not, so the fold that moves it at release time
+// never meets one it cannot print.
 //
 // Runs on pull_request only (a push to master has no diff base to judge).
 // Inputs via env so it is trivially runnable by hand:
@@ -25,6 +32,7 @@
 //   PR_LABELS comma-separated label names (may be empty)
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { FRAGMENT_DIR, fragmentPathProblem, fragmentProblem, fragmentBullets, isFragmentPath } from './changelog-fragments.mjs';
 
 const CHANGELOG = 'CHANGELOG.md';
 const UNRELEASED = /^## \[unreleased\]/i;
@@ -112,10 +120,12 @@ export function diffFrom(base, head) {
  * GitHub Release body is the new version's section, so at HEAD:
  *   - `## [Unreleased]` holds nothing: a bullet left there ships its code in
  *     this release and its note in none (fold-unreleased.mjs moves it);
+ *   - changelog.d/ holds no entry, for the same reason (`waiting` lists the
+ *     ones there; fold-unreleased.mjs folds them too);
  *   - the new version has a section with at least one bullet, or the release
  *     publishes with "(no changelog section found for this version)".
  */
-export function releaseNoteProblems(headText, version) {
+export function releaseNoteProblems(headText, version, waiting = []) {
   const problems = [];
   const sections = sectionsOf(headText);
   let pending = 0;
@@ -132,9 +142,50 @@ export function releaseNoteProblems(headText, version) {
   if (pending > 0) {
     problems.push(`\`## [Unreleased]\` still holds ${pending} line(s) of notes. This release ships that code but its notes would sit in no release. Run \`node scripts/fold-unreleased.mjs\` to move them into ## [${version}].`);
   }
+  if (waiting.length > 0) {
+    problems.push(`${FRAGMENT_DIR}/ still holds ${waiting.length} entr${waiting.length === 1 ? 'y' : 'ies'} (${waiting.join(', ')}). This release ships that code but those notes would sit in no release. Run \`node scripts/fold-unreleased.mjs\` to move them into ## [${version}].`);
+  }
   if (own === null) problems.push(`no \`## [${version}] - YYYY-MM-DD\` section for the version package.json now carries.`);
-  else if (own.size === 0 && pending === 0) problems.push(`\`## [${version}]\` has no bullets, so the release would publish with no notes.`);
+  else if (own.size === 0 && pending === 0 && waiting.length === 0) problems.push(`\`## [${version}]\` has no bullets, so the release would publish with no notes.`);
   return problems;
+}
+
+/** The entry files in changelog.d/ at a commit, by name. */
+function fragmentsAt(sha) {
+  try {
+    return git(['ls-tree', '--name-only', `${sha}:${FRAGMENT_DIR}`])
+      .split('\n').map((s) => s.trim()).filter((n) => n && isFragmentPath(`${FRAGMENT_DIR}/${n}`));
+  } catch { return []; }
+}
+
+/**
+ * The problems with the entry files a PR adds or changes, and the bullets the
+ * ones it adds carry. `changes` is `git diff --name-status` output; `read`
+ * returns a path's text at HEAD. Exported for the unit test.
+ */
+export function fragmentChanges(changes, read) {
+  const problems = [];
+  let added = 0;
+  const files = [];
+  for (const line of changes.split('\n')) {
+    const cols = line.split('\t');
+    const status = (cols[0] || '').trim();
+    if (!status || status.startsWith('D')) continue;
+    // A rename or copy lists the old path, then the new one.
+    const path = cols[cols.length - 1].trim();
+    if (!path.startsWith(`${FRAGMENT_DIR}/`)) continue;
+    const pathProblem = fragmentPathProblem(path);
+    if (pathProblem) { problems.push(pathProblem); continue; }
+    if (!isFragmentPath(path)) continue;
+    const text = read(path);
+    const problem = fragmentProblem(text);
+    if (problem) { problems.push(`${path}: ${problem}`); continue; }
+    if (status.startsWith('A') || status.startsWith('R') || status.startsWith('C')) {
+      added += fragmentBullets(text);
+      files.push(path);
+    }
+  }
+  return { problems, added, files };
 }
 
 function versionAt(sha) {
@@ -156,13 +207,24 @@ export function main(env = process.env) {
   const from = diffFrom(base, head);
   const headVersion = versionAt(head);
   if (headVersion !== null && headVersion !== versionAt(from)) {
-    const problems = releaseNoteProblems(fileAt(head, CHANGELOG), headVersion);
+    const problems = releaseNoteProblems(fileAt(head, CHANGELOG), headVersion, fragmentsAt(head));
     if (problems.length > 0) {
       console.error(`FAIL: this PR releases ${headVersion} without all of its notes:`);
       for (const p of problems) console.error(`  ${p}`);
       return 1;
     }
-    console.log(`check-changelog: releases ${headVersion}; \`## [Unreleased]\` is empty and its section has notes — ok.`);
+    console.log(`check-changelog: releases ${headVersion}; \`## [Unreleased]\` and ${FRAGMENT_DIR}/ are empty and its section has notes: ok.`);
+  }
+
+  // An entry file must read as one whatever else the PR does or is labelled:
+  // the release folds it as written.
+  const entries = fragmentChanges(git(['diff', '--name-status', from, head]), (p) => fileAt(head, p));
+  if (entries.problems.length > 0) {
+    console.error(`FAIL: ${entries.problems.length} ${FRAGMENT_DIR}/ entr${entries.problems.length === 1 ? 'y' : 'ies'} the release could not print as written:`);
+    for (const p of entries.problems) console.error(`  ${p}`);
+    console.error('');
+    console.error(`An entry is the bullets CHANGELOG.md would list: each starts a line with \`- \`, further lines are indented by two spaces, no blank lines (${FRAGMENT_DIR}/README.md).`);
+    return 1;
   }
 
   if (labels.includes('no-changelog')) {
@@ -177,6 +239,11 @@ export function main(env = process.env) {
     return 0;
   }
 
+  if (entries.added > 0) {
+    console.log(`check-changelog: ${shipping.length} src/ file(s) changed; ${entries.added} bullet(s) in ${entries.files.join(', ')}: ok.`);
+    return 0;
+  }
+
   const added = files.includes(CHANGELOG)
     ? newReleaseNoteBullets(fileAt(from, CHANGELOG), fileAt(head, CHANGELOG))
     : [];
@@ -186,15 +253,17 @@ export function main(env = process.env) {
     return 0;
   }
 
-  console.error(`FAIL: ${shipping.length} shipping file(s) changed with no new CHANGELOG bullet:`);
+  console.error(`FAIL: ${shipping.length} shipping file(s) changed with no new changelog entry:`);
   for (const f of shipping) console.error(`  ${f}`);
   console.error('');
   if (files.includes(CHANGELOG)) {
     console.error('CHANGELOG.md was edited, but nothing new was added under `## [Unreleased]` (or a new release heading).');
     console.error('Editing an older entry does not describe this change.');
   }
-  console.error('Add a bullet under `## [Unreleased]` in CHANGELOG.md describing the user-visible change,');
-  console.error('or apply the `no-changelog` label if there genuinely is none (pure refactor, test-only).');
+  console.error(`Add ${FRAGMENT_DIR}/<branch>.md holding a bullet that describes the user-visible change`);
+  console.error(`(${FRAGMENT_DIR}/README.md), or apply the \`no-changelog\` label if there genuinely is none`);
+  console.error('(pure refactor, test-only). A bullet under `## [Unreleased]` in CHANGELOG.md still counts,');
+  console.error('but it conflicts with every release that merges before this PR does.');
   return 1;
 }
 

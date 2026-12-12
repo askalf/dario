@@ -226,6 +226,107 @@ async function bumpScenario(label, baseLog, headLog, expectExit, labels = '') {
   await bumpScenario('bump with no section for the new version', BASE_LOG, BASE_LOG, 1);
 }
 
+// ------------------------------------------------------------ changelog.d/
+const frag = await import('../scripts/changelog-fragments.mjs');
+
+header('changelog.d entries: what the fold can print as written');
+{
+  const { fragmentProblem, fragmentPathProblem, fragmentBullets, isFragmentPath } = frag;
+  check('one bullet is an entry', fragmentProblem('- **Changed a.** Now 2.\n') === null);
+  check('a bullet with an indented further line is an entry', fragmentProblem('- **Changed a.** Now 2,\n  and stays 2.\n') === null);
+  check('a tab-indented further line is an entry', fragmentProblem('- **Changed a.**\n\tNow 2.\n') === null);
+  check('two bullets are an entry carrying two', fragmentProblem('- **One.** A.\n- **Two.** B.\n') === null && fragmentBullets('- **One.** A.\n- **Two.** B.\n') === 2);
+  check('CRLF line ends are an entry', fragmentProblem('- **Changed a.**\r\n  Now 2.\r\n') === null);
+  check('empty is refused', fragmentProblem('\n\n') !== null);
+  check('a first line that is not a bullet is refused', fragmentProblem('Changed a.\n') !== null);
+  check('a heading is refused', fragmentProblem('## [6.0.23] - 2026-09-06\n- **x.** y.\n') !== null);
+  check('a heading as a further line is refused', fragmentProblem('- **x.** y.\n## [6.0.23]\n') !== null);
+  check('a blank line between bullets is refused', fragmentProblem('- **One.** A.\n\n- **Two.** B.\n') !== null);
+  check('an empty bullet is refused', fragmentProblem('- \n') !== null);
+  check('an HTML comment is refused', fragmentProblem('- **x.** <!-- hidden\n') !== null);
+  check('a control byte is refused', fragmentProblem('- **x.** \u0007\n') !== null);
+  check('a name under changelog.d is an entry path', isFragmentPath('changelog.d/fix-pool-floor.md') && fragmentPathProblem('changelog.d/fix-pool-floor.md') === null);
+  check('the guide is not an entry but is allowed', !isFragmentPath('changelog.d/README.md') && fragmentPathProblem('changelog.d/README.md') === null);
+  check('a nested path is refused', fragmentPathProblem('changelog.d/sub/x.md') !== null);
+  check('a name with a space is refused', fragmentPathProblem('changelog.d/my fix.md') !== null);
+  check('a name that is not .md is refused', fragmentPathProblem('changelog.d/fix.txt') !== null);
+}
+
+header('fragmentChanges: the entries a PR adds or changes');
+{
+  const { fragmentChanges } = await import('../scripts/check-changelog.mjs');
+  const texts = { 'changelog.d/a.md': '- **A.** One.\n', 'changelog.d/b.md': '- **B.** One.\n- **B2.** Two.\n', 'changelog.d/bad.md': 'not a bullet\n' };
+  const read = (p) => texts[p] ?? '';
+  const r = fragmentChanges('A\tchangelog.d/a.md\nA\tchangelog.d/b.md\nM\tsrc/x.ts\n', read);
+  check('added entries count their bullets', r.added === 3 && r.files.length === 2 && r.problems.length === 0);
+  check('a changed entry is checked but adds nothing', fragmentChanges('M\tchangelog.d/a.md\n', read).added === 0);
+  check('a malformed entry is a problem', fragmentChanges('A\tchangelog.d/bad.md\n', read).problems.length === 1);
+  check('a deleted entry (the fold) is neither', (() => { const d = fragmentChanges('D\tchangelog.d/a.md\n', read); return d.added === 0 && d.problems.length === 0; })());
+  check('a renamed entry counts under its new name', fragmentChanges('R100\tchangelog.d/old.md\tchangelog.d/a.md\n', read).added === 1);
+  check('the guide is neither', (() => { const g = fragmentChanges('M\tchangelog.d/README.md\n', read); return g.added === 0 && g.problems.length === 0; })());
+  check('a file of the wrong name is a problem', fragmentChanges('A\tchangelog.d/x.txt\n', read).problems.length === 1);
+}
+
+header('end-to-end: an entry in changelog.d satisfies the gate');
+await scenario('src change + new changelog.d entry, CHANGELOG untouched', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'change-a.md'), '- **Changed a.** Now 2.\n');
+}, 0);
+await scenario('src change + malformed changelog.d entry', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'change-a.md'), 'Changed a.\n');
+}, 1);
+await scenario('docs-only change + malformed entry is still refused', async (d) => {
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'docs.md'), '## not an entry\n');
+}, 1);
+await scenario('malformed entry with the no-changelog label is still refused', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'change-a.md'), '- **x.** y.\n\n- **z.** w.\n');
+}, 1, 'no-changelog');
+await scenario('src change + only the guide added', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'README.md'), '# changelog.d\n');
+}, 1);
+
+header('releaseNoteProblems: a bump folds every waiting entry');
+{
+  const cut = BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n- **Mine.** New.\n');
+  check('no entries waiting → no problems', releaseNoteProblems(cut, '6.0.23', []).length === 0);
+  const p = releaseNoteProblems(cut, '6.0.23', ['theirs.md']);
+  check('an entry left in changelog.d is named', p.length === 1 && p[0].includes('theirs.md') && p[0].includes('fold-unreleased'));
+}
+{
+  // A bump PR that leaves an entry in changelog.d fails; one that folds it passes.
+  const pending = BASE_LOG;
+  const promoted = BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n- **Theirs.** Merged.\n');
+  for (const [label, keep, expect] of [['bump that leaves an entry in changelog.d', true, 1], ['bump that folds and deletes the entry', false, 0]]) {
+    const { dir } = await repo();
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.22' }) + '\n');
+    await mkdir(join(dir, 'changelog.d'));
+    await writeFile(join(dir, 'changelog.d', 'theirs.md'), '- **Theirs.** Merged.\n');
+    await writeFile(join(dir, 'CHANGELOG.md'), pending);
+    git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'base with an entry']);
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.23' }) + '\n');
+    await writeFile(join(dir, 'CHANGELOG.md'), promoted);
+    if (!keep) git(dir, ['rm', '-q', 'changelog.d/theirs.md']);
+    git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'bump']);
+    const base = git(dir, ['rev-parse', 'HEAD~1']);
+    const head = git(dir, ['rev-parse', 'HEAD']);
+    const prev = process.cwd(); process.chdir(dir);
+    const origLog = console.log, origErr = console.error; console.log = () => {}; console.error = () => {};
+    let code;
+    try { code = main({ BASE_SHA: base, HEAD_SHA: head, PR_LABELS: '' }); }
+    finally { console.log = origLog; console.error = origErr; process.chdir(prev); }
+    check(`${label} → exit ${expect}`, code === expect);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
 void fileURLToPath;

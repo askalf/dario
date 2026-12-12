@@ -50,6 +50,7 @@ import {
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
 import { describeBundleChange, formatRebakeChangelog, formatRebakeSummary } from './drift-report.mjs';
+import { foldFragmentFiles } from './changelog-fragments.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pkgPath = join(repoRoot, 'package.json');
@@ -127,6 +128,10 @@ writeFileSync(
   'utf-8',
 );
 
+// Entries waiting in changelog.d/ ship in this release: fold them under
+// `## [Unreleased]` before it is promoted, and delete their files (the
+// workflow stages changelog.d with the CHANGELOG).
+const folded = foldFragmentFiles(changelogPath);
 const promoted = promoteUnreleased(readFileSync(changelogPath, 'utf-8'), after, today);
 const updated = appendUnreleased(
   promoted,
@@ -137,5 +142,5 @@ if (updated !== promoted) {
   writeFileSync(changelogPath, updated, 'utf-8');
 }
 
-console.error(`[rebake-release-prep] package.json ${before} → ${after}; CHANGELOG promoted${range ? `; maxTested ${range.before} → ${range.after}` : ''}`);
+console.error(`[rebake-release-prep] package.json ${before} → ${after}; CHANGELOG promoted${folded.length ? ` with ${folded.length} changelog.d entr${folded.length === 1 ? 'y' : 'ies'}` : ''}${range ? `; maxTested ${range.before} → ${range.after}` : ''}`);
 process.stdout.write(after + '\n');

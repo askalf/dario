@@ -41,7 +41,7 @@
  * on, not the exit code.
  */
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -58,6 +58,7 @@ import {
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
 import { compareRelease } from './_cc-release.mjs';
+import { foldFragmentFiles } from './changelog-fragments.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -239,6 +240,21 @@ try {
 //   2. Append the drift-fix bullet under the NEW version heading, so
 //      a reader of the released changelog sees the one-line summary.
 const changelogPath = join(repoRoot, 'CHANGELOG.md');
+// Entries waiting in changelog.d/ ship in this release: fold them under
+// `## [Unreleased]` before it is promoted, and delete their files, which
+// changedFiles then lists so the workflow stages the deletions. One the fold
+// refuses stops the draft: a release that drops a note is worse than none.
+let foldedFragments = [];
+try {
+  foldedFragments = existsSync(changelogPath) ? foldFragmentFiles(changelogPath) : [];
+} catch (err) {
+  emit({
+    fixed: false,
+    changedFiles: [],
+    reason: `could not fold changelog.d into CHANGELOG.md: ${(err instanceof Error ? err.message : String(err))}`,
+  });
+  process.exit(1);
+}
 let changelog;
 try {
   changelog = readFileSync(changelogPath, 'utf-8');
@@ -296,7 +312,7 @@ emit({
   prTitle,
   prBody,
   newDarioVersion,
-  changedFiles: [targetFile, labelBefore !== null ? templateRel : '', 'package.json', 'package-lock.json', changelogWritten ? 'CHANGELOG.md' : '', pinnedListChanged ? pinnedListRel : ''].filter(Boolean),
+  changedFiles: [targetFile, labelBefore !== null ? templateRel : '', 'package.json', 'package-lock.json', changelogWritten ? 'CHANGELOG.md' : '', ...foldedFragments, pinnedListChanged ? pinnedListRel : ''].filter(Boolean),
   reason: `auto-patched maxTested ${before} to ${after}, bumped dario ${packageBumpResult.before} to ${newDarioVersion}`
     + (labelBefore !== null ? `, template label ${labelBefore} to ${ccVersion}` : `; template label left alone: ${labelSkipped}`),
 });
