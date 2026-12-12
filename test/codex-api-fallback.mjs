@@ -27,7 +27,7 @@ const PROXY_PORT = await freePort();
 const SLUG = 'gpt-5.6-sol';
 const API_KEY = 'sk-test-api-fallback';
 
-const seen = { seat: 0, seatAccountId: null, api: [] };
+const seen = { seat: 0, seatAccountId: null, seatInstructions: undefined, api: [] };
 const sse = (res) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   res.write('data: {"type":"response.created","response":{"id":"resp_1"}}\n\n');
@@ -44,10 +44,12 @@ const codexStub = createServer((req, res) => {
     return;
   }
   if (req.url.startsWith('/responses')) {
-    req.on('data', () => {});
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
     req.on('end', () => {
       seen.seat++;
       seen.seatAccountId = req.headers['chatgpt-account-id'] ?? null;
+      try { seen.seatInstructions = JSON.parse(raw).instructions; } catch { seen.seatInstructions = null; }
       res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '120' });
       res.end(JSON.stringify({ error: { message: 'usage limit reached', type: 'rate_limit_error' } }));
     });
@@ -68,6 +70,8 @@ const apiStub = createServer((req, res) => {
       url: req.url, auth: req.headers['authorization'],
       chatgptOnly: ['chatgpt-account-id', 'originator', 'openai-beta', 'session-id', 'thread-id', 'x-codex-routing-hint'].filter((h) => req.headers[h] !== undefined),
       model: body?.model, stream: body?.stream, maxOut: body?.max_output_tokens,
+      instructions: body?.instructions, first: Array.isArray(body?.input) ? body.input[0] : undefined,
+      second: Array.isArray(body?.input) ? body.input[1] : undefined,
     });
     if (req.url === '/v1/responses') { sse(res); return; }
     res.writeHead(404).end();
@@ -79,7 +83,7 @@ const tmpHome = await mkdtemp(join(tmpdir(), 'dario-api-fallback-'));
 process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
-process.env.DARIO_CODEX_API_FALLBACK = '4';
+process.env.DARIO_CODEX_API_FALLBACK = '6';
 process.env.DARIO_LOG_FILE = join(tmpHome, 'requests.jsonl');
 delete process.env.DARIO_CODEX_ACCOUNT;
 delete process.env.DARIO_POOL_FALLBACK;
@@ -141,7 +145,7 @@ const askResponses = async (extra) => {
 
 header('a seat 429 is answered by the API backend in the same request');
 {
-  const r = await askMessages();
+  const r = await askMessages(undefined, { system: 'review rules' });
   const call = seen.api.at(-1);
   check('the client got a 200', r.status === 200, JSON.stringify(r).slice(0, 200));
   check('the seat was asked first', seen.seat === 1, String(seen.seat));
@@ -151,6 +155,11 @@ header('a seat 429 is answered by the API backend in the same request');
   check('the seat was sent its ChatGPT account id (the fixture can show a leak)', seen.seatAccountId === 'acct-seat', String(seen.seatAccountId));
   check('with no ChatGPT-only header', call?.chatgptOnly.length === 0, JSON.stringify(call));
   check('keeping the client\'s output limit', call?.maxOut === 16, JSON.stringify(call));
+  check('the seat was sent the system prompt as instructions', seen.seatInstructions === 'review rules', String(seen.seatInstructions));
+  check('the API was sent no top-level instructions', call?.instructions === undefined, JSON.stringify(call));
+  check('the API was sent the system prompt as the first input item, a developer message',
+    call?.first?.type === 'message' && call?.first?.role === 'developer' && call?.first?.content === 'review rules', JSON.stringify(call?.first));
+  check('followed by the client\'s own message', call?.second?.role === 'user' && JSON.stringify(call?.second?.content).includes('probe'), JSON.stringify(call?.second));
   check('the response names the fallback', r.via === 'openai-api', String(r.via));
   check('the answer text came through', r.text.includes('ok'), r.text.slice(0, 200));
   await new Promise((res) => setTimeout(res, 200));
@@ -168,6 +177,20 @@ header('with the seat cooling, the next request goes straight to the API');
   check('served', r.status === 200 && r.via === 'openai-api', JSON.stringify(r).slice(0, 200));
   check('the cooling seat was not asked again', seen.seat === before, `${before} -> ${seen.seat}`);
   check('with high reasoning effort, the client\'s output limit is kept', seen.api.at(-1)?.maxOut === 1024, JSON.stringify(seen.api.at(-1)));
+}
+
+header('a changed system prompt on the same conversation is logged as a changed prefix');
+{
+  const session = { metadata: { user_id: 'session-prefix-check' } };
+  await askMessages(undefined, { ...session, system: 'rules one' });
+  const r = await askMessages(undefined, { ...session, system: 'rules two' });
+  check('both served by the API', r.status === 200 && r.via === 'openai-api', JSON.stringify(r).slice(0, 200));
+  await new Promise((res) => setTimeout(res, 200));
+  const rows = (await readFile(process.env.DARIO_LOG_FILE, 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
+    .filter((x) => x.account === 'openai-api');
+  const [a, b] = rows.slice(-2);
+  check('the two requests share a cache key', a?.cache_key && a.cache_key === b?.cache_key, JSON.stringify([a?.cache_key, b?.cache_key]));
+  check('the second is logged with cache_prefix_changed', b?.cache_prefix_changed === true, JSON.stringify(b));
 }
 
 header('a stateless Responses-shape client is served the same way');
@@ -207,7 +230,7 @@ header('a Responses request that may belong to a stored thread does not go to th
   check('a reasoning item sealed by the seat: 429, no fallback', sealed.status === 429 && sealed.via === null, JSON.stringify(sealed).slice(0, 200));
   const vectors = await askResponses({ store: false, tools: [{ type: 'file_search', vector_store_ids: ['vs_seat_1'] }] });
   check('a tool bound to a vector store: 429, no fallback', vectors.status === 429 && vectors.via === null, JSON.stringify(vectors).slice(0, 200));
-  // Takes no slot either: the cap check below counts on four served requests.
+  // Takes no slot either: the cap check below counts on six served requests.
   const unstreamed = await askResponses({ store: false, stream: undefined });
   check('stream not set: no fallback, no slot', unstreamed.via === null && unstreamed.status !== 200, JSON.stringify(unstreamed).slice(0, 200));
   check('the API was not called', seen.api.length === apiBefore, `${apiBefore} -> ${seen.api.length}`);
@@ -227,7 +250,7 @@ header('the day\'s cap is a hard stop');
 {
   const apiBefore = seen.api.length;
   const r = await askMessages();
-  check('the 5th request past a cap of 4 is refused with 429', r.status === 429 && r.marker === 'all-providers-rate-limited', JSON.stringify(r).slice(0, 200));
+  check('the 7th request past a cap of 6 is refused with 429', r.status === 429 && r.marker === 'all-providers-rate-limited', JSON.stringify(r).slice(0, 200));
   check('and the API was not called', seen.api.length === apiBefore, `${apiBefore} -> ${seen.api.length}`);
 }
 
