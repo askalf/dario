@@ -524,7 +524,9 @@ jobs:
             gh release view "v$prev" --json body --jq .body > previous-release.md 2>/dev/null || : > previous-release.md
           fi
           echo "previous release: ${prev:-none found}"
-          node scripts/extract-release-notes.mjs "$VERSION" --file CHANGELOG.md --previous previous-release.md > release-notes.md
+          # Entries still waiting in changelog.d/ ship in this build too, and
+          # are listed with the Unreleased ones.
+          node scripts/extract-release-notes.mjs "$VERSION" --file CHANGELOG.md --previous previous-release.md --fragments changelog.d > release-notes.md
           # The sponsor tiers promise a thank-you in every release's notes.
           # Best-effort by design: the script prints nothing and exits 0 on
           # any failure, so a GraphQL hiccup never blocks a release.

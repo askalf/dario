@@ -226,6 +226,223 @@ async function bumpScenario(label, baseLog, headLog, expectExit, labels = '') {
   await bumpScenario('bump with no section for the new version', BASE_LOG, BASE_LOG, 1);
 }
 
+// ------------------------------------------------------------ changelog.d/
+const frag = await import('../scripts/changelog-fragments.mjs');
+
+header('changelog.d entries: what the fold can print as written');
+{
+  const { fragmentProblem, fragmentPathProblem, fragmentBullets, isFragmentPath } = frag;
+  check('one bullet is an entry', fragmentProblem('- **Changed a.** Now 2.\n') === null);
+  check('a bullet with an indented further line is an entry', fragmentProblem('- **Changed a.** Now 2,\n  and stays 2.\n') === null);
+  check('a tab-indented further line is an entry', fragmentProblem('- **Changed a.**\n\tNow 2.\n') === null);
+  check('two bullets are an entry carrying two', fragmentProblem('- **One.** A.\n- **Two.** B.\n') === null && fragmentBullets('- **One.** A.\n- **Two.** B.\n') === 2);
+  check('CRLF line ends are an entry', fragmentProblem('- **Changed a.**\r\n  Now 2.\r\n') === null);
+  check('empty is refused', fragmentProblem('\n\n') !== null);
+  check('a first line that is not a bullet is refused', fragmentProblem('Changed a.\n') !== null);
+  check('a heading is refused', fragmentProblem('## [6.0.23] - 2026-09-06\n- **x.** y.\n') !== null);
+  check('a heading as a further line is refused', fragmentProblem('- **x.** y.\n## [6.0.23]\n') !== null);
+  check('a blank line between bullets is refused', fragmentProblem('- **One.** A.\n\n- **Two.** B.\n') !== null);
+  check('an empty bullet is refused', fragmentProblem('- \n') !== null);
+  check('an HTML comment is refused', fragmentProblem('- **x.** <!-- hidden\n') !== null);
+  check('a control byte is refused', fragmentProblem('- **x.** \u0007\n') !== null);
+  check('a bare CR is refused (Markdown ends a line there, the check would not)', fragmentProblem('- **x.** y.\r## [6.0.23] - 2026-09-06\r') !== null);
+  check('a bare CR inside a CRLF entry is refused', fragmentProblem('- **x.** y.\r\n  z.\rw\r\n') !== null);
+  check('a name under changelog.d is an entry path', isFragmentPath('changelog.d/fix-pool-floor.md') && fragmentPathProblem('changelog.d/fix-pool-floor.md') === null);
+  check('the guide is not an entry but is allowed', !isFragmentPath('changelog.d/README.md') && fragmentPathProblem('changelog.d/README.md') === null);
+  check('a nested path is refused', fragmentPathProblem('changelog.d/sub/x.md') !== null);
+  check('a name with a space is refused', fragmentPathProblem('changelog.d/my fix.md') !== null);
+  check('a name that is not .md is refused', fragmentPathProblem('changelog.d/fix.txt') !== null);
+}
+
+header('parseRawZ: git diff -z --raw, paths as written');
+{
+  const { parseRawZ } = await import('../scripts/check-changelog.mjs');
+  const Z = '\0';
+  const raw = [
+    ':000000 100644 0000000 1111111 A', 'changelog.d/a.md',
+    ':100644 100644 2222222 2222222 R100', 'changelog.d/old.md', 'changelog.d/new.md',
+    ':100644 100644 3333333 4444444 M', 'src/my file \u00e9.ts',
+    ':100644 000000 5555555 0000000 D', 'changelog.d/gone.md',
+    ':000000 120000 0000000 6666666 A', 'changelog.d/link.md',
+  ].join(Z) + Z;
+  const r = parseRawZ(raw);
+  check('one record per file', r.length === 5);
+  check('an add is read with its mode', r[0].status === 'A' && r[0].mode === '100644' && r[0].path === 'changelog.d/a.md');
+  check('a rename is read at its destination', r[1].status === 'R100' && r[1].path === 'changelog.d/new.md');
+  check('a path with a space and a non-ASCII byte is read as written, not quoted', r[2].path === 'src/my file \u00e9.ts');
+  check('a link keeps its mode', r[4].mode === '120000');
+  check('empty output is no records', parseRawZ('').length === 0);
+}
+
+header('fragmentChanges: the entries a PR adds or changes');
+{
+  const { fragmentChanges } = await import('../scripts/check-changelog.mjs');
+  const texts = { 'changelog.d/a.md': '- **A.** One.\n', 'changelog.d/b.md': '- **B.** One.\n- **B2.** Two.\n', 'changelog.d/bad.md': 'not a bullet\n' };
+  const read = (p) => texts[p] ?? '';
+  const rec = (status, path, mode = '100644') => ({ status, mode, path });
+  const r = fragmentChanges([rec('A', 'changelog.d/a.md'), rec('A', 'changelog.d/b.md'), rec('M', 'src/x.ts')], read);
+  check('added entries are checked and listed', r.files.length === 2 && r.problems.length === 0);
+  check('a changed entry is checked and listed', fragmentChanges([rec('M', 'changelog.d/a.md')], read).files.length === 1);
+  check('a malformed entry is a problem', fragmentChanges([rec('A', 'changelog.d/bad.md')], read).problems.length === 1);
+  check('a deleted entry (the fold) is neither', (() => { const d = fragmentChanges([rec('D', 'changelog.d/a.md', '000000')], read); return d.files.length === 0 && d.problems.length === 0; })());
+  check('a renamed entry is checked under its new name', (() => { const m = fragmentChanges([rec('R100', 'changelog.d/bad.md')], read); return m.problems.length === 1 && m.problems[0].startsWith('changelog.d/bad.md'); })());
+  check('the guide is neither', (() => { const g = fragmentChanges([rec('M', 'changelog.d/README.md')], read); return g.files.length === 0 && g.problems.length === 0; })());
+  check('a file of the wrong name is a problem', fragmentChanges([rec('A', 'changelog.d/x.txt')], read).problems.length === 1);
+  check('an entry that is a link is a problem', fragmentChanges([rec('A', 'changelog.d/a.md', '120000')], read).problems.length === 1);
+  check('changelog.d turned into a link is a problem', fragmentChanges([rec('A', 'changelog.d', '120000')], read).problems.length === 1);
+}
+
+header('newReleaseNoteBullets: entries waiting at base are notes already pending');
+{
+  const A = '- **A.** One.\n';
+  const B = '- **B.** Two.\n';
+  check('an added entry is a new note', newReleaseNoteBullets(BASE_LOG, BASE_LOG, [], [A]).length === 1);
+  check('a renamed entry (same text) adds nothing (R100, review on #2054)', newReleaseNoteBullets(BASE_LOG, BASE_LOG, [A], [A]).length === 0);
+  check('a reworded entry adds nothing', newReleaseNoteBullets(BASE_LOG, BASE_LOG, [A], ['- **A.** One, reworded.\n']).length === 0);
+  check('a copy of a waiting entry adds nothing', newReleaseNoteBullets(BASE_LOG, BASE_LOG, [A], [A, A]).length === 0);
+  check('a copy of an Unreleased bullet as an entry adds nothing',
+    newReleaseNoteBullets(BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n- **A.** One.\n'), BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n- **A.** One.\n'), [], [A]).length === 0);
+  const folded = BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n- **A.** One.\n');
+  check('a bump that only folds a waiting entry adds nothing (review on #2054)', newReleaseNoteBullets(BASE_LOG, folded, [A], []).length === 0);
+  const foldedOwn = folded.replace('- **A.** One.\n', '- **A.** One.\n- **Mine.** New.\n');
+  check('a bump that folds a waiting entry and carries its own note adds one', newReleaseNoteBullets(BASE_LOG, foldedOwn, [A], []).length === 1);
+  check('a second entry beside a waiting one adds one', newReleaseNoteBullets(BASE_LOG, BASE_LOG, [A], [A, B]).length === 1);
+  // Two waiting entries that open alike and go on differently are two notes
+  // on both sides: the bump that folds both and adds its own adds one.
+  const S1 = '- **Fixed streaming.** In two places:\n  the pool.\n';
+  const S2 = '- **Fixed streaming.** In two places:\n  the doctor.\n';
+  const foldedTwins = BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n' + S1 + S2 + '- **Mine.** New.\n');
+  check('a bump folding two entries with one first line, plus its own note, adds one',
+    newReleaseNoteBullets(BASE_LOG, foldedTwins, [S1, S2], []).length === 1);
+  check('the same bump without its own note adds none',
+    newReleaseNoteBullets(BASE_LOG, foldedTwins.replace('- **Mine.** New.\n', ''), [S1, S2], []).length === 0);
+  check('the same two as one entry, folded with an own note, adds one',
+    newReleaseNoteBullets(BASE_LOG, foldedTwins, [S1 + S2], []).length === 1);
+  check('a continuation changed on a waiting entry is a reword, not a new note',
+    newReleaseNoteBullets(BASE_LOG, BASE_LOG, [S1], ['- **Fixed streaming.** In two places:\n  the pool, again.\n']).length === 0);
+}
+
+header('end-to-end: an entry in changelog.d satisfies the gate');
+await scenario('src change + new changelog.d entry, CHANGELOG untouched', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'change-a.md'), '- **Changed a.** Now 2.\n');
+}, 0);
+await scenario('src change + malformed changelog.d entry', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'change-a.md'), 'Changed a.\n');
+}, 1);
+await scenario('docs-only change + malformed entry is still refused', async (d) => {
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'docs.md'), '## not an entry\n');
+}, 1);
+await scenario('malformed entry with the no-changelog label is still refused', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'change-a.md'), '- **x.** y.\n\n- **z.** w.\n');
+}, 1, 'no-changelog');
+await scenario('src change + an existing entry renamed, unchanged (R100, review on #2054)', async (d) => {
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'theirs.md'), '- **Theirs.** Merged earlier.\n');
+  git(d, ['add', '-A']); git(d, ['commit', '-q', '-m', 'an entry waits']);
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  git(d, ['mv', 'changelog.d/theirs.md', 'changelog.d/mine.md']);
+}, 1);
+await scenario('src change + a new entry beside one already waiting', async (d) => {
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'theirs.md'), '- **Theirs.** Merged earlier.\n');
+  git(d, ['add', '-A']); git(d, ['commit', '-q', '-m', 'an entry waits']);
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await writeFile(join(d, 'changelog.d', 'mine.md'), '- **Mine.** New.\n');
+}, 0);
+await scenario('src change + an entry whose name git would quote (-z)', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'caf\u00e9 fix.md'), '- **Changed a.** Now 2.\n');
+}, 1);
+await scenario('src change + only the guide added', async (d) => {
+  await writeFile(join(d, 'src', 'a.ts'), 'export const a = 2;\n');
+  await mkdir(join(d, 'changelog.d'), { recursive: true });
+  await writeFile(join(d, 'changelog.d', 'README.md'), '# changelog.d\n');
+}, 1);
+
+header('releaseNoteProblems: a bump folds every waiting entry');
+{
+  const cut = BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n- **Mine.** New.\n');
+  check('no entries waiting → no problems', releaseNoteProblems(cut, '6.0.23', []).length === 0);
+  const p = releaseNoteProblems(cut, '6.0.23', ['theirs.md']);
+  check('an entry left in changelog.d is named', p.length === 1 && p[0].includes('theirs.md') && p[0].includes('fold-unreleased'));
+}
+{
+  // A bump PR that leaves an entry in changelog.d fails; one that folds it
+  // passes. A bump that also changes src/ needs a note of its own: folding
+  // the entry another PR left is not one (review on #2054).
+  const pending = BASE_LOG;
+  const promoted = BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n- **Theirs.** Merged.\n');
+  const promotedOwn = promoted.replace('- **Theirs.** Merged.\n', '- **Mine.** The src change.\n- **Theirs.** Merged.\n');
+  for (const [label, keep, src, log, expect] of [
+    ['bump that leaves an entry in changelog.d', true, false, promoted, 1],
+    ['bump that folds and deletes the entry', false, false, promoted, 0],
+    ['src bump whose only released bullet is a folded base entry', false, true, promoted, 1],
+    ['src bump that folds a base entry and carries its own note', false, true, promotedOwn, 0],
+  ]) {
+    const { dir } = await repo();
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.22' }) + '\n');
+    await mkdir(join(dir, 'changelog.d'));
+    await writeFile(join(dir, 'changelog.d', 'theirs.md'), '- **Theirs.** Merged.\n');
+    await writeFile(join(dir, 'CHANGELOG.md'), pending);
+    git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'base with an entry']);
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.23' }) + '\n');
+    await writeFile(join(dir, 'CHANGELOG.md'), log);
+    if (src) await writeFile(join(dir, 'src', 'a.ts'), 'export const a = 2;\n');
+    if (!keep) git(dir, ['rm', '-q', 'changelog.d/theirs.md']);
+    git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'bump']);
+    const base = git(dir, ['rev-parse', 'HEAD~1']);
+    const head = git(dir, ['rev-parse', 'HEAD']);
+    const prev = process.cwd(); process.chdir(dir);
+    const origLog = console.log, origErr = console.error; console.log = () => {}; console.error = () => {};
+    let code;
+    try { code = main({ BASE_SHA: base, HEAD_SHA: head, PR_LABELS: '' }); }
+    finally { console.log = origLog; console.error = origErr; process.chdir(prev); }
+    check(`${label} → exit ${expect}`, code === expect);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+{
+  // Two waiting entries that open with the same line: a src bump that folds
+  // both and carries its own note passes; without its own note it fails.
+  const S1 = '- **Fixed streaming.** In two places:\n  the pool.\n';
+  const S2 = '- **Fixed streaming.** In two places:\n  the doctor.\n';
+  const cut = (own) => BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n' + S1 + S2 + own);
+  for (const [label, log, expect] of [
+    ['src bump folding two entries with one first line, with its own note', cut('- **Mine.** The src change.\n'), 0],
+    ['src bump folding two entries with one first line, without its own note', cut(''), 1],
+  ]) {
+    const { dir } = await repo();
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.22' }) + '\n');
+    await mkdir(join(dir, 'changelog.d'));
+    await writeFile(join(dir, 'changelog.d', 'pool.md'), S1);
+    await writeFile(join(dir, 'changelog.d', 'doctor.md'), S2);
+    git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'base with two entries']);
+    await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.23' }) + '\n');
+    await writeFile(join(dir, 'CHANGELOG.md'), log);
+    await writeFile(join(dir, 'src', 'a.ts'), 'export const a = 2;\n');
+    git(dir, ['rm', '-q', 'changelog.d/pool.md', 'changelog.d/doctor.md']);
+    git(dir, ['add', '-A']); git(dir, ['commit', '-q', '-m', 'bump']);
+    const base = git(dir, ['rev-parse', 'HEAD~1']);
+    const head = git(dir, ['rev-parse', 'HEAD']);
+    const prev = process.cwd(); process.chdir(dir);
+    const origLog = console.log, origErr = console.error; console.log = () => {}; console.error = () => {};
+    let code;
+    try { code = main({ BASE_SHA: base, HEAD_SHA: head, PR_LABELS: '' }); }
+    finally { console.log = origLog; console.error = origErr; process.chdir(prev); }
+    check(`${label} → exit ${expect}`, code === expect);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
 void fileURLToPath;

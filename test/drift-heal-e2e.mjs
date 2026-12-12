@@ -60,7 +60,7 @@ check('the Heal step reads Redline\'s runs, steps over held versions and checks 
 const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=master', ...a],
   { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 // The release scripts the step runs from each branch, and the plan it copies out of master.
-const SCRIPTS = ['renumber-release-version.mjs', 'resolve-release-conflicts.mjs', 'fold-unreleased.mjs', 'version-advances.sh', '_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-heal-plan.mjs'];
+const SCRIPTS = ['renumber-release-version.mjs', 'resolve-release-conflicts.mjs', 'fold-unreleased.mjs', 'changelog-fragments.mjs', 'version-advances.sh', '_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-heal-plan.mjs'];
 const fixtures = [];
 process.on('exit', () => { for (const d of fixtures) rmSync(d, { recursive: true, force: true }); });
 
@@ -191,6 +191,40 @@ console.log('\n=== a review at a head holds that PR; every open drift PR holds i
   check('every unfinished status of every Redline workflow is read, and the fix runs at each checked head',
     ['redline.yml', 'redline-fix.yml', 'redline-post.yml'].every((wf) => ['queued', 'in_progress', 'waiting', 'requested', 'pending'].every((st) => r.calls.some((x2) => String(x2.args[1]).includes(`/${wf}/runs?status=${st}&`))))
     && r.calls.some((x2) => String(x2.args[1]).includes(`/redline-fix.yml/runs?event=workflow_dispatch&head_sha=${a}&`)));
+}
+
+console.log('\n=== an entry master brought in changelog.d is folded into the healed release ===');
+{
+  const fx = fixture();
+  const a = draft(fx, 'bot/cc-drift-a', fx.old, '1.0.5', 'change a');
+  releaseMaster(fx, '1.0.5');
+  commitOnMaster(fx, 'a contribution with its entry', () => {
+    mkdirSync(join(fx.work, 'changelog.d'), { recursive: true });
+    writeFileSync(join(fx.work, 'changelog.d', 'README.md'), '# guide\n');
+    writeFileSync(join(fx.work, 'changelog.d', 'contrib.md'), '- **Contribution.** Merged after A was drafted.\n');
+  });
+  const r = heal(fx, { prs: [pr(11, 'bot/cc-drift-a', a, 'DIRTY')], runs: [] });
+  const log = changelogOf(fx, 'bot/cc-drift-a');
+  const files = git(fx.top, '--git-dir', fx.origin, 'ls-tree', '--name-only', 'refs/heads/bot/cc-drift-a', 'changelog.d/');
+  check('A is healed', r.status === 0 && /HEALED/.test(section(r.out, 11)), r.out);
+  check('the entry sits in A\'s release, Unreleased is empty', /## \[Unreleased\]\n\n## \[1\.0\.6\][^\n]*\n\n- \*\*Contribution\.\*\* Merged after A was drafted\./.test(log), log.slice(0, 300));
+  check('the entry file is deleted on A, the guide kept', files === 'changelog.d/README.md', files);
+}
+
+console.log('\n=== an entry the fold refuses leaves the PR for a human, unpushed ===');
+{
+  const fx = fixture();
+  const a = draft(fx, 'bot/cc-drift-a', fx.old, '1.0.5', 'change a');
+  releaseMaster(fx, '1.0.5');
+  commitOnMaster(fx, 'an entry the release cannot print', () => {
+    mkdirSync(join(fx.work, 'changelog.d'), { recursive: true });
+    writeFileSync(join(fx.work, 'changelog.d', 'contrib.md'), '- **One.** A.\n\n- **Two.** B.\n');
+  });
+  const r = heal(fx, { prs: [pr(11, 'bot/cc-drift-a', a, 'DIRTY')], runs: [] });
+  check('the run ends cleanly and counts A refused', r.status === 0 && /healed=0 refused=1/.test(r.out), r.out);
+  // The fold's own reason goes to stderr, which this harness prints after stdout.
+  check('A is refused with the fold\'s reason and its branch is not pushed',
+    /REFUSED: the notes merged since drafting could not be folded/.test(section(r.out, 11)) && /fold-unreleased: .*\n\s*changelog\.d\/contrib\.md: line 2 is blank/.test(r.out) && tipOf(fx, 'bot/cc-drift-a') === a, r.out);
 }
 
 console.log('\n=== an older queued review behind 100 newer ones is still found ===');
