@@ -65,7 +65,9 @@ It reads what the proxy already holds, from two sources: the rate-limit headers 
 | `summary.<provider>.lead` | The seat a new conversation would be given now, as routing would pick it: the pool's own selection for Claude, and for ChatGPT the seat selection gives a new conversation (the `DARIO_CODEX_ACCOUNT` pin, else the strategy's order with cooling seats passed over). Read without giving the seat: no binding, no hold. A named key's pin and the load sharing a request may apply belong to a request, so they are not in it. Null when routing would give none, every seat parked or cooling. |
 | `paceMaxReadingAgeMs` | The oldest measurement a pace is computed from. |
 
-A window is listed only when its usage was measured. A Claude response that leaves out a window's `-utilization` header reads 0 for it in routing, as it always has, but nothing here treats that 0 as a measurement: the window keeps the last figure a response did state, with that response's time, or is left out. A Claude seat's five-hour reset is stated only when the five-hour window is the one its last response named (`claim: five_hour`); otherwise `resetAt` is null on the `5h` window, and dario does not guess it. A seat whose responses carry no five-hour reading (a verified Ultra account, dario#1893) lists the `7d` window alone.
+A window is listed only when its usage was measured. A Claude response that leaves out a window's `-utilization` header reads 0 for it in routing, as it always has, but nothing here treats that 0 as a measurement: the window keeps the last figure a response did state, with that response's time, or is left out. That holds for a response with only the weekly headers too: the five-hour figure an earlier response stated stays listed. A seat that has never reported five-hour usage (a verified Ultra account, dario#1893) lists the `7d` window alone.
+
+A Claude seat's five-hour `resetAt` is the timestamp a response stated for that window (`anthropic-ratelimit-unified-5h-reset`), kept like the figure. Without one, dario falls back to the reset of the representative claim, the window the last response named, but only when that window is the five-hour one (`claim: five_hour`); otherwise `resetAt` is null, and dario does not guess it. The `7d` window's `resetAt` is the stated weekly reset, or the representative reset when the claim is `seven_day`.
 
 ## Pace
 
@@ -89,7 +91,7 @@ The used share comes from a measurement and the reset from response headers, and
 | `no-weekly-reset` | The week was measured, but nothing stated when it resets. |
 | `window-rolled` | The stated reset has passed: the next reading starts the new week. |
 | `reading-before-window` | The measurement predates the week the reset closes. |
-| `stale-reading` | The measurement is older than `paceMaxReadingAgeMs` (an hour). The seat serving you is measured on every response, so this is a seat nothing has used for a while. |
+| `stale-reading` | The measurement is older than `paceMaxReadingAgeMs` (an hour). |
 
 The measured windows stay on the seat in every case, so a client that wants a different tolerance can apply the formula itself.
 

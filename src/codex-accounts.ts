@@ -1036,18 +1036,21 @@ function newConversationCodexSeat<T extends { alias: string; idToken?: string; g
 /**
  * The seat a new conversation with no pin would be given now, without giving
  * it: selectCodexAccount's steps 1 and 3 (the DARIO_CODEX_ACCOUNT pin when it
- * names a stored seat, else the first seat in the strategy's order that is not
- * cooling), with no binding made and no hold placed. Null when every seat is
- * cooling or none is stored. A named key's pin and a conversation's binding
- * belong to a request, so they are not here; nor is the load sharing a
- * request's claim may apply under the headroom strategies. For GET /usage.
+ * names one of `seats`, else the first seat in the strategy's order that is
+ * not cooling), with no binding made and no hold placed. Null when every seat
+ * is cooling or `seats` is empty. It picks from the seats the caller already
+ * loaded, so a listing and its lead come from one read of the store. A named
+ * key's pin and a conversation's binding belong to a request, so they are not
+ * here; nor is the load sharing a request's claim may apply under the
+ * headroom strategies. For GET /usage.
  */
-export async function previewCodexSeat(now: number = Date.now()): Promise<string | null> {
+export function previewCodexSeat<T extends { alias: string; idToken?: string; grantedAt?: number }>(
+  seats: readonly T[],
+  now: number = Date.now(),
+): string | null {
   const pinned = process.env.DARIO_CODEX_ACCOUNT;
-  if (pinned && await loadCodexAccount(pinned)) return pinned;
-  const all = await loadAllCodexAccounts();
-  if (all.length === 0) return null;
-  return newConversationCodexSeat([...all].sort((a, b) => a.alias.localeCompare(b.alias)), now)?.alias ?? null;
+  if (pinned && seats.some((c) => c.alias === pinned)) return pinned;
+  return newConversationCodexSeat([...seats].sort((a, b) => a.alias.localeCompare(b.alias)), now)?.alias ?? null;
 }
 
 /** A seat held for one request that is about to forward. */

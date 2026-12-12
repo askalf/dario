@@ -39,9 +39,9 @@ export const FIVE_HOUR_MINUTES = 300;
 export const WEEK_MINUTES = 10_080;
 
 /**
- * The oldest reading a pace is computed from. An hour bounds what use outside
- * dario can have added since the reading to about one hour of spending, while
- * the seat serving the caller (re-read on every response) always qualifies.
+ * The oldest weekly measurement a pace is computed from. An hour bounds what
+ * use outside dario can have added since the measurement to about one hour of
+ * spending.
  */
 export const PACE_MAX_READING_AGE_MS = 60 * 60 * 1000;
 
@@ -172,17 +172,21 @@ const measuredAt = (m: MeasuredUtil | undefined): m is MeasuredUtil => !!m && Nu
  * A pool seat. Only a window a response measured is listed: `measured5h` /
  * `measured7d` on the snapshot, each with its own time, and never `util5h` /
  * `util7d`, which read 0 for a header the response left out. Ratios there,
- * percentages here. The snapshot's `reset` is the representative claim's
- * reset, so it is the five-hour reset only when the claim is `five_hour`; the
- * 7-day reset is `reset7d`, or `reset` when the claim is the week itself. A
- * seat whose responses say it has no five-hour window (a verified Ultra seat,
- * dario#1893) lists the week alone.
+ * percentages here. A measurement stays listed after responses that leave its
+ * header out, a weekly-only one included: routing's `has5h` inference is not
+ * consulted, and a seat that never reported five-hour usage (a verified Ultra
+ * seat, dario#1893) has no `measured5h` and lists the week alone.
+ *
+ * The five-hour reset is `reset5h`, the timestamp a response stated for that
+ * window; without one it falls back to `reset`, the representative claim's
+ * reset, only when that claim is `five_hour`. The 7-day reset is `reset7d`,
+ * or `reset` when the claim is the week itself.
  */
 export function claudeSeatUsage(s: ClaudeSeatInput, now: number, maxReadingAgeMs?: number): UsageSeat {
   const rl = s.rateLimit;
   const windows: UsageWindow[] = [];
-  if (rl.has5h !== false && measuredAt(rl.measured5h)) {
-    const reset5h = rl.claim === 'five_hour' && rl.reset > 0 ? rl.reset * 1000 : null;
+  if (measuredAt(rl.measured5h)) {
+    const reset5h = (rl.reset5h ?? 0) > 0 ? rl.reset5h! * 1000 : rl.claim === 'five_hour' && rl.reset > 0 ? rl.reset * 1000 : null;
     windows.push(mkWindow('5h', FIVE_HOUR_MINUTES, rl.measured5h.util * 100, rl.measured5h.at, reset5h, now));
   }
   if (measuredAt(rl.measured7d)) {

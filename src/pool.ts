@@ -67,6 +67,14 @@ export interface RateLimitSnapshot {
    * capacity that expires soonest is spent first.
    */
   reset7d?: number;
+  /**
+   * Epoch SECONDS the seat's five-hour window resets at, from
+   * `anthropic-ratelimit-unified-5h-reset`; absent when no response stated it.
+   * Stated whatever the representative claim, so it is the five-hour reset
+   * even when `reset` is the weekly one. Carried across a reading that did
+   * not state it, like `measured5h` (GET /usage, dario#2000).
+   */
+  reset5h?: number;
   overageUtil: number;
   claim: string;
   reset: number;
@@ -862,7 +870,9 @@ export function withBoundBuckets(prev: RateLimitSnapshot, next: RateLimitSnapsho
  * `next` with what the account already knew about its five-hour window, when
  * `next` names no window at all (a 5xx, or a 429 with no rate-limit headers).
  * Without it one such response would turn `5h none` back into `5h 0%` until
- * the seat's next good answer.
+ * the seat's next good answer. The measurements and the stated five-hour
+ * reset are kept whenever `next` did not state them: a response that leaves a
+ * header out does not invalidate what an earlier one stated.
  */
 export function withKnownWindows(prev: RateLimitSnapshot, next: RateLimitSnapshot): RateLimitSnapshot {
   let out = next.has5h === undefined && prev.has5h !== undefined ? { ...next, has5h: prev.has5h } : next;
@@ -870,6 +880,7 @@ export function withKnownWindows(prev: RateLimitSnapshot, next: RateLimitSnapsho
   const m7 = newerMeasurement(prev.measured7d, next.measured7d);
   if (m5 !== next.measured5h) out = { ...out, measured5h: m5 };
   if (m7 !== next.measured7d) out = { ...out, measured7d: m7 };
+  if (!((next.reset5h ?? 0) > 0) && (prev.reset5h ?? 0) > 0) out = { ...out, reset5h: prev.reset5h };
   return out;
 }
 
@@ -964,6 +975,7 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
   };
   const measured5h = measured('5h-utilization');
   const measured7d = measured('7d-utilization');
+  const reset5h = parseInt(get('5h-reset'), 10) || 0;
   const has5h = ['5h-utilization', '5h-status', '5h-reset'].some(sent) ? true
     : ['7d-utilization', '7d-status', '7d-reset'].some(sent) ? false
       : undefined;
@@ -973,6 +985,7 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
     util7d: parseFloat(get('7d-utilization')) || 0,
     ...(has5h !== undefined ? { has5h } : {}),
     reset7d: parseInt(get('7d-reset'), 10) || 0,
+    ...(reset5h > 0 ? { reset5h } : {}),
     perModel7d,
     overageUtil: parseFloat(get('overage-utilization')) || 0,
     claim: get('representative-claim') || 'unknown',

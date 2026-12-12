@@ -4127,9 +4127,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         codex,
         // The seats routing would give a new conversation, read without giving
         // them: pool.select() only reads, and previewCodexSeat is
-        // selectCodexAccount's order with no binding or hold.
+        // selectCodexAccount's order with no binding or hold, over the seats
+        // listed above.
         claudeLead: pool.select()?.alias ?? null,
-        codexLead: codexStored.length > 0 ? await previewCodexSeat(now) : null,
+        codexLead: previewCodexSeat(codexStored, now),
       });
       res.writeHead(200, JSON_HEADERS);
       res.end(JSON.stringify(report));

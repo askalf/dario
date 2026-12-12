@@ -45,6 +45,9 @@ await writeFile(join(accountsDir, 'one.json'), JSON.stringify({
 
 // Half the week gone and 40% of it used: the dario#2000 worked example, +52.5.
 const reset7d = Math.floor((Date.now() + 3.5 * 24 * 3_600_000) / 1000);
+// Stated apart from the representative reset (an hour out), so the report's
+// five-hour reset shows which one it took.
+const reset5h = Math.floor(Date.now() / 1000) + 2 * 3600;
 const fetchImpl = async (url) => {
   if (String(url).includes('/v1/models')) {
     return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-5', type: 'model' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -61,6 +64,7 @@ const fetchImpl = async (url) => {
       'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 3600),
       'anthropic-ratelimit-unified-status': 'allowed',
       'anthropic-ratelimit-unified-5h-utilization': '0.10',
+      'anthropic-ratelimit-unified-5h-reset': String(reset5h),
       'anthropic-ratelimit-unified-7d-utilization': '0.40',
       'anthropic-ratelimit-unified-7d-reset': String(reset7d),
     },
@@ -105,6 +109,7 @@ out('=== after one served request ===');
   check('provider claude', seat.provider === 'claude');
   check('5h and 7d windows', seat.windows.map((w) => w.name).join(',') === '5h,7d', JSON.stringify(seat.windows));
   check('used percentages from the headers', seat.windows[0].usedPercent === 10 && seat.windows[1].usedPercent === 40, JSON.stringify(seat.windows));
+  check('5h reset from the 5h-reset header', seat.windows[0].resetAt === reset5h * 1000);
   check('7d reset from the 7d-reset header', seat.windows[1].resetAt === reset7d * 1000);
   check('a fresh reading', typeof seat.readingAgeMs === 'number' && seat.readingAgeMs < 60_000, seat.readingAgeMs);
   check('pace is the worked example, within rounding', typeof seat.pace7d === 'number' && Math.abs(seat.pace7d - 52.5) <= 0.2 && seat.pace7dReason === null, `${seat.pace7d} ${seat.pace7dReason}`);

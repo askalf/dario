@@ -10,7 +10,7 @@ import {
   WEEK_MS, PACE_MAX_READING_AGE_MS, paceFormula, computePace7d, formatPace,
   claudeSeatUsage, codexSeatUsage, buildUsageReport, renderStatusline, usageStatusline,
 } from '../dist/usage-report.js';
-import { parseRateLimits, withKnownWindows } from '../dist/pool.js';
+import { EMPTY_SNAPSHOT, parseRateLimits, withKnownWindows } from '../dist/pool.js';
 
 let pass = 0, fail = 0;
 const check = (name, cond, detail) => {
@@ -77,7 +77,7 @@ header('a Claude seat');
   check('two windows, 5h then 7d', s.windows.map((w) => w.name).join(',') === '5h,7d', s.windows);
   check('measured ratios become percentages', s.windows[0].usedPercent === 42 && s.windows[1].usedPercent === 40, s.windows);
   check('each window carries its measurement time', s.windows.every((w) => w.observedAt === NOW - MIN));
-  check('5h reset from a five_hour claim', s.windows[0].resetAt === Math.floor((NOW + 2 * 3_600_000) / 1000) * 1000 && s.windows[0].resetInMs > 0);
+  check('5h reset falls back to a five_hour claim\'s reset', s.windows[0].resetAt === Math.floor((NOW + 2 * 3_600_000) / 1000) * 1000 && s.windows[0].resetInMs > 0);
   check('7d reset from reset7d', s.windows[1].resetAt === Math.floor((NOW + 3.5 * DAY) / 1000) * 1000);
   check('reading age', s.observedAt === NOW - MIN && s.readingAgeMs === MIN);
   check('pace on the week', s.pace7d === 52.5 && s.pace7dReason === null, s);
@@ -87,8 +87,13 @@ header('a Claude seat');
   check('seven_day claim: no 5h reset is invented', week.windows[0].resetAt === null, week.windows[0]);
   check('seven_day claim: the claim reset is the week', week.windows[1].resetAt === Math.floor((NOW + 3.5 * DAY) / 1000) * 1000 && week.pace7d === 52.5, week);
 
-  const ultra = claudeSeatUsage({ alias: 'u', status: 'allowed', rateLimit: snapshot({ has5h: false }) }, NOW);
-  check('a seat with no five-hour window lists the week alone', ultra.windows.map((w) => w.name).join(',') === '7d');
+  const ultra = claudeSeatUsage({ alias: 'u', status: 'allowed', rateLimit: snapshot({ has5h: false, util5h: 0, measured5h: undefined }) }, NOW);
+  check('a seat that never reported five-hour usage lists the week alone', ultra.windows.map((w) => w.name).join(',') === '7d');
+  const kept = claudeSeatUsage({ alias: 'k', status: 'allowed', rateLimit: snapshot({ has5h: false }) }, NOW);
+  check('has5h false does not hide a kept five-hour measurement', kept.windows.map((w) => w.name).join(',') === '5h,7d', kept.windows);
+
+  const stated = claudeSeatUsage({ alias: 'r', status: 'allowed', rateLimit: snapshot({ reset5h: Math.floor((NOW + 4 * 3_600_000) / 1000) }) }, NOW);
+  check('a stated 5h reset wins over a five_hour claim\'s reset', stated.windows[0].resetAt === Math.floor((NOW + 4 * 3_600_000) / 1000) * 1000);
 
   const fresh = claudeSeatUsage({ alias: 'n', status: 'allowed', rateLimit: snapshot({ updatedAt: 0 }) }, NOW);
   check('never read: no windows, no pace', fresh.windows.length === 0 && fresh.observedAt === null && fresh.readingAgeMs === null && fresh.pace7d === null && fresh.pace7dReason === 'no-reading', fresh);
@@ -127,6 +132,41 @@ header('a Claude response with a weekly reset and no weekly utilization');
   check('carry: reported at its own age, too old for a pace', after.windows.find((w) => w.name === '7d')?.usedPercent === 30 && after.pace7dReason === 'stale-reading', after);
   const newer = withKnownWindows({ ...only, measured7d: { util: 0.5, at: Date.now() + 1000 } }, { ...only, measured7d: { util: 0.2, at: Date.now() } });
   check('carry: of two measurements the newer one wins', newer.measured7d.util === 0.5);
+}
+
+header('two Claude responses, the second with only the weekly headers');
+{
+  const h = (o) => new Headers(Object.fromEntries(Object.entries(o).map(([k, v]) => [`anthropic-ratelimit-unified-${k}`, v])));
+  const reset5h = Math.floor((Date.now() + 2 * 3_600_000) / 1000);
+  const reset7d = Math.floor((Date.now() + 3.5 * DAY) / 1000);
+  const first = parseRateLimits(h({ 'status': 'allowed', 'representative-claim': 'five_hour', 'reset': String(reset5h), '5h-utilization': '0.25', '5h-reset': String(reset5h), '7d-utilization': '0.40', '7d-reset': String(reset7d) }));
+  await new Promise((r) => setTimeout(r, 5));
+  const second = parseRateLimits(h({ 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '7d-utilization': '0.41', '7d-reset': String(reset7d) }));
+  check('parse: the weekly-only response says no five-hour window, as routing reads it', second.has5h === false && second.measured5h === undefined && second.reset5h === undefined);
+  const merged = withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, first), second);
+  check('merge: routing\'s has5h inference is unchanged', merged.has5h === false);
+  check('merge: the first five-hour value and time survive', merged.measured5h?.util === 0.25 && merged.measured5h.at === first.measured5h.at, merged.measured5h);
+  check('merge: the stated five-hour reset survives', merged.reset5h === reset5h);
+  check('merge: the week is the newer measurement', merged.measured7d?.util === 0.41 && merged.measured7d.at === second.updatedAt && second.updatedAt > first.updatedAt);
+  const seat = claudeSeatUsage({ alias: 'm', status: 'allowed', rateLimit: merged }, Date.now());
+  const five = seat.windows.find((w) => w.name === '5h');
+  check('report: the 5h window is listed with the first response\'s value and time', five?.usedPercent === 25 && five.observedAt === first.measured5h.at, seat.windows);
+  check('report: its reset is the stated one, under a seven_day claim', five?.resetAt === reset5h * 1000);
+  check('report: the seat\'s reading is the second response', seat.observedAt === second.updatedAt);
+}
+
+header('a Claude response stating its 5h reset under a seven_day claim');
+{
+  const h = (o) => new Headers(Object.fromEntries(Object.entries(o).map(([k, v]) => [`anthropic-ratelimit-unified-${k}`, v])));
+  const reset5h = Math.floor((Date.now() + 3 * 3_600_000) / 1000);
+  const reset7d = Math.floor((Date.now() + 2 * DAY) / 1000);
+  const rl = parseRateLimits(h({ 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-utilization': '0.15', '5h-reset': String(reset5h), '7d-utilization': '0.60', '7d-reset': String(reset7d) }));
+  check('parse: the 5h reset is kept', rl.reset5h === reset5h && rl.reset === reset7d);
+  const seat = claudeSeatUsage({ alias: 'e', status: 'allowed', rateLimit: rl }, Date.now());
+  check('report: the 5h window carries the stated reset', seat.windows[0]?.name === '5h' && seat.windows[0].usedPercent === 15 && seat.windows[0].resetAt === reset5h * 1000, seat.windows);
+  check('report: the 7d window carries its own', seat.windows[1]?.resetAt === reset7d * 1000);
+  const without = parseRateLimits(h({ 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-utilization': '0.15', '7d-utilization': '0.60', '7d-reset': String(reset7d) }));
+  check('without a stated 5h reset under a seven_day claim, none is invented', claudeSeatUsage({ alias: 'e', status: 'allowed', rateLimit: without }, Date.now()).windows[0].resetAt === null);
 }
 
 header('a Codex seat');
