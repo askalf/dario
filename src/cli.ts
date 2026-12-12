@@ -21,7 +21,7 @@
 import { unlink, writeFile } from 'node:fs/promises';
 import { formatLedgerSummary, formatLedgerConsumers, formatUsd, renderLedgerCard, readLedgerFile, resolveLedgerPath, summarizeLedger, type LedgerSummary } from './ledger.js';
 import { renderSpendDonuts } from './donuts.js';
-import { KeyStore, createKey, revokeKey, rotateKey, deleteKey, parseExpiry, publicKey, resolveKeysPath, KEY_NAME_RE, parseKeySocketSpec, setKeyBudget, setKeyEffort, setKeyModels, setKeyTranscript, isKeyEffort, KEY_EFFORT_VALUES, parseUsdBudget, parseTokenBudget, formatBudget, type KeyPublic, type KeyBudget, type KeySocket } from './keys.js';
+import { KeyStore, createKey, revokeKey, rotateKey, deleteKey, parseExpiry, publicKey, resolveKeysPath, KEY_NAME_RE, parseKeySocketSpec, setKeyBudget, setKeyEffort, setKeyModels, setKeyTranscript, setKeyClaudeCodeOnly, isKeyEffort, KEY_EFFORT_VALUES, parseUsdBudget, parseTokenBudget, formatBudget, type KeyPublic, type KeyBudget, type KeySocket } from './keys.js';
 
 /**
  * `--budget=$5/day` / `--budget-tokens=2M/day` → a KeyBudget, or undefined when
@@ -805,6 +805,14 @@ async function proxy() {
   const honorClientThinking = args.includes('--honor-client-thinking')
     || ['1', 'true', 'yes', 'on'].includes((process.env['DARIO_HONOR_CLIENT_THINKING'] ?? '').toLowerCase());
 
+  // --claude-code-only (dario#2039): refuse requests that carry no Claude
+  // Code billing line, against a tool that inherited ANTHROPIC_BASE_URL by
+  // accident. Flag > env > file, like --stealth. See claude-code-only.ts.
+  const claudeCodeOnly = args.includes('--claude-code-only')
+    || parseBooleanEnv(process.env['DARIO_CLAUDE_CODE_ONLY'])
+    || fileCfg.claudeCodeOnly
+    || undefined;
+
   // --no-midstream-continue / DARIO_MIDSTREAM_CONTINUE=0 — turn off finishing
   // a streamed answer that dies mid-way from the other subscription (v6.1).
   // On by default; see ProxyOptions.midstreamContinue.
@@ -873,7 +881,7 @@ async function proxy() {
     process.exit(1);
   }
 
-  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, thinkTimeBaseMs, thinkTimePerTokenMs, thinkTimeJitterMs, thinkTimeMaxMs, sessionStartMinMs, sessionStartJitterMs, stealth, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, preserveOutputFormat, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
+  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, thinkTimeBaseMs, thinkTimePerTokenMs, thinkTimeJitterMs, thinkTimeMaxMs, sessionStartMinMs, sessionStartJitterMs, stealth, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, claudeCodeOnly, preserveOutputFormat, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
 }
 
 /**
@@ -910,6 +918,7 @@ async function keys() {
     console.log('  /analytics, the ledger (`dario usage --by-key`) and the log.');
     if (k.seat) console.log(`  Preferred seat: ${k.seat} (used when it has headroom; otherwise normal routing)`);
     if (k.models.length > 0) console.log(`  Models: ${k.models.join(', ')} (anything else is refused with 403)`);
+    if (k.claude_code_only) console.log('  Claude Code only: a request without Claude Code\'s billing line is refused with 403');
     if (k.expires) console.log(`  Expires: ${k.expires}`);
     console.log('  A running proxy picks this up on its next request; no restart.');
     console.log('');
@@ -938,9 +947,9 @@ async function keys() {
       return;
     }
     const w = Math.max(4, ...list.map((k) => k.name.length));
-    console.log(`  ${'NAME'.padEnd(w)}  ${'STATUS'.padEnd(7)}  ${'SEAT'.padEnd(12)}  ${'EFFORT'.padEnd(6)}  ${'TEXT'.padEnd(4)}  ${'LAST USED'.padEnd(10)}  ${'EXPIRES'.padEnd(10)}  ${'BUDGET'.padEnd(20)}  MODELS`);
+    console.log(`  ${'NAME'.padEnd(w)}  ${'STATUS'.padEnd(7)}  ${'SEAT'.padEnd(12)}  ${'EFFORT'.padEnd(6)}  ${'TEXT'.padEnd(4)}  ${'CC'.padEnd(4)}  ${'LAST USED'.padEnd(10)}  ${'EXPIRES'.padEnd(10)}  ${'BUDGET'.padEnd(20)}  MODELS`);
     for (const k of list) {
-      console.log(`  ${k.name.padEnd(w)}  ${k.status.padEnd(7)}  ${(k.seat ?? '-').padEnd(12)}  ${(k.effort ?? '-').padEnd(6)}  ${(k.transcript ? 'kept' : '-').padEnd(4)}  ${fmtAgo(k.last_used).padEnd(10)}  ${fmtDay(k.expires).padEnd(10)}  ${formatBudget(k.budget ? { usdPerDay: k.budget.usd_per_day ?? undefined, tokensPerDay: k.budget.tokens_per_day ?? undefined } : null).padEnd(20)}  ${k.models.length ? k.models.join(', ') : 'any'}`);
+      console.log(`  ${k.name.padEnd(w)}  ${k.status.padEnd(7)}  ${(k.seat ?? '-').padEnd(12)}  ${(k.effort ?? '-').padEnd(6)}  ${(k.transcript ? 'kept' : '-').padEnd(4)}  ${(k.claude_code_only ? 'only' : '-').padEnd(4)}  ${fmtAgo(k.last_used).padEnd(10)}  ${fmtDay(k.expires).padEnd(10)}  ${formatBudget(k.budget ? { usdPerDay: k.budget.usd_per_day ?? undefined, tokensPerDay: k.budget.tokens_per_day ?? undefined } : null).padEnd(20)}  ${k.models.length ? k.models.join(', ') : 'any'}`);
     }
     console.log('');
     console.log(`  ${list.length} key${list.length === 1 ? '' : 's'} in ${path}. Spend per key: dario usage --by-key`);
@@ -952,7 +961,7 @@ async function keys() {
     const name = args[2];
     if (!name || name.startsWith('--')) {
       console.error('');
-      console.error('  Usage: dario keys create <name> [--seat=<alias>] [--models=a,b,prefix*] [--expires=30d|12h|2w|<ISO date>] [--budget=$5/day] [--budget-tokens=2M/day] [--effort=low|medium|high|xhigh|max]');
+      console.error('  Usage: dario keys create <name> [--seat=<alias>] [--models=a,b,prefix*] [--expires=30d|12h|2w|<ISO date>] [--budget=$5/day] [--budget-tokens=2M/day] [--effort=low|medium|high|xhigh|max] [--claude-code-only]');
       console.error('');
       process.exit(1);
     }
@@ -975,7 +984,8 @@ async function keys() {
       process.exit(1);
     }
     try {
-      const made = store.mutate((file) => createKey(file, name, { seat, models, expiresAt, budget, effort, now }));
+      const claudeCodeOnly = args.includes('--claude-code-only') || undefined;
+      const made = store.mutate((file) => createKey(file, name, { seat, models, expiresAt, budget, effort, claudeCodeOnly, now }));
       printSecret('created', publicKey(made.record, now), made.secret);
     } catch (err) {
       console.error(`[dario] ${err instanceof Error ? err.message : String(err)}`);
@@ -1059,6 +1069,26 @@ async function keys() {
     return;
   }
 
+  // dario keys claude-code-only <name> on|off
+  if (sub === 'claude-code-only') {
+    const name = args[2];
+    const state = (args[3] ?? '').trim().toLowerCase();
+    if (!name || !KEY_NAME_RE.test(name) || (state !== 'on' && state !== 'off')) {
+      console.error('');
+      console.error('  Usage: dario keys claude-code-only <name> on|off');
+      console.error('');
+      console.error('  On: this key\'s requests that carry no Claude Code billing line are refused with 403,');
+      console.error('  so a script or SDK that picked the key up by accident cannot spend the subscription.');
+      console.error('  The line is request text any client can copy: this is not access control, the key is.');
+      console.error('');
+      process.exit(1);
+    }
+    const updated = store.mutateFound((file) => setKeyClaudeCodeOnly(file, name, state === 'on'));
+    if (!updated) { console.error(`[dario] No key named "${name}".`); process.exit(1); }
+    console.log(state === 'on' ? `[dario] Key "${name}": Claude Code requests only.` : `[dario] Key "${name}": any client.`);
+    return;
+  }
+
   // dario keys budget <name> --budget=$5/day --budget-tokens=2M/day | --clear
   if (sub === 'budget') {
     const name = args[2];
@@ -1115,7 +1145,7 @@ async function keys() {
   }
 
   console.error(`[dario] Unknown keys subcommand: ${sub}`);
-  console.error('Usage: dario keys [list|create <name> [--seat=..] [--models=..] [--expires=..] [--budget=..] [--budget-tokens=..] [--effort=..]|budget <name> ..|effort <name> <level>|--clear|revoke <name>|rotate <name>|remove <name>] [--json] [--keys-path=<file>]');
+  console.error('Usage: dario keys [list|create <name> [--seat=..] [--models=..] [--expires=..] [--budget=..] [--budget-tokens=..] [--effort=..] [--claude-code-only]|budget <name> ..|effort <name> <level>|--clear|claude-code-only <name> <on|off>|revoke <name>|rotate <name>|remove <name>] [--json] [--keys-path=<file>]');
   process.exit(1);
 }
 
@@ -3140,6 +3170,19 @@ export const FULL_HELP = `
                              No effect on Haiku or when client omits
                              \`thinking\`. Env:
                              DARIO_HONOR_CLIENT_THINKING.
+
+    --claude-code-only       Refuse, with 403, a model request that
+                             carries no Claude Code billing line, so a
+                             script or SDK that inherited
+                             ANTHROPIC_BASE_URL by accident cannot
+                             spend the subscription. Not access
+                             control: the line is request text. Use
+                             DARIO_API_KEY or named keys for that.
+                             count_tokens and Claude Code's quota
+                             probe pass when bound for Anthropic,
+                             as does dario accounts check. Per key:
+                             dario keys claude-code-only <name> on.
+                             Env: DARIO_CLAUDE_CODE_ONLY.
 
     --preserve-output-format
                              Pass the client body's
