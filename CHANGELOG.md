@@ -15,6 +15,17 @@ and CI fails a bump that strands one.
 
 - **A Codex seat whose sign-in was refused stays `refresh-failed` until it works again (#2034).** It used to read `ok` once the 60-second retry wait ended. And a request that found the seat's token unexpired took that for a recovery, so the forced refresh after the backend's next 401 called the token endpoint again on every request. The failure now stays until a refresh succeeds, newer credentials are stored for the seat, or the backend accepts a request sent with those credentials or newer ones, and no request calls the token endpoint for the seat while the wait runs. The seat lists in `GET /codex` and `GET /admin/codex/accounts` add `refreshRetryInMs`, the time left before the next try, and `dario codex list --live` prints it; the dashboard no longer calls such a seat's token ok.
 
+## [6.29.3] - 2026-12-12
+
+- **Claude Code 2.1.346 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.341.
+- **The bundled `Bash` and `Workflow` tool definitions changed.** With the capture from Claude Code 2.1.346: `Bash` (description and input schema) and `Workflow` (description).
+- **The bundled template is labelled Claude Code 2.1.346.** It was labelled 2.1.341. Its `user-agent` value is `claude-cli/2.1.346 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
+## [6.29.2] - 2026-12-12
+
+- **The OpenAI API fallback now caches the system prompt.** GPT-6.2 and later models place a request's top-level `instructions` after its input, where the prompt cache does not reach, so the API billed the whole system prompt as uncached input on every turn. A Messages or Chat Completions request that dario translates and sends to the `openai` backend through `DARIO_CODEX_API_FALLBACK` now carries it as the first input item, a developer message, which is part of the cached prefix. A raw `/v1/responses` request keeps its `instructions` where the client put them, and requests to the ChatGPT seats are sent as before.
+
 ## [6.29.1] - 2026-12-11
 
 - **The bundled `Agent` and `Bash` tool definitions changed.** With the capture from Claude Code 2.1.341: `Agent` (input schema) and `Bash` (input schema).
