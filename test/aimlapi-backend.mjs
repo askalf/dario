@@ -7,6 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { freePort } from './helpers/free-port.mjs';
+import { isolateProxyEnv } from './helpers/offline-proxy.mjs';
+
+isolateProxyEnv();
 
 const testHome = await mkdtemp(join(tmpdir(), 'dario-aimlapi-'));
 process.env.HOME = testHome;

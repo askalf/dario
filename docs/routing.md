@@ -51,7 +51,8 @@ uses one compatible backend: running the add command again under the same
 name overwrites the saved key and URL, and adding it under another name next
 to an existing backend leaves which of them the proxy picks unspecified, so
 remove the other backend (`dario backend remove <name>`) first.
-Restart the proxy after changing its backend.
+Restart the proxy after changing its backend. With no subscription account,
+start it with `dario proxy --no-claude-auth`.
 
 Model IDs are AI/ML API's own `vendor/model` IDs (the chat models in
 `GET https://api.aimlapi.com/v1/models`, type `openai/chat-completions`), sent
