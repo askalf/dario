@@ -184,12 +184,23 @@ export function foldFragments(changelog, fragments, { inFlight = false } = {}) {
     stop++;
     while (stop < lines.length && !/^## /.test(lines[stop])) stop++;
   }
-  const region = `\n${lines.slice(u + 1, stop).join('\n')}\n`;
+  const region = lines.slice(u + 1, stop);
+  // An entry is there only when its lines stand together and end where a
+  // bullet ends: a line indented after them continues the last bullet, so
+  // that bullet is a different, longer note.
+  const standsWhole = (block) => {
+    for (let i = 0; i + block.length <= region.length; i++) {
+      if (!block.every((l, k) => region[i + k] === l)) continue;
+      const after = region[i + block.length];
+      if (after === undefined || !/^\s+\S/.test(after)) return true;
+    }
+    return false;
+  };
   const already = [];
   const toMove = [];
   for (const f of fragments) {
-    const block = entryLines(f.text).join('\n');
-    if (block && region.includes(`\n${block}\n`)) already.push(f.name);
+    const block = entryLines(f.text);
+    if (block.length && standsWhole(block)) already.push(f.name);
     else toMove.push(f);
   }
   const incoming = toMove.flatMap((f) => entryLines(f.text));

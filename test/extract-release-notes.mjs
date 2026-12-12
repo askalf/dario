@@ -322,6 +322,22 @@ header('composeReleaseNotes: changelog.d entries still in the tree ship in this 
     !nextBody.includes('Entry A') && !nextBody.includes('two lines') && !nextBody.includes('Entry B') && nextBody.includes('- **Own.** New.'));
 }
 
+header('composeReleaseNotes: the sponsor paragraph after the last entry is not part of it');
+{
+  // The release job appends one newline and the sponsor paragraph straight
+  // after the notes, which end with no newline of their own.
+  const md = '# Changelog\n\n## [Unreleased]\n\n## [6.10.3] - 2026-09-22\n\n- **Own.** X.\n';
+  const notes = composeReleaseNotes(md, '6.10.3', '', ['- **Entry A.** Waiting,\n  two lines.\n']);
+  const published = notes + '\n**Thanks to the sponsors behind this release:** someone. [Sponsor dario](https://github.com/sponsors/x).\n';
+  check('alsoInThisBuild keys the last entry without the sponsor line',
+    alsoInThisBuild(published).has('- **Entry A.** Waiting,\ntwo lines.'), JSON.stringify([...alsoInThisBuild(published)]));
+  const next = '# Changelog\n\n## [Unreleased]\n\n## [6.10.4] - 2026-09-23\n\n- **Entry A.** Waiting,\n  two lines.\n- **Own.** Y.\n';
+  const nextBody = composeReleaseNotes(next, '6.10.4', published);
+  check('the next release, which folded it, does not repeat it', !nextBody.includes('Entry A') && nextBody.includes('- **Own.** Y.'), nextBody);
+  const unindented = composeReleaseNotes('# Changelog\n\n## [Unreleased]\n\n## [6.10.4] - 2026-09-23\n\n- **Entry A.** Waiting,\n  two lines.\nTrailing paragraph.\n', '6.10.4', published);
+  check('an unindented line after a bullet is kept, not dropped with it', unindented.includes('Trailing paragraph.') && !unindented.includes('Entry A'), unindented);
+}
+
 header('composeReleaseNotes: a bullet is announced whole, further lines included');
 {
   // Two releases can open a note with the same line and list different fixes

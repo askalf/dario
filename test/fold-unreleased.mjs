@@ -103,6 +103,16 @@ header('foldFragments: entries move to the top of Unreleased as written');
     foldFragments(HEAD + '## [Unreleased]\n\n## [6.12.8] - 2026-09-27\n\n- **Own.** X.\n\n' + OLD, [{ name: 'a.md', text: '- old\n' }], { inFlight: true }).moved === 1);
   check('a part of an entry already there is not the entry',
     foldFragments(one.text, [{ name: 'a.md', text: '- **A.** One,\n  two.\n- **A2.** Three.\n' }]).moved === 1);
+  // A one-line entry that is the first line of a longer bullet already there
+  // is a different note: it is moved, not taken for folded.
+  const longer = HEAD + '## [Unreleased]\n\n- Fix streaming\n  in the pool.\n\n## [6.12.8] - 2026-09-27\n\n- Fix doctor\n  output.\n\n' + OLD;
+  const prefix = foldFragments(longer, [{ name: 'a.md', text: '- Fix streaming\n' }]);
+  check('a one-line entry that opens a longer Unreleased bullet is moved, not taken for folded',
+    prefix.moved === 1 && prefix.already.length === 0 && prefix.text.includes('## [Unreleased]\n\n- Fix streaming\n- Fix streaming\n  in the pool.'));
+  check('the same in the release in flight with inFlight',
+    (() => { const r = foldFragments(longer, [{ name: 'b.md', text: '- Fix doctor\n' }], { inFlight: true }); return r.moved === 1 && r.already.length === 0; })());
+  check('the entry whole, followed by another bullet, is still recognised',
+    foldFragments(longer.replace('  in the pool.\n', '  in the pool.\n- Other\n'), [{ name: 'a.md', text: '- Fix streaming\n  in the pool.\n' }]).already.join(',') === 'a.md');
 }
 
 header('the CLI: fold-unreleased.mjs folds changelog.d too, and deletes the files');
@@ -258,12 +268,18 @@ header('changelog.d stays in the checkout: a link is refused, never followed');
   // preflight, on a checkout that tracks the link, run from a copy of its
   // scripts. Each target is a named pipe: opening one to read blocks until
   // something writes to it, so a preflight that reads a target anywhere in
-  // its run never finishes, and the timeout below fails the case.
+  // its run never finishes, and the timeout below fails the case. Windows has
+  // no mkfifo, so there each target is a regular file: the case still checks
+  // that the target is never named.
   const pipes = await mkdtemp(join(tmpdir(), 'dario-pipes-'));
-  execFileSync('mkfifo', [join(pipes, 'entry-pipe.md')]);
+  const target = async (p) => {
+    if (process.platform === 'win32') await writeFile(p, '- **Outside.** Not ours.\n');
+    else execFileSync('mkfifo', [p]);
+  };
+  await target(join(pipes, 'entry-pipe.md'));
   await mkdir(join(pipes, 'dir'));
-  execFileSync('mkfifo', [join(pipes, 'dir', 'outside-secret.md')]);
-  execFileSync('mkfifo', [join(pipes, 'dir-pipe')]);
+  await target(join(pipes, 'dir', 'outside-secret.md'));
+  await target(join(pipes, 'dir-pipe'));
   const tracked = async (label, lay, expect) => {
     const repo = await mkdtemp(join(tmpdir(), 'dario-preflight-'));
     const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
