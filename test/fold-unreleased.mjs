@@ -103,16 +103,18 @@ header('foldFragments: entries move to the top of Unreleased as written');
     foldFragments(HEAD + '## [Unreleased]\n\n## [6.12.8] - 2026-09-27\n\n- **Own.** X.\n\n' + OLD, [{ name: 'a.md', text: '- old\n' }], { inFlight: true }).moved === 1);
   check('a part of an entry already there is not the entry',
     foldFragments(one.text, [{ name: 'a.md', text: '- **A.** One,\n  two.\n- **A2.** Three.\n' }]).moved === 1);
-  // A one-line entry that is the opening line of a longer bullet already there
-  // is a note of its own: CI counts the two as distinct bullets.
-  const longer = HEAD + '## [Unreleased]\n\n- **Fix streaming.**\n  The pool drains.\n\n' + OLD;
-  const prefix = foldFragments(longer, [{ name: 'p.md', text: '- **Fix streaming.**\n' }]);
-  check('a one-line entry that opens a longer bullet there is moved, not taken for folded',
-    prefix.moved === 1 && prefix.already.length === 0
-    && prefix.text.includes('## [Unreleased]\n\n- **Fix streaming.**\n- **Fix streaming.**\n  The pool drains.\n'));
-  check('the same entry ending where a bullet ends there is a retry',
-    foldFragments(HEAD + '## [Unreleased]\n\n- **Fix streaming.**\n- **Other.** X.\n\n' + OLD, [{ name: 'p.md', text: '- **Fix streaming.**\n' }]).already.join(',') === 'p.md');
-  check('and at the end of the section', foldFragments(HEAD + '## [Unreleased]\n\n- **Fix streaming.**\n\n' + OLD, [{ name: 'p.md', text: '- **Fix streaming.**\n' }]).already.join(',') === 'p.md');
+  // A one-line entry that is the first line of a longer bullet already there
+  // is a different note: it is moved, not taken for folded.
+  const longer = HEAD + '## [Unreleased]\n\n- Fix streaming\n  in the pool.\n\n## [6.12.8] - 2026-09-27\n\n- Fix doctor\n  output.\n\n' + OLD;
+  const prefix = foldFragments(longer, [{ name: 'a.md', text: '- Fix streaming\n' }]);
+  check('a one-line entry that opens a longer Unreleased bullet is moved, not taken for folded',
+    prefix.moved === 1 && prefix.already.length === 0 && prefix.text.includes('## [Unreleased]\n\n- Fix streaming\n- Fix streaming\n  in the pool.'));
+  check('the same in the release in flight with inFlight',
+    (() => { const r = foldFragments(longer, [{ name: 'b.md', text: '- Fix doctor\n' }], { inFlight: true }); return r.moved === 1 && r.already.length === 0; })());
+  check('the entry whole, followed by another bullet, is still recognised',
+    foldFragments(longer.replace('  in the pool.\n', '  in the pool.\n- Other\n'), [{ name: 'a.md', text: '- Fix streaming\n  in the pool.\n' }]).already.join(',') === 'a.md');
+  check('the entry at the end of the section is still recognised',
+    foldFragments(HEAD + '## [Unreleased]\n\n- Fix streaming\n\n' + OLD, [{ name: 'a.md', text: '- Fix streaming\n' }]).already.join(',') === 'a.md');
 }
 
 header('the CLI: fold-unreleased.mjs folds changelog.d too, and deletes the files');
@@ -280,42 +282,43 @@ header('changelog.d stays in the checkout: a link is refused, never followed');
   // scripts. Each target is a named pipe: opening one to read blocks until
   // something writes to it, so a preflight that reads a target anywhere in
   // its run never finishes, and the timeout below fails the case. Windows has
-  // no mkfifo, so these cases run elsewhere.
-  if (process.platform === 'win32') {
-    console.log('  (skipped on Windows: the preflight cases read through named pipes, made with mkfifo)');
-  } else {
-    const pipes = await mkdtemp(join(tmpdir(), 'dario-pipes-'));
-    execFileSync('mkfifo', [join(pipes, 'entry-pipe.md')]);
-    await mkdir(join(pipes, 'dir'));
-    execFileSync('mkfifo', [join(pipes, 'dir', 'outside-secret.md')]);
-    execFileSync('mkfifo', [join(pipes, 'dir-pipe')]);
-    const tracked = async (label, lay, expect) => {
-      const repo = await mkdtemp(join(tmpdir(), 'dario-preflight-'));
-      const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
-      g('init', '-q');
-      await mkdir(join(repo, 'scripts'));
-      await copyFile(preflight, join(repo, 'scripts', 'preflight.mjs'));
-      await copyFile(fragScript, join(repo, 'scripts', 'changelog-fragments.mjs'));
-      await writeFile(join(repo, 'CHANGELOG.md'), release);
-      await lay(repo);
-      g('add', '-A');
-      g('commit', '-q', '-m', 'fixture');
-      const linkTracked = String(g('ls-files', '-s')).split('\n').some((l) => l.startsWith('120000 '));
-      const r = spawnSync(process.execPath, [join(repo, 'scripts', 'preflight.mjs')], { cwd: repo, encoding: 'utf8', timeout: 20000 });
-      const out = `${r.stdout}${r.stderr}`;
-      check(`preflight: ${label}: a finding, the run finishes and never reads or names the target`,
-        linkTracked && r.status === 1 && r.signal === null && out.includes(expect) && !out.includes('outside-secret') && !out.includes(pipes), out || `signal ${r.signal}`);
-      await rm(repo, { recursive: true, force: true });
-    };
-    await tracked('a tracked changelog.d linked to a directory', (repo) => symlink(join(pipes, 'dir'), join(repo, 'changelog.d')), 'changelog.d: changelog.d is a symbolic link');
-    await tracked('a tracked changelog.d linked to a pipe', (repo) => symlink(join(pipes, 'dir-pipe'), join(repo, 'changelog.d')), 'changelog.d: changelog.d is a symbolic link');
-    await tracked('a tracked entry linked to a pipe', async (repo) => {
-      await mkdir(join(repo, 'changelog.d'));
-      await writeFile(join(repo, 'changelog.d', 'good.md'), '- **Good.** Waiting.\n');
-      await symlink(join(pipes, 'entry-pipe.md'), join(repo, 'changelog.d', 'linked.md'));
-    }, 'changelog.d/linked.md: changelog.d/ holds regular files only');
-    await rm(pipes, { recursive: true, force: true });
-  }
+  // no mkfifo, so there each target is a regular file: the case still checks
+  // that the target is never named.
+  const pipes = await mkdtemp(join(tmpdir(), 'dario-pipes-'));
+  const target = async (p) => {
+    if (process.platform === 'win32') await writeFile(p, '- **Outside.** Not ours.\n');
+    else execFileSync('mkfifo', [p]);
+  };
+  await target(join(pipes, 'entry-pipe.md'));
+  await mkdir(join(pipes, 'dir'));
+  await target(join(pipes, 'dir', 'outside-secret.md'));
+  await target(join(pipes, 'dir-pipe'));
+  const tracked = async (label, lay, expect) => {
+    const repo = await mkdtemp(join(tmpdir(), 'dario-preflight-'));
+    const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...a], { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+    g('init', '-q');
+    await mkdir(join(repo, 'scripts'));
+    await copyFile(preflight, join(repo, 'scripts', 'preflight.mjs'));
+    await copyFile(fragScript, join(repo, 'scripts', 'changelog-fragments.mjs'));
+    await writeFile(join(repo, 'CHANGELOG.md'), release);
+    await lay(repo);
+    g('add', '-A');
+    g('commit', '-q', '-m', 'fixture');
+    const linkTracked = String(g('ls-files', '-s')).split('\n').some((l) => l.startsWith('120000 '));
+    const r = spawnSync(process.execPath, [join(repo, 'scripts', 'preflight.mjs')], { cwd: repo, encoding: 'utf8', timeout: 20000 });
+    const out = `${r.stdout}${r.stderr}`;
+    check(`preflight: ${label}: a finding, the run finishes and never reads or names the target`,
+      linkTracked && r.status === 1 && r.signal === null && out.includes(expect) && !out.includes('outside-secret') && !out.includes(pipes), out || `signal ${r.signal}`);
+    await rm(repo, { recursive: true, force: true });
+  };
+  await tracked('a tracked changelog.d linked to a directory', (repo) => symlink(join(pipes, 'dir'), join(repo, 'changelog.d')), 'changelog.d: changelog.d is a symbolic link');
+  await tracked('a tracked changelog.d linked to a pipe', (repo) => symlink(join(pipes, 'dir-pipe'), join(repo, 'changelog.d')), 'changelog.d: changelog.d is a symbolic link');
+  await tracked('a tracked entry linked to a pipe', async (repo) => {
+    await mkdir(join(repo, 'changelog.d'));
+    await writeFile(join(repo, 'changelog.d', 'good.md'), '- **Good.** Waiting.\n');
+    await symlink(join(pipes, 'entry-pipe.md'), join(repo, 'changelog.d', 'linked.md'));
+  }, 'changelog.d/linked.md: changelog.d/ holds regular files only');
+  await rm(pipes, { recursive: true, force: true });
 
   // An entry that is a link, a subdirectory, and a changelog.d that is a file.
   dir = await mkdtemp(join(tmpdir(), 'dario-fold-'));

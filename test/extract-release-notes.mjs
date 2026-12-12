@@ -365,6 +365,8 @@ header('composeReleaseNotes: the sponsor paragraph after the last note is not pa
   const prevA = composeReleaseNotes(md, '6.10.3', '', ['- **Entry A.** Waiting.\n']) + '\n' + thanks + '\n';
   const looseBody = composeReleaseNotes(loose, '6.10.4', prevA);
   check('a pending bullet followed by an unindented line is still recognised as announced', !looseBody.includes('Entry A') && looseBody.includes('Loose line.'), looseBody);
+  const ownLoose = composeReleaseNotes('# Changelog\n\n## [Unreleased]\n\n## [6.10.4] - 2026-09-23\n\n- **Entry A.** Waiting.\nTrailing paragraph.\n', '6.10.4', prevA);
+  check('in its own section too: the bullet is left out, the unindented line kept', ownLoose.includes('Trailing paragraph.') && !ownLoose.includes('Entry A'), ownLoose);
 }
 
 header('waitingEntries: each entry is read and checked on its own');

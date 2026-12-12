@@ -190,9 +190,13 @@ export function foldFragments(changelog, fragments, { inFlight = false } = {}) {
     while (stop < lines.length && !/^## /.test(lines[stop])) stop++;
   }
   const region = lines.slice(u + 1, stop);
+  // An entry is there only when its lines stand together and end where a
+  // bullet ends: a line indented after them continues the last bullet, so
+  // that bullet is a different, longer note.
   const standsWhole = (block) => {
     for (let i = 0; i + block.length <= region.length; i++) {
-      if (block.every((l, j) => region[i + j] === l) && !CONTINUATION.test(region[i + block.length] ?? '')) return true;
+      if (!block.every((l, k) => region[i + k] === l)) continue;
+      if (!CONTINUATION.test(region[i + block.length] ?? '')) return true;
     }
     return false;
   };
