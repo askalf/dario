@@ -95,9 +95,9 @@ header('maxTested is read only from the one declaration');
     maxTestedOf(`${plain}const r = { min: SUPPORTED_CC_RANGE.min, maxTested: SUPPORTED_CC_RANGE.maxTested };\nif (SUPPORTED_CC_RANGE.maxTested === x || SUPPORTED_CC_RANGE.min !== y || SUPPORTED_CC_RANGE.min >= z) f(() => SUPPORTED_CC_RANGE.min);\n`) === '2.1.346');
   // #2061's review: a `//` comment ended at LF only, so a CR hid the real declaration and a copy
   // inside a string was read in its place.
-  const cr = `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };";\n`;
-  check('a CR ends a line comment, and a declaration in a string is not read', maxTestedOf(cr) === '2.1.400', String(maxTestedOf(cr)));
-  check('so do U+2028 and U+2029', maxTestedOf(cr.replace('\r', '\u2028')) === '2.1.400' && maxTestedOf(cr.replace('\r', '\u2029')) === '2.1.400');
+  const endedBy = (eol) => `// note${eol}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };";\n`;
+  check('a CR ends a line comment, and a declaration in a string is not read', maxTestedOf(endedBy('\r')) === '2.1.400', String(maxTestedOf(endedBy('\r'))));
+  check('so do U+2028 and U+2029', maxTestedOf(endedBy('\u2028')) === '2.1.400' && maxTestedOf(endedBy('\u2029')) === '2.1.400');
   check('a CRLF file reads', maxTestedOf(plain.replace(/\n/g, '\r\n')) === '2.1.346');
   check('a declaration in a string or a template is not read',
     maxTestedOf(`const ex = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n${plain}`) === '2.1.346'
