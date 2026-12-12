@@ -148,9 +148,14 @@ check('a catalog is non-empty, unique, and every listed model routes bare', () =
     assert.ok(c.models.length > 0, `${preset.name}: empty catalog`);
     assert.equal(new Set(c.models).size, c.models.length, `${preset.name}: duplicate model`);
     assert.ok(c.owner.length > 0, `${preset.name}: owner`);
+    // Every listed model must route bare, so a catalog needs a bareModel. One RegExp serves every
+    // request, so a g or y flag would carry lastIndex from one request into the next.
+    assert.ok(c.bareModel instanceof RegExp, `${preset.name}: a catalog needs bareModel, or its models have no bare route`);
+    assert.ok(!c.bareModel.global && !c.bareModel.sticky, `${preset.name}: bareModel must not be global or sticky`);
     for (const m of c.models) {
       assert.equal(typeof m, 'string');
-      if (c.bareModel) assert.ok(c.bareModel.test(m), `${preset.name}: ${m} does not match bareModel`);
+      assert.ok(c.bareModel.test(m), `${preset.name}: ${m} does not match bareModel`);
+      assert.ok(c.bareModel.test(m), `${preset.name}: ${m} no longer matches bareModel on a second test`);
     }
     assert.equal(compatBackendKind(backend(preset.baseUrl)), preset.name, `${preset.name}: its own base URL takes the catalog`);
     for (const r of preset.regions ?? []) assert.equal(compatBackendKind(backend(r.baseUrl)), preset.name, `${r.name}: takes the catalog`);

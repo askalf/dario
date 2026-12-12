@@ -45,7 +45,7 @@ See the [MiniMax API reference](https://platform.minimax.io/docs/api-reference/t
 
 ## Adding a provider
 
-An OpenAI-compatible provider is one entry in `BACKEND_PRESETS` (`src/backend-presets.ts`). Nothing else in dario names a provider: the `<name>:` prefix, the base URL `dario backend add <name>` saves, the `/v1/models` catalog and the usage line of `dario backend add` are all read from the entry.
+An OpenAI-compatible provider is one entry in `BACKEND_PRESETS` (`src/backend-presets.ts`). Four things are read from the entry: the `<name>:` prefix, the base URL `dario backend add <name>` saves, the `/v1/models` catalog and the line in `dario backend add`'s usage. Two stay outside it. A preset with no `baseUrl`, and any name the table does not list, saves OpenAI's URL from `FALLBACK_BASE_URL` in the same file, not from the `openai` entry. And `dario backend list` with nothing configured prints its own examples, OpenRouter and Groq among them.
 
 | Field | Gives |
 |---|---|
@@ -66,7 +66,7 @@ An entry for a provider whose model ids are its own and that publishes no fixed 
 },
 ```
 
-`test/backend-presets.mjs` checks every entry: names, aliases and regions unique, lower case and not a built-in prefix (`claude`, `anthropic`, `codex`, `chatgpt`); URLs `https` with no trailing slash; a catalog non-empty, with each model matching `bareModel`, and reached from the entry's own URLs. Add the new prefix to its routing pins, and its usage line to the usage pin, then a doc section like the MiniMax one above. Accounts that sign in instead of taking a key (Codex, [Grok](grok.md), [Antigravity](antigravity.md)) are routes of their own, not presets.
+`test/backend-presets.mjs` checks every entry: names, aliases and regions unique, lower case and not a built-in prefix (`claude`, `anthropic`, `codex`, `chatgpt`); URLs `https` with no trailing slash; a catalog non-empty, with a `bareModel` that every listed model matches and that carries no `g` or `y` flag (one regex serves every request, so it must keep no `lastIndex`), and reached from the entry's own URLs. Add the new prefix to its routing pins, and its usage line to the usage pin, then a doc section like the MiniMax one above. Accounts that sign in instead of taking a key (Codex, [Grok](grok.md), [Antigravity](antigravity.md)) are routes of their own, not presets.
 
 ---
 
