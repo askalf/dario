@@ -17,6 +17,9 @@ const root = join(home, '.dario');
 const seats = join(root, 'codex-accounts');
 const expiresAt = Date.now() + 6 * 3_600_000;
 const grant = Date.now() - 3_600_000;
+const idToken = (sub) => `test.${Buffer.from(JSON.stringify({
+  sub, 'https://api.openai.com/auth': { chatgpt_account_id: 'workspace' },
+})).toString('base64url')}.stub`;
 const seatPath = (alias) => join(seats, `${alias}.json`);
 const writeSeat = (alias, changes = {}) => writeFile(seatPath(alias), JSON.stringify({
   alias, accessToken: `test-at-${alias}`, refreshToken: `test-rt-${alias}`, expiresAt, grantedAt: grant, ...changes,
@@ -45,6 +48,7 @@ const stub = createServer(async (req, res) => {
   const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');
   if (req.url.startsWith('/oauth/token')) {
     state.refreshes++;
+    await state.onRefresh?.();
     if (state.failRefresh) {
       res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid_grant' }));
       return;
@@ -96,12 +100,14 @@ const anthropicFetch = async (url) => {
     return Response.json({ data: [{ id: 'claude-sonnet-5', type: 'model' }] });
   }
   state.claudePosts++;
+  if (state.claudeServes) return Response.json({
+    id: 'msg_mock', type: 'message', role: 'assistant', model: 'claude-sonnet-5',
+    content: [{ type: 'text', text: 'served by Claude' }], stop_reason: 'end_turn',
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
   return Response.json({ type: 'error', error: { type: 'rate_limit_error', message: 'Claude mock limit' } }, {
     status: 429,
-    headers: {
-      'anthropic-ratelimit-unified-status': 'rejected',
-      'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 300),
-    },
+    headers: { 'retry-after': '0' },
   });
 };
 for (const alias of ['alpha', 'bravo', 'charlie']) await writeSeat(alias);
@@ -116,21 +122,33 @@ const routes = [
     model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: text }],
   }) },
 ];
+const charlie = 'test-at-charlie';
+const freshBravo = 'test-at-bravo-fresh';
 const raceCases = [
-  { name: 'removed', onDecline: () => rm(seatPath('bravo')) },
-  { name: 'replaced', onDecline: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
-  { name: 'malformed credentials', onDecline: () => writeFile(seatPath('bravo'), JSON.stringify({ alias: 'bravo', grantedAt: grant })) },
-  { name: 'HTTP-date retry', retryAfter: new Date(Date.now() + 60_000).toUTCString(), onDecline: () => rm(seatPath('bravo')) },
-  { name: 'cooled', onDecline: () => accounts.noteCodexDecline('bravo', 60_000) },
-  { name: 'invalid Retry-After', retryAfter: '1.5', invalidRetryAfter: true, onDecline: () => rm(seatPath('bravo')) },
-  { name: 'refresh needed after selection', expired: true },
-  { name: 'legacy login needs refresh', expired: true, legacy: true },
-  { name: 'independently refreshed same login', success: 'test-at-bravo-fresh',
-    onDecline: () => writeSeat('bravo', { accessToken: 'test-at-bravo-fresh', refreshToken: 'test-rt-bravo-fresh' }) },
+  { name: 'removed', onDecline: () => rm(seatPath('bravo')), success: charlie },
+  { name: 'replaced', onDecline: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }), success: charlie },
+  { name: 'different user in the same workspace', idToken: idToken('original'),
+    onDecline: () => writeSeat('bravo', { idToken: idToken('replacement'), accessToken: 'test-at-bravo-new' }), success: charlie },
+  { name: 'malformed credentials', onDecline: () => writeFile(seatPath('bravo'), JSON.stringify({ alias: 'bravo', grantedAt: grant })), success: charlie },
+  { name: 'HTTP-date retry with no peer left', noCharlie: true, retryAfter: () => new Date(Date.now() + 60_000).toUTCString(), onDecline: () => rm(seatPath('bravo')) },
+  { name: 'cooled', onDecline: () => accounts.noteCodexDecline('bravo', 60_000), success: charlie },
+  { name: 'invalid Retry-After', noCharlie: true, retryAfter: '1.5', invalidRetryAfter: true, onDecline: () => rm(seatPath('bravo')) },
+  { name: 'peer enters refresh window after selection', expiryOffset: 10 * 60_000, refreshes: 1, success: freshBravo },
+  { name: 'expired peer refreshes', expiryOffset: -1, refreshes: 1, success: freshBravo },
+  { name: 'legacy login with identity refreshes', expiryOffset: -1, legacy: true, idToken: idToken('original'), refreshes: 1, success: freshBravo },
+  { name: 'legacy login without identity is skipped', expiryOffset: -1, legacy: true, success: charlie },
+  { name: 'failed refresh skips to healthy third seat', expiryOffset: -1, failRefresh: true, refreshes: 1, success: charlie },
+  { name: 'removed during refresh stays removed', expiryOffset: -1, refreshes: 1, onRefresh: () => rm(seatPath('bravo')), success: charlie, bravoRemoved: true },
+  { name: 'replacement during refresh is preserved', expiryOffset: -1, legacy: true, idToken: idToken('original'), refreshes: 1,
+    onRefresh: () => writeSeat('bravo', { grantedAt: undefined, idToken: idToken('replacement'), accessToken: 'test-at-bravo-new' }),
+    success: charlie, bravoReplacement: true },
+  { name: 'independently refreshed same login', success: freshBravo,
+    onDecline: () => writeSeat('bravo', { accessToken: freshBravo, refreshToken: 'test-rt-bravo-fresh' }) },
   { name: 'binding follows acceptance before stream completion', retryAfter: '0', streaming: true, success: 'test-at-bravo' },
+  { name: 'two declines move the binding only on acceptance', onBravoDecline: () => {}, success: charlie },
   { name: 'declining peer does not take the binding if the next peer is removed',
     onBravoDecline: () => rm(seatPath('charlie')) },
-  { name: 'remembered refresh failure on an unexpired token', failRefresh: true, refreshes: 1,
+  { name: 'remembered refresh failure on an unexpired token', failRefresh: true, refreshes: 1, success: charlie,
     onDecline: async () => {
       const bravo = await accounts.loadCodexAccount('bravo');
       await assert.rejects(accounts.forceRefreshCodexAccount(bravo));
@@ -139,7 +157,7 @@ const raceCases = [
   { name: 'replaced before auth retry',
     onBravoAuthFailure: () => writeSeat('bravo', { grantedAt: grant + 1, accessToken: 'test-at-bravo-new' }) },
   { name: 'auth-rejected peer never refreshes', onBravoAuthFailure: () => {} },
-  { name: 'non-rate-limit decline', status: 502, onDecline: () => rm(seatPath('bravo')) },
+  { name: 'non-rate-limit decline', noCharlie: true, status: 502, onDecline: () => rm(seatPath('bravo')) },
 ];
 const failures = [];
 let checks = 0;
@@ -154,29 +172,34 @@ function check(name, actual, expected) {
   }
 }
 
+const wallClock = Date.now;
+let elapsed = 0;
+Date.now = () => wallClock() + elapsed;
 try {
   for (const route of routes) {
     const cases = route.name !== 'Claude fallback' ? raceCases : [
       ...raceCases,
-      { name: 'removed while reading the catalog', onBravoCatalog: () => rm(seatPath('bravo')) },
+      { name: 'removed while reading the catalog', onBravoCatalog: () => rm(seatPath('bravo')), success: charlie },
     ];
     for (const scenario of cases) {
+      elapsed += 65_000;
       accounts._resetCodexPoolForTest();
       accounts._resetCodexRefreshFailuresForTest();
       backend.clearCodexModelCache();
       await writeSeat('alpha');
-      const bravoGrant = scenario.legacy ? { grantedAt: undefined } : {};
+      const bravoGrant = { ...(scenario.legacy ? { grantedAt: undefined } : {}), idToken: scenario.idToken };
       await writeSeat('bravo', bravoGrant);
-      await writeSeat('charlie');
+      if (scenario.noCharlie) await rm(seatPath('charlie'), { force: true });
+      else await writeSeat('charlie');
       let finishStream;
       const streamGate = scenario.streaming ? new Promise((resolve) => { finishStream = resolve; }) : undefined;
       Object.assign(state, {
-        posts: [], refreshes: 0, status: scenario.status ?? 429, retryAfter: scenario.retryAfter ?? '43',
+        posts: [], refreshes: 0, status: scenario.status ?? 429, retryAfter: typeof scenario.retryAfter === 'function' ? scenario.retryAfter() : scenario.retryAfter ?? '43',
         onDecline: async () => {
-          if (scenario.expired) await writeSeat('bravo', { ...bravoGrant, expiresAt: Date.now() - 1 });
+          if (scenario.expiryOffset !== undefined) await writeSeat('bravo', { ...bravoGrant, expiresAt: Date.now() + scenario.expiryOffset });
           await scenario.onDecline?.();
         },
-        onBravoCatalog: scenario.onBravoCatalog, failRefresh: scenario.failRefresh, streamGate,
+        onBravoCatalog: scenario.onBravoCatalog, failRefresh: scenario.failRefresh, onRefresh: scenario.onRefresh, streamGate,
         onBravoAuthFailure: scenario.onBravoAuthFailure, onBravoDecline: scenario.onBravoDecline,
       });
       const title = `${route.name}: ${scenario.name}`;
@@ -200,12 +223,40 @@ try {
       if (scenario.success) expectedPosts.push(scenario.success);
       check(`${title}, forwarded credentials`, state.posts, expectedPosts);
       check(`${title}, refreshes`, state.refreshes, scenario.refreshes ?? 0);
-      check(`${title}, sticky seat`, accounts.codexStickyAliasFor(computeStickyKey(title)), scenario.success ? 'bravo' : 'alpha');
+      if (scenario.bravoRemoved) check(`${title}, bravo stays removed`, await accounts.loadCodexAccount('bravo'), null);
+      if (scenario.bravoReplacement) {
+        check(`${title}, replacement remains stored`, (await accounts.loadCodexAccount('bravo'))?.accessToken, 'test-at-bravo-new');
+      }
+      check(`${title}, sticky seat`, accounts.codexStickyAliasFor(computeStickyKey(title)), scenario.success === charlie ? 'charlie' : scenario.success ? 'bravo' : 'alpha');
     }
   }
   check('Claude fallback ran through the Claude upstream', state.claudePosts > 0, true);
+  accounts._resetCodexPoolForTest();
+  accounts._resetCodexRefreshFailuresForTest();
+  backend.clearCodexModelCache();
+  await writeSeat('alpha');
+  await writeSeat('bravo');
+  await rm(seatPath('charlie'), { force: true });
+  Object.assign(state, {
+    posts: [], status: 429, retryAfter: '43', claudeServes: true,
+    onDecline: () => rm(seatPath('bravo')),
+  });
+  const fallbackPort = await freePort();
+  await startProxy({
+    port: fallbackPort, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
+    poolFallbackModel: 'claude-sonnet-5', fetchImpl: anthropicFetch,
+  });
+  const fallback = await fetch(`http://127.0.0.1:${fallbackPort}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: 'user', content: 'try the configured Claude target' }] }),
+  });
+  check('unavailable peer preserves the configured Claude fallback', fallback.status, 200);
+  check('the Claude fallback serves the request', (await fallback.text()).includes('served by Claude'), true);
+  check('removed peer receives no forward before Claude', state.posts, ['test-at-alpha']);
   check('no request left loopback', outbound, []);
 } finally {
+  Date.now = wallClock;
   stub.close();
   await rm(home, { recursive: true, force: true });
 }

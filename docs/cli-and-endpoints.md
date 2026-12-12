@@ -7,10 +7,10 @@
 | `dario proxy` | Start the local endpoint on `:3456` |
 | `dario doctor [--usage] [--probe] [--obedience] [--auth-check] [--bun-bootstrap] [--json]` | One aggregated health report: runtime/TLS, template and drift, OAuth, pool, refresh-grant age, failover readiness, backends |
 | `dario add altman` / `dario add amodei` | Attach a ChatGPT plan / a Claude account, by whose it is |
-| `dario accounts list` / `add` / `remove` / `check <alias>` | Pool management; `check` sends one pinned request per model through the running proxy (admin API on) |
+| `dario accounts list` / `add` / `remove` / `check <alias>` | Pool management; `add <alias> --force-reauth` signs a seat in again in place; `check` sends one pinned request per model through the running proxy (admin API on) |
 | `dario keys create <name>` / `list` / `revoke` / `rotate` | One credential per developer on a shared dario: attributed by key, optional preferred seat and model allowlist, hashes on disk ([keys.md](keys.md)) |
 | `dario backend list` / `add` / `remove` | OpenAI-compatible API-key backends |
-| `dario codex list` / `add` / `remove` | ChatGPT accounts (the long form of `dario add altman`) |
+| `dario codex list` / `add` / `remove` | ChatGPT accounts (the long form of `dario add altman`); `add <alias> --force-reauth` signs a seat in again in place |
 | `dario add grok [NAME]` · `dario grok list` / `remove` | A Grok subscription, served on `/v1/chat/completions` ([grok.md](grok.md)) |
 | `dario add antigravity [NAME] --accept-risk` · `dario antigravity list` / `remove` | An Antigravity account, against Google's terms; without `--accept-risk` the command prints the warning and stops ([antigravity.md](antigravity.md)) |
 | `dario usage` · `dario compare` · `dario config` · `dario status` | Lifetime API-equivalent spend + burn rate for the last hour (`--card` writes the share card, `--by-key` splits it per key) · read the shadow-compare log · effective config, redacted · token health |

@@ -29,6 +29,52 @@ export function extractChatGPTAccountId(idToken: string | undefined): string | n
 }
 
 /**
+ * The user an id token names: its `sub` claim, the OpenID subject, which stays
+ * the same for one user across sign-ins and differs between two members of one
+ * workspace (who share `chatgpt_account_id`). Payload only, as above. Null when
+ * the token is absent, malformed or has no subject.
+ */
+export function extractChatGPTSubject(idToken: string | undefined): string | null {
+  if (typeof idToken !== 'string' || !idToken) return null;
+  const parts = idToken.split('.');
+  if (parts.length < 2) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8')) as Record<string, unknown>;
+    return typeof payload.sub === 'string' && payload.sub.length > 0 ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How a new sign-in's id token compares with the one a seat stores, on the
+ * ChatGPT account (`chatgpt_account_id`, a workspace) and the user (`sub`).
+ * 'mismatch': a value both tokens carry differs. 'unconfirmed': the stored
+ * token carries a value the new one lacks. 'same': each value the stored token
+ * carries, the new one carries too, equal. 'uncompared': the stored token
+ * carries neither (a seat stored without one), so nothing is known to compare.
+ */
+export type CodexIdentityComparison = 'same' | 'mismatch' | 'unconfirmed' | 'uncompared';
+
+export function compareCodexIdentity(storedIdToken: string | undefined, newIdToken: string | undefined): CodexIdentityComparison {
+  const pairs = [
+    [extractChatGPTAccountId(storedIdToken), extractChatGPTAccountId(newIdToken)],
+    [extractChatGPTSubject(storedIdToken), extractChatGPTSubject(newIdToken)],
+  ];
+  if (pairs.some(([before, after]) => before !== null && after !== null && before !== after)) return 'mismatch';
+  if (pairs.some(([before, after]) => before !== null && after === null)) return 'unconfirmed';
+  return pairs.some(([before]) => before !== null) ? 'same' : 'uncompared';
+}
+
+export function sameCodexLogin(before: CodexAccountCredentials, after: CodexAccountCredentials): boolean {
+  if (before.alias !== after.alias || before.grantedAt !== after.grantedAt) return false;
+  const identity = compareCodexIdentity(before.idToken, after.idToken);
+  if (identity === 'mismatch' || identity === 'unconfirmed') return false;
+  return Number.isFinite(before.grantedAt) || extractChatGPTSubject(before.idToken) !== null
+    || (before.accessToken === after.accessToken && before.refreshToken === after.refreshToken);
+}
+
+/**
  * Which login a seat's readings belong to: its ChatGPT account and when it was granted. A seat removed
  * and added again under the same alias, even for the same account, is another grant.
  */
