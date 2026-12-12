@@ -67,6 +67,24 @@ export interface RateLimitSnapshot {
    * capacity that expires soonest is spent first.
    */
   reset7d?: number;
+  /**
+   * Epoch SECONDS the seat's five-hour window resets at, from this
+   * response's `anthropic-ratelimit-unified-5h-reset`; absent when it did not
+   * state one. Stated whatever the representative claim, so it is the
+   * five-hour reset even when `reset` is the weekly one. Not carried: the
+   * reset that goes with a reading is `measured5h.reset` (dario#2000).
+   */
+  reset5h?: number;
+  /**
+   * Epoch SECONDS: the latest reset a response stated for the five-hour and
+   * the 7-day window, by the window's own header or as the representative
+   * reset when the claim is that window, carried across responses that state
+   * none (`withKnownWindows`, dario#2000). A reading taken with no reset of
+   * its own is paired with it when it falls inside the window it closes,
+   * whichever of the two responses came first.
+   */
+  stated5hReset?: number;
+  stated7dReset?: number;
   overageUtil: number;
   claim: string;
   reset: number;
@@ -121,6 +139,32 @@ export interface RateLimitSnapshot {
    * operator surfaces report this one for such a seat, since it is serving.
    */
   seatStatus?: string;
+  /**
+   * The five-hour and seven-day utilisation as last MEASURED, each with the
+   * moment it was read: set only from a response that carried that window's
+   * `-utilization` header. `util5h` / `util7d` read 0 when a response omits
+   * the header, which routing has always taken as room; these say whether a
+   * figure was measured at all, so a weekly reset with no weekly utilisation
+   * never reads as a fresh 0% (GET /usage, dario#2000). Carried across a
+   * reading that did not measure the window, the newer of two kept.
+   */
+  measured5h?: MeasuredUtil;
+  measured7d?: MeasuredUtil;
+}
+
+/** One window's utilisation as a response stated it, and when (epoch ms). */
+export interface MeasuredUtil {
+  util: number;
+  at: number;
+  /**
+   * Epoch SECONDS the measured window resets at: the reset of the window this
+   * reading was taken in, kept with it however later responses vary
+   * (dario#2000). From the measuring response's own `5h-reset` / `7d-reset`,
+   * else its representative reset when the claim is that window; or, when
+   * that response stated none, a reset stated elsewhere for the window the
+   * reading falls in (`withKnownWindows`). Absent when nothing has said.
+   */
+  reset?: number;
 }
 
 export const EMPTY_SNAPSHOT: RateLimitSnapshot = {
@@ -845,10 +889,62 @@ export function withBoundBuckets(prev: RateLimitSnapshot, next: RateLimitSnapsho
  * `next` with what the account already knew about its five-hour window, when
  * `next` names no window at all (a 5xx, or a 429 with no rate-limit headers).
  * Without it one such response would turn `5h none` back into `5h 0%` until
- * the seat's next good answer.
+ * the seat's next good answer. The measurements are kept whenever `next` did
+ * not state them: a response that leaves a header out does not invalidate
+ * what an earlier one stated. Each measurement keeps the reset of the window
+ * it was taken in (`MeasuredUtil.reset`), apart from routing's current claim
+ * and reset, and a reading already paired with its reset keeps it. The latest
+ * reset stated for each window is carried too (`stated5hReset`,
+ * `stated7dReset`). A reading with no reset of its own takes that one, or
+ * else the reset of the reading before it, and only a reset that closes the
+ * window the reading falls in: never one that closes some other window.
  */
 export function withKnownWindows(prev: RateLimitSnapshot, next: RateLimitSnapshot): RateLimitSnapshot {
-  return next.has5h === undefined && prev.has5h !== undefined ? { ...next, has5h: prev.has5h } : next;
+  let out = next.has5h === undefined && prev.has5h !== undefined ? { ...next, has5h: prev.has5h } : next;
+  const s5 = statedReset(next, '5h') || (prev.stated5hReset ?? 0);
+  const s7 = statedReset(next, '7d') || (prev.stated7dReset ?? 0);
+  if (s5 > 0) out = { ...out, stated5hReset: s5 };
+  if (s7 > 0) out = { ...out, stated7dReset: s7 };
+  const m5 = knownMeasurement(prev.measured5h, next.measured5h, s5, FIVE_HOUR_WINDOW_MS);
+  const m7 = knownMeasurement(prev.measured7d, next.measured7d, s7, WEEK_WINDOW_MS);
+  if (m5 !== next.measured5h) out = { ...out, measured5h: m5 };
+  if (m7 !== next.measured7d) out = { ...out, measured7d: m7 };
+  return out;
+}
+
+const FIVE_HOUR_WINDOW_MS = 5 * 60 * 60 * 1000;
+const WEEK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The reset `s` states for one of the seat's windows, in epoch seconds: the
+ * window's own header first, then the representative reset when the claim is
+ * that window; 0 when it states none.
+ */
+function statedReset(s: { reset5h?: number; reset7d?: number; claim: string; reset: number }, window: '5h' | '7d'): number {
+  const own = (window === '5h' ? s.reset5h : s.reset7d) ?? 0;
+  if (own > 0) return own;
+  return s.claim === (window === '5h' ? 'five_hour' : 'seven_day') && s.reset > 0 ? s.reset : 0;
+}
+
+/**
+ * The newer of two measurements of one window, with the reset of the window it
+ * was taken in. A measurement with no reset of its own takes `stated` (the
+ * latest reset stated for the window), or else the previous reading's reset,
+ * whichever first closes the window the measurement falls in.
+ */
+function knownMeasurement(prev: MeasuredUtil | undefined, next: MeasuredUtil | undefined, stated: number, windowMs: number): MeasuredUtil | undefined {
+  const m = newerMeasurement(prev, next);
+  if (!m || (m.reset ?? 0) > 0) return m;
+  const candidates = m === next ? [stated, prev?.reset ?? 0] : [stated];
+  const reset = candidates.find((r) => r > 0 && m.at >= r * 1000 - windowMs && m.at < r * 1000);
+  return reset ? { ...m, reset } : m;
+}
+
+/** The later of two measurements of one window; either may be absent. */
+function newerMeasurement(a: MeasuredUtil | undefined, b: MeasuredUtil | undefined): MeasuredUtil | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return b.at >= a.at ? b : a;
 }
 
 /**
@@ -927,6 +1023,18 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
   }
   // A header that is missing and one that is empty both read ''.
   const sent = (key: string) => get(key).trim() !== '';
+  const now = Date.now();
+  // What this response measured, apart from the 0 a missing header reads as.
+  const reset5h = parseInt(get('5h-reset'), 10) || 0;
+  const reset7d = parseInt(get('7d-reset'), 10) || 0;
+  const reset = parseInt(get('reset')) || 0;
+  // A measurement carries the reset this response stated for its window.
+  const measured = (key: string, windowReset: number): MeasuredUtil | undefined => {
+    const n = parseFloat(get(key));
+    return sent(key) && Number.isFinite(n) ? { util: n, at: now, ...(windowReset > 0 ? { reset: windowReset } : {}) } : undefined;
+  };
+  const measured5h = measured('5h-utilization', statedReset({ reset5h, claim, reset }, '5h'));
+  const measured7d = measured('7d-utilization', statedReset({ reset7d, claim, reset }, '7d'));
   const has5h = ['5h-utilization', '5h-status', '5h-reset'].some(sent) ? true
     : ['7d-utilization', '7d-status', '7d-reset'].some(sent) ? false
       : undefined;
@@ -935,16 +1043,19 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
     util5h: parseFloat(get('5h-utilization')) || 0,
     util7d: parseFloat(get('7d-utilization')) || 0,
     ...(has5h !== undefined ? { has5h } : {}),
-    reset7d: parseInt(get('7d-reset'), 10) || 0,
+    reset7d,
+    ...(reset5h > 0 ? { reset5h } : {}),
     perModel7d,
     overageUtil: parseFloat(get('overage-utilization')) || 0,
-    claim: get('representative-claim') || 'unknown',
-    reset: parseInt(get('reset')) || 0,
+    claim,
+    reset,
     fallbackPct: parseFloat(get('fallback-percentage')) || 0,
-    updatedAt: Date.now(),
+    updatedAt: now,
     retryAfterMs: parseRetryAfterMs(headers.get('retry-after')),
     ...(boundBuckets ? { boundBuckets } : {}),
     ...(seatStatus ? { seatStatus } : {}),
+    ...(measured5h ? { measured5h } : {}),
+    ...(measured7d ? { measured7d } : {}),
   };
 }
 

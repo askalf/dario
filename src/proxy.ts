@@ -65,9 +65,11 @@ import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESS
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
 import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
+  previewCodexSeat,
   setCodexRouting,
 } from './codex-accounts.js';
-import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
+import { codexUsageView, codexUsageFor, resolveCodexUsagePollMs } from './codex-usage.js';
+import { buildUsageReport } from './usage-report.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
 import { selectPoolFallbackModels } from './pool-fallback-tier.js';
@@ -4112,6 +4114,41 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         sharedCodexAccounts: codexAccountSync ? codexAccountSync.status() : null,
         accounts,
       }));
+      return;
+    }
+
+    // Every seat's windows in one shape, Claude and Codex, with a weekly pace
+    // where the reading supports one (usage-report.ts, dario#2000). Key-gated
+    // like /accounts and /codex, and like them read from memory and the stored
+    // seats only: no upstream call, no token refresh, no credential in the
+    // answer.
+    if (urlPath === '/usage' && req.method === 'GET') {
+      const now = Date.now();
+      const codexStored = await loadAllCodexAccounts();
+      const codex = codexStored.map((a) => ({
+        alias: a.alias,
+        status: codexSeatStatus(a.alias, now, a).status,
+        usage: codexUsageFor(a.alias, codexGrantKey(a)),
+      }));
+      const report = buildUsageReport({
+        now,
+        claude: pool.all().map((a) => ({
+          alias: a.alias,
+          status: reportedAccountStatus(a, now),
+          rateLimit: a.rateLimit,
+          rateLimitTier: a.rateLimitTier,
+          seatTier: a.seatTier,
+        })),
+        codex,
+        // The seats routing would give a new conversation, read without giving
+        // them: pool.select() only reads, and previewCodexSeat is
+        // selectCodexAccount's order with no binding or hold, over the seats
+        // listed above.
+        claudeLead: pool.select()?.alias ?? null,
+        codexLead: previewCodexSeat(codexStored, now),
+      });
+      res.writeHead(200, JSON_HEADERS);
+      res.end(JSON.stringify(report));
       return;
     }
 
