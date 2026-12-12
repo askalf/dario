@@ -488,6 +488,9 @@ export interface CodexRefreshFailure {
 interface CodexRefreshFailureEntry extends CodexRefreshFailure {
   /** No further refresh attempt before this instant (ms epoch). */
   retryAt: number;
+  /** `expiresAt` and `grantedAt` of the credentials the refresh failed on, which tell them from credentials stored since. */
+  expiresAt: number;
+  grantedAt?: number;
   /** One log line per outage, not one per retry — see the log below. */
   logged: boolean;
 }
@@ -503,35 +506,42 @@ interface CodexRefreshFailureEntry extends CodexRefreshFailure {
 const REFRESH_FAILURE_TTL_MS = 60 * 1000;
 const refreshFailures = new Map<string, CodexRefreshFailureEntry>();
 
-/** Last remembered refresh failure for an alias, or null. Read-only view for
- *  the admin surface (`GET /codex`) — never triggers an upstream call.
+/** The last refresh failure of an alias that nothing has yet shown to be over,
+ *  or null. Read-only view for the admin surface (`GET /codex`): it never
+ *  triggers an upstream call.
  *
- *  Remembered means the proxy would still refuse to retry: the same
- *  `now < retryAt` test `refreshNow` applies. Past that instant the next
- *  request will try the token endpoint again, so the failure is no longer what
- *  the proxy will do with the seat and must not be reported as such (review on
- *  dario#1343: the old read returned the entry until something overwrote it,
- *  which could tell an operator to re-add a seat that was about to recover).
- *  The expired entry is dropped here so every reader agrees. */
-export function getCodexRefreshFailure(alias: string, now: number = Date.now()): CodexRefreshFailure | null {
+ *  The failure stays until one of three things shows the seat works again: a
+ *  refresh that succeeds, newer credentials stored under the alias, or the
+ *  backend accepting a request sent with those credentials or newer ones. The
+ *  end of the retry wait is not one of them: it only allows the next refresh.
+ *  `refreshRetryInMs` on the seat's state says whether the proxy is still
+ *  waiting. */
+export function getCodexRefreshFailure(alias: string): CodexRefreshFailure | null {
   const hit = refreshFailures.get(alias);
-  if (!hit) return null;
-  if (now >= hit.retryAt) {
-    refreshFailures.delete(alias);
-    return null;
-  }
-  return { at: hit.at, status: hit.status, message: hit.message };
+  return hit ? { at: hit.at, status: hit.status, message: hit.message } : null;
+}
+
+/**
+ * True when `creds` are newer than the ones a remembered failure is about: a
+ * later sign-in, or a refresh another process made. credentialsAreNewer's
+ * order, grant first: an older login's token can expire after a newer login's,
+ * and a snapshot of it must not end the newer login's failure.
+ */
+function storedSince(creds: Pick<CodexAccountCredentials, 'expiresAt' | 'grantedAt'>, failed: CodexRefreshFailureEntry): boolean {
+  return credentialsAreNewer(creds, failed);
 }
 
 export type CodexSeatStatus = 'ok' | 'cooling' | 'refresh-failed';
 
 export interface CodexSeatState {
-  /** What the proxy will do with this seat right now. */
+  /** What the proxy knows of this seat right now. */
   status: CodexSeatStatus;
   /** ms until a declined seat is offered again; 0 when it is not cooling. */
   cooldownRemainingMs: number;
-  /** The last token-endpoint rejection still remembered (about a minute), or null. */
+  /** The last token-endpoint rejection that nothing has yet shown to be over, or null. */
   lastRefreshError: CodexRefreshFailure | null;
+  /** ms the proxy still waits before it asks the token endpoint again for a seat whose refresh failed; 0 when the seat's next request will ask, and when no failure is remembered. */
+  refreshRetryInMs: number;
 }
 
 /**
@@ -543,12 +553,19 @@ export interface CodexSeatState {
  * declined it (selection is skipping it). Read from memory only — no request,
  * no refresh, no credential in the answer. An alias the proxy has never touched
  * reads `ok`, which is the truth: nothing is known against it.
+ *
+ * `stored` is the seat as it is on disk now, when the caller has it. A failure
+ * remembered against older credentials is over then, and is forgotten here, so
+ * a seat signed in again by another process reads `ok` before its next request.
  */
-export function codexSeatStatus(alias: string, now: number = Date.now()): CodexSeatState {
-  const lastRefreshError = getCodexRefreshFailure(alias, now);
+export function codexSeatStatus(alias: string, now: number = Date.now(), stored?: Pick<CodexAccountCredentials, 'expiresAt' | 'grantedAt'>): CodexSeatState {
+  const remembered = refreshFailures.get(alias);
+  if (remembered && stored && storedSince(stored, remembered)) noteRefreshRecovered(alias, 'newer credentials are stored for it');
+  const failed = refreshFailures.get(alias);
+  const lastRefreshError = getCodexRefreshFailure(alias);
   const cooldownRemainingMs = codexCooldownRemainingMs(alias);
   const status: CodexSeatStatus = lastRefreshError ? 'refresh-failed' : cooldownRemainingMs > 0 ? 'cooling' : 'ok';
-  return { status, cooldownRemainingMs, lastRefreshError };
+  return { status, cooldownRemainingMs, lastRefreshError, refreshRetryInMs: failed ? Math.max(0, failed.retryAt - now) : 0 };
 }
 
 /** Test seam — forget every remembered failure. */
@@ -556,7 +573,8 @@ export function _resetCodexRefreshFailuresForTest(): void {
   refreshFailures.clear();
 }
 
-function noteRefreshFailure(alias: string, err: unknown): CodexRefreshFailureEntry {
+function noteRefreshFailure(creds: CodexAccountCredentials, err: unknown): CodexRefreshFailureEntry {
+  const alias = creds.alias;
   const status = err instanceof CodexRefreshError ? err.status : 0;
   const raw = err instanceof CodexRefreshError
     ? err.bodySnippet
@@ -567,6 +585,8 @@ function noteRefreshFailure(alias: string, err: unknown): CodexRefreshFailureEnt
     status,
     message: raw.slice(0, 120),
     retryAt: Date.now() + REFRESH_FAILURE_TTL_MS,
+    expiresAt: creds.expiresAt,
+    grantedAt: creds.grantedAt,
     logged: previous?.logged ?? false,
   };
   if (!entry.logged) {
@@ -583,10 +603,30 @@ function noteRefreshFailure(alias: string, err: unknown): CodexRefreshFailureEnt
   return entry;
 }
 
-function noteRefreshRecovered(alias: string): void {
+/** Forget the failure remembered for `alias`. `how` is what showed that it is over, for the log. */
+function noteRefreshRecovered(alias: string, how: string): void {
   const previous = refreshFailures.get(alias);
   refreshFailures.delete(alias);
-  if (previous?.logged) console.log(`[dario] codex account ${alias}: token refresh recovered`);
+  if (previous?.logged) console.log(`[dario] codex account ${alias}: token refresh recovered (${how})`);
+}
+
+/**
+ * The backend accepted a request from `alias` sent with credentials of
+ * `sent.expiresAt` / `sent.grantedAt` at `sent.at` (ms epoch). A remembered
+ * failure is over when those credentials are newer than the ones it failed on,
+ * or are those very credentials sent strictly after the failure: the backend
+ * takes them.
+ */
+export function noteCodexSeatServed(alias: string, sent: { expiresAt: number; grantedAt?: number; at: number }): void {
+  const remembered = refreshFailures.get(alias);
+  if (!remembered) return;
+  // Newer credentials than the failed ones end it whenever they were sent. The
+  // failed credentials themselves only when sent after the failure: a send in
+  // the same millisecond may have gone out before it. An older login, still in
+  // flight from before a new sign-in, says nothing about the new one.
+  if (credentialsAreNewer(sent, remembered) || (sent.at > remembered.at && !credentialsAreNewer(remembered, sent))) {
+    noteRefreshRecovered(alias, 'the backend accepted a request');
+  }
 }
 
 /**
@@ -621,13 +661,16 @@ const inflightRefresh = new Map<string, Promise<CodexAccountCredentials>>();
  * a misleading "run `dario login`" answer to the client.
  */
 export async function getFreshCodexAccount(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
-  if (!codexAccountNeedsRefresh(creds)) {
-    // Credentials on disk are fresh again — an operator re-added the account,
-    // or another process refreshed it. Nothing to cool down anymore.
-    noteRefreshRecovered(creds.alias);
-    return creds;
-  }
-  return refreshNow(creds);
+  // Newer credentials than the ones the refresh failed on: an operator signed
+  // the seat in again from another process, or another process refreshed it.
+  const stale = refreshFailures.get(creds.alias);
+  if (stale && storedSince(creds, stale)) noteRefreshRecovered(creds.alias, 'newer credentials are stored for it');
+  if (codexAccountNeedsRefresh(creds)) return refreshNow(creds);
+  // A token that is not near its expiry is no sign that a remembered failure is
+  // over: the backend may have rejected this very token. The failure stays, so
+  // the forced refresh after the backend's next 401 waits out
+  // REFRESH_FAILURE_TTL_MS like any other instead of asking on every request.
+  return creds;
 }
 
 /**
@@ -652,7 +695,7 @@ async function refreshNow(creds: CodexAccountCredentials): Promise<CodexAccountC
   }
   const p = refreshCodexAccount(creds)
     .then((fresh) => {
-      noteRefreshRecovered(creds.alias);
+      noteRefreshRecovered(creds.alias, 'a refresh succeeded');
       return fresh;
     })
     .catch((err: unknown) => {
@@ -661,7 +704,7 @@ async function refreshNow(creds: CodexAccountCredentials): Promise<CodexAccountC
       if (err instanceof CodexSeatRemovedError) {
         throw new CodexCredentialsUnavailableError(creds.alias, { at: Date.now(), status: 0, message: err.message });
       }
-      throw new CodexCredentialsUnavailableError(creds.alias, noteRefreshFailure(creds.alias, err));
+      throw new CodexCredentialsUnavailableError(creds.alias, noteRefreshFailure(creds, err));
     })
     .finally(() => {
       inflightRefresh.delete(creds.alias);
