@@ -70,6 +70,7 @@ import { loadAntigravityProject } from './antigravity-backend.js';
 import { listBackends, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
+import { usageStatusline } from './usage-report.js';
 
 // `args` / `command` at module scope — command handlers below close over
 // `args` to read their own flags. Reading argv is harmless on import; only
@@ -2710,6 +2711,10 @@ export const FULL_HELP = `
                              --by-key splits the lifetime number per
                              consumer: named key, x-dario-consumer
                              header, or hashed user id. (v6.8)
+                             --statusline prints one line from GET
+                             /usage (each provider's lead seat, its
+                             windows and weekly pace) for Claude
+                             Code's statusLine command or any bar.
     dario compare            Read the shadow-compare log written by
                              requests carrying \`x-dario-compare\`:
                              per-model calls, success rate, median
@@ -3565,6 +3570,13 @@ async function usage() {
     : process.env['DARIO_USAGE_PORT']
       ? parseInt(process.env['DARIO_USAGE_PORT']!, 10)
       : 3456;
+  // --statusline: one line from GET /usage for Claude Code's statusLine command
+  // or any other bar (dario#2000). It always exits 0 and always prints one
+  // line, since a status bar shows whatever the command printed.
+  if (args.includes('--statusline')) {
+    process.stdout.write(await usageStatusline(port) + '\n');
+    return;
+  }
   const asJson = args.includes('--json');
   // --card / --card=<file>: write the share card (SVG) of the lifetime number.
   const cardArg = args.find(a => a === '--card' || a.startsWith('--card='));

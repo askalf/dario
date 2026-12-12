@@ -66,7 +66,8 @@ import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh
   codexSeatStatus,
   setCodexRouting,
 } from './codex-accounts.js';
-import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
+import { codexUsageView, codexUsageFor, codexHeadroom, resolveCodexUsagePollMs } from './codex-usage.js';
+import { buildUsageReport } from './usage-report.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
 import { selectPoolFallbackModels } from './pool-fallback-tier.js';
@@ -4097,6 +4098,42 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         sharedCodexAccounts: codexAccountSync ? codexAccountSync.status() : null,
         accounts,
       }));
+      return;
+    }
+
+    // Every seat's windows in one shape, Claude and Codex, with a weekly pace
+    // where the reading supports one (usage-report.ts, dario#2000). Key-gated
+    // like /accounts and /codex, and like them read from memory and the stored
+    // seats only: no upstream call, no token refresh, no credential in the
+    // answer.
+    if (urlPath === '/usage' && req.method === 'GET') {
+      const now = Date.now();
+      const codexStored = await loadAllCodexAccounts();
+      let codexLead: string | null = null;
+      let codexBest = -Infinity;
+      const codex = codexStored.map((a) => {
+        const grant = codexGrantKey(a);
+        const status = codexSeatStatus(a.alias, now, a).status;
+        const room = codexHeadroom(a.alias, now, grant);
+        if (status === 'ok' && room !== null && room > codexBest) { codexBest = room; codexLead = a.alias; }
+        return { alias: a.alias, status, usage: codexUsageFor(a.alias, grant) };
+      });
+      const best = pool.size > 0 ? pool.status().bestAccount : 'none';
+      const report = buildUsageReport({
+        now,
+        claude: pool.all().map((a) => ({
+          alias: a.alias,
+          status: reportedAccountStatus(a, now),
+          rateLimit: a.rateLimit,
+          rateLimitTier: a.rateLimitTier,
+          seatTier: a.seatTier,
+        })),
+        codex,
+        claudeLead: best === 'none' ? null : best,
+        codexLead,
+      });
+      res.writeHead(200, JSON_HEADERS);
+      res.end(JSON.stringify(report));
       return;
     }
 
