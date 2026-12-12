@@ -8,13 +8,16 @@
 // routes are untouched; with the guard off nothing changes.
 //
 // count_tokens and Claude Code's quota probe pass without the line only on a
-// claude-* model dario sends to Anthropic as written, with no fallback, and the
-// probe goes upstream with its max_tokens 1. A request pinned to a seat with
-// the admin token (`dario accounts check`) passes too.
+// claude-* model that every dispatch decision sends to Anthropic, with no
+// fallback and no shadow comparison, and the probe goes upstream with its
+// max_tokens 1. A request pinned to a seat with the admin token (`dario
+// accounts check`) passes too.
 //
 // Hermetic: real proxies on loopback, HOME in a mkdtemp'd dir with one pool
-// seat and a keys file, fetchImpl for Anthropic.
+// seat, one ChatGPT seat and a keys file, fetchImpl for Anthropic, a local
+// stub for the ChatGPT backend that counts every generation it is asked for.
 
+import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,7 +39,33 @@ const OVERRIDE_PORT = await freePort();
 const ALIAS_PORT = await freePort();
 const CREDITS_PORT = await freePort();
 const PIN_PORT = await freePort();
+const PASS_PORT = await freePort();
+const CODEX_PORT = await freePort();
 const ADMIN_TOKEN = 'admin-token-for-the-test';
+// The ChatGPT seat lists a GPT model and, to reach the routing decision, one claude-* name.
+const CODEX_SLUGS = ['gpt-5.6-sol', 'claude-codex-listed'];
+const codex = { responses: 0 };
+const codexStub = createServer((req, res) => {
+  if (req.url.startsWith('/models')) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ models: CODEX_SLUGS.map((slug) => ({ slug, visibility: 'list' })) }));
+    return;
+  }
+  if (req.url.startsWith('/responses')) {
+    req.on('data', () => {});
+    req.on('end', () => {
+      codex.responses++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"type":"response.created","response":{"id":"resp_1"}}\n\n');
+      res.write('data: {"type":"response.output_text.delta","delta":"hi from codex"}\n\n');
+      res.write('data: {"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}\n\n');
+      res.end();
+    });
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise((r) => codexStub.listen(CODEX_PORT, '127.0.0.1', r));
 
 const tmpHome = await mkdtemp(join(tmpdir(), 'dario-cc-only-'));
 process.env.HOME = tmpHome;
@@ -47,11 +76,16 @@ delete process.env.DARIO_API_KEY;
 delete process.env.DARIO_CLAUDE_CODE_ONLY;
 delete process.env.DARIO_ADMIN;
 delete process.env.DARIO_ADMIN_TOKEN;
+process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
 
 await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
 await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify({
   alias: 'main', accessToken: 'claude-access-token', refreshToken: 'claude-refresh-token',
   expiresAt: Date.now() + 6 * 3_600_000, scopes: ['user:inference'], deviceId: 'dev-1', accountUuid: 'uuid-1',
+}));
+await mkdir(join(tmpHome, '.dario', 'codex-accounts'), { recursive: true });
+await writeFile(join(tmpHome, '.dario', 'codex-accounts', 'live.json'), JSON.stringify({
+  alias: 'live', accessToken: 'codex-access-token', refreshToken: 'codex-refresh-token', expiresAt: Date.now() + 6 * 3_600_000,
 }));
 
 const { carriesCCBillingLine } = await import('../dist/cc-template.js');
@@ -206,7 +240,17 @@ delete process.env.DARIO_CLAUDE_CODE_ONLY;
 await startProxy({ ...common, port: KEY_PORT });
 // --model sends every request to a GPT model; an alias sends claude-sonnet-5 to one.
 await startProxy({ ...common, port: OVERRIDE_PORT, claudeCodeOnly: true, model: 'gpt-5.6-sol' });
-await startProxy({ ...common, port: ALIAS_PORT, claudeCodeOnly: true, modelAliases: { 'claude-sonnet-5': 'gpt-5.6-sol' } });
+// Aliases from claude-* names to every provider prefix dispatch honours, and one to claude: itself.
+const VIA = ['codex', 'chatgpt', 'openai', 'openrouter', 'groq', 'minimax', 'compat', 'local', 'grok', 'xai', 'antigravity'];
+await startProxy({
+  ...common, port: ALIAS_PORT, claudeCodeOnly: true,
+  modelAliases: {
+    'claude-sonnet-5': 'gpt-5.6-sol',
+    ...Object.fromEntries(VIA.map((p) => [`claude-via-${p}`, `${p}:claude-example`])),
+    'claude-via-claude': 'claude:claude-sonnet-5',
+  },
+});
+await startProxy({ ...common, port: PASS_PORT, claudeCodeOnly: true, passthrough: true });
 // The seat always answers 429; the chain names a credits rung, served on its key.
 const credits = { calls: 0 };
 const seat429 = { calls: 0, last: null };
@@ -243,7 +287,7 @@ process.env.DARIO_ADMIN_TOKEN = ADMIN_TOKEN;
 await startProxy({ ...common, port: PIN_PORT, claudeCodeOnly: true });
 delete process.env.DARIO_ADMIN;
 delete process.env.DARIO_ADMIN_TOKEN;
-for (const port of [OFF_PORT, ON_PORT, ENV_PORT, KEY_PORT, OVERRIDE_PORT, ALIAS_PORT, CREDITS_PORT, PIN_PORT]) {
+for (const port of [OFF_PORT, ON_PORT, ENV_PORT, KEY_PORT, OVERRIDE_PORT, ALIAS_PORT, CREDITS_PORT, PIN_PORT, PASS_PORT]) {
   for (let i = 0; i < 50; i++) {
     try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); }
   }
@@ -256,7 +300,7 @@ const post = async (port, path, body, key, extra = {}) => {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* the checks report it */ }
-  return { status: res.status, marker: res.headers.get('x-dario-upstream-rejection'), json, text };
+  return { status: res.status, marker: res.headers.get('x-dario-upstream-rejection'), compare: res.headers.get('x-dario-compare-requested'), json, text };
 };
 const refused = (r) => r.status === 403 && r.marker === 'claude_code_only';
 const show = (r) => `${r.status} ${r.marker} ${r.text.slice(0, 200)}`;
@@ -370,19 +414,77 @@ header('--claude-code-only: the exemptions hold only on Anthropic');
   check('none went upstream', anthropic.calls === before, `calls ${before} → ${anthropic.calls}`);
 }
 
+header('--claude-code-only: held to the provider dispatch picks, not the name');
+{
+  const before = anthropic.calls;
+  const codexBefore = codex.responses;
+  // Each alias target names a claude-* model behind a provider prefix: the name
+  // reads as Claude, the prefix picks another provider.
+  for (const p of VIA) {
+    const model = `claude-via-${p}`;
+    const probe = await post(ALIAS_PORT, '/v1/messages', { ...PROBE, model });
+    check(`quota probe aliased to ${p}:claude-example → 403`, refused(probe), show(probe));
+    const ct = await post(ALIAS_PORT, '/v1/messages/count_tokens', { ...COUNT, model });
+    check(`count_tokens aliased to ${p}:claude-example → 403`, refused(ct), show(ct));
+  }
+  // No prefix and no alias: the ChatGPT seat lists this claude-* name, so the
+  // routing decision picks it.
+  const listed = await post(ON_PORT, '/v1/messages', { ...PROBE, model: 'claude-codex-listed' });
+  check('quota probe naming a claude-* model the ChatGPT seat lists → 403', refused(listed), show(listed));
+  const listedCt = await post(ON_PORT, '/v1/messages/count_tokens', { ...COUNT, model: 'claude-codex-listed' });
+  check('count_tokens naming it → 403', refused(listedCt), show(listedCt));
+  check('...saying the exemption is for Anthropic only', (listedCt.json?.error?.message ?? '').includes('sends to Anthropic as written'), listedCt.text.slice(0, 300));
+  check('none went upstream, to Anthropic or to the ChatGPT seat', anthropic.calls === before && codex.responses === codexBefore,
+    `anthropic ${before} → ${anthropic.calls}, codex ${codexBefore} → ${codex.responses}`);
+  await served('control: quota probe aliased to claude:claude-sonnet-5', ALIAS_PORT, '/v1/messages', { ...PROBE, model: 'claude-via-claude' });
+  check('...goes up as claude-sonnet-5 with max_tokens 1', anthropic.last?.body?.model === 'claude-sonnet-5' && anthropic.last?.body?.max_tokens === 1, JSON.stringify(anthropic.last?.body));
+  await served('control: count_tokens aliased to claude:claude-sonnet-5', ALIAS_PORT, '/v1/messages/count_tokens', { ...COUNT, model: 'claude-via-claude' });
+}
+
+header('--claude-code-only: no shadow comparison beside an exempt request');
+{
+  const compare = { 'x-dario-compare': 'gpt-5.6-sol' };
+  const codexBefore = codex.responses;
+  let before = anthropic.calls;
+  const ct = await post(ON_PORT, '/v1/messages/count_tokens', COUNT, undefined, compare);
+  check('count_tokens with x-dario-compare → 200, no comparison requested', ct.status === 200 && ct.compare === null, show(ct));
+  check('...its only upstream call is Anthropic\'s count_tokens', anthropic.calls === before + 1 && anthropic.last?.url.includes('/v1/messages/count_tokens'), `calls ${before} → ${anthropic.calls}`);
+  before = anthropic.calls;
+  const probe = await post(ON_PORT, '/v1/messages', PROBE, undefined, compare);
+  check('quota probe with x-dario-compare → 200, no comparison requested', probe.status === 200 && probe.compare === null, show(probe));
+  check('...its only upstream call is Anthropic\'s, with max_tokens 1', anthropic.calls === before + 1 && anthropic.last?.body?.max_tokens === 1, `calls ${before} → ${anthropic.calls}`);
+  // The control runs the comparison beside a Claude Code request; it is not
+  // awaited by the request, so wait for the stub to see it.
+  const cc = await post(ON_PORT, '/v1/messages', MAIN, undefined, compare);
+  for (let i = 0; i < 50 && codex.responses === codexBefore; i++) await sleep(100);
+  check('control: a Claude Code request with x-dario-compare gets its comparison', cc.status === 200 && cc.compare === 'gpt-5.6-sol' && codex.responses === codexBefore + 1,
+    `${show(cc)} compare ${cc.compare} codex ${codexBefore} → ${codex.responses}`);
+}
+
 header('--claude-code-only: no fallback for an exempt request');
 {
   // The seat answers 429. A Claude Code request then goes to the credits rung;
   // the probe and count_tokens get the seat's answer and nothing else.
+  const rateLimited = (r) => r.status === 429 && r.json?.error?.type === 'rate_limit_error';
   const probe = await post(CREDITS_PORT, '/v1/messages', PROBE);
-  check('probe, seat 429 mid-flight → not served by the credits rung', probe.status !== 200 && credits.calls === 0, `${show(probe)} credits ${credits.calls}`);
-  check('...after going to the seat with max_tokens 1', seat429.calls >= 1 && seat429.last?.body?.max_tokens === 1, JSON.stringify(seat429.last?.body));
+  check('probe, seat 429 mid-flight → the seat\'s 429, not the credits rung', rateLimited(probe) && credits.calls === 0, `${show(probe)} credits ${credits.calls}`);
+  check('...after going to the seat with max_tokens 1', seat429.calls === 1 && seat429.last?.body?.max_tokens === 1, `${seat429.calls} ${JSON.stringify(seat429.last?.body)}`);
   const again = await post(CREDITS_PORT, '/v1/messages', PROBE);
-  check('probe, seat parked → not served by the credits rung', again.status !== 200 && credits.calls === 0, `${show(again)} credits ${credits.calls}`);
+  check('probe, seat parked → dario\'s 429 (pool_parked), not the credits rung', rateLimited(again) && again.json?.reason === 'pool_parked' && credits.calls === 0, `${show(again)} credits ${credits.calls}`);
   const ct = await post(CREDITS_PORT, '/v1/messages/count_tokens', COUNT);
-  check('count_tokens, seat parked → not served by the credits rung', ct.status !== 200 && credits.calls === 0, `${show(ct)} credits ${credits.calls}`);
+  check('count_tokens, seat parked → dario\'s 429 (pool_parked), not the credits rung', rateLimited(ct) && ct.json?.reason === 'pool_parked' && credits.calls === 0, `${show(ct)} credits ${credits.calls}`);
+  check('neither parked request reached the seat', seat429.calls === 1, String(seat429.calls));
   const cc = await post(CREDITS_PORT, '/v1/messages', MAIN);
   check('control: a Claude Code request is served by the credits rung', cc.status === 200 && credits.calls === 1 && cc.text.includes('hi from credits'), `${show(cc)} credits ${credits.calls}`);
+}
+
+header('--claude-code-only under --passthrough: the probe goes up exactly as written');
+{
+  await served('quota probe', PASS_PORT, '/v1/messages', PROBE);
+  check('...max_tokens 1 and the client\'s own metadata, as passthrough sends every body',
+    anthropic.last?.body?.max_tokens === 1 && JSON.stringify(anthropic.last?.body) === JSON.stringify(PROBE), JSON.stringify(anthropic.last?.body));
+  const r = await post(PASS_PORT, '/v1/messages', SDK);
+  check('a plain SDK request → 403', refused(r), show(r));
 }
 
 header('--claude-code-only: dario accounts check (a seat pin with the admin token)');
@@ -425,5 +527,6 @@ header('per key: only the key that carries it');
   check('cc key + count_tokens naming a GPT model → 403', refused(gpt), show(gpt));
 }
 
+codexStub.close();
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

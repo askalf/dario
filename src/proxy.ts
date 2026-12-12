@@ -5113,13 +5113,40 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // arrived; an OpenAI-shaped or Responses body never carries the line.
       //
       // count_tokens and Claude Code's quota probe pass without the line only
-      // when they will reach Anthropic as written: a claude-* model that no
-      // provider prefix, alias, --model or --fast-model sends anywhere else
-      // (the resolution budgetModelsFor shares with routing), and with every
-      // fallback off, since a ChatGPT seat answers either one by generating.
-      // The probe also skips the template build below, which would raise its
-      // max_tokens 1 to dario's default.
+      // when they will reach Anthropic as written, since a ChatGPT seat answers
+      // either one by generating. Here, the name: a claude-* model that goes up
+      // as a claude-* model after aliases, --model and --fast-model
+      // (budgetModelsFor). Then the provider itself: `anthropicOnly` holds the
+      // request to it at every dispatch decision below (the Grok and
+      // Antigravity blocks, the provider prefix, the routing decision), each
+      // refusing it where it would pick another provider; every fallback is
+      // off and no shadow comparison runs beside it. The probe also skips the
+      // template build below, which would raise its max_tokens 1 to dario's
+      // default.
       let ccOnlyExemption: ClaudeCodeOnlyExemption | null = null;
+      // The refusal for a request held to Anthropic, or null for any other.
+      let anthropicOnly: string | null = null;
+      const refuseNotClaudeCode = (message: string, why: string): void => {
+        requestCount++;
+        console.log(`[dario] #${requestCount} refused: ${why}`);
+        writeLogLine(logFileStream, {
+          ts: new Date().toISOString(), req: requestCount,
+          method: req.method ?? '', path: urlPath, status: 403, reject: 'claude-code-only',
+          ...(requestAuth.key ? { consumer: requestAuth.key.name } : {}),
+        });
+        res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': CLAUDE_CODE_ONLY_REFUSED });
+        res.end(JSON.stringify(
+          isOpenAI
+            ? { error: { message, type: 'permission_error', param: null, code: CLAUDE_CODE_ONLY_REFUSED } }
+            : { type: 'error', error: { type: 'permission_error', message } },
+        ));
+      };
+      /** True when the request was held to Anthropic and `provider` is not it: refused, answered. */
+      const heldFrom = (provider: string): boolean => {
+        if (anthropicOnly === null) return false;
+        refuseNotClaudeCode(anthropicOnly, `${ccOnlyExemption} without a Claude Code billing line would go to ${provider}, not Anthropic (claude-code-only)`);
+        return true;
+      };
       {
         const guardKey = requestAuth.key?.claudeCodeOnly ? requestAuth.key.name : null;
         const guardModel = typeof parsedBody?.model === 'string' ? parsedBody.model.trim() : '';
@@ -5138,25 +5165,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           seatPinned: pinnedAccount !== null,
         });
         if (verdict.kind === 'refuse') {
-          requestCount++;
-          console.log(`[dario] #${requestCount} refused: not a Claude Code request (${guardKey !== null && !claudeCodeOnly ? `key "${guardKey}" is` : 'this proxy is'} claude-code-only)`);
-          writeLogLine(logFileStream, {
-            ts: new Date().toISOString(), req: requestCount,
-            method: req.method ?? '', path: urlPath, status: 403, reject: 'claude-code-only',
-            ...(requestAuth.key ? { consumer: requestAuth.key.name } : {}),
-          });
-          res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': CLAUDE_CODE_ONLY_REFUSED });
-          res.end(JSON.stringify(
-            isOpenAI
-              ? { error: { message: verdict.message, type: 'permission_error', param: null, code: CLAUDE_CODE_ONLY_REFUSED } }
-              : { type: 'error', error: { type: 'permission_error', message: verdict.message } },
-          ));
+          refuseNotClaudeCode(verdict.message, `not a Claude Code request (${guardKey !== null && !claudeCodeOnly ? `key "${guardKey}" is` : 'this proxy is'} claude-code-only)`);
           return;
         }
         if (verdict.kind === 'exempt') {
           ccOnlyExemption = verdict.exemption;
-          // A pin never falls back anyway; the other two must not.
+          // A pin goes to its Claude seat or is refused, and never falls back;
+          // the other two are held to Anthropic and must not fall back either.
           if (verdict.exemption !== 'seat_pin') {
+            anthropicOnly = verdict.elsewhere;
             const none: ModelAllows = () => false;
             fallbackAllows = none;
             fallbackPolicy = { allows: none, claude: none, credits: none };
@@ -5289,6 +5306,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       const grokTargets = grokNames.map(grokTargetOf);
       const grokTarget = grokTargets.find((t) => t?.prefixed) ?? grokTargets[0] ?? null;
       if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
+        if (heldFrom('Grok')) return;
         // The 503s this block answers itself, in the shape a chat completions client reads.
         const grokUnavailable = (message: string, extraHeaders: Record<string, string> = {}, account?: string): void => {
           res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extraHeaders });
@@ -5397,6 +5415,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         .map((name) => parseAntigravityModel(name) ?? parseAntigravityModel(applyModelAlias(name, modelAliases) ?? name))
         .find((model) => model !== null) ?? null;
       if (parsedBody !== null && antigravityModel !== null) {
+        if (heldFrom('Antigravity')) return;
         requestCount++;
         const refuse = (status: number, message: string, type: string, code: string, extra: Record<string, string> = {}): void => {
           res.writeHead(status, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extra });
@@ -5576,6 +5595,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           }
         } catch { /* not JSON — fall through */ }
       }
+      // A provider the prefix or --model forced, after aliases: the one routing
+      // below will honour.
+      if (forcedProvider !== null && forcedProvider !== 'claude' && heldFrom(forcedProvider === 'codex' ? 'a ChatGPT seat' : 'the openai-compatible backend')) return;
 
       // Shadow compare (v6.0.0) — the full rationale is in compare.ts. Armed
       // per request by `x-dario-compare: <model>`, it runs the same prompt past
@@ -5609,7 +5631,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         keyDefaultEffort && thinkingToReasoningEffort(parsedBody?.thinking as AnthropicThinkingConfig | undefined) === undefined
           ? keyDefaultEffort : undefined;
 
-      const compareTarget = readCompareTarget(req.headers as unknown as Record<string, unknown>);
+      // Never beside a request held to Anthropic: the comparison is a ChatGPT
+      // generation of the same prompt.
+      const compareAsked = readCompareTarget(req.headers as unknown as Record<string, unknown>);
+      if (compareAsked && anthropicOnly !== null) {
+        console.log(`[dario] #${requestCount} compare vs ${compareAsked} skipped: ${ccOnlyExemption} passed claude-code-only on Anthropic alone`);
+      }
+      const compareTarget = anthropicOnly === null ? compareAsked : null;
       if (compareTarget) {
         const compareShape = isOpenAI ? ('openai' as const) : ('anthropic' as const);
         // Snapshot the body NOW. `body` is reassigned later by the codex→Claude
@@ -5797,6 +5825,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             poolFallbackModel: requestPoolFallbackModel,
             poolSize: pool.size,
           });
+          if (decision.provider !== 'claude' && heldFrom(decision.provider === 'codex' ? 'a ChatGPT seat' : 'the openai-compatible backend')) return;
           // A pin names a Claude POOL seat, so it is only meaningful for a request
           // this proxy would dispatch through that pool. Provider routing happens
           // here, BEFORE selectPoolAccount(), so a pinned request naming a Codex or

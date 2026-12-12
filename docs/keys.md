@@ -165,18 +165,24 @@ Three requests pass without the line:
   user message whose content is the string `quota`, nothing but `model`,
   `max_tokens`, `messages` and `metadata`). dario sends it as written,
   `max_tokens` 1 included, with only `metadata.user_id` set to the seat's, so
-  it buys a caller one output token and nothing else.
+  it buys a caller one output token and nothing else. Under `--passthrough`,
+  which forwards every body as the client wrote it, the client's own
+  `metadata` goes up too.
 - `dario accounts check`. Its requests are pinned to a seat with
   `x-dario-account` and carry the admin token, a stronger credential than the
   billing line, and a pinned request goes to that one Claude seat or is
   refused.
 
-The first two pass only on their way to Anthropic as written: a `claude-*`
-model that no provider prefix, `--model-alias`, `--model` or `--fast-model`
-sends to another provider, and with every fallback off, since a ChatGPT seat
-answers either one by generating. A seat at its limit answers them with its
-own `429`; a token count or probe naming any other model is refused like any
-other request.
+The first two pass only on their way to Anthropic as written, since a ChatGPT
+seat answers either one by generating. The model must be `claude-*` and go up
+as `claude-*` after `--model-alias`, `--model` and `--fast-model`. Then the
+request is held to the provider dispatch actually picks: where a provider
+prefix (on the model or on an alias target, `codex:` or `openai:` alike), a
+Grok or Antigravity route, or a ChatGPT seat that lists the model would take
+it, it is refused instead. Every fallback is off, and no shadow comparison
+(`x-dario-compare`) runs beside it. A seat at its limit answers them with
+`429`, the seat's own or dario's once the seat is parked, as with no fallback
+configured.
 
 This catches an accident, not an attacker. The billing line is request text,
 and a client that copies it gets through. What keeps other clients out is a

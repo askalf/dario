@@ -21,9 +21,10 @@
  *   - count_tokens, and Claude Code's quota probe (isClaudeCodeQuotaProbe), the
  *     one request a session sends without the line (checked against a live
  *     Claude Code 2.1.346: every other request it sent carried it). Each only
- *     for a claude-* model dario sends to Anthropic as that model, and with
- *     every fallback off, so neither can end up generating somewhere else; the
- *     probe goes up as the client wrote it, max_tokens 1 included (proxy.ts).
+ *     for a claude-* model that every dispatch decision sends to Anthropic,
+ *     with every fallback and any shadow comparison off, so neither can end up
+ *     generating somewhere else; the probe goes up as the client wrote it,
+ *     max_tokens 1 included (proxy.ts).
  *   - a request pinned to a seat with the admin token (seat-pin.ts), which is
  *     what `dario accounts check` sends: it carries a stronger credential than
  *     the billing line, and a pin goes to that one Claude seat or nowhere.
@@ -69,11 +70,13 @@ export type ClaudeCodeOnlyExemption = 'count_tokens' | 'quota_probe' | 'seat_pin
 /**
  * The guard's verdict on one request. `exempt` is served on the guard's
  * terms: a count_tokens or quota_probe exemption holds only on Anthropic, with
- * no fallback (proxy.ts denies every one for it).
+ * no fallback and no shadow comparison (proxy.ts), and `elsewhere` is the
+ * refusal for the request if a dispatch decision would send it to another
+ * provider after all.
  */
 export type ClaudeCodeOnlyVerdict =
   | { kind: 'serve' }
-  | { kind: 'exempt'; exemption: ClaudeCodeOnlyExemption }
+  | { kind: 'exempt'; exemption: ClaudeCodeOnlyExemption; elsewhere: string }
   | { kind: 'refuse'; message: string };
 
 /** Which model route the request came in on: the two the exemptions name, or any other. */
@@ -84,11 +87,12 @@ const SERVE: ClaudeCodeOnlyVerdict = { kind: 'serve' };
 /**
  * `proxyOn` is the proxy-wide setting; `keyName` names the request's key when
  * that key carries the guard. `anthropicBound` is true when the request names a
- * claude-* model that dario sends to Anthropic as a claude-* model: no provider
- * prefix, alias, --model or --fast-model sends it to another provider. Without
- * it neither count_tokens nor the probe is exempt, since another provider's
- * route would answer either by generating. `seatPinned` is a request pinned to
- * a seat with a valid admin token.
+ * claude-* model that goes upstream as a claude-* model after aliases, --model
+ * and --fast-model, with no server-wide provider other than Claude. Without it
+ * neither count_tokens nor the probe is exempt. It is the first gate only: the
+ * caller also holds an exempt request to the provider dispatch actually picks
+ * (proxy.ts), and refuses it with `elsewhere` if that is not Anthropic.
+ * `seatPinned` is a request pinned to a seat with a valid admin token.
  */
 export function claudeCodeOnlyVerdict(
   body: Record<string, unknown> | null | undefined,
@@ -104,11 +108,12 @@ export function claudeCodeOnlyVerdict(
     ? { kind: 'proxy' }
     : opts.keyName ? { kind: 'key', name: opts.keyName } : null;
   if (!source || carriesCCBillingLine(body)) return SERVE;
-  if (opts.seatPinned) return { kind: 'exempt', exemption: 'seat_pin' };
+  const elsewhere = claudeCodeOnlyMessage(source, true);
+  if (opts.seatPinned) return { kind: 'exempt', exemption: 'seat_pin', elsewhere };
   const shaped: ClaudeCodeOnlyExemption | null = opts.route === 'count_tokens'
     ? 'count_tokens'
     : opts.route === 'messages' && isClaudeCodeQuotaProbe(body) ? 'quota_probe' : null;
-  if (shaped && opts.anthropicBound) return { kind: 'exempt', exemption: shaped };
+  if (shaped && opts.anthropicBound) return { kind: 'exempt', exemption: shaped, elsewhere };
   return { kind: 'refuse', message: claudeCodeOnlyMessage(source, shaped !== null) };
 }
 
