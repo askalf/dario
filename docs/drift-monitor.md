@@ -173,8 +173,9 @@ It dispatches `cc-drift-template-watch.yml` with the new version as
   fail first. It reads the signature of a build that is already published,
   so a release signed with a new key can reach the watcher between two
   daily runs. `live-test.yml` uses the same fetch for a pull request that
-  claims a `maxTested` newer than the runner's Claude Code, and there a
-  refusal fails the check.
+  claims a `maxTested` newer than the runner's Claude Code, and for one that
+  raises `maxTested` whenever the runner holds any other version, and there a
+  refusal fails the check (see [The maxTested gate](#the-maxtested-gate)).
 - **The shape changed (exit 2).** The rebake PR also moves `maxTested`, lists
   the version in `test/compat-pinned.json` and carries the release note for
   the bump (`rebake-release-prep.mjs --carry-range`). `cc-drift-watch.yml`
@@ -203,6 +204,48 @@ While a rebake PR carries the bump, `cc-drift-watch.yml` does not mark the
 version as checked. Its next hourly run looks again: clean once the PR has
 merged, which closes the drift issue, and back to the dispatch if the PR was
 closed without merging.
+
+### The maxTested gate
+
+A pull request that raises `SUPPORTED_CC_RANGE.maxTested` passes `live-test`
+only when `scripts/check-wire-drift.mjs`, run on the PR head's own code, finds
+no drift against exactly the claimed Claude Code. `live-test` is a required
+check, so this holds for every way a claim reaches `master`: the
+`bot/cc-drift-v*` PR, a rebake that carries the bump, and a PR written by
+hand. Before it, a `bot/cc-drift-v*` bump merged on the unit suite, the
+static scan and `live-test`'s other stages; the wire check ran against the new
+version only after the merge, on the hourly watcher, and only once the runner
+had been brought up to it.
+
+- **Which runs.** `scripts/max-tested-wire-gate.mjs claim` compares the claim
+  at the PR's base commit (read through the API) with the head's. A raise runs
+  the stage; an unchanged or lowered claim does not. A base that cannot be read
+  counts as a raise, so the stage runs.
+- **Which binary.** For a raise, `live-test` fetches the claimed build through
+  `scripts/cc-verified-fetch.mjs` whenever the runner's `claude` reports any
+  other version, newer included. The earlier stages (the OAuth detector among
+  them) then run against that build too.
+- **What passes.** `scripts/max-tested-wire-gate.mjs verdict` passes only a run
+  that exited 0, reports `drift: false` with no finding, and measured the
+  claimed version. A clean run against another version fails: it vouches for
+  nothing about this claim. The check spawns `claude` against a loopback stub
+  with a stub key, so it needs no credential and runs in `live-test`'s
+  scrubbed, non-root environment.
+- **What it covers.** The per-model `anthropic-beta` sets, the header set and
+  values, the body key order and the `cch` gate, as the hourly watcher does.
+  It does not cover the tools Claude Code offers: a tool the template restores
+  from the bundle (platform-only, interactive-only, config-scoped, deferred)
+  is checked by name in the binary scan, and nothing confirms it is still
+  offered.
+- **When the runner is offline.** `live-test` runs on the `dario-exec` row.
+  With the row down the check stays queued, `fleet/verify` reads `Waiting on
+  required CI`, and nothing merges. GitHub fails a job that waits a day for a
+  runner; the PR then shows `live-test` red, and a re-run, or a dispatch of
+  `live-test.yml` with the PR number, starts it again once the row is back.
+- **What it trusts.** The stage, like the rest of `live-test`, runs the PR
+  head's copy of the workflow and the scripts, so it is a check on the code
+  under review and not a lock against it. Fork PRs get no `live-test` run and
+  stay with the operator.
 
 ## The rebake PR
 

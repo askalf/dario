@@ -80,6 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)"
+          base="$(gh pr view "$PR" --repo "$REPO" --json baseRefOid --jq .baseRefOid)"
           cross="$(gh pr view "$PR" --repo "$REPO" --json isCrossRepository --jq .isCrossRepository)"
           author="$(gh pr view "$PR" --repo "$REPO" --json author --jq .author.login)"
           # Belt and braces for the dispatch path, which bypasses the `if` above.
@@ -87,8 +88,7 @@ jobs:
             echo "::error::PR #$PR is a fork PR — refusing to execute its code on the self-hosted runner"
             exit 1
           fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "author=$author" >> "$GITHUB_OUTPUT"
+          { echo "sha=$sha"; echo "base=$base"; echo "author=$author"; } >> "$GITHUB_OUTPUT"
           echo "testing $REPO#$PR @$sha by $author"
 
       - uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
@@ -106,8 +106,10 @@ jobs:
       # unrelated to the PR (seen on dario#1081). Nothing here may read, copy,
       # or rotate the runner's credentials — DARIO_IGNORE_CC_CREDENTIALS=1 is
       # load-bearing (local dario runs rotate the CC OAuth refresh token).
-      - name: "Stages: install, build, cc-detect, cli, doctor"
+      - name: "Stages: install, build, cc-detect, cli, doctor, wire"
         id: stages
+        env:
+          BASE: ${{ steps.pr.outputs.base }}
         run: |
           set +e -uo pipefail   # GitHub runs bash -e; stages record their own exit codes
           WT_HOME="$(mktemp -d)"; echo "WT_HOME=$WT_HOME" >> "$GITHUB_ENV"
@@ -128,8 +130,20 @@ jobs:
           # from the source; the package name is fixed.
           cc_fail=""
           claimed="$(grep -oE "maxTested: '[0-9]+\.[0-9]+\.[0-9]+'" src/live-fingerprint.ts | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
-          if [ -n "$claimed" ] && [ -n "$runner_cc" ] && [ "$claimed" != "$runner_cc" ] \
-             && [ "$(printf '%s\n%s\n' "$runner_cc" "$claimed" | sort -V | tail -1)" = "$claimed" ]; then
+          # Does this PR raise maxTested? Then the wire stage below has to pass against exactly the
+          # claimed Claude Code (scripts/max-tested-wire-gate.mjs). The base's claim is read through
+          # the API at the base commit; a base that cannot be read counts as a raise, so the stage runs.
+          gh api "repos/$REPO/contents/src/live-fingerprint.ts?ref=$BASE" -H 'Accept: application/vnd.github.raw' \
+            > "$WT_HOME/base-live-fingerprint.ts" 2> /dev/null || : > "$WT_HOME/base-live-fingerprint.ts"
+          claim="$(node scripts/max-tested-wire-gate.mjs claim "$WT_HOME/base-live-fingerprint.ts" src/live-fingerprint.ts 2> /dev/null || echo '{}')"
+          raises="$(printf '%s' "$claim" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).raises === true' 2> /dev/null || echo false)"
+          echo "maxTested: $(printf '%s' "$claim" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).reason ?? "unread"' 2> /dev/null || echo unread)"
+          echo "raises=$raises" >> "$GITHUB_OUTPUT"
+          # A claim newer than the runner's CC is fetched, as it always was. A raise is fetched
+          # whenever the runner holds any other version, newer included, or none: the wire stage
+          # vouches for one version, and a clean run against a different one says nothing about it.
+          if [ -n "$claimed" ] && [ "$claimed" != "$runner_cc" ] \
+             && { [ "$raises" = true ] || { [ -n "$runner_cc" ] && [ "$(printf '%s\n%s\n' "$runner_cc" "$claimed" | sort -V | tail -1)" = "$claimed" ]; }; }; then
             # A claim the run cannot exercise fails it: falling back to the runner's
             # older CC would pass the check on a version the PR does not claim.
             installed=""
@@ -145,7 +159,7 @@ jobs:
             fi
             if [ -n "$fetched" ] && [ "$installed" = "$claimed" ]; then
               CC_PATH="$(readlink -f "$fetched")"
-              echo "runner CC ${runner_cc} is below the claimed maxTested ${claimed}: testing against ${claimed}, fetched and verified into this run's HOME"
+              echo "runner CC ${runner_cc:-<none>} is not the claimed maxTested ${claimed}: testing against ${claimed}, fetched and verified into this run's HOME"
             elif [ -z "$fetched" ]; then
               cc_fail="claude-code@${claimed} could not be fetched and verified: $(head -c 200 "$WT_HOME/cc-fetch.err" 2>/dev/null | tr -d '\r\n')"
               echo "::error::${cc_fail}; the claimed maxTested cannot be exercised"
@@ -212,6 +226,25 @@ jobs:
               echo "doctor: FAIL (exit $drc)" | tee -a "$report"
               printf '%s\n' "$dout" | tail -40 | sed 's/^/    /' | tee -a "$report"
               fail="${fail:+$fail,}doctor"
+            fi
+          fi
+          # A PR that raises maxTested passes only when scripts/check-wire-drift.mjs, run on this
+          # head's code, finds no drift against exactly the claimed Claude Code: the per-model betas,
+          # the header set and values, the body key order and the cch gate. It needs no credential
+          # (claude is spawned against a loopback stub with a stub key), so it runs in this scrubbed
+          # environment. This stage is the gate for every way a claim reaches master: the drift bot's
+          # bump, a rebake that carries one, a hand-written PR. A claim that does not move up runs no
+          # wire stage; the hourly wire-drift watcher covers master.
+          if [ -z "$fail" ] && [ "$raises" = true ]; then
+            run timeout 300 env DARIO_CLAUDE_BIN="${CC_PATH:-claude}" node scripts/check-wire-drift.mjs \
+              > "$WT_HOME/wire-report.json" 2> "$WT_HOME/wire.log"
+            wrc=$?
+            wline="$(node scripts/max-tested-wire-gate.mjs verdict "$claimed" "$WT_HOME/wire-report.json" "$wrc")"; wok=$?
+            echo "$wline" | tee -a "$report"
+            if [ $wok -ne 0 ]; then
+              node scripts/max-tested-wire-gate.mjs findings "$WT_HOME/wire-report.json" | head -20 | sed 's/^/    /' | tee -a "$report"
+              grep -v "^\[dario\]" "$WT_HOME/wire.log" 2> /dev/null | tail -20 | sed 's/^/    /' | tee -a "$report"
+              fail="${fail:+$fail,}wire"
             fi
           fi
           echo "fail=$fail" >> "$GITHUB_OUTPUT"
@@ -326,6 +359,7 @@ jobs:
           SHA: ${{ steps.pr.outputs.sha }}
           FAIL: ${{ steps.stages.outputs.fail }}
           LIVE: ${{ steps.live.outputs.result }}
+          WIRE: ${{ steps.stages.outputs.raises }}
           STAGES_OUTCOME: ${{ steps.stages.outcome }}
         run: |
           set +e -uo pipefail   # GitHub runs bash -e; stages record their own exit codes
@@ -333,7 +367,8 @@ jobs:
           if [ "$STAGES_OUTCOME" = "success" ] && [ -z "$FAIL" ] && { [ "$LIVE" = "pong" ] || [ "$LIVE" = "skipped" ]; }; then
             state=success; verdict=PASS
             live_word="live-probe($([ "$LIVE" = pong ] && echo pong || echo skipped))"
-            desc="All stages PASS: install/build/cc-detect/cli/doctor/$live_word"
+            wire_word=""; [ "$WIRE" = true ] && wire_word="wire/"
+            desc="All stages PASS: install/build/cc-detect/cli/doctor/${wire_word}$live_word"
           elif [ "$LIVE" = "error" ]; then
             state=error; verdict=ERROR
             desc="Stages pass; live probe ERROR: upstream rejected the test key (tooling, not the PR)"
