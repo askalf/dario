@@ -30,6 +30,12 @@ delete process.env.DARIO_CODEX_BASE_URL;
 delete process.env.DARIO_ADMIN; delete process.env.DARIO_ADMIN_TOKEN;
 delete process.env.DARIO_KEYS; delete process.env.DARIO_KEYS_PATH;
 process.env.DARIO_LEDGER = '0';
+// No background /wham/usage reads: the Codex seat below stays unread.
+process.env.DARIO_CODEX_USAGE_POLL_MS = '0';
+delete process.env.DARIO_CODEX_ACCOUNT;
+const codexDir = join(tmpHome, '.dario', 'codex-accounts');
+await mkdir(codexDir, { recursive: true });
+await writeFile(join(codexDir, 'cx.json'), JSON.stringify({ alias: 'cx', accessToken: 'cx-access-token', refreshToken: 'cx-refresh-token', expiresAt: Date.now() + 3_600_000 }));
 const accountsDir = join(tmpHome, '.dario', 'accounts');
 await mkdir(accountsDir, { recursive: true });
 await writeFile(join(accountsDir, 'one.json'), JSON.stringify({
@@ -81,7 +87,7 @@ out('=== the gate is /accounts\' gate ===');
   const r = await get('/usage', { 'x-api-key': ROOT_KEY });
   check('the root key is 200', r.status === 200, r.status);
   const body = await r.json();
-  check('the seat is listed before any reading', body.seats.length === 1 && body.seats[0].alias === 'one' && body.seats[0].windows.length === 0 && body.seats[0].pace7dReason === 'no-reading', JSON.stringify(body.seats));
+  check('the Claude seat is listed before any reading', body.seats.length === 2 && body.seats[0].alias === 'one' && body.seats[0].windows.length === 0 && body.seats[0].pace7dReason === 'no-reading', JSON.stringify(body.seats));
   check('a POST is not served as the report', (await get('/usage', { 'x-api-key': ROOT_KEY }, 'POST')).status !== 200);
   check('statusline without the key says so', await usageStatusline(PORT, fetch, {}) === 'dario: proxy wants a key (set DARIO_API_KEY)');
 }
@@ -103,10 +109,15 @@ out('=== after one served request ===');
   check('a fresh reading', typeof seat.readingAgeMs === 'number' && seat.readingAgeMs < 60_000, seat.readingAgeMs);
   check('pace is the worked example, within rounding', typeof seat.pace7d === 'number' && Math.abs(seat.pace7d - 52.5) <= 0.2 && seat.pace7dReason === null, `${seat.pace7d} ${seat.pace7dReason}`);
   check('summary names the seat as lead', body.summary.claude.lead === 'one' && body.summary.claude.seats === 1 && body.summary.claude.withPace === 1, JSON.stringify(body.summary));
-  check('no Codex seats', body.summary.codex.seats === 0 && body.summary.codex.lead === null);
-  check('no credential in the answer', !JSON.stringify(body).includes('one-token'));
+  check('each window carries its measurement time', seat.windows.every((w) => typeof w.observedAt === 'number' && w.observedAt === seat.observedAt));
+  // Routing gives a new conversation an unread Codex seat (it counts as full
+  // headroom), so the lead is that seat, read or not.
+  const cx = body.seats.find((s) => s.provider === 'codex');
+  check('the Codex seat is listed with no reading', cx?.alias === 'cx' && cx.windows.length === 0 && cx.observedAt === null && cx.pace7dReason === 'no-reading', JSON.stringify(cx));
+  check('the Codex lead is the seat routing would pick', body.summary.codex.seats === 1 && body.summary.codex.lead === 'cx', JSON.stringify(body.summary.codex));
+  check('no credential in the answer', !JSON.stringify(body).includes('one-token') && !JSON.stringify(body).includes('cx-access-token'));
   const line = await usageStatusline(PORT, fetch, { DARIO_API_KEY: ROOT_KEY });
-  check('statusline', /^claude:one 5h 10% 7d 40% pace \+5[23]%$/.test(line), line);
+  check('statusline', /^claude:one 5h 10% 7d 40% pace \+5[23]%  codex:cx no reading yet$/.test(line), line);
 }
 
 out(`\n${pass} passed, ${fail} failed`);

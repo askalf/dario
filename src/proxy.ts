@@ -64,9 +64,10 @@ import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESS
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
 import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
+  previewCodexSeat,
   setCodexRouting,
 } from './codex-accounts.js';
-import { codexUsageView, codexUsageFor, codexHeadroom, resolveCodexUsagePollMs } from './codex-usage.js';
+import { codexUsageView, codexUsageFor, resolveCodexUsagePollMs } from './codex-usage.js';
 import { buildUsageReport } from './usage-report.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
@@ -4109,16 +4110,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     if (urlPath === '/usage' && req.method === 'GET') {
       const now = Date.now();
       const codexStored = await loadAllCodexAccounts();
-      let codexLead: string | null = null;
-      let codexBest = -Infinity;
-      const codex = codexStored.map((a) => {
-        const grant = codexGrantKey(a);
-        const status = codexSeatStatus(a.alias, now, a).status;
-        const room = codexHeadroom(a.alias, now, grant);
-        if (status === 'ok' && room !== null && room > codexBest) { codexBest = room; codexLead = a.alias; }
-        return { alias: a.alias, status, usage: codexUsageFor(a.alias, grant) };
-      });
-      const best = pool.size > 0 ? pool.status().bestAccount : 'none';
+      const codex = codexStored.map((a) => ({
+        alias: a.alias,
+        status: codexSeatStatus(a.alias, now, a).status,
+        usage: codexUsageFor(a.alias, codexGrantKey(a)),
+      }));
       const report = buildUsageReport({
         now,
         claude: pool.all().map((a) => ({
@@ -4129,8 +4125,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           seatTier: a.seatTier,
         })),
         codex,
-        claudeLead: best === 'none' ? null : best,
-        codexLead,
+        // The seats routing would give a new conversation, read without giving
+        // them: pool.select() only reads, and previewCodexSeat is
+        // selectCodexAccount's order with no binding or hold.
+        claudeLead: pool.select()?.alias ?? null,
+        codexLead: codexStored.length > 0 ? await previewCodexSeat(now) : null,
       });
       res.writeHead(200, JSON_HEADERS);
       res.end(JSON.stringify(report));

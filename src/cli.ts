@@ -3590,7 +3590,7 @@ async function usage() {
   const usageHeaders: Record<string, string> = {};
   if (process.env['DARIO_API_KEY']) usageHeaders['x-api-key'] = process.env['DARIO_API_KEY']!;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(3000), headers: usageHeaders });
+    const res = await fetch(url, { signal: AbortSignal.timeout(3000), headers: usageHeaders, redirect: 'error' });
     if (!res.ok) {
       connectError = `proxy responded ${res.status}`;
     } else {

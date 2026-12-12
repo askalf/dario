@@ -19,18 +19,19 @@
  * not a forecast and knows nothing of burn rate. One pace per seat: a pool has
  * no single week to measure against.
  *
- * It is computed only from a pair that measures the same week: a reset still
- * ahead, a reading taken inside the week that reset closes, and a reading no
- * older than PACE_MAX_READING_AGE_MS. A seat's utilisation is the snapshot of
- * the last response it served, and the 7-day reset can be kept from an earlier
- * response than the utilisation (pool.ts `weeklyWindow`). Use outside dario
+ * It is computed only from a weekly utilisation a response actually stated
+ * (a Claude response that omits the header reads 0 on the snapshot, so the
+ * report goes by `measured7d`, never `util7d`), paired with a reset still
+ * ahead, measured inside the week that reset closes, and no older than
+ * PACE_MAX_READING_AGE_MS. The 7-day reset can be kept from an earlier
+ * response than the measurement (pool.ts `weeklyWindow`). Use outside dario
  * (claude.ai, another machine) moves the week without dario seeing it, so an
- * old reading under-counts and would read as ahead of pace. Anything else is
- * `pace7d: null` with the reason, and the raw window stays on the seat so a
- * client can apply its own tolerance.
+ * old measurement under-counts and would read as ahead of pace. Anything else
+ * is `pace7d: null` with the reason, and the measured window stays on the
+ * seat so a client can apply its own tolerance.
  */
 
-import type { RateLimitSnapshot } from './pool.js';
+import type { MeasuredUtil, RateLimitSnapshot } from './pool.js';
 import type { CodexUsage, CodexUsageWindow } from './codex-usage.js';
 
 export const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -46,6 +47,7 @@ export const PACE_MAX_READING_AGE_MS = 60 * 60 * 1000;
 
 export type PaceReason =
   | 'no-reading'
+  | 'no-weekly-window'
   | 'no-weekly-reset'
   | 'window-rolled'
   | 'reading-before-window'
@@ -100,8 +102,10 @@ export interface UsageWindow {
   /** `5h`, `7d`, or the length in minutes (`90m`) for another window. */
   name: string;
   windowMinutes: number | null;
-  /** 0..100, may pass 100 for a window over its limit. */
+  /** 0..100 as measured, may pass 100 for a window over its limit. */
   usedPercent: number;
+  /** Epoch ms this window's usage was measured. */
+  observedAt: number;
   resetAt: number | null;
   resetInMs: number | null;
 }
@@ -114,7 +118,11 @@ export interface UsageSeat {
   /** Claude: `organization.rate_limit_tier` / `seat_tier` when stated; null otherwise and for Codex. */
   rateLimitTier: string | null;
   seatTier: string | null;
+  /** Only windows whose usage a reading measured. */
   windows: UsageWindow[];
+  /** The backend's own at-the-limit flag (Codex); null when not raised and for Claude. */
+  limitReached: string | null;
+  /** When the seat's last reading arrived, epoch ms; null when nothing has been observed. */
   observedAt: number | null;
   readingAgeMs: number | null;
   pace7d: number | null;
@@ -141,15 +149,15 @@ function windowName(minutes: number | null): string {
   return minutes === null ? 'window' : `${minutes}m`;
 }
 
-function mkWindow(name: string, windowMinutes: number | null, usedPercent: number, resetAt: number | null, now: number): UsageWindow {
-  return { name, windowMinutes, usedPercent: Math.round(usedPercent * 10) / 10, resetAt, resetInMs: resetAt === null ? null : Math.max(0, resetAt - now) };
+function mkWindow(name: string, windowMinutes: number | null, usedPercent: number, observedAt: number, resetAt: number | null, now: number): UsageWindow {
+  return { name, windowMinutes, usedPercent: Math.round(usedPercent * 10) / 10, observedAt, resetAt, resetInMs: resetAt === null ? null : Math.max(0, resetAt - now) };
 }
 
 function finishSeat(base: Omit<UsageSeat, 'pace7d' | 'pace7dReason' | 'readingAgeMs'>, now: number, maxReadingAgeMs?: number): UsageSeat {
   const week = base.windows.find((w) => w.windowMinutes === WEEK_MINUTES) ?? null;
-  const pace = week
-    ? computePace7d({ usedPercent: week.usedPercent, resetAt: week.resetAt, observedAt: base.observedAt, now, maxReadingAgeMs })
-    : { pace: null, reason: base.observedAt === null ? 'no-reading' as const : 'no-weekly-reset' as const };
+  const pace: PaceResult = week
+    ? computePace7d({ usedPercent: week.usedPercent, resetAt: week.resetAt, observedAt: week.observedAt, now, maxReadingAgeMs })
+    : { pace: null, reason: base.observedAt === null ? 'no-reading' : 'no-weekly-window' };
   return {
     ...base,
     readingAgeMs: base.observedAt === null ? null : Math.max(0, now - base.observedAt),
@@ -158,46 +166,53 @@ function finishSeat(base: Omit<UsageSeat, 'pace7d' | 'pace7dReason' | 'readingAg
   };
 }
 
+const measuredAt = (m: MeasuredUtil | undefined): m is MeasuredUtil => !!m && Number.isFinite(m.util) && m.at > 0;
+
 /**
- * A pool seat. util5h/util7d are ratios on the snapshot and percentages here.
- * The snapshot's `reset` is the representative claim's reset, so it is the
- * five-hour reset only when the claim is `five_hour`; the 7-day reset is
- * `reset7d`, or `reset` when the claim is the week itself. A seat whose
- * responses say it has no five-hour window (a verified Ultra seat, dario#1893)
- * lists the week alone.
+ * A pool seat. Only a window a response measured is listed: `measured5h` /
+ * `measured7d` on the snapshot, each with its own time, and never `util5h` /
+ * `util7d`, which read 0 for a header the response left out. Ratios there,
+ * percentages here. The snapshot's `reset` is the representative claim's
+ * reset, so it is the five-hour reset only when the claim is `five_hour`; the
+ * 7-day reset is `reset7d`, or `reset` when the claim is the week itself. A
+ * seat whose responses say it has no five-hour window (a verified Ultra seat,
+ * dario#1893) lists the week alone.
  */
 export function claudeSeatUsage(s: ClaudeSeatInput, now: number, maxReadingAgeMs?: number): UsageSeat {
   const rl = s.rateLimit;
-  const observedAt = rl.updatedAt > 0 ? rl.updatedAt : null;
   const windows: UsageWindow[] = [];
-  if (observedAt !== null) {
-    if (rl.has5h !== false) {
-      const reset5h = rl.claim === 'five_hour' && rl.reset > 0 ? rl.reset * 1000 : null;
-      windows.push(mkWindow('5h', FIVE_HOUR_MINUTES, rl.util5h * 100, reset5h, now));
-    }
+  if (rl.has5h !== false && measuredAt(rl.measured5h)) {
+    const reset5h = rl.claim === 'five_hour' && rl.reset > 0 ? rl.reset * 1000 : null;
+    windows.push(mkWindow('5h', FIVE_HOUR_MINUTES, rl.measured5h.util * 100, rl.measured5h.at, reset5h, now));
+  }
+  if (measuredAt(rl.measured7d)) {
     const reset7d = (rl.reset7d ?? 0) > 0 ? rl.reset7d! * 1000 : rl.claim === 'seven_day' && rl.reset > 0 ? rl.reset * 1000 : null;
-    windows.push(mkWindow('7d', WEEK_MINUTES, rl.util7d * 100, reset7d, now));
+    windows.push(mkWindow('7d', WEEK_MINUTES, rl.measured7d.util * 100, rl.measured7d.at, reset7d, now));
   }
   return finishSeat({
     provider: 'claude', alias: s.alias, status: s.status,
     rateLimitTier: s.rateLimitTier ?? null, seatTier: s.seatTier ?? null,
-    windows, observedAt,
+    windows, limitReached: null, observedAt: rl.updatedAt > 0 ? rl.updatedAt : null,
   }, now, maxReadingAgeMs);
 }
 
-/** A ChatGPT seat: its primary and secondary windows as the backend stated them, one reading. */
+/**
+ * A ChatGPT seat: its primary and secondary windows as one reading stated
+ * them. A reading can carry only the at-the-limit flag, with no window; it is
+ * still an observation.
+ */
 export function codexSeatUsage(s: CodexSeatInput, now: number, maxReadingAgeMs?: number): UsageSeat {
   const u = s.usage;
   const windows: UsageWindow[] = [];
   for (const w of [u?.primary, u?.secondary]) {
-    if (!w) continue;
+    if (!w || !u) continue;
     const cw = w as CodexUsageWindow;
-    windows.push(mkWindow(windowName(cw.windowMinutes), cw.windowMinutes, cw.usedPercent, cw.resetAt, now));
+    windows.push(mkWindow(windowName(cw.windowMinutes), cw.windowMinutes, cw.usedPercent, u.observedAt, cw.resetAt, now));
   }
   return finishSeat({
     provider: 'codex', alias: s.alias, status: s.status,
     rateLimitTier: null, seatTier: null,
-    windows, observedAt: u ? u.observedAt : null,
+    windows, limitReached: u?.limitReached ?? null, observedAt: u ? u.observedAt : null,
   }, now, maxReadingAgeMs);
 }
 
@@ -206,9 +221,10 @@ export interface UsageProviderSummary {
   /** Seats whose reading supports a pace. */
   withPace: number;
   /**
-   * The seat a new conversation would go to: the pool's own pick for Claude
-   * (`/accounts` bestAccount), the seat with the most room for Codex. Null
-   * with no seat, or none serving.
+   * The seat a new conversation would be given now, as routing would pick
+   * it: the pool's own selection for Claude, selectCodexAccount's order for
+   * Codex. Null with no seat, or when routing would give none (every seat
+   * parked or cooling).
    */
   lead: string | null;
 }
@@ -242,17 +258,22 @@ export function buildUsageReport(opts: {
   };
 }
 
+const seatCount = (n: number): string => (n > 1 ? ` (${n} seats)` : '');
+
 function seatLine(s: UsageSeat, total: number): string {
-  const parts = [`${s.provider}:${s.alias}${total > 1 ? ` (${total} seats)` : ''}`];
+  const parts = [`${s.provider}:${s.alias}${seatCount(total)}`];
   for (const w of s.windows) parts.push(`${w.name} ${Math.round(w.usedPercent)}%`);
-  if (s.windows.length === 0) parts.push('no reading yet');
+  if (s.observedAt === null) parts.push('no reading yet');
+  else if (s.windows.length === 0 && !s.limitReached) parts.push('no usage reported');
+  if (s.limitReached) parts.push('limit reached');
   if (s.pace7d !== null) parts.push(`pace ${formatPace(s.pace7d)}`);
   return parts.join(' ');
 }
 
 /**
  * One line for Claude Code's `statusLine` command and other bars: the lead
- * seat of each provider that has seats, Claude first.
+ * seat of each provider that has seats, Claude first, or that provider's
+ * `no seat available` when routing would give a new conversation none.
  * `claude:work (3 seats) 5h 42% 7d 31% pace +12%  codex:me 5h 3% 7d 10%`.
  */
 export function renderStatusline(r: UsageReport): string {
@@ -260,8 +281,8 @@ export function renderStatusline(r: UsageReport): string {
   for (const provider of ['claude', 'codex'] as const) {
     const seats = r.seats.filter((s) => s.provider === provider);
     if (seats.length === 0) continue;
-    const lead = seats.find((s) => s.alias === r.summary[provider].lead) ?? seats[0]!;
-    out.push(seatLine(lead, seats.length));
+    const lead = seats.find((s) => s.alias === r.summary[provider].lead);
+    out.push(lead ? seatLine(lead, seats.length) : `${provider}: no seat available${seatCount(seats.length)}`);
   }
   return out.length > 0 ? out.join('  ') : 'dario: no seats';
 }
@@ -269,19 +290,24 @@ export function renderStatusline(r: UsageReport): string {
 /**
  * The line `dario usage --statusline` prints: the lead seat of each provider
  * from the running proxy's GET /usage, or a short reason when there is none.
- * Presents DARIO_API_KEY when the environment has it, as `dario usage` does.
+ * Presents DARIO_API_KEY when the environment has it, as `dario usage` does,
+ * and follows no redirect, so the key never leaves for another host.
  */
 export async function usageStatusline(port: number, fetchImpl: typeof fetch = fetch, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   const headers: Record<string, string> = {};
   if (env['DARIO_API_KEY']) headers['x-api-key'] = env['DARIO_API_KEY']!;
   let res: Response;
   try {
-    res = await fetchImpl(`http://127.0.0.1:${port}/usage`, { signal: AbortSignal.timeout(1500), headers });
+    res = await fetchImpl(`http://127.0.0.1:${port}/usage`, { signal: AbortSignal.timeout(1500), headers, redirect: 'manual' });
   } catch {
     return `dario: proxy not running on :${port}`;
   }
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) return `dario: :${port} answered with a redirect, not dario`;
   if (res.status === 401) return 'dario: proxy wants a key (set DARIO_API_KEY)';
-  if (res.status === 404) return 'dario: proxy too old for /usage (npm i -g @askalf/dario)';
+  // A proxy from before /usage: 403 `Path not allowed` on an unknown path, or a 404.
+  if (res.status === 404 || (res.status === 403 && (await res.text().catch(() => '')).includes('Path not allowed'))) {
+    return 'dario: proxy too old for /usage (npm i -g @askalf/dario)';
+  }
   if (!res.ok) return `dario: proxy answered ${res.status}`;
   try {
     return renderStatusline(await res.json() as UsageReport);

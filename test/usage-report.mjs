@@ -3,12 +3,14 @@
  * usage-report.ts (dario#2000): the weekly pace, the reasons it is withheld,
  * the per-seat shape for Claude and Codex seats, the statusline, and the CLI's
  * reading of GET /usage. Synthetic seats and a stub fetch: no proxy, no
- * upstream.
+ * upstream. The Claude cases that start from response headers go through the
+ * pool's own parseRateLimits and withKnownWindows.
  */
 import {
   WEEK_MS, PACE_MAX_READING_AGE_MS, paceFormula, computePace7d, formatPace,
   claudeSeatUsage, codexSeatUsage, buildUsageReport, renderStatusline, usageStatusline,
 } from '../dist/usage-report.js';
+import { parseRateLimits, withKnownWindows } from '../dist/pool.js';
 
 let pass = 0, fail = 0;
 const check = (name, cond, detail) => {
@@ -35,28 +37,37 @@ header('the dario#2000 formula');
   check('zero prints with no sign', formatPace(0.2) === '0%');
 }
 
-header('computePace7d: from a seat reading');
+header('computePace7d: from a measurement');
 {
   const reset = NOW + 3.5 * DAY; // half the week gone
   const r = computePace7d({ usedPercent: 40, resetAt: reset, observedAt: NOW - MIN, now: NOW });
-  check('fresh consistent reading gives +52.5', r.pace === 52.5 && r.reason === null, r);
-  check('no reading', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: null, now: NOW }).reason === 'no-reading');
+  check('fresh consistent measurement gives +52.5', r.pace === 52.5 && r.reason === null, r);
+  check('no measurement', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: null, now: NOW }).reason === 'no-reading');
   check('no weekly reset', computePace7d({ usedPercent: 40, resetAt: null, observedAt: NOW, now: NOW }).reason === 'no-weekly-reset');
   check('reset already passed', computePace7d({ usedPercent: 40, resetAt: NOW - MIN, observedAt: NOW, now: NOW }).reason === 'window-rolled');
   check('reset exactly now counts as passed', computePace7d({ usedPercent: 40, resetAt: NOW, observedAt: NOW, now: NOW }).reason === 'window-rolled');
-  // A reading from last week paired with this week's reset.
-  check('reading older than the window', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: reset - WEEK_MS - MIN, now: NOW }).reason === 'reading-before-window');
-  check('reading past the age bound', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: NOW - PACE_MAX_READING_AGE_MS - 1, now: NOW }).reason === 'stale-reading');
-  check('reading exactly at the bound still counts', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: NOW - PACE_MAX_READING_AGE_MS, now: NOW }).pace === 52.5);
+  // A measurement from last week paired with this week's reset.
+  check('measurement older than the window', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: reset - WEEK_MS - MIN, now: NOW }).reason === 'reading-before-window');
+  check('measurement past the age bound', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: NOW - PACE_MAX_READING_AGE_MS - 1, now: NOW }).reason === 'stale-reading');
+  check('measurement exactly at the bound still counts', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: NOW - PACE_MAX_READING_AGE_MS, now: NOW }).pace === 52.5);
   check('the bound is an hour', PACE_MAX_READING_AGE_MS === 3_600_000);
   check('a caller can widen the bound', computePace7d({ usedPercent: 40, resetAt: reset, observedAt: NOW - 3 * 3_600_000, now: NOW, maxReadingAgeMs: 4 * 3_600_000 }).pace === 52.5);
 }
 
-const snapshot = (over = {}) => ({
-  status: 'allowed', util5h: 0.42, util7d: 0.4, perModel7d: {}, overageUtil: 0, claim: 'five_hour',
-  reset: Math.floor((NOW + 2 * 3_600_000) / 1000), reset7d: Math.floor((NOW + 3.5 * DAY) / 1000),
-  fallbackPct: 0, updatedAt: NOW - MIN, ...over,
-});
+// A pool snapshot as updateRateLimits leaves it after a response that measured
+// both windows at `updatedAt`. `over` replaces any field; measured5h/measured7d
+// follow util5h/util7d/updatedAt unless `over` names them (undefined drops one).
+const snapshot = (over = {}) => {
+  const base = {
+    status: 'allowed', util5h: 0.42, util7d: 0.4, perModel7d: {}, overageUtil: 0, claim: 'five_hour',
+    reset: Math.floor((NOW + 2 * 3_600_000) / 1000), reset7d: Math.floor((NOW + 3.5 * DAY) / 1000),
+    fallbackPct: 0, updatedAt: NOW - MIN, ...over,
+  };
+  const at = base.updatedAt;
+  if (!('measured5h' in over)) base.measured5h = at > 0 ? { util: base.util5h, at } : undefined;
+  if (!('measured7d' in over)) base.measured7d = at > 0 ? { util: base.util7d, at } : undefined;
+  return base;
+};
 
 header('a Claude seat');
 {
@@ -64,11 +75,13 @@ header('a Claude seat');
   check('provider and alias', s.provider === 'claude' && s.alias === 'work');
   check('plan fields carried', s.rateLimitTier === 'default_claude_max_5x' && s.seatTier === 'max');
   check('two windows, 5h then 7d', s.windows.map((w) => w.name).join(',') === '5h,7d', s.windows);
-  check('ratios become percentages', s.windows[0].usedPercent === 42 && s.windows[1].usedPercent === 40, s.windows);
+  check('measured ratios become percentages', s.windows[0].usedPercent === 42 && s.windows[1].usedPercent === 40, s.windows);
+  check('each window carries its measurement time', s.windows.every((w) => w.observedAt === NOW - MIN));
   check('5h reset from a five_hour claim', s.windows[0].resetAt === Math.floor((NOW + 2 * 3_600_000) / 1000) * 1000 && s.windows[0].resetInMs > 0);
   check('7d reset from reset7d', s.windows[1].resetAt === Math.floor((NOW + 3.5 * DAY) / 1000) * 1000);
   check('reading age', s.observedAt === NOW - MIN && s.readingAgeMs === MIN);
   check('pace on the week', s.pace7d === 52.5 && s.pace7dReason === null, s);
+  check('no limit flag on a Claude seat', s.limitReached === null);
 
   const week = claudeSeatUsage({ alias: 'w', status: 'allowed', rateLimit: snapshot({ claim: 'seven_day', reset7d: 0, reset: Math.floor((NOW + 3.5 * DAY) / 1000) }) }, NOW);
   check('seven_day claim: no 5h reset is invented', week.windows[0].resetAt === null, week.windows[0]);
@@ -83,6 +96,37 @@ header('a Claude seat');
   const stale = claudeSeatUsage({ alias: 's', status: 'rejected', rateLimit: snapshot({ updatedAt: NOW - 2 * 3_600_000 }) }, NOW);
   check('an idle seat keeps its windows and loses only the pace', stale.windows.length === 2 && stale.pace7d === null && stale.pace7dReason === 'stale-reading', stale);
   check('missing tiers are null', stale.rateLimitTier === null && stale.seatTier === null);
+
+  // util7d reads 0 on the snapshot, but nothing measured it.
+  const unmeasured = claudeSeatUsage({ alias: 'x', status: 'allowed', rateLimit: snapshot({ util7d: 0, measured7d: undefined }) }, NOW);
+  check('a weekly reset with no measured weekly usage lists no 7d window', unmeasured.windows.map((w) => w.name).join(',') === '5h', unmeasured.windows);
+  check('and has no pace', unmeasured.pace7d === null && unmeasured.pace7dReason === 'no-weekly-window', unmeasured);
+}
+
+header('a Claude response with a weekly reset and no weekly utilization');
+{
+  const reset7d = String(Math.floor((Date.now() + 3.5 * DAY) / 1000));
+  const h = (o) => new Headers(Object.fromEntries(Object.entries(o).map(([k, v]) => [`anthropic-ratelimit-unified-${k}`, v])));
+  const only = parseRateLimits(h({ 'status': 'allowed', 'representative-claim': 'five_hour', '5h-utilization': '0.10', '7d-reset': reset7d }));
+  check('parse: util7d reads 0, as routing has always had it', only.util7d === 0);
+  check('parse: but nothing is recorded as measured for the week', only.measured7d === undefined && only.measured5h?.util === 0.1, only);
+  const seat = claudeSeatUsage({ alias: 'p', status: 'allowed', rateLimit: only }, Date.now());
+  check('report: no 7d window and no pace from that response', !seat.windows.some((w) => w.name === '7d') && seat.pace7d === null && seat.pace7dReason === 'no-weekly-window', seat);
+  check('report: the 5h measurement is listed', seat.windows.length === 1 && seat.windows[0].usedPercent === 10);
+
+  const empty = parseRateLimits(h({ '5h-utilization': '', '7d-utilization': '' }));
+  check('parse: an empty header is not a measurement', empty.measured5h === undefined && empty.measured7d === undefined);
+  const zero = parseRateLimits(h({ '7d-utilization': '0' }));
+  check('parse: a stated 0 is a measurement', zero.measured7d?.util === 0);
+
+  // An earlier response measured the week; the next one did not.
+  const earlier = { ...only, measured7d: { util: 0.3, at: Date.now() - 2 * 3_600_000 }, util7d: 0.3 };
+  const carried = withKnownWindows(earlier, only);
+  check('carry: the earlier weekly measurement is kept with its own time', carried.measured7d?.util === 0.3 && carried.measured7d.at === earlier.measured7d.at, carried.measured7d);
+  const after = claudeSeatUsage({ alias: 'p', status: 'allowed', rateLimit: carried }, Date.now());
+  check('carry: reported at its own age, too old for a pace', after.windows.find((w) => w.name === '7d')?.usedPercent === 30 && after.pace7dReason === 'stale-reading', after);
+  const newer = withKnownWindows({ ...only, measured7d: { util: 0.5, at: Date.now() + 1000 } }, { ...only, measured7d: { util: 0.2, at: Date.now() } });
+  check('carry: of two measurements the newer one wins', newer.measured7d.util === 0.5);
 }
 
 header('a Codex seat');
@@ -94,15 +138,18 @@ header('a Codex seat');
   };
   const s = codexSeatUsage({ alias: 'me', status: 'ok', usage }, NOW);
   check('windows named by length', s.windows.map((w) => w.name).join(',') === '5h,7d', s.windows);
-  check('percent as stated', s.windows[0].usedPercent === 3 && s.windows[1].usedPercent === 40);
+  check('percent as stated, at the reading time', s.windows[0].usedPercent === 3 && s.windows[1].usedPercent === 40 && s.windows.every((w) => w.observedAt === NOW - 5 * MIN));
   check('pace on the 7-day window', s.pace7d === 52.5, s);
   check('no tier for a Codex seat', s.rateLimitTier === null && s.seatTier === null);
 
   const odd = codexSeatUsage({ alias: 'odd', status: 'ok', usage: { ...usage, secondary: null, primary: { usedPercent: 10, windowMinutes: 90, resetAt: null } } }, NOW);
-  check('another length is named in minutes and carries no pace', odd.windows[0].name === '90m' && odd.pace7d === null && odd.pace7dReason === 'no-weekly-reset', odd);
+  check('another length is named in minutes and carries no pace', odd.windows[0].name === '90m' && odd.pace7d === null && odd.pace7dReason === 'no-weekly-window', odd);
 
   const none = codexSeatUsage({ alias: 'none', status: 'cooling', usage: null }, NOW);
-  check('no reading yet', none.windows.length === 0 && none.pace7dReason === 'no-reading' && none.status === 'cooling', none);
+  check('no reading yet', none.windows.length === 0 && none.observedAt === null && none.pace7dReason === 'no-reading' && none.status === 'cooling', none);
+
+  const flagOnly = codexSeatUsage({ alias: 'full', status: 'ok', usage: { primary: null, secondary: null, limitReached: 'primary', observedAt: NOW - MIN, source: 'headers' } }, NOW);
+  check('a reading with only the limit flag is an observation', flagOnly.windows.length === 0 && flagOnly.observedAt === NOW - MIN && flagOnly.limitReached === 'primary' && flagOnly.pace7dReason === 'no-weekly-window', flagOnly);
 }
 
 header('the report and the statusline');
@@ -127,12 +174,32 @@ header('the report and the statusline');
   const line = renderStatusline(r);
   check('statusline: lead seats with windows and pace', line === 'claude:work (3 seats) 5h 42% 7d 31% pace +100%  codex:me 5h 3% 7d 10% pace +100%', line);
 
+  const parked = buildUsageReport({
+    now: NOW,
+    claude: [{ alias: 'a', status: 'rejected', rateLimit: snapshot() }, { alias: 'b', status: 'rejected', rateLimit: snapshot() }],
+    codex: [{ alias: 'me', status: 'cooling', usage }],
+    claudeLead: null, codexLead: null,
+  });
+  check('every seat parked: the lead is null', parked.summary.claude.lead === null && parked.summary.codex.lead === null);
+  check('every seat parked: no seat is printed as the lead', renderStatusline(parked) === 'claude: no seat available (2 seats)  codex: no seat available', renderStatusline(parked));
+
   const lost = buildUsageReport({ now: NOW, claude: [{ alias: 'a', status: 'allowed', rateLimit: snapshot() }], codex: [], claudeLead: 'gone', codexLead: null });
   check('a lead that names no seat reads as null', lost.summary.claude.lead === null);
-  check('statusline falls back to the first seat', renderStatusline(lost) === 'claude:a 5h 42% 7d 40% pace +53%', renderStatusline(lost));
+
+  const named = buildUsageReport({ now: NOW, claude: [{ alias: 'none', status: 'allowed', rateLimit: snapshot() }], codex: [], claudeLead: 'none', codexLead: null });
+  check('a seat named "none" can lead', named.summary.claude.lead === 'none' && renderStatusline(named) === 'claude:none 5h 42% 7d 40% pace +53%', renderStatusline(named));
 
   const blank = buildUsageReport({ now: NOW, claude: [{ alias: 'a', status: 'allowed', rateLimit: snapshot({ updatedAt: 0 }) }], codex: [], claudeLead: 'a', codexLead: null });
   check('statusline for a seat never read', renderStatusline(blank) === 'claude:a no reading yet', renderStatusline(blank));
+
+  const flag = buildUsageReport({ now: NOW, claude: [], codex: [{ alias: 'full', status: 'ok', usage: { primary: null, secondary: null, limitReached: 'primary', observedAt: NOW - MIN, source: 'headers' } }], claudeLead: null, codexLead: 'full' });
+  check('statusline for a reading with only the limit flag', renderStatusline(flag) === 'codex:full limit reached', renderStatusline(flag));
+
+  const atLimit = buildUsageReport({ now: NOW, claude: [], codex: [{ alias: 'me', status: 'ok', usage: { ...usage, limitReached: 'primary' } }], claudeLead: null, codexLead: 'me' });
+  check('statusline: the flag beside the windows', renderStatusline(atLimit) === 'codex:me 5h 3% 7d 10% limit reached pace +100%', renderStatusline(atLimit));
+
+  const unmeasured = buildUsageReport({ now: NOW, claude: [{ alias: 'a', status: 'allowed', rateLimit: snapshot({ measured5h: undefined, measured7d: undefined }) }], codex: [], claudeLead: 'a', codexLead: null });
+  check('statusline for a reading that measured no window', renderStatusline(unmeasured) === 'claude:a no usage reported', renderStatusline(unmeasured));
   check('statusline with no seats', renderStatusline(buildUsageReport({ now: NOW, claude: [], codex: [], claudeLead: null, codexLead: null })) === 'dario: no seats');
 }
 
@@ -140,15 +207,21 @@ header('usageStatusline: reading the running proxy');
 {
   const report = buildUsageReport({ now: NOW, claude: [{ alias: 'a', status: 'allowed', rateLimit: snapshot() }], codex: [], claudeLead: 'a', codexLead: null });
   let seen = null;
-  const ok = async (url, init) => { seen = { url, headers: init.headers }; return new Response(JSON.stringify(report), { status: 200 }); };
+  const ok = async (url, init) => { seen = { url, headers: init.headers, redirect: init.redirect }; return new Response(JSON.stringify(report), { status: 200 }); };
   check('renders the answer', await usageStatusline(3456, ok, {}) === 'claude:a 5h 42% 7d 40% pace +53%');
   check('asks the local proxy on the given port', seen.url === 'http://127.0.0.1:3456/usage', seen.url);
+  check('follows no redirect', seen.redirect === 'manual', seen.redirect);
   check('no key header without DARIO_API_KEY', !('x-api-key' in seen.headers));
   await usageStatusline(4000, ok, { DARIO_API_KEY: 'k' });
   check('presents DARIO_API_KEY', seen.headers['x-api-key'] === 'k' && seen.url.includes(':4000/'), seen.url);
   check('proxy down', await usageStatusline(3456, async () => { throw new Error('ECONNREFUSED'); }, {}) === 'dario: proxy not running on :3456');
+  check('a redirect is refused, not followed', await usageStatusline(3456, async () => new Response('', { status: 302, headers: { location: 'https://example.com/' } }), {}) === 'dario: :3456 answered with a redirect, not dario');
   check('401', await usageStatusline(3456, async () => new Response('', { status: 401 }), {}) === 'dario: proxy wants a key (set DARIO_API_KEY)');
+  // The proxy before /usage refuses an unknown path with this body.
+  const pathNotAllowed = JSON.stringify({ error: 'Forbidden', message: 'Path not allowed. Supported paths: POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/chat/completions, GET /v1/models' });
+  check('403 Path not allowed from an older proxy', (await usageStatusline(3456, async () => new Response(pathNotAllowed, { status: 403 }), {})).startsWith('dario: proxy too old'));
   check('404 from an older proxy', (await usageStatusline(3456, async () => new Response('', { status: 404 }), {})).startsWith('dario: proxy too old'));
+  check('another 403 is reported as it is', await usageStatusline(3456, async () => new Response('{"error":"Forbidden host"}', { status: 403 }), {}) === 'dario: proxy answered 403');
   check('other status', await usageStatusline(3456, async () => new Response('', { status: 503 }), {}) === 'dario: proxy answered 503');
   check('unreadable body', await usageStatusline(3456, async () => new Response('not json', { status: 200 }), {}) === 'dario: unreadable /usage answer');
 }

@@ -80,5 +80,5 @@ This page is the per-flag reference. For environment variables grouped by task â
 | `GET /health` | Proxy health + OAuth status + request count |
 | `GET /status` | Detailed Claude OAuth token status |
 | `GET /accounts` | Pool snapshot including sticky binding count (pool mode only) |
-| `GET /usage` | Every seat's windows (used %, reset, reading age) and weekly pace, Claude and ChatGPT ([limits and pace](limits-and-pace.md)) |
+| `GET /usage` | Every seat's measured windows (used %, reset, when measured) and weekly pace, Claude and ChatGPT, and the seat each provider would give a new conversation ([limits and pace](limits-and-pace.md)) |
 | `GET /analytics` | Per-account / per-model stats, burn rate, exhaustion predictions, `billingBucket` + `subscriptionPercent` per request |

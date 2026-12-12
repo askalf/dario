@@ -121,6 +121,23 @@ export interface RateLimitSnapshot {
    * operator surfaces report this one for such a seat, since it is serving.
    */
   seatStatus?: string;
+  /**
+   * The five-hour and seven-day utilisation as last MEASURED, each with the
+   * moment it was read: set only from a response that carried that window's
+   * `-utilization` header. `util5h` / `util7d` read 0 when a response omits
+   * the header, which routing has always taken as room; these say whether a
+   * figure was measured at all, so a weekly reset with no weekly utilisation
+   * never reads as a fresh 0% (GET /usage, dario#2000). Carried across a
+   * reading that did not measure the window, the newer of two kept.
+   */
+  measured5h?: MeasuredUtil;
+  measured7d?: MeasuredUtil;
+}
+
+/** One window's utilisation as a response stated it, and when (epoch ms). */
+export interface MeasuredUtil {
+  util: number;
+  at: number;
 }
 
 export const EMPTY_SNAPSHOT: RateLimitSnapshot = {
@@ -848,7 +865,19 @@ export function withBoundBuckets(prev: RateLimitSnapshot, next: RateLimitSnapsho
  * the seat's next good answer.
  */
 export function withKnownWindows(prev: RateLimitSnapshot, next: RateLimitSnapshot): RateLimitSnapshot {
-  return next.has5h === undefined && prev.has5h !== undefined ? { ...next, has5h: prev.has5h } : next;
+  let out = next.has5h === undefined && prev.has5h !== undefined ? { ...next, has5h: prev.has5h } : next;
+  const m5 = newerMeasurement(prev.measured5h, next.measured5h);
+  const m7 = newerMeasurement(prev.measured7d, next.measured7d);
+  if (m5 !== next.measured5h) out = { ...out, measured5h: m5 };
+  if (m7 !== next.measured7d) out = { ...out, measured7d: m7 };
+  return out;
+}
+
+/** The later of two measurements of one window; either may be absent. */
+function newerMeasurement(a: MeasuredUtil | undefined, b: MeasuredUtil | undefined): MeasuredUtil | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return b.at >= a.at ? b : a;
 }
 
 /**
@@ -927,6 +956,14 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
   }
   // A header that is missing and one that is empty both read ''.
   const sent = (key: string) => get(key).trim() !== '';
+  const now = Date.now();
+  // What this response measured, apart from the 0 a missing header reads as.
+  const measured = (key: string): MeasuredUtil | undefined => {
+    const n = parseFloat(get(key));
+    return sent(key) && Number.isFinite(n) ? { util: n, at: now } : undefined;
+  };
+  const measured5h = measured('5h-utilization');
+  const measured7d = measured('7d-utilization');
   const has5h = ['5h-utilization', '5h-status', '5h-reset'].some(sent) ? true
     : ['7d-utilization', '7d-status', '7d-reset'].some(sent) ? false
       : undefined;
@@ -941,10 +978,12 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
     claim: get('representative-claim') || 'unknown',
     reset: parseInt(get('reset')) || 0,
     fallbackPct: parseFloat(get('fallback-percentage')) || 0,
-    updatedAt: Date.now(),
+    updatedAt: now,
     retryAfterMs: parseRetryAfterMs(headers.get('retry-after')),
     ...(boundBuckets ? { boundBuckets } : {}),
     ...(seatStatus ? { seatStatus } : {}),
+    ...(measured5h ? { measured5h } : {}),
+    ...(measured7d ? { measured7d } : {}),
   };
 }
 
