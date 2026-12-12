@@ -13,8 +13,8 @@ name: Owner PR heal (changelog conflict)
 #   - its author is the repository owner and its head branch is in this repository (an outside
 #     contributor's branch is theirs: a push there would make us a co-author of their work);
 #   - it targets master, is no draft, has no "[hold]" in its title, and its branch is neither a
-#     bot's (bot/; drift-pr-heal.yml heals the release bots' pull requests) nor any other open pull
-#     request's head;
+#     bot's (bot/; drift-pr-heal.yml heals the release bots' pull requests) nor the head of another
+#     open pull request from this repository;
 #   - GitHub calls it DIRTY, and Redline's newest verdict at its head, by a model read, approves it;
 #   - Redline is not reviewing or fixing that head, and no fix run finished there in the last six
 #     hours (drift-heal-plan.mjs check, read again just before the push);
@@ -43,8 +43,9 @@ concurrency:
 jobs:
   heal:
     name: Heal the owner's approved PRs in changelog conflict
-    # Never from a fork: this pushes to branches.
-    if: github.repository == 'askalf/dario'
+    # Never from a fork, and only from master: this pushes to branches with the PAT, and the
+    # scripts it runs are the checkout's, so a dispatch on another branch would run that branch's.
+    if: github.repository == 'askalf/dario' && github.ref == 'refs/heads/master'
     # It runs scripts copied from master's checkout only, never a candidate branch's.
     runs-on: [self-hosted, dario-exec]
     timeout-minutes: 15
@@ -129,7 +130,9 @@ jobs:
             oid=$(jq -r ".[$i].headRefOid" <<< "$candidates")
             echo "=== #$pr ($head) ==="
 
-            shared=$(jq -r --arg h "$head" --argjson n "$pr" '[.[] | select(.headRefName == $h and .number != $n) | "#\(.number)"] | join(", ")' <<< "$all")
+            # Another open PR from this repository's same branch, any target or state: a push moves it
+            # too. A fork's branch of the same name is another branch, which a push here cannot move.
+            shared=$(jq -r --arg h "$head" --argjson n "$pr" '[.[] | select(.isCrossRepository == false and .headRefName == $h and .number != $n) | "#\(.number)"] | join(", ")' <<< "$all")
             if [ -n "$shared" ]; then
               echo "  SKIPPED: its branch is also the head of $shared; a push would move both"
               skipped=$((skipped + 1))

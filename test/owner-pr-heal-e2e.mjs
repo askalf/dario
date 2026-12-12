@@ -47,6 +47,9 @@ function healScript() {
   return out.join('\n');
 }
 const SCRIPT = healScript();
+const WORKFLOW = readFileSync(join(ROOT, '.github', 'workflows', 'owner-pr-heal.yml'), 'utf8');
+check('the job runs only in this repository and only from master, so it never runs another branch\'s scripts with the PAT',
+  WORKFLOW.includes("    if: github.repository == 'askalf/dario' && github.ref == 'refs/heads/master'\n"));
 
 const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=master', '-c', 'core.autocrlf=false', ...a],
   { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -207,16 +210,21 @@ console.log('\n=== a branch that moved since the list, or a branch two PRs share
   const fx = fixture();
   const a = branch(fx, 'feat/moved', fx.old, 'Change moved.');
   const s = branch(fx, 'feat/shared', fx.old, 'Change shared.');
+  const f = branch(fx, 'feat/forked', fx.old, 'Change forked.');
   release(fx);
   const listed = 'a'.repeat(40);
+  const fork = { isCrossRepository: true, author: { login: 'someone' }, headRepositoryOwner: { login: 'someone' } };
   const r = heal(fx, {
-    prs: [pr(31, 'feat/moved', listed), pr(32, 'feat/shared', s), pr(33, 'feat/shared', s, { baseRefName: 'next', mergeStateStatus: 'CLEAN' })],
-    reviews: { 31: [review('APPROVED', listed)], 32: [review('APPROVED', s)] },
+    prs: [pr(31, 'feat/moved', listed), pr(32, 'feat/shared', s), pr(33, 'feat/shared', s, { baseRefName: 'next', mergeStateStatus: 'CLEAN' }),
+      pr(34, 'feat/forked', f), pr(35, 'feat/forked', 'b'.repeat(40), fork)],
+    reviews: { 31: [review('APPROVED', listed)], 32: [review('APPROVED', s)], 34: [review('APPROVED', f)] },
     runs: [],
   });
   check('the moved branch is skipped and left as origin has it', r.status === 0 && tipOf(fx, 'feat/moved') === a && /the branch moved since the list was read/.test(section(r.out, 31)), r.out);
   check('the shared branch is skipped before anything is read', tipOf(fx, 'feat/shared') === s && /also the head of #33/.test(section(r.out, 32))
     && !r.calls.some((x) => String(x.args[2] ?? '').includes('/pulls/32/')), section(r.out, 32));
+  check('a fork\'s PR from a branch of the same name does not hold the owner\'s PR back', tipOf(fx, 'feat/forked') !== f
+    && /HEALED/.test(section(r.out, 34)) && !r.out.includes('=== #35 '), section(r.out, 34));
 }
 
 console.log('\n=== nothing in conflict: nothing read past the list ===');
