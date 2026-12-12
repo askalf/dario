@@ -52,6 +52,7 @@ Halts the proxy when an upstream response reports `representative-claim: overage
 | `DARIO_KEYS` | `--no-keys` | on | `0` ignores `~/.dario/keys.json`: only `DARIO_API_KEY` authenticates. See [Named keys](./keys.md) |
 | `DARIO_KEYS_PATH` | `--keys-path=<file>` | `~/.dario/keys.json` | where the key hashes live; `dario keys` and the running proxy read the same file |
 | `DARIO_KEY_SOCKETS` | `--key-socket=<path>=<key>` (repeatable) | none | unix sockets bound to one named key each: every request on one is that key's, with no secret sent. See [Key sockets](./keys.md#a-key-with-no-secret-key-sockets) |
+| `DARIO_CLAUDE_CODE_ONLY` | `--claude-code-only` | off | refuse model requests that carry no Claude Code billing line with `403`, against a tool that inherited `ANTHROPIC_BASE_URL` by accident; not access control. `count_tokens` and Claude Code's one-token quota probe pass when dispatch sends them to Anthropic as written, with no fallback or shadow comparison; so does `dario accounts check`. Config file: `claudeCodeOnly`. Per key: `dario keys claude-code-only <name> on`. See [Claude Code requests only](./keys.md#claude-code-requests-only) |
 
 ## ChatGPT seats
 

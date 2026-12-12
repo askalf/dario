@@ -50,6 +50,7 @@ const FIELDS: FieldDef[] = [
   { path: 'host',                       label: 'Host',                  type: 'string', hint: '127.0.0.1 (loopback only)' },
   { path: 'stealth',                    label: 'Stealth preset',        type: 'bool',   hint: 'enables behavioural pacing + jitter' },
   { path: 'drainOnClose',               label: 'Drain on close',        type: 'bool',   hint: 'finish upstream SSE after client disconnects' },
+  { path: 'claudeCodeOnly',             label: 'Claude Code only',      type: 'bool',   hint: 'refuse requests without a Claude Code billing line' },
   { path: 'pacing.minMs',               label: 'Pacing min (ms)',       type: 'number', hint: 'min inter-request distance' },
   { path: 'pacing.jitterMs',            label: 'Pacing jitter (ms)',    type: 'number', hint: 'uniform-random extra delay' },
   { path: 'thinkTime.baseMs',           label: 'Think-time base (ms)',  type: 'number' },

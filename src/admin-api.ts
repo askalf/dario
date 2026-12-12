@@ -1145,7 +1145,7 @@ export async function handleAdminRequest(
         return true;
       }
 
-      // POST /admin/keys  { name, seat?, models?, expires? } — the secret, once.
+      // POST /admin/keys  { name, seat?, models?, expires?, claude_code_only? }: the secret, once.
       if (urlPath === '/admin/keys' && method === 'POST') {
         const body = await readJsonBody(req);
         const name = typeof body.name === 'string' ? body.name.trim() : '';
@@ -1170,8 +1170,13 @@ export async function handleAdminRequest(
           if (!isKeyEffort(body.effort)) { send(res, 400, { error: `invalid "effort": one of ${KEY_EFFORT_VALUES.join(', ')}` }); return true; }
           effort = body.effort;
         }
+        if (body.claude_code_only !== undefined && typeof body.claude_code_only !== 'boolean') {
+          send(res, 400, { error: 'invalid "claude_code_only": true or false' });
+          return true;
+        }
+        const claudeCodeOnly = body.claude_code_only === true || undefined;
         try {
-          const made = store.mutate((file) => createKey(file, name, { seat, models, expiresAt, budget, effort, now }));
+          const made = store.mutate((file) => createKey(file, name, { seat, models, expiresAt, budget, effort, claudeCodeOnly, now }));
           deps.audit?.({ action: 'key_create', ok: true, status: 201, key: made.record.name, remote, detail: seat ? `seat=${seat}` : undefined });
           send(res, 201, { key: publicKey(made.record, now), secret: made.secret, note: 'the secret is shown once and is not stored' });
         } catch (err) {
