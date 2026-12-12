@@ -56,7 +56,9 @@ header('computePace7d: from a measurement');
 
 // A pool snapshot as updateRateLimits leaves it after a response that measured
 // both windows at `updatedAt`. `over` replaces any field; measured5h/measured7d
-// follow util5h/util7d/updatedAt unless `over` names them (undefined drops one).
+// follow util5h/util7d/updatedAt unless `over` names them (undefined drops one),
+// each with the reset that response stated for its window, as parseRateLimits
+// pairs them: the window's own reset, else `reset` when the claim is that window.
 const snapshot = (over = {}) => {
   const base = {
     status: 'allowed', util5h: 0.42, util7d: 0.4, perModel7d: {}, overageUtil: 0, claim: 'five_hour',
@@ -64,8 +66,10 @@ const snapshot = (over = {}) => {
     fallbackPct: 0, updatedAt: NOW - MIN, ...over,
   };
   const at = base.updatedAt;
-  if (!('measured5h' in over)) base.measured5h = at > 0 ? { util: base.util5h, at } : undefined;
-  if (!('measured7d' in over)) base.measured7d = at > 0 ? { util: base.util7d, at } : undefined;
+  const stated = (own, claim) => (own ?? 0) > 0 ? own : base.claim === claim && base.reset > 0 ? base.reset : 0;
+  const m = (util, r) => (r > 0 ? { util, at, reset: r } : { util, at });
+  if (!('measured5h' in over)) base.measured5h = at > 0 ? m(base.util5h, stated(base.reset5h, 'five_hour')) : undefined;
+  if (!('measured7d' in over)) base.measured7d = at > 0 ? m(base.util7d, stated(base.reset7d, 'seven_day')) : undefined;
   return base;
 };
 
@@ -146,7 +150,7 @@ header('two Claude responses, the second with only the weekly headers');
   const merged = withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, first), second);
   check('merge: routing\'s has5h inference is unchanged', merged.has5h === false);
   check('merge: the first five-hour value and time survive', merged.measured5h?.util === 0.25 && merged.measured5h.at === first.measured5h.at, merged.measured5h);
-  check('merge: the stated five-hour reset survives', merged.reset5h === reset5h);
+  check('merge: the stated five-hour reset survives with its reading', merged.measured5h?.reset === reset5h, merged.measured5h);
   check('merge: the week is the newer measurement', merged.measured7d?.util === 0.41 && merged.measured7d.at === second.updatedAt && second.updatedAt > first.updatedAt);
   const seat = claudeSeatUsage({ alias: 'm', status: 'allowed', rateLimit: merged }, Date.now());
   const five = seat.windows.find((w) => w.name === '5h');
@@ -173,7 +177,7 @@ header('a five-hour window rolls over: noon stated, then 17:00 as the representa
     Date.now = realNow;
   }
   const merged = withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, first), second);
-  check('merge: the 13:00 response\'s 17:00 reset replaces noon', merged.reset5h === five, merged.reset5h);
+  check('merge: the 13:00 reading carries its own 17:00 reset', merged.measured5h?.reset === five, merged.measured5h);
   const seat = claudeSeatUsage({ alias: 'roll', status: 'allowed', rateLimit: merged }, T11 + 2 * 3_600_000);
   const w = seat.windows.find((x) => x.name === '5h');
   check('report: the fresh 5% with the 17:00 reset, four hours left', w?.usedPercent === 5 && w.resetAt === five * 1000 && w.resetInMs === 4 * 3_600_000, w);
@@ -188,7 +192,7 @@ header('a five-hour window rolls over: noon stated, then 17:00 as the representa
   }
   const mergedW = withKnownWindows(merged, weekly);
   const wW = claudeSeatUsage({ alias: 'roll', status: 'allowed', rateLimit: mergedW }, T11 + 2.25 * 3_600_000).windows.find((x) => x.name === '5h');
-  check('report: after a weekly-only response the 13:00 reading keeps its 17:00 reset', mergedW.reset5h === five && wW?.usedPercent === 5 && wW.resetAt === five * 1000, wW);
+  check('report: after a weekly-only response the 13:00 reading keeps its 17:00 reset', mergedW.measured5h?.reset === five && wW?.usedPercent === 5 && wW.resetAt === five * 1000, wW);
 
   // The same rollover under a seven_day claim, with no five-hour reset stated at 13:00: none is reported.
   let third;
@@ -200,7 +204,7 @@ header('a five-hour window rolls over: noon stated, then 17:00 as the representa
   }
   const merged2 = withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, first), third);
   const w2 = claudeSeatUsage({ alias: 'roll', status: 'allowed', rateLimit: merged2 }, T11 + 2 * 3_600_000).windows.find((x) => x.name === '5h');
-  check('report: a measurement after the kept reset gets no reset rather than the passed one', merged2.reset5h === undefined && w2?.usedPercent === 5 && w2.resetAt === null, w2);
+  check('report: a measurement after the kept reset gets no reset rather than the passed one', merged2.measured5h?.reset === undefined && w2?.usedPercent === 5 && w2.resetAt === null, w2);
 
   // Inside the same window, a response that leaves the header out keeps the stated reset.
   let fourth;
@@ -212,7 +216,7 @@ header('a five-hour window rolls over: noon stated, then 17:00 as the representa
   }
   const merged3 = withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, first), fourth);
   const w3 = claudeSeatUsage({ alias: 'same', status: 'allowed', rateLimit: merged3 }, T11 + 30 * 60_000).windows.find((x) => x.name === '5h');
-  check('report: within the window the noon reset still applies to the 11:30 measurement', merged3.reset5h === noon && w3?.usedPercent === 72 && w3.resetAt === noon * 1000, w3);
+  check('report: within the window the noon reset still applies to the 11:30 measurement', merged3.measured5h?.reset === noon && w3?.usedPercent === 72 && w3.resetAt === noon * 1000, w3);
 
   // Within one window: 11:00 states noon in 5h-reset, 11:10 confirms noon only as the
   // five_hour representative reset, 11:15 is weekly-only. Noon stays known throughout.
@@ -227,7 +231,47 @@ header('a five-hour window rolls over: noon stated, then 17:00 as the representa
   }
   const merged4 = withKnownWindows(withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, first), confirm), weeklyOnly);
   const w4 = claudeSeatUsage({ alias: 'same', status: 'allowed', rateLimit: merged4 }, T11 + 15 * 60_000).windows.find((x) => x.name === '5h');
-  check('report: a representative confirmation then a weekly-only response keep noon on the 11:10 reading', merged4.reset5h === noon && w4?.usedPercent === 74 && w4.resetAt === noon * 1000 && w4.resetInMs === 45 * 60_000, w4);
+  check('report: a representative confirmation then a weekly-only response keep noon on the 11:10 reading', merged4.measured5h?.reset === noon && w4?.usedPercent === 74 && w4.resetAt === noon * 1000 && w4.resetInMs === 45 * 60_000, w4);
+}
+
+header('a reading keeps the reset of the window it was taken in');
+{
+  const h = (o) => new Headers(Object.fromEntries(Object.entries(o).map(([k, v]) => [`anthropic-ratelimit-unified-${k}`, v])));
+  const realNow = Date.now;
+  const at = (t, o) => { try { Date.now = () => t; return parseRateLimits(h(o)); } finally { Date.now = realNow; } };
+  const T11 = Date.UTC(2026, 11, 12, 11, 0, 0);
+  const noon = Math.floor((T11 + 3_600_000) / 1000);
+  const five = Math.floor((T11 + 6 * 3_600_000) / 1000);
+  const reset7d = Math.floor((T11 + 3.5 * DAY) / 1000);
+
+  // 11:00 measures 95% resetting at noon; 13:00 states a 17:00 reset with no five-hour figure.
+  const first = at(T11, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-utilization': '0.95', '5h-reset': String(noon), '7d-utilization': '0.40', '7d-reset': String(reset7d) });
+  const resetOnly = at(T11 + 2 * 3_600_000, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-reset': String(five), '7d-utilization': '0.41', '7d-reset': String(reset7d) });
+  const rolled = withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, first), resetOnly);
+  const w = claudeSeatUsage({ alias: 'r', status: 'allowed', rateLimit: rolled }, T11 + 2 * 3_600_000).windows.find((x) => x.name === '5h');
+  check('a reset-only rollover leaves the 11:00 reading with noon, not the window it never measured', w?.usedPercent === 95 && w.observedAt === T11 && w.resetAt === noon * 1000 && w.resetInMs === 0, w);
+  // The same under a five_hour claim: its representative reset is also another window's.
+  const resetOnlyClaim = at(T11 + 2 * 3_600_000, { 'status': 'allowed', 'representative-claim': 'five_hour', 'reset': String(five), '7d-utilization': '0.41', '7d-reset': String(reset7d) });
+  const w2 = claudeSeatUsage({ alias: 'r', status: 'allowed', rateLimit: withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, first), resetOnlyClaim) }, T11 + 2 * 3_600_000).windows.find((x) => x.name === '5h');
+  check('and under a five_hour claim', w2?.usedPercent === 95 && w2.resetAt === noon * 1000, w2);
+
+  // A seven_day response states the week and its reset only as the representative one;
+  // a five-hour-only response a minute later replaces claim and reset.
+  const weekly = at(T11, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '7d-utilization': '0.30' });
+  const fiveOnly = at(T11 + 60_000, { 'status': 'allowed', 'representative-claim': 'five_hour', 'reset': String(noon), '5h-utilization': '0.20' });
+  const both = withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, weekly), fiveOnly);
+  const seat = claudeSeatUsage({ alias: 'p', status: 'allowed', rateLimit: both }, T11 + 60_000);
+  const wk = seat.windows.find((x) => x.name === '7d');
+  check('the weekly reading keeps its representative reset after a five-hour-only response', wk?.usedPercent === 30 && wk.resetAt === reset7d * 1000, wk);
+  check('so its pace is computed', seat.pace7d !== null && seat.pace7dReason === null, seat);
+  check('and the five-hour reading has the five_hour reset', seat.windows.find((x) => x.name === '5h')?.resetAt === noon * 1000);
+
+  // A reading taken with no reset takes one stated later, but only for the window it falls in.
+  const bare = at(T11, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-utilization': '0.50', '7d-utilization': '0.40', '7d-reset': String(reset7d) });
+  const statesNoon = at(T11 + 20 * 60_000, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-reset': String(noon), '7d-utilization': '0.40', '7d-reset': String(reset7d) });
+  check('a later stated reset closing the reading\'s window is paired with it', withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, bare), statesNoon).measured5h?.reset === noon);
+  const statesFive = at(T11 + 2 * 3_600_000, { 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-reset': String(five), '7d-utilization': '0.40', '7d-reset': String(reset7d) });
+  check('one closing a later window is not', withKnownWindows(withKnownWindows(EMPTY_SNAPSHOT, bare), statesFive).measured5h?.reset === undefined);
 }
 
 header('a Claude response stating its 5h reset under a seven_day claim');
@@ -236,7 +280,7 @@ header('a Claude response stating its 5h reset under a seven_day claim');
   const reset5h = Math.floor((Date.now() + 3 * 3_600_000) / 1000);
   const reset7d = Math.floor((Date.now() + 2 * DAY) / 1000);
   const rl = parseRateLimits(h({ 'status': 'allowed', 'representative-claim': 'seven_day', 'reset': String(reset7d), '5h-utilization': '0.15', '5h-reset': String(reset5h), '7d-utilization': '0.60', '7d-reset': String(reset7d) }));
-  check('parse: the 5h reset is kept', rl.reset5h === reset5h && rl.reset === reset7d);
+  check('parse: the 5h reset is kept, and goes with the 5h reading', rl.reset5h === reset5h && rl.reset === reset7d && rl.measured5h?.reset === reset5h && rl.measured7d?.reset === reset7d);
   const seat = claudeSeatUsage({ alias: 'e', status: 'allowed', rateLimit: rl }, Date.now());
   check('report: the 5h window carries the stated reset', seat.windows[0]?.name === '5h' && seat.windows[0].usedPercent === 15 && seat.windows[0].resetAt === reset5h * 1000, seat.windows);
   check('report: the 7d window carries its own', seat.windows[1]?.resetAt === reset7d * 1000);

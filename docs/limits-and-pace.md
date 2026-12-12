@@ -67,7 +67,7 @@ It reads what the proxy already holds, from two sources: the rate-limit headers 
 
 A window is listed only when its usage was measured. A Claude response that leaves out a window's `-utilization` header reads 0 for it in routing, as it always has, but nothing here treats that 0 as a measurement: the window keeps the last figure a response did state, with that response's time, or is left out. That holds for a response with only the weekly headers too: the five-hour figure an earlier response stated stays listed. A seat that has never reported five-hour usage (a verified Ultra account, dario#1893) lists the `7d` window alone.
 
-A Claude seat's five-hour `resetAt` is the timestamp a response stated for that window (`anthropic-ratelimit-unified-5h-reset`), kept like the figure. Without one, dario falls back to the reset of the representative claim, the window the last response named, but only when that window is the five-hour one (`claim: five_hour`); otherwise `resetAt` is null, and dario does not guess it. The `7d` window's `resetAt` is the stated weekly reset, or the representative reset when the claim is `seven_day`.
+A Claude window's `resetAt` is the reset of the window its figure was measured in, kept with the figure. It comes from the response that stated the figure: its `anthropic-ratelimit-unified-5h-reset` or `-7d-reset`, or, without that header, the representative reset when the claim is that window (`five_hour` or `seven_day`). A response that stated the figure without either takes a reset stated by another response only when the figure was measured inside the window that reset closes, so a later window's reset is never shown beside an earlier window's figure. Otherwise `resetAt` is null, and dario does not guess it.
 
 ## Pace
 

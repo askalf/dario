@@ -68,11 +68,11 @@ export interface RateLimitSnapshot {
    */
   reset7d?: number;
   /**
-   * Epoch SECONDS the seat's five-hour window resets at, from
-   * `anthropic-ratelimit-unified-5h-reset`; absent when no response stated it.
-   * Stated whatever the representative claim, so it is the five-hour reset
-   * even when `reset` is the weekly one. Carried across a reading that did
-   * not state it, like `measured5h` (GET /usage, dario#2000).
+   * Epoch SECONDS the seat's five-hour window resets at, from this
+   * response's `anthropic-ratelimit-unified-5h-reset`; absent when it did not
+   * state one. Stated whatever the representative claim, so it is the
+   * five-hour reset even when `reset` is the weekly one. Not carried: the
+   * reset that goes with a reading is `measured5h.reset` (dario#2000).
    */
   reset5h?: number;
   overageUtil: number;
@@ -146,6 +146,15 @@ export interface RateLimitSnapshot {
 export interface MeasuredUtil {
   util: number;
   at: number;
+  /**
+   * Epoch SECONDS the measured window resets at: the reset of the window this
+   * reading was taken in, kept with it however later responses vary
+   * (dario#2000). From the measuring response's own `5h-reset` / `7d-reset`,
+   * else its representative reset when the claim is that window; or, when
+   * that response stated none, a reset stated elsewhere for the window the
+   * reading falls in (`withKnownWindows`). Absent when nothing has said.
+   */
+  reset?: number;
 }
 
 export const EMPTY_SNAPSHOT: RateLimitSnapshot = {
@@ -872,27 +881,48 @@ export function withBoundBuckets(prev: RateLimitSnapshot, next: RateLimitSnapsho
  * Without it one such response would turn `5h none` back into `5h 0%` until
  * the seat's next good answer. The measurements are kept whenever `next` did
  * not state them: a response that leaves a header out does not invalidate
- * what an earlier one stated. `reset5h` holds the five-hour reset chosen for
- * the merge: `next`'s own `5h-reset` first, then `next`'s representative reset
- * when its claim is `five_hour`, then the reset already held, as long as it
- * falls after the five-hour measurement it would be reported with. A reset
- * that has passed belongs to the window before that measurement, and a reset
- * `next` confirmed only as its representative one is held here so that a
- * later weekly-only response, which replaces `reset`, does not lose it.
+ * what an earlier one stated. Each measurement keeps the reset of the window
+ * it was taken in (`MeasuredUtil.reset`), apart from routing's current claim
+ * and reset. One that has none takes a reset stated elsewhere only when it was
+ * taken inside the window that reset closes: a newer reading takes the reset
+ * of the reading before it, a kept reading takes the reset `next` states. A
+ * reset that closes some other window is never paired with it.
  */
 export function withKnownWindows(prev: RateLimitSnapshot, next: RateLimitSnapshot): RateLimitSnapshot {
   let out = next.has5h === undefined && prev.has5h !== undefined ? { ...next, has5h: prev.has5h } : next;
-  const m5 = newerMeasurement(prev.measured5h, next.measured5h);
-  const m7 = newerMeasurement(prev.measured7d, next.measured7d);
+  const m5 = knownMeasurement(prev.measured5h, next.measured5h, statedReset(next, '5h'), FIVE_HOUR_WINDOW_MS);
+  const m7 = knownMeasurement(prev.measured7d, next.measured7d, statedReset(next, '7d'), WEEK_WINDOW_MS);
   if (m5 !== next.measured5h) out = { ...out, measured5h: m5 };
   if (m7 !== next.measured7d) out = { ...out, measured7d: m7 };
-  if ((next.reset5h ?? 0) > 0) return out;
-  if (next.claim === 'five_hour' && next.reset > 0) return { ...out, reset5h: next.reset };
-  const kept5hReset = prev.reset5h ?? 0;
-  if (kept5hReset > 0 && (!out.measured5h || kept5hReset * 1000 > out.measured5h.at)) {
-    out = { ...out, reset5h: kept5hReset };
-  }
   return out;
+}
+
+const FIVE_HOUR_WINDOW_MS = 5 * 60 * 60 * 1000;
+const WEEK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The reset `s` states for one of the seat's windows, in epoch seconds: the
+ * window's own header first, then the representative reset when the claim is
+ * that window; 0 when it states none.
+ */
+function statedReset(s: { reset5h?: number; reset7d?: number; claim: string; reset: number }, window: '5h' | '7d'): number {
+  const own = (window === '5h' ? s.reset5h : s.reset7d) ?? 0;
+  if (own > 0) return own;
+  return s.claim === (window === '5h' ? 'five_hour' : 'seven_day') && s.reset > 0 ? s.reset : 0;
+}
+
+/**
+ * The newer of two measurements of one window, with the reset of the window it
+ * was taken in. A measurement with no reset of its own takes `stated`
+ * (for a kept reading) or the other reading's reset (for a newer one), and
+ * only when that reset closes the window the measurement falls in.
+ */
+function knownMeasurement(prev: MeasuredUtil | undefined, next: MeasuredUtil | undefined, stated: number, windowMs: number): MeasuredUtil | undefined {
+  const m = newerMeasurement(prev, next);
+  if (!m || (m.reset ?? 0) > 0) return m;
+  const other = m === next ? prev?.reset ?? 0 : stated;
+  const closes = other > 0 && m.at >= other * 1000 - windowMs && m.at < other * 1000;
+  return closes ? { ...m, reset: other } : m;
 }
 
 /** The later of two measurements of one window; either may be absent. */
@@ -980,13 +1010,16 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
   const sent = (key: string) => get(key).trim() !== '';
   const now = Date.now();
   // What this response measured, apart from the 0 a missing header reads as.
-  const measured = (key: string): MeasuredUtil | undefined => {
-    const n = parseFloat(get(key));
-    return sent(key) && Number.isFinite(n) ? { util: n, at: now } : undefined;
-  };
-  const measured5h = measured('5h-utilization');
-  const measured7d = measured('7d-utilization');
   const reset5h = parseInt(get('5h-reset'), 10) || 0;
+  const reset7d = parseInt(get('7d-reset'), 10) || 0;
+  const reset = parseInt(get('reset')) || 0;
+  // A measurement carries the reset this response stated for its window.
+  const measured = (key: string, windowReset: number): MeasuredUtil | undefined => {
+    const n = parseFloat(get(key));
+    return sent(key) && Number.isFinite(n) ? { util: n, at: now, ...(windowReset > 0 ? { reset: windowReset } : {}) } : undefined;
+  };
+  const measured5h = measured('5h-utilization', statedReset({ reset5h, claim, reset }, '5h'));
+  const measured7d = measured('7d-utilization', statedReset({ reset7d, claim, reset }, '7d'));
   const has5h = ['5h-utilization', '5h-status', '5h-reset'].some(sent) ? true
     : ['7d-utilization', '7d-status', '7d-reset'].some(sent) ? false
       : undefined;
@@ -995,12 +1028,12 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
     util5h: parseFloat(get('5h-utilization')) || 0,
     util7d: parseFloat(get('7d-utilization')) || 0,
     ...(has5h !== undefined ? { has5h } : {}),
-    reset7d: parseInt(get('7d-reset'), 10) || 0,
+    reset7d,
     ...(reset5h > 0 ? { reset5h } : {}),
     perModel7d,
     overageUtil: parseFloat(get('overage-utilization')) || 0,
-    claim: get('representative-claim') || 'unknown',
-    reset: parseInt(get('reset')) || 0,
+    claim,
+    reset,
     fallbackPct: parseFloat(get('fallback-percentage')) || 0,
     updatedAt: now,
     retryAfterMs: parseRetryAfterMs(headers.get('retry-after')),

@@ -23,8 +23,8 @@
  * (a Claude response that omits the header reads 0 on the snapshot, so the
  * report goes by `measured7d`, never `util7d`), paired with a reset still
  * ahead, measured inside the week that reset closes, and no older than
- * PACE_MAX_READING_AGE_MS. The 7-day reset can be kept from an earlier
- * response than the measurement (pool.ts `weeklyWindow`). Use outside dario
+ * PACE_MAX_READING_AGE_MS. The reset is the one kept with the measurement
+ * (pool.ts `MeasuredUtil.reset`), never routing's current claim. Use outside dario
  * (claude.ai, another machine) moves the week without dario seeing it, so an
  * old measurement under-counts and would read as ahead of pace. Anything else
  * is `pace7d: null` with the reason, and the measured window stays on the
@@ -168,6 +168,9 @@ function finishSeat(base: Omit<UsageSeat, 'pace7d' | 'pace7dReason' | 'readingAg
 
 const measuredAt = (m: MeasuredUtil | undefined): m is MeasuredUtil => !!m && Number.isFinite(m.util) && m.at > 0;
 
+/** A measurement's reset in epoch ms; null when it has none, or one at or before the reading. */
+const measuredReset = (m: MeasuredUtil): number | null => ((m.reset ?? 0) * 1000 > m.at ? m.reset! * 1000 : null);
+
 /**
  * A pool seat. Only a window a response measured is listed: `measured5h` /
  * `measured7d` on the snapshot, each with its own time, and never `util5h` /
@@ -177,23 +180,19 @@ const measuredAt = (m: MeasuredUtil | undefined): m is MeasuredUtil => !!m && Nu
  * consulted, and a seat that never reported five-hour usage (a verified Ultra
  * seat, dario#1893) has no `measured5h` and lists the week alone.
  *
- * The five-hour reset is `reset5h`, the timestamp a response stated for that
- * window; without one it falls back to `reset`, the representative claim's
- * reset, only when that claim is `five_hour`. The 7-day reset is `reset7d`,
- * or `reset` when the claim is the week itself.
+ * Each window's reset is the one its measurement carries (pool.ts
+ * `MeasuredUtil.reset`): the reset of the window the reading was taken in,
+ * whatever the seat's latest claim. A window whose reading has none, or one
+ * at or before the reading, lists `resetAt: null`.
  */
 export function claudeSeatUsage(s: ClaudeSeatInput, now: number, maxReadingAgeMs?: number): UsageSeat {
   const rl = s.rateLimit;
   const windows: UsageWindow[] = [];
   if (measuredAt(rl.measured5h)) {
-    // A stated reset at or before the measurement belongs to an earlier window.
-    const stated5h = (rl.reset5h ?? 0) * 1000 > rl.measured5h.at ? rl.reset5h! * 1000 : null;
-    const reset5h = stated5h ?? (rl.claim === 'five_hour' && rl.reset > 0 ? rl.reset * 1000 : null);
-    windows.push(mkWindow('5h', FIVE_HOUR_MINUTES, rl.measured5h.util * 100, rl.measured5h.at, reset5h, now));
+    windows.push(mkWindow('5h', FIVE_HOUR_MINUTES, rl.measured5h.util * 100, rl.measured5h.at, measuredReset(rl.measured5h), now));
   }
   if (measuredAt(rl.measured7d)) {
-    const reset7d = (rl.reset7d ?? 0) > 0 ? rl.reset7d! * 1000 : rl.claim === 'seven_day' && rl.reset > 0 ? rl.reset * 1000 : null;
-    windows.push(mkWindow('7d', WEEK_MINUTES, rl.measured7d.util * 100, rl.measured7d.at, reset7d, now));
+    windows.push(mkWindow('7d', WEEK_MINUTES, rl.measured7d.util * 100, rl.measured7d.at, measuredReset(rl.measured7d), now));
   }
   return finishSeat({
     provider: 'claude', alias: s.alias, status: s.status,
