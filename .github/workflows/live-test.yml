@@ -113,6 +113,10 @@ jobs:
         run: |
           set +e -uo pipefail   # GitHub runs bash -e; stages record their own exit codes
           WT_HOME="$(mktemp -d)"; echo "WT_HOME=$WT_HOME" >> "$GITHUB_ENV"
+          # Every command that runs code from the PR checkout goes through run(): an empty
+          # environment, the throwaway HOME, no GH_TOKEN. DARIO_CC_PATH is read when run() is
+          # called, so it carries the binary chosen below.
+          run() { env -i PATH="$PATH" HOME="$WT_HOME" TMPDIR="$WT_HOME" LANG=C.UTF-8 DARIO_IGNORE_CC_CREDENTIALS=1 DARIO_CC_PATH="${CC_PATH:-}" CI=1 "$@"; }
           # The scrubbed HOME hides every HOME-relative place the CC OAuth
           # detector looks, and this runner's CC is under /usr/lib/node_modules
           # (Debian's npm prefix), which is not in its fixed candidate list
@@ -126,18 +130,30 @@ jobs:
           # The runner's global CC is raised to the claimed maxTested only after a merge
           # (compat-test-self-hosted.yml, push to master), so a PR claiming a newer
           # maxTested gets that build fetched into this run's throwaway HOME, never
-          # installed, and the stages use that binary. The version is a bare X.Y.Z read
-          # from the source; the package name is fixed.
+          # installed, and the stages use that binary. The version is the helper's bare
+          # X.Y.Z, checked below; the package name is fixed.
           cc_fail=""
-          claimed="$(grep -oE "maxTested: '[0-9]+\.[0-9]+\.[0-9]+'" src/live-fingerprint.ts | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
           # Does this PR raise maxTested? Then the wire stage below has to pass against exactly the
           # claimed Claude Code (scripts/max-tested-wire-gate.mjs). The base's claim is read through
-          # the API at the base commit; a base that cannot be read counts as a raise, so the stage runs.
-          gh api "repos/$REPO/contents/src/live-fingerprint.ts?ref=$BASE" -H 'Accept: application/vnd.github.raw' \
-            > "$WT_HOME/base-live-fingerprint.ts" 2> /dev/null || : > "$WT_HOME/base-live-fingerprint.ts"
-          claim="$(node scripts/max-tested-wire-gate.mjs claim "$WT_HOME/base-live-fingerprint.ts" src/live-fingerprint.ts 2> /dev/null || echo '{}')"
-          raises="$(printf '%s' "$claim" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).raises === true' 2> /dev/null || echo false)"
-          echo "maxTested: $(printf '%s' "$claim" | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).reason ?? "unread"' 2> /dev/null || echo unread)"
+          # the API at the base commit (the one call here that keeps the token); a base that cannot
+          # be read counts as a raise, so the stage runs. The helper prints one line,
+          # `<true|false> <head X.Y.Z> <reason>`, and exits 0 only with a readable head claim. Any
+          # other outcome fails the run: a comparison that did not happen must not skip the stage.
+          if ! gh api "repos/$REPO/contents/src/live-fingerprint.ts?ref=$BASE" -H 'Accept: application/vnd.github.raw' \
+               > "$WT_HOME/base-live-fingerprint.ts" 2> "$WT_HOME/base.err"; then
+            echo "::warning::the base maxTested could not be read ($(head -c 200 "$WT_HOME/base.err" | tr -d '\r\n')), so the claim is checked as a raise"
+            : > "$WT_HOME/base-live-fingerprint.ts"
+          fi
+          claim="$(run node scripts/max-tested-wire-gate.mjs claim "$WT_HOME/base-live-fingerprint.ts" src/live-fingerprint.ts 2> "$WT_HOME/claim.err")"; crc=$?
+          raises="" claimed="" reason="" claim_fail=""
+          read -r raises claimed reason <<< "$claim"
+          if [ "$crc" -ne 0 ] || ! [[ "$raises" =~ ^(true|false)$ ]] || ! [[ "$claimed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            claim_fail="the maxTested comparison failed (exit ${crc}): $(head -c 300 "$WT_HOME/claim.err" 2>/dev/null | tr -d '\r\n')${claim:+; it printed: ${claim:0:200}}"
+            echo "::error::${claim_fail}"
+            raises="" claimed=""
+          else
+            echo "maxTested: ${reason}"
+          fi
           echo "raises=$raises" >> "$GITHUB_OUTPUT"
           # A claim newer than the runner's CC is fetched, as it always was. A raise is fetched
           # whenever the runner holds any other version, newer included, or none: the wire stage
@@ -170,9 +186,12 @@ jobs:
           fi
           echo "CC_PATH=$CC_PATH" >> "$GITHUB_ENV"
           echo "runner CC: ${CC_PATH:-<none>} ($("${CC_PATH:-claude}" --version 2>/dev/null | head -1 || echo unknown))"
-          run() { env -i PATH="$PATH" HOME="$WT_HOME" TMPDIR="$WT_HOME" LANG=C.UTF-8 DARIO_IGNORE_CC_CREDENTIALS=1 DARIO_CC_PATH="${CC_PATH:-}" CI=1 "$@"; }
           report="$WT_HOME/report.txt"; : > "$report"
           fail=""
+          if [ -n "$claim_fail" ]; then
+            echo "claim: FAIL (${claim_fail})" | tee -a "$report"
+            fail="claim"
+          fi
           if [ -n "$cc_fail" ]; then
             echo "cc-fetch: FAIL (${cc_fail})" | tee -a "$report"
             fail="cc-fetch"
@@ -239,10 +258,12 @@ jobs:
             run timeout 300 env DARIO_CLAUDE_BIN="${CC_PATH:-claude}" node scripts/check-wire-drift.mjs \
               > "$WT_HOME/wire-report.json" 2> "$WT_HOME/wire.log"
             wrc=$?
-            wline="$(node scripts/max-tested-wire-gate.mjs verdict "$claimed" "$WT_HOME/wire-report.json" "$wrc")"; wok=$?
+            wline="$(run node scripts/max-tested-wire-gate.mjs verdict "$claimed" "$WT_HOME/wire-report.json" "$wrc" 2> "$WT_HOME/verdict.err")"; wok=$?
+            [ -n "$wline" ] || wline="wire: FAIL (the verdict helper printed nothing, exit ${wok}: $(head -c 300 "$WT_HOME/verdict.err" 2>/dev/null | tr -d '\r\n'))"
             echo "$wline" | tee -a "$report"
-            if [ $wok -ne 0 ]; then
-              node scripts/max-tested-wire-gate.mjs findings "$WT_HOME/wire-report.json" | head -20 | sed 's/^/    /' | tee -a "$report"
+            # A pass is exit 0 and a PASS line: a helper that exits 0 having printed nothing judged nothing.
+            if [ $wok -ne 0 ] || [[ "$wline" != "wire: PASS "* ]]; then
+              run node scripts/max-tested-wire-gate.mjs findings "$WT_HOME/wire-report.json" 2>&1 | head -20 | sed 's/^/    /' | tee -a "$report"
               grep -v "^\[dario\]" "$WT_HOME/wire.log" 2> /dev/null | tail -20 | sed 's/^/    /' | tee -a "$report"
               fail="${fail:+$fail,}wire"
             fi

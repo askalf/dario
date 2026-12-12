@@ -14,7 +14,9 @@
  * scrubbed, non-root environment.
  *
  *   node scripts/max-tested-wire-gate.mjs claim <base source file> <head source file>
- *     prints {"raises":bool,"from":string|null,"to":string|null,"reason":string}
+ *     prints one line, `<true|false> <head X.Y.Z> <reason>`, and exits 0; with no
+ *     readable claim in the head it prints the reason on stderr and exits 1, so
+ *     live-test fails rather than skip the stage
  *   node scripts/max-tested-wire-gate.mjs verdict <claimed X.Y.Z> <report file> <exit code>
  *     prints the stage's report line; exits 0 on a pass, 1 otherwise
  *   node scripts/max-tested-wire-gate.mjs findings <report file>
@@ -25,16 +27,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { maxTestedOf, isPlainVersion } from './range-bump-carrier.mjs';
-
-/** -1, 0 or 1 for two plain X.Y.Z versions. */
-export function compareVersions(a, b) {
-  const pa = a.split('.').map(Number);
-  const pb = b.split('.').map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
-  }
-  return 0;
-}
+import { isOlderThan } from './_drift-patch-helpers.mjs';
 
 /**
  * Whether the head source raises maxTested over the base source.
@@ -48,10 +41,10 @@ export function raisedClaim(baseSource, headSource) {
   if (to === null) return { raises: false, from: maxTestedOf(baseSource), to: null, reason: 'the head has no readable maxTested' };
   const from = maxTestedOf(baseSource);
   if (from === null) return { raises: true, from: null, to, reason: `the base maxTested could not be read, so the claim of ${to} is checked` };
-  const c = compareVersions(to, from);
-  if (c > 0) return { raises: true, from, to, reason: `maxTested moves from ${from} to ${to}` };
-  if (c === 0) return { raises: false, from, to, reason: `maxTested stays at ${to}` };
-  return { raises: false, from, to, reason: `maxTested moves down from ${from} to ${to}` };
+  // maxTestedOf admits only plain X.Y.Z, which is all isOlderThan compares: part by part, numerically.
+  if (isOlderThan(from, to)) return { raises: true, from, to, reason: `maxTested moves from ${from} to ${to}` };
+  if (isOlderThan(to, from)) return { raises: false, from, to, reason: `maxTested moves down from ${from} to ${to}` };
+  return { raises: false, from, to, reason: `maxTested stays at ${to}` };
 }
 
 /** The JSON report check-wire-drift.mjs printed, which may follow banner lines, or null. */
@@ -70,7 +63,8 @@ export function parseWireReport(text) {
 /**
  * The wire stage's verdict for a claim of `claimed`, from the report text and
  * exit code of one check-wire-drift.mjs run. It passes only when the run exited
- * 0, its report says no drift, lists no finding, and measured exactly `claimed`:
+ * 0, its report says no drift, carries a findings list with nothing in it, and
+ * measured exactly `claimed`:
  * a clean run against any other version vouches for nothing about this claim.
  */
 export function wireVerdict({ claimed, reportText, exitCode }) {
@@ -80,7 +74,11 @@ export function wireVerdict({ claimed, reportText, exitCode }) {
     return { pass: false, line: `wire: FAIL (exit ${exitCode}, no report from scripts/check-wire-drift.mjs)` };
   }
   const measured = isPlainVersion(report.ccVersion) ? report.ccVersion : null;
-  const findings = Array.isArray(report.findings) ? report.findings : [];
+  // A report without a findings list is not a clean one: a format change must not read as no drift.
+  if (!Array.isArray(report.findings)) {
+    return { pass: false, line: `wire: FAIL (exit ${exitCode}, the report has no findings list)` };
+  }
+  const findings = report.findings;
   if (measured !== claimed) {
     return { pass: false, line: `wire: FAIL (measured Claude Code ${measured ?? 'of unknown version'}, not the claimed ${claimed})` };
   }
@@ -113,7 +111,12 @@ function main(argv) {
     process.exit(2);
   };
   if (cmd === 'claim' && rest.length === 2) {
-    process.stdout.write(JSON.stringify(raisedClaim(readOrNull(rest[0]), readOrNull(rest[1]))) + '\n');
+    const c = raisedClaim(readOrNull(rest[0]), readOrNull(rest[1]));
+    if (c.to === null) {
+      process.stderr.write(`no decision: ${c.reason}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(`${c.raises} ${c.to} ${c.reason}\n`);
     return;
   }
   if (cmd === 'verdict' && rest.length === 3) {

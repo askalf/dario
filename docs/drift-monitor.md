@@ -220,14 +220,17 @@ had been brought up to it.
 - **Which runs.** `scripts/max-tested-wire-gate.mjs claim` compares the claim
   at the PR's base commit (read through the API) with the head's. A raise runs
   the stage; an unchanged or lowered claim does not. A base that cannot be read
-  counts as a raise, so the stage runs.
+  counts as a raise, so the stage runs. A comparison that does not finish with
+  a readable head version fails `live-test` with the helper's error: it never
+  reads as "no raise". The helper runs in the scrubbed environment, without the
+  token; only the API read of the base keeps it.
 - **Which binary.** For a raise, `live-test` fetches the claimed build through
   `scripts/cc-verified-fetch.mjs` whenever the runner's `claude` reports any
   other version, newer included. The earlier stages (the OAuth detector among
   them) then run against that build too.
 - **What passes.** `scripts/max-tested-wire-gate.mjs verdict` passes only a run
-  that exited 0, reports `drift: false` with no finding, and measured the
-  claimed version. A clean run against another version fails: it vouches for
+  that exited 0, reports `drift: false` with an empty findings list, and
+  measured the claimed version. A report with no findings list fails. A clean run against another version fails: it vouches for
   nothing about this claim. The check spawns `claude` against a loopback stub
   with a stub key, so it needs no credential and runs in `live-test`'s
   scrubbed, non-root environment.
@@ -240,8 +243,11 @@ had been brought up to it.
 - **When the runner is offline.** `live-test` runs on the `dario-exec` row.
   With the row down the check stays queued, `fleet/verify` reads `Waiting on
   required CI`, and nothing merges. GitHub fails a job that waits a day for a
-  runner; the PR then shows `live-test` red, and a re-run, or a dispatch of
-  `live-test.yml` with the PR number, starts it again once the row is back.
+  runner; the PR then shows `live-test` red. Once the row is back, re-run the
+  failed `live-test` run from the PR (Checks, or the run's page in Actions,
+  then Re-run failed jobs). Do not dispatch `live-test.yml` instead: a
+  dispatched run attaches its check run to the ref it was dispatched on, not to
+  the PR head, and only comments, so the PR's required check stays red.
 - **What it trusts.** The stage, like the rest of `live-test`, runs the PR
   head's copy of the workflow and the scripts, so it is a check on the code
   under review and not a lock against it. Fork PRs get no `live-test` run and
