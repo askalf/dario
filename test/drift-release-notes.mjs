@@ -2,7 +2,7 @@
 // the CHANGELOG bullet it files (the release note users read) is read back.
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, cpSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, copyFileSync, cpSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +22,7 @@ function runBot(script, args, stage) {
   const root = mkdtempSync(join(tmpdir(), 'dario-drift-notes-'));
   mkdirSync(join(root, 'scripts'));
   mkdirSync(join(root, 'src'));
-  for (const f of ['_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-report.mjs', script]) copyFileSync(join(SCRIPTS, f), join(root, 'scripts', f));
+  for (const f of ['_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-report.mjs', 'changelog-fragments.mjs', script]) copyFileSync(join(SCRIPTS, f), join(root, 'scripts', f));
   // The rebake prep reads the variant families from the build, as it does in the workflow.
   if (script === 'rebake-release-prep.mjs') cpSync(join(SCRIPTS, '..', 'dist'), join(root, 'dist'), { recursive: true });
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@askalf/dario', version: '6.11.3' }, null, 2) + '\n');
@@ -42,13 +42,99 @@ function runBot(script, args, stage) {
   }));
   if (stage) stage(root);
   const r = spawnSync(process.execPath, [join(root, 'scripts', script), ...args], { cwd: root, encoding: 'utf8' });
-  const lines = readFileSync(join(root, 'CHANGELOG.md'), 'utf8').split('\n');
+  const lines = (existsSync(join(root, 'CHANGELOG.md')) ? readFileSync(join(root, 'CHANGELOG.md'), 'utf8') : '').split('\n');
   const at = lines.findIndex((l) => l.startsWith('## [6.11.4]'));
   const bullet = at === -1 ? '' : lines.slice(at + 1).find((l) => l.startsWith('- ')) ?? '';
   const end = at === -1 ? -1 : lines.findIndex((l, i) => i > at && l.startsWith('## ['));
   const bullets = at === -1 ? [] : lines.slice(at + 1, end === -1 ? undefined : end).filter((l) => l.startsWith('- '));
   const summary = existsSync(join(root, 'rebake-summary.md')) ? readFileSync(join(root, 'rebake-summary.md'), 'utf8') : '';
   return { status: r.status, stderr: r.stderr, stdout: r.stdout, bullet, bullets, summary, root };
+}
+
+// Every bot release folds the entries waiting in changelog.d/ into the version it
+// cuts and deletes their files, so no release ships code whose note sits nowhere.
+for (const [script, args] of [
+  ['auto-draft-drift-fix.mjs', ['drift-report.json']],
+  ['label-sync.mjs', ['2.1.281']],
+  ['rebake-release-prep.mjs', []],
+]) {
+  header(`${script} folds changelog.d`);
+  const { status, stderr, stdout, bullets, root } = runBot(script, args, (r) => {
+    mkdirSync(join(r, 'changelog.d'));
+    writeFileSync(join(r, 'changelog.d', 'README.md'), '# guide\n');
+    writeFileSync(join(r, 'changelog.d', 'contrib-a.md'), '- **Contribution A.** Merged before the bump.\n');
+    writeFileSync(join(r, 'changelog.d', 'contrib-b.md'), '- **Contribution B.** Also merged,\n  on two lines.\n');
+  });
+  check('exits 0', status === 0, stderr);
+  check('both entries are under the promoted version', bullets.includes('- **Contribution A.** Merged before the bump.') && bullets.includes('- **Contribution B.** Also merged,'), bullets.join(' | '));
+  const log = readFileSync(join(root, 'CHANGELOG.md'), 'utf8');
+  check('Unreleased is left empty', /## \[Unreleased\]\n\n## \[6\.11\.4\]/.test(log), log.slice(0, 200));
+  check('the further line moved with its bullet', log.includes('- **Contribution B.** Also merged,\n  on two lines.'));
+  check('the entry files are deleted, the guide kept', !existsSync(join(root, 'changelog.d', 'contrib-a.md')) && !existsSync(join(root, 'changelog.d', 'contrib-b.md')) && existsSync(join(root, 'changelog.d', 'README.md')));
+  if (script === 'auto-draft-drift-fix.mjs') {
+    let changed = [];
+    try { changed = JSON.parse(stdout).changedFiles; } catch { /* checked below */ }
+    check('changedFiles names the deleted entries, so the workflow stages them', changed.includes('changelog.d/contrib-a.md') && changed.includes('changelog.d/contrib-b.md'), JSON.stringify(changed));
+  }
+}
+// A bad entry stops a bot release before it writes anything: the bot reads
+// and checks the entries, and computes the changelog, before its first write,
+// so the run can be repeated on the same checkout once the entry is fixed
+// (review on #2054: label-sync had already moved the label and the version).
+const RELEASE_FILES = ['package.json', 'package-lock.json', 'CHANGELOG.md', 'src/live-fingerprint.ts', 'src/cc-template-data.json'];
+for (const [script, args] of [
+  ['auto-draft-drift-fix.mjs', ['drift-report.json']],
+  ['label-sync.mjs', ['2.1.281']],
+  ['rebake-release-prep.mjs', []],
+]) {
+  for (const [what, name, text] of [
+    ['a malformed entry', 'bad.md', '- **x.** y.\n\n- **z.** w.\n'],
+    ['a mistyped entry name', 'fix-typo.txt', '- **x.** y.\n'],
+  ]) {
+    header(`${what} stops ${script} before it writes`);
+    let before = {};
+    const run = runBot(script, args, (r) => {
+      mkdirSync(join(r, 'changelog.d'));
+      writeFileSync(join(r, 'changelog.d', 'good.md'), '- **Good.** Waiting.\n');
+      writeFileSync(join(r, 'changelog.d', name), text);
+      before = Object.fromEntries(RELEASE_FILES.map((f) => [f, readFileSync(join(r, f), 'utf8')]));
+    });
+    check('exits non-zero', run.status !== 0, run.stderr);
+    const changed = RELEASE_FILES.filter((f) => readFileSync(join(run.root, f), 'utf8') !== before[f]);
+    check('the release files are unchanged', changed.length === 0, changed.join(', '));
+    check('both entries stay in place', existsSync(join(run.root, 'changelog.d', name)) && existsSync(join(run.root, 'changelog.d', 'good.md')));
+    if (script === 'auto-draft-drift-fix.mjs') {
+      let verdict = {};
+      try { verdict = JSON.parse(run.stdout); } catch { /* checked below */ }
+      check('reports fixed: false with the reason', verdict.fixed === false && /changelog\.d/.test(verdict.reason ?? ''), run.stdout);
+    } else {
+      check('names the entry', run.stderr.includes(name), run.stderr);
+    }
+  }
+}
+
+// A missing CHANGELOG.md, with no entry waiting: label-sync and the rebake
+// prep fail as they always did (they have a release to note and nowhere to
+// note it), now before they write anything; the drift draft still opens its
+// PR without a changelog entry, as it always did.
+for (const [script, args] of [['label-sync.mjs', ['2.1.281']], ['rebake-release-prep.mjs', []]]) {
+  header(`${script} with no CHANGELOG.md`);
+  let before = {};
+  const files = RELEASE_FILES.filter((f) => f !== 'CHANGELOG.md');
+  const run = runBot(script, args, (r) => {
+    rmSync(join(r, 'CHANGELOG.md'));
+    before = Object.fromEntries(files.map((f) => [f, readFileSync(join(r, f), 'utf8')]));
+  });
+  check('exits non-zero and names CHANGELOG.md', run.status !== 0 && run.stderr.includes('CHANGELOG.md'), run.stderr);
+  const changed = files.filter((f) => readFileSync(join(run.root, f), 'utf8') !== before[f]);
+  check('the release files are unchanged', changed.length === 0, changed.join(', '));
+}
+{
+  header('auto-draft-drift-fix.mjs with no CHANGELOG.md');
+  const run = runBot('auto-draft-drift-fix.mjs', ['drift-report.json'], (r) => rmSync(join(r, 'CHANGELOG.md')));
+  let verdict = {};
+  try { verdict = JSON.parse(run.stdout); } catch { /* checked below */ }
+  check('still drafts, without a changelog entry', run.status === 0 && verdict.fixed === true && !verdict.changedFiles.includes('CHANGELOG.md') && !existsSync(join(run.root, 'CHANGELOG.md')), run.stdout + run.stderr);
 }
 
 for (const [script, args, expectVersions] of [

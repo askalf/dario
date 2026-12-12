@@ -25,6 +25,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
 
 import {
   bumpTemplateLabels,
@@ -44,6 +45,18 @@ const lockPath = join(repoRoot, 'package-lock.json');
 const target = (process.argv[2] || '').trim();
 if (!target) {
   console.error('[label-sync] error: target CC version required as argv[1]');
+  process.exit(1);
+}
+
+// 0) Entries waiting in changelog.d/ ship in this release. Read and check
+//    them, and compute the changelog with them folded, before any file is
+//    written: one the fold refuses leaves the template, package.json and the
+//    lockfile as they were, so the run can be repeated once it is fixed.
+let fold;
+try {
+  fold = planFragmentFold(changelogPath);
+} catch (err) {
+  console.error(`[label-sync] error: ${err.message}`);
   process.exit(1);
 }
 
@@ -78,15 +91,15 @@ const today = new Date().toISOString().slice(0, 10);
 // The note the drift bot writes for a label move too (labelNote), word for word.
 const bullet = labelNote(result);
 
-const promoted = promoteUnreleased(readFileSync(changelogPath, 'utf-8'), pkgAfter, today);
+// The planned changelog (entries folded under `## [Unreleased]`) is promoted,
+// written, and the entry files deleted (the workflow stages changelog.d).
+const promoted = promoteUnreleased(fold.text, pkgAfter, today);
 const updated = appendUnreleased(
   promoted,
   bullet,
   new RegExp(`^## \\[${pkgAfter}\\] - ${today}\\s*$`, 'm'),
 );
-if (updated !== promoted) {
-  writeFileSync(changelogPath, updated, 'utf-8');
-}
+const folded = applyFragmentFold(fold, updated === promoted ? fold.text : updated);
 
-console.error(`[label-sync] package.json ${pkgBefore} → ${pkgAfter}; CHANGELOG promoted`);
+console.error(`[label-sync] package.json ${pkgBefore} → ${pkgAfter}; CHANGELOG promoted${folded.length ? ` with ${folded.length} changelog.d entr${folded.length === 1 ? 'y' : 'ies'}` : ''}`);
 process.stdout.write(pkgAfter + '\n');
