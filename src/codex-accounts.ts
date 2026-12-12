@@ -1050,7 +1050,7 @@ export function previewCodexSeat<T extends { alias: string; idToken?: string; gr
 ): string | null {
   const pinned = process.env.DARIO_CODEX_ACCOUNT;
   if (pinned && seats.some((c) => c.alias === pinned)) return pinned;
-  return newConversationCodexSeat([...seats].sort((a, b) => a.alias.localeCompare(b.alias)), now)?.alias ?? null;
+  return newConversationCodexSeat(seats, now)?.alias ?? null;
 }
 
 /** A seat held for one request that is about to forward. */

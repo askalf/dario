@@ -186,7 +186,9 @@ export function claudeSeatUsage(s: ClaudeSeatInput, now: number, maxReadingAgeMs
   const rl = s.rateLimit;
   const windows: UsageWindow[] = [];
   if (measuredAt(rl.measured5h)) {
-    const reset5h = (rl.reset5h ?? 0) > 0 ? rl.reset5h! * 1000 : rl.claim === 'five_hour' && rl.reset > 0 ? rl.reset * 1000 : null;
+    // A stated reset at or before the measurement belongs to an earlier window.
+    const stated5h = (rl.reset5h ?? 0) * 1000 > rl.measured5h.at ? rl.reset5h! * 1000 : null;
+    const reset5h = stated5h ?? (rl.claim === 'five_hour' && rl.reset > 0 ? rl.reset * 1000 : null);
     windows.push(mkWindow('5h', FIVE_HOUR_MINUTES, rl.measured5h.util * 100, rl.measured5h.at, reset5h, now));
   }
   if (measuredAt(rl.measured7d)) {

@@ -870,9 +870,13 @@ export function withBoundBuckets(prev: RateLimitSnapshot, next: RateLimitSnapsho
  * `next` with what the account already knew about its five-hour window, when
  * `next` names no window at all (a 5xx, or a 429 with no rate-limit headers).
  * Without it one such response would turn `5h none` back into `5h 0%` until
- * the seat's next good answer. The measurements and the stated five-hour
- * reset are kept whenever `next` did not state them: a response that leaves a
- * header out does not invalidate what an earlier one stated.
+ * the seat's next good answer. The measurements are kept whenever `next` did
+ * not state them: a response that leaves a header out does not invalidate
+ * what an earlier one stated. The stated five-hour reset is kept on the same
+ * terms, except where `next` states that window's reset itself (its own
+ * `5h-reset`, or a `five_hour` representative reset) or where the kept reset
+ * falls before the five-hour measurement it would be reported with: a reset
+ * that has passed belongs to the window before that measurement.
  */
 export function withKnownWindows(prev: RateLimitSnapshot, next: RateLimitSnapshot): RateLimitSnapshot {
   let out = next.has5h === undefined && prev.has5h !== undefined ? { ...next, has5h: prev.has5h } : next;
@@ -880,7 +884,11 @@ export function withKnownWindows(prev: RateLimitSnapshot, next: RateLimitSnapsho
   const m7 = newerMeasurement(prev.measured7d, next.measured7d);
   if (m5 !== next.measured5h) out = { ...out, measured5h: m5 };
   if (m7 !== next.measured7d) out = { ...out, measured7d: m7 };
-  if (!((next.reset5h ?? 0) > 0) && (prev.reset5h ?? 0) > 0) out = { ...out, reset5h: prev.reset5h };
+  const nextStates5hReset = (next.reset5h ?? 0) > 0 || (next.claim === 'five_hour' && next.reset > 0);
+  const kept5hReset = prev.reset5h ?? 0;
+  if (!nextStates5hReset && kept5hReset > 0 && (!out.measured5h || kept5hReset * 1000 > out.measured5h.at)) {
+    out = { ...out, reset5h: kept5hReset };
+  }
   return out;
 }
 
