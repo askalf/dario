@@ -44,6 +44,11 @@ header('raisedClaim');
   check('a base with no claim counts as a raise', raisedClaim('export const X = 1;\n', source('2.1.346')).raises === true);
   check('a head with no claim raises nothing', raisedClaim(source('2.1.341'), 'nothing here').raises === false);
   check('a non-plain head claim raises nothing', raisedClaim(source('2.1.341'), source('2.1.346-beta')).raises === false);
+  // #2057's review: an old claim left in a comment above a raised one read as unchanged.
+  const shadowed = raisedClaim(source('2.1.341'), `// maxTested: '2.1.341'\n${source('2.1.400')}`);
+  check('an old claim in a comment does not hide a raise', shadowed.raises === true && shadowed.to === '2.1.400', JSON.stringify(shadowed));
+  const twice = raisedClaim(source('2.1.341'), source('2.1.341').replace("maxTested: '2.1.341',", "maxTested: '2.1.341',\n  maxTested: '2.1.400',"));
+  check('a head that writes the key twice has no readable claim', twice.to === null && twice.raises === false, JSON.stringify(twice));
 }
 
 header('noLiveTestVerdict');
@@ -51,7 +56,7 @@ header('noLiveTestVerdict');
   const up = noLiveTestVerdict(source('2.1.341'), source('2.1.346'));
   check('a raise fails, and says live-test does not run the PR and what to do',
     up.pass === false && /^maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346, and live-test/.test(up.line)
-      && /fork's head or a Dependabot PR/.test(up.line) && /cc-drift bot/.test(up.line), up.line);
+      && /pull_request run skips a fork's PR and a Dependabot PR/.test(up.line) && /cc-drift bot/.test(up.line), up.line);
   const flat = noLiveTestVerdict(source('2.1.346'), source('2.1.346'));
   check('an unchanged claim passes', flat.pass === true && flat.line === 'maxTested: ok (maxTested stays at 2.1.346)', flat.line);
   check('a lowered claim passes', noLiveTestVerdict(source('2.1.346'), source('2.1.341')).pass === true);
@@ -59,6 +64,7 @@ header('noLiveTestVerdict');
   check('a head with no readable claim fails: the gate decides, it does not skip',
     noHead.pass === false && /no decision: the head has no readable maxTested/.test(noHead.line), noHead.line);
   check('an unreadable base counts as a raise, and fails', noLiveTestVerdict(null, source('2.1.346')).pass === false);
+  check('a raise under an old claim in a comment fails', noLiveTestVerdict(source('2.1.341'), `// maxTested: '2.1.341'\n${source('2.1.400')}`).pass === false);
 }
 
 header('parseWireReport');
@@ -343,6 +349,9 @@ header('ci.yml no-live-test step, run in bash in a scratch checkout');
     const edited = runStep(source('2.1.346'), 'process.exit(0);\n');
     check("the PR's own edit to the helper does not pass its raise: master's copy judges it",
       edited.status === 1 && /maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346/.test(edited.stderr), edited.all);
+    const shadowed = runStep(`// maxTested: '2.1.341'\n${source('2.1.346')}`);
+    check('a raise under an old claim in a comment fails the step',
+      shadowed.status === 1 && /maxTested moves from 2\.1\.341 to 2\.1\.346/.test(shadowed.stderr), shadowed.all);
     const gone = runStep(null);
     check('a head with no live-fingerprint.ts fails', gone.status === 1 && /no decision/.test(gone.stderr), gone.all);
   } finally {

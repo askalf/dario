@@ -121,9 +121,8 @@ jobs:
           # carries the binary chosen below.
           run() { env -i PATH="$PATH" HOME="$WT_HOME" TMPDIR="$WT_HOME" LANG=C.UTF-8 DARIO_IGNORE_CC_CREDENTIALS=1 DARIO_CC_PATH="${CC_PATH:-}" CI=1 "$@"; }
           # On a pull_request run this workflow is the PR merged into master, but the checkout is the
-          # PR head alone. A branch cut before a script below landed has no copy of it, and the stage
-          # that runs it failed on a missing module: a branch older than #2053 did, on the wire gate
-          # helper. Say what to do instead, and run nothing.
+          # PR head alone, so a branch cut before a script below landed has no copy of it. Say what
+          # to do instead of failing on a missing module, and run nothing.
           missing=""
           for f in scripts/max-tested-wire-gate.mjs scripts/cc-verified-fetch.mjs scripts/check-wire-drift.mjs; do
             [ -f "$f" ] || missing="${missing:+$missing, }$f"

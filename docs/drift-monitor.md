@@ -222,7 +222,16 @@ had been brought up to it.
   the stage; an unchanged or lowered claim does not. A base that cannot be read
   counts as a raise, so the stage runs. A comparison that does not finish with
   a readable head version fails `live-test` with the helper's error: it never
-  reads as "no raise". The helper runs in the scrubbed environment, without the
+  reads as "no raise". The claim is read from the text, before any build
+  (`maxTestedOf` in `scripts/_max-tested-source.mjs`): from the one `export
+  const SUPPORTED_CC_RANGE = { ... }`, comments ignored, so an old value left
+  in a comment is not read. A source it cannot read exactly has no readable
+  claim: a second declaration, a key written twice, an entry that is not
+  `key: 'string'`, or any use of the object past the declaration other than
+  reading a property. The bump the drift bot drafts and a rebake carries is
+  written at the same entry (`patchMaxTested`, beside the reader in
+  `scripts/_max-tested-source.mjs`), so it lands where every gate reads it. The
+  unit suite holds the text's claim to the value the built module exports. The helper runs in the scrubbed environment, without the
   token; only the API read of the base keeps it.
 - **Which binary.** For a raise, `live-test` fetches the claimed build through
   `scripts/cc-verified-fetch.mjs` whenever the runner's `claude` reports any
@@ -250,10 +259,11 @@ had been brought up to it.
   then Re-run failed jobs). Do not dispatch `live-test.yml` instead: a
   dispatched run attaches its check run to the ref it was dispatched on, not to
   the PR head, and only comments, so the PR's required check stays red.
-- **Where `live-test` does not run.** `live-test` never executes a fork's
-  head or a Dependabot PR on the self-hosted runner, and GitHub counts its
-  skipped job as a pass, so on those PRs the required check alone let a raise
-  through unmeasured. There, a step in `ci.yml`'s `validate-package-json` job,
+- **Where `live-test` does not run.** `live-test`'s `pull_request` run skips
+  a fork's PR and a Dependabot PR, and GitHub counts the skipped job as a pass,
+  so on those PRs the required check alone let a raise through unmeasured. A
+  dispatch can run a Dependabot branch, but its check run lands on the
+  dispatched ref, not on the PR. There, a step in `ci.yml`'s `validate-package-json` job,
   also a required check, fails any raise
   (`scripts/max-tested-wire-gate.mjs no-live-test`). It runs master's copy of
   the helper on master's claim, both read out of the base commit, so a PR's

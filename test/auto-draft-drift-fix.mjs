@@ -8,7 +8,6 @@
 
 import {
   isOlderThan,
-  patchMaxTested,
   appendUnreleased,
   bumpPatch,
   bumpPackageJsonPatch,
@@ -17,6 +16,7 @@ import {
   buildPrBody,
   addPinnedVersion,
 } from '../scripts/_drift-patch-helpers.mjs';
+import { patchMaxTested } from '../scripts/_max-tested-source.mjs';
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, copyFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -59,16 +59,16 @@ header('patchMaxTested — trivial bump');
 
 header('patchMaxTested — double-quote style');
 {
-  const src = `  maxTested: "2.1.117",`;
+  const src = `export const SUPPORTED_CC_RANGE = {\n  min: "1.0.0",\n  maxTested: "2.1.117",\n} as const;`;
   const { patched, before, after } = patchMaxTested(src, '2.1.117', '2.1.118');
   check('double-quoted before captured', before === '2.1.117');
   check('double-quoted after',           after === '2.1.118');
-  check('double-quoted patched',         patched === `  maxTested: "2.1.118",`);
+  check('double-quoted patched',         patched === src.replace('"2.1.117"', '"2.1.118"'));
 }
 
 header('patchMaxTested — refuses to move backward or noop');
 {
-  const src = `  maxTested: '2.1.118',`;
+  const src = `export const SUPPORTED_CC_RANGE = {\n  maxTested: '2.1.118',\n} as const;`;
   // Requesting an OLDER version must be a no-op.
   const back = patchMaxTested(src, '2.1.118', '2.1.117');
   check('backward move → patched null',  back.patched === null);
@@ -87,13 +87,32 @@ header('patchMaxTested — no maxTested property → null');
   check('before null',    before === null);
 }
 
+// #2057's review: the gates read the claim from the one declaration, comments ignored, so the
+// bump has to land there too, not on an old value left in a comment above it.
+header('patchMaxTested — patches the entry the gates read');
+{
+  const decl = `export const SUPPORTED_CC_RANGE = {\n  min: '1.0.0',\n  maxTested: '2.1.117',\n} as const;`;
+  const src = `// maxTested: '2.1.100'\n/* maxTested: '2.1.101' */\n${decl}\n`;
+  const { patched, before } = patchMaxTested(src, '2.1.117', '2.1.118');
+  check('before is the declared value, not the comment', before === '2.1.117', before);
+  check('the declaration is patched and the comments are left alone',
+    patched === `// maxTested: '2.1.100'\n/* maxTested: '2.1.101' */\n${decl.replace("'2.1.117'", "'2.1.118'")}\n`, JSON.stringify(patched));
+  const inside = `export const SUPPORTED_CC_RANGE = {\n  // maxTested: '2.1.100',\n  maxTested: '2.1.117', // was 2.1.116\n};`;
+  check('a comment inside the object is left alone too',
+    patchMaxTested(inside, null, '2.1.118').patched === inside.replace("'2.1.117'", "'2.1.118'"));
+  const twice = `export const SUPPORTED_CC_RANGE = {\n  maxTested: '2.1.117',\n  maxTested: '2.1.116',\n};`;
+  const refused = patchMaxTested(twice, null, '2.1.118');
+  check('a source the gates cannot read is not patched', refused.patched === null && refused.before === null, JSON.stringify(refused));
+  check('a bare property with no declaration is not patched', patchMaxTested(`  maxTested: '2.1.117',`, null, '2.1.118').patched === null);
+}
+
 header('patchMaxTested — stale report version tolerated');
 {
   // The drift report says pinned was 2.1.117, but by the time this
   // workflow runs, the source has already been bumped to 2.1.118
   // (someone landed an unrelated patch). We should still bump to
   // 2.1.119 if that's what the report asked for.
-  const src = `  maxTested: '2.1.118',`;
+  const src = `export const SUPPORTED_CC_RANGE = {\n  maxTested: '2.1.118',\n} as const;`;
   const { patched, before, after } = patchMaxTested(src, '2.1.117', '2.1.119');
   check('patched using on-disk version as before',  before === '2.1.118');
   check('after matches requested target',           after === '2.1.119');
@@ -362,7 +381,7 @@ header('auto-draft-drift-fix.mjs end to end: the body matches whether the versio
   // The drafter patches the files under its own repo root, so each case runs a copy of it in a
   // scratch directory with just the files it reads.
   const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
-  const files = ['scripts/auto-draft-drift-fix.mjs', 'scripts/_drift-patch-helpers.mjs', 'scripts/_cc-release.mjs', 'scripts/changelog-fragments.mjs', 'src/live-fingerprint.ts', 'package.json', 'package-lock.json', 'CHANGELOG.md', 'test/compat-pinned.json'];
+  const files = ['scripts/auto-draft-drift-fix.mjs', 'scripts/_drift-patch-helpers.mjs', 'scripts/_max-tested-source.mjs', 'scripts/_cc-release.mjs', 'scripts/changelog-fragments.mjs', 'src/live-fingerprint.ts', 'package.json', 'package-lock.json', 'CHANGELOG.md', 'test/compat-pinned.json'];
   const maxTested = /maxTested:\s*'(\d+\.\d+\.\d+)'/.exec(readFileSync(join(repo, 'src/live-fingerprint.ts'), 'utf8'))?.[1];
   const [a, b, c] = String(maxTested).split('.').map(Number);
   const next = `${a}.${b}.${c + 1}`;

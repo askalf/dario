@@ -46,7 +46,6 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   isOlderThan,
-  patchMaxTested,
   syncLockfileVersion,
   appendUnreleased,
   bumpPackageJsonPatch,
@@ -57,6 +56,7 @@ import {
   labelNote,
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
+import { patchMaxTested } from './_max-tested-source.mjs';
 import { compareRelease } from './_cc-release.mjs';
 import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
 
@@ -316,7 +316,7 @@ emit({
 process.exit(0);
 
 // ──────────────────────────────────────────────────────────────────
-// isOlderThan / patchMaxTested / appendUnreleased / buildPrBody /
-// addPinnedVersion live in
-// _drift-patch-helpers.mjs so the test can import them without
-// running this file's top-level "read argv + patch files" chain.
+// isOlderThan / appendUnreleased / buildPrBody / addPinnedVersion live in
+// _drift-patch-helpers.mjs, and patchMaxTested in _max-tested-source.mjs,
+// so the test can import them without running this file's top-level
+// "read argv + patch files" chain.

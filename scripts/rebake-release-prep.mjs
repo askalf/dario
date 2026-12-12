@@ -45,10 +45,10 @@ import {
   promoteUnreleased,
   appendUnreleased,
   syncLockfileVersion,
-  patchMaxTested,
   addPinnedVersion,
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
+import { patchMaxTested } from './_max-tested-source.mjs';
 import { describeBundleChange, formatRebakeChangelog, formatRebakeSummary } from './drift-report.mjs';
 import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
 

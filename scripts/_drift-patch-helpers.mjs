@@ -24,29 +24,8 @@ export function isOlderThan(a, b) {
   return false;
 }
 
-/**
- * Patch the `maxTested` property inside a TypeScript source string.
- * Matches `maxTested: 'X.Y.Z'` or `maxTested: "X.Y.Z"` (either quote
- * style) and replaces with the new version. Returns:
- *
- *   { patched: string | null, before: string | null, after: string }
- *
- * `patched === null` when:
- *   - No `maxTested` property exists in the source (surrounding shape drifted)
- *   - The current value is NOT older than the requested new value
- *     (guard against moving backward or redundant writes)
- */
-export function patchMaxTested(source, _oldVersionFromReport, newVersion) {
-  const re = /(\bmaxTested\s*:\s*['"])([^'"]+)(['"])/;
-  const m = re.exec(source);
-  if (!m) return { patched: null, before: null, after: newVersion };
-  const before = m[2];
-  if (!isOlderThan(before, newVersion)) {
-    return { patched: null, before, after: newVersion };
-  }
-  const patched = source.replace(re, `$1${newVersion}$3`);
-  return { patched, before, after: newVersion };
-}
+// patchMaxTested lives in _max-tested-source.mjs, beside the reader the gates use, so a bump
+// lands where they read it.
 
 /**
  * The release note for a maxTested bump. One wording, whichever PR carries

@@ -22,13 +22,14 @@
  *   node scripts/max-tested-wire-gate.mjs findings <report file>
  *     prints one line per finding in the report, for the stage's failure report
  *   node scripts/max-tested-wire-gate.mjs no-live-test <base source file> <head source file>
- *     for a PR live-test does not run (a fork's head, a Dependabot PR): prints one
+ *     for a PR live-test's pull_request run skips (a fork's, a Dependabot one): prints one
  *     line and exits 1 when the head raises maxTested or has no readable claim, 0
  *     otherwise. ci.yml runs it there, with master's copy of this script
  *
- * live-test never executes a fork's head or a Dependabot PR on the self-hosted
- * runner, and GitHub counts its skipped job as a pass, so on those PRs the
- * required check alone would let a raise through unmeasured. The no-live-test
+ * live-test's pull_request run skips a fork's PR and a Dependabot PR, and GitHub
+ * counts the skipped job as a pass, so on those PRs the required check alone
+ * would let a raise through unmeasured. A dispatch can run a Dependabot branch,
+ * but its check run lands on the dispatched ref, not on the PR. The no-live-test
  * gate in ci.yml's validate-package-json job closes that: no wire stage, no raise.
  *
  * Pure functions are exported for test/max-tested-wire-gate.mjs.
@@ -69,7 +70,7 @@ export function noLiveTestVerdict(baseSource, headSource) {
   return {
     pass: false,
     line: `maxTested: FAIL (${c.reason}, and live-test, whose wire stage vouches for a raise, does not run this PR: `
-      + 'it never executes a fork\'s head or a Dependabot PR. Leave maxTested to the cc-drift bot, '
+      + 'its pull_request run skips a fork\'s PR and a Dependabot PR. Leave maxTested to the cc-drift bot, '
       + 'or have a maintainer carry the raise on a branch of this repository)',
   };
 }
