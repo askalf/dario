@@ -1981,6 +1981,14 @@ async function forwardToCodexUntracked(
       ? Math.min(outputLimit, clientLimit)
       : outputLimit;
   }
+  // GPT-6.2 and later place top-level `instructions` after the input, beyond the
+  // cache breakpoints, so a per-token key bills them as uncached input on every
+  // turn (OpenAI's prompt caching guide). Sent as the first input item they are
+  // part of the cached prefix. The subscription backend gets the body unchanged.
+  if (apiKeySeatBase(creds) !== undefined && typeof scrubbed.instructions === 'string' && Array.isArray(scrubbed.input)) {
+    scrubbed.input = [{ type: 'message', role: 'developer', content: scrubbed.instructions }, ...scrubbed.input];
+    delete scrubbed.instructions;
+  }
   // What this request shares with the previous one on its key, for the
   // analytics row and the log line (src/cache-trace.ts). Hashes only, and a
   // failure here never costs the request. Compared here, remembered only once

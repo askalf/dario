@@ -27,7 +27,7 @@ const PROXY_PORT = await freePort();
 const SLUG = 'gpt-5.6-sol';
 const API_KEY = 'sk-test-api-fallback';
 
-const seen = { seat: 0, seatAccountId: null, api: [] };
+const seen = { seat: 0, seatAccountId: null, seatInstructions: undefined, api: [] };
 const sse = (res) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   res.write('data: {"type":"response.created","response":{"id":"resp_1"}}\n\n');
@@ -44,10 +44,12 @@ const codexStub = createServer((req, res) => {
     return;
   }
   if (req.url.startsWith('/responses')) {
-    req.on('data', () => {});
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
     req.on('end', () => {
       seen.seat++;
       seen.seatAccountId = req.headers['chatgpt-account-id'] ?? null;
+      try { seen.seatInstructions = JSON.parse(raw).instructions; } catch { seen.seatInstructions = null; }
       res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '120' });
       res.end(JSON.stringify({ error: { message: 'usage limit reached', type: 'rate_limit_error' } }));
     });
@@ -68,6 +70,7 @@ const apiStub = createServer((req, res) => {
       url: req.url, auth: req.headers['authorization'],
       chatgptOnly: ['chatgpt-account-id', 'originator', 'openai-beta', 'session-id', 'thread-id', 'x-codex-routing-hint'].filter((h) => req.headers[h] !== undefined),
       model: body?.model, stream: body?.stream, maxOut: body?.max_output_tokens,
+      instructions: body?.instructions, first: Array.isArray(body?.input) ? body.input[0] : undefined,
     });
     if (req.url === '/v1/responses') { sse(res); return; }
     res.writeHead(404).end();
@@ -141,7 +144,7 @@ const askResponses = async (extra) => {
 
 header('a seat 429 is answered by the API backend in the same request');
 {
-  const r = await askMessages();
+  const r = await askMessages(undefined, { system: 'review rules' });
   const call = seen.api.at(-1);
   check('the client got a 200', r.status === 200, JSON.stringify(r).slice(0, 200));
   check('the seat was asked first', seen.seat === 1, String(seen.seat));
@@ -151,6 +154,10 @@ header('a seat 429 is answered by the API backend in the same request');
   check('the seat was sent its ChatGPT account id (the fixture can show a leak)', seen.seatAccountId === 'acct-seat', String(seen.seatAccountId));
   check('with no ChatGPT-only header', call?.chatgptOnly.length === 0, JSON.stringify(call));
   check('keeping the client\'s output limit', call?.maxOut === 16, JSON.stringify(call));
+  check('the seat was sent the system prompt as instructions', seen.seatInstructions === 'review rules', String(seen.seatInstructions));
+  check('the API was sent no top-level instructions', call?.instructions === undefined, JSON.stringify(call));
+  check('the API was sent the system prompt as the first input item, a developer message',
+    call?.first?.type === 'message' && call?.first?.role === 'developer' && call?.first?.content === 'review rules', JSON.stringify(call?.first));
   check('the response names the fallback', r.via === 'openai-api', String(r.via));
   check('the answer text came through', r.text.includes('ok'), r.text.slice(0, 200));
   await new Promise((res) => setTimeout(res, 200));
