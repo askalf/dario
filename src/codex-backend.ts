@@ -593,9 +593,22 @@ function rememberTrace(traced: CacheTraceInput | undefined): void {
 export interface CodexDecline {
   status: number;
   retryAfterMs: number | null;
+  retryAfter?: string;
   /** The seat that declined. Without it a caller can cool the provider but
    *  not the account, which is the whole point of a pool. */
   alias: string;
+}
+
+interface CodexRetryPeer {
+  onAuthUnavailable(): void;
+  onAccepted(): void;
+}
+
+function codexRetryAfter(value: string | null): string | undefined {
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return value;
+  const date = new Date(value);
+  return date.toUTCString() === value && Number.isFinite(date.getTime()) ? value : undefined;
 }
 
 /** The cached slug list for an alias WITHOUT fetching. For the admin surface:
@@ -1640,6 +1653,7 @@ async function forwardResponsesToCodexUntracked(
   deferOnUnavailable = false,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  retryPeer?: CodexRetryPeer,
 ): Promise<boolean> {
   const startedAt = Date.now();
   // Timing split (src/timing.ts): the first outbound fetch and the headers of
@@ -1730,6 +1744,11 @@ async function forwardResponsesToCodexUntracked(
     let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
     if (isCodexAuthFailure(upstream.status) && apiKeySeatBase(activeCreds) === undefined) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
+      if (retryPeer) {
+        finished = true;
+        retryPeer.onAuthUnavailable();
+        return true;
+      }
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
         activeCreds = fresh;
@@ -1745,9 +1764,11 @@ async function forwardResponsesToCodexUntracked(
       // seat cannot serve until someone re-adds it, so cool it and let the
       // chain move on instead of handing the client a 401 it cannot act on.
       const unavailable = upstream.status === 429 || upstream.status >= 500 || isCodexAuthFailure(upstream.status);
-      if (unavailable) {
-        try { onDecline?.({ status: upstream.status, retryAfterMs: parseRetryAfterMs(upstream.headers.get('retry-after')), alias: creds.alias }); }
-        catch { /* a reporting failure must never break a request */ }
+      if (unavailable && onDecline) {
+        try {
+          const retryAfter = upstream.headers.get('retry-after');
+          onDecline({ status: upstream.status, retryAfterMs: parseRetryAfterMs(retryAfter), retryAfter: codexRetryAfter(retryAfter), alias: creds.alias });
+        } catch { /* a reporting failure must never break a request */ }
       }
       if (deferOnUnavailable && unavailable) {
         if (verbose) console.log(`[dario] codex account ${creds.alias} unavailable (${upstream.status}) — deferring`);
@@ -1764,6 +1785,7 @@ async function forwardResponsesToCodexUntracked(
       report(clientGone ? 499 : upstream.status, null);
       return true;
     }
+    if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders, ...splitHeaders() });
     timeout.streaming();
@@ -1882,6 +1904,7 @@ async function forwardToCodexUntracked(
   midstream?: MidstreamGuard | null,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  retryPeer?: CodexRetryPeer,
 ): Promise<boolean> {
   void req;
   const isAnthropic = shape === 'anthropic';
@@ -2048,6 +2071,11 @@ async function forwardToCodexUntracked(
     // ask again, before any of the decline/report machinery below runs.
     if (isCodexAuthFailure(upstream.status) && apiKeySeatBase(activeCreds) === undefined) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
+      if (retryPeer) {
+        finished = true;
+        retryPeer.onAuthUnavailable();
+        return true;
+      }
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
       if (fresh) {
         activeCreds = fresh;
@@ -2088,9 +2116,11 @@ async function forwardToCodexUntracked(
       // the notice inside the branch, a 429 went straight to the client and
       // the seat was never cooled, so selection returned the same limited
       // account forever (found writing the proxy-level test for #1288).
-      if (unavailable) {
-        try { onDecline?.({ status: upstream.status, retryAfterMs: parseRetryAfterMs(upstream.headers.get('retry-after')), alias: creds.alias }); }
-        catch { /* a reporting failure must never break a request */ }
+      if (unavailable && onDecline) {
+        try {
+          const retryAfter = upstream.headers.get('retry-after');
+          onDecline({ status: upstream.status, retryAfterMs: parseRetryAfterMs(retryAfter), retryAfter: codexRetryAfter(retryAfter), alias: creds.alias });
+        } catch { /* a reporting failure must never break a request */ }
       }
       if (deferOnUnavailable && unavailable) {
         console.log(`[dario] codex account ${creds.alias} unavailable (${upstream.status}) — deferring to the next provider`);
@@ -2106,6 +2136,7 @@ async function forwardToCodexUntracked(
       report(upstream.status, null, clientWantsStream, model);
       return true;
     }
+    if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
 
     // OpenAI shape: one stateful line-in/line-out translator (unchanged).

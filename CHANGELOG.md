@@ -13,6 +13,8 @@ and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+- **Codex skips unavailable peers in its existing seat failover.** If a preselected seat was removed, changed sign-in, started cooling or could not refresh, dario skips it and checks the remaining configured targets. Seats near expiry can refresh before forwarding when their stored sign-in is still verifiable. A retry rejected at authentication ends there. The conversation moves only when a retry seat accepts, even if several seats declined first. An upstream 429 keeps its valid Retry-After when no remaining target can serve.
+
 ## [6.29.1] - 2026-12-11
 
 - **The bundled `Agent` and `Bash` tool definitions changed.** With the capture from Claude Code 2.1.341: `Agent` (input schema) and `Bash` (input schema).

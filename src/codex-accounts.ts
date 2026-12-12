@@ -30,7 +30,7 @@ import { durableWriteFile } from './durable-write.js';
 import { withAccountLock } from './account-lock.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
-import { codexGrantKey, extractChatGPTAccountId, extractChatGPTSubject } from './codex-identity.js';
+import { codexGrantKey, compareCodexIdentity, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -316,25 +316,7 @@ export class CodexReauthUnconfirmedError extends Error {
   }
 }
 
-/**
- * How a new sign-in's id token compares with the one a seat stores, on the
- * ChatGPT account (`chatgpt_account_id`, a workspace) and the user (`sub`).
- * 'mismatch': a value both tokens carry differs. 'unconfirmed': the stored
- * token carries a value the new one lacks. 'same': each value the stored token
- * carries, the new one carries too, equal. 'uncompared': the stored token
- * carries neither (a seat stored without one), so nothing is known to compare.
- */
-export type CodexIdentityComparison = 'same' | 'mismatch' | 'unconfirmed' | 'uncompared';
-
-export function compareCodexIdentity(storedIdToken: string | undefined, newIdToken: string | undefined): CodexIdentityComparison {
-  const pairs = [
-    [extractChatGPTAccountId(storedIdToken), extractChatGPTAccountId(newIdToken)],
-    [extractChatGPTSubject(storedIdToken), extractChatGPTSubject(newIdToken)],
-  ];
-  if (pairs.some(([before, after]) => before !== null && after !== null && before !== after)) return 'mismatch';
-  if (pairs.some(([before, after]) => before !== null && after === null)) return 'unconfirmed';
-  return pairs.some(([before]) => before !== null) ? 'same' : 'uncompared';
-}
+export { compareCodexIdentity, type CodexIdentityComparison } from './codex-identity.js';
 
 /**
  * Exchange the code and store the login under `alias`. With `reauth` the alias
@@ -449,7 +431,7 @@ async function commitCodexRefresh(before: CodexAccountCredentials, updated: Code
     const current = await loadCodexAccount(before.alias);
     if (!current) throw new CodexSeatRemovedError(before.alias);
     const changed = current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken;
-    if (changed && (current.grantedAt !== before.grantedAt || credentialsAreNewer(current, updated))) return current;
+    if (!sameCodexLogin(before, current) || (changed && credentialsAreNewer(current, updated))) return current;
     await writeCodexFile(path, updated);
     return updated;
   });
@@ -857,6 +839,26 @@ const CODEX_STICKY_MAX = 500;
 /** Record that `alias` declined, for as long as the upstream asked. */
 export function noteCodexDecline(alias: string, retryAfterMs?: number | null): number {
   return codexCooldowns.note(alias, retryAfterMs);
+}
+
+function usableCodexRetrySeat(seat: CodexAccountCredentials | null): seat is CodexAccountCredentials {
+  return seat !== null && codexSeatStatus(seat.alias).status === 'ok'
+    && typeof seat.accessToken === 'string' && seat.accessToken.length > 0
+    && typeof seat.refreshToken === 'string' && seat.refreshToken.length > 0
+    && Number.isFinite(seat.expiresAt);
+}
+
+export async function validateCodexRetrySeat(selected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
+  const current = await loadCodexAccount(selected.alias);
+  if (!usableCodexRetrySeat(current) || !sameCodexLogin(selected, current)) return null;
+  if (!codexAccountNeedsRefresh(current)) return current;
+  if (!Number.isFinite(current.grantedAt) && extractChatGPTSubject(current.idToken) === null) return null;
+
+  const fresh = await getFreshCodexAccount(current).catch(() => null);
+  if (!fresh || !sameCodexLogin(current, fresh)) return null;
+  const stored = await loadCodexAccount(selected.alias);
+  return usableCodexRetrySeat(stored) && sameCodexLogin(fresh, stored) && !codexAccountNeedsRefresh(stored)
+    ? stored : null;
 }
 
 /** A seat that just served is not rate-limited — clear it. */
