@@ -152,20 +152,43 @@ requests a session sends, sub-agents and custom agents included. A plain SDK
 call, an OpenAI-shaped or a Responses request carries none and is refused, in
 its own wire shape, with `x-dario-upstream-rejection: claude_code_only` and a
 message that says which setting refused it and how to turn it off.
-`count_tokens` is exempt: it spends no usage. So is Claude Code's quota probe,
-the one request a session sends without the billing line (checked against
-Claude Code 2.1.346): on every interactive start it asks for one token on the
-prompt `quota`, with no system and no tools. Only that exact shape passes
-(`max_tokens` 1, a single user message whose content is the string `quota`,
-nothing but `model`, `max_tokens`, `messages` and `metadata`), so it buys a
-caller one output token and nothing else. `dario keys list` shows `only` in
-the CC column for a key that carries the guard.
+`dario keys list` shows `only` in the CC column for a key that carries the
+guard.
+
+Three requests pass without the line:
+
+- `count_tokens` on `/v1/messages/count_tokens`.
+- Claude Code's quota probe on `/v1/messages`, the one request a session sends
+  without the billing line (checked against Claude Code 2.1.346): on every
+  interactive start it asks for one token on the prompt `quota`, with no
+  system and no tools. Only that exact shape passes (`max_tokens` 1, a single
+  user message whose content is the string `quota`, nothing but `model`,
+  `max_tokens`, `messages` and `metadata`). dario sends it as written,
+  `max_tokens` 1 included, with only `metadata.user_id` set to the seat's, so
+  it buys a caller one output token and nothing else.
+- `dario accounts check`. Its requests are pinned to a seat with
+  `x-dario-account` and carry the admin token, a stronger credential than the
+  billing line, and a pinned request goes to that one Claude seat or is
+  refused.
+
+The first two pass only on their way to Anthropic as written: a `claude-*`
+model that no provider prefix, `--model-alias`, `--model` or `--fast-model`
+sends to another provider, and with every fallback off, since a ChatGPT seat
+answers either one by generating. A seat at its limit answers them with its
+own `429`; a token count or probe naming any other model is refused like any
+other request.
 
 This catches an accident, not an attacker. The billing line is request text,
 and a client that copies it gets through. What keeps other clients out is a
-credential only Claude Code holds: `DARIO_API_KEY`, or a named key set in
-Claude Code's own settings (`env` in `~/.claude/settings.json`) instead of
-your shell, so nothing else started from that shell sees it.
+credential only Claude Code holds, and on loopback that needs the root key:
+with no `DARIO_API_KEY` set on the proxy, a request that presents no
+credential is served as anonymous, and a key's guard does not reach a request
+that names no key. So set `DARIO_API_KEY` where dario runs, to a long random
+value ([a keys-only proxy](#a-keys-only-proxy)), and give Claude Code its own
+credential, that value or a named key, as `ANTHROPIC_API_KEY` in Claude
+Code's settings (`env` in `~/.claude/settings.json`) instead of your shell,
+so nothing else started from that shell holds it. `DARIO_API_KEY` is the
+server's setting; `ANTHROPIC_API_KEY` is what the client sends.
 
 ## Where it shows
 

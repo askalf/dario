@@ -4,8 +4,13 @@
 // a model request that carries no Claude Code billing line in its first system
 // block is refused with 403 and `x-dario-upstream-rejection: claude_code_only`,
 // in its own wire shape, before anything goes upstream. Claude Code's own
-// requests (main loop, sub-agent, custom agent) are served; count_tokens and
-// the non-model routes are untouched; with the guard off nothing changes.
+// requests (main loop, sub-agent, custom agent) are served; the non-model
+// routes are untouched; with the guard off nothing changes.
+//
+// count_tokens and Claude Code's quota probe pass without the line only on a
+// claude-* model dario sends to Anthropic as written, with no fallback, and the
+// probe goes upstream with its max_tokens 1. A request pinned to a seat with
+// the admin token (`dario accounts check`) passes too.
 //
 // Hermetic: real proxies on loopback, HOME in a mkdtemp'd dir with one pool
 // seat and a keys file, fetchImpl for Anthropic.
@@ -27,6 +32,11 @@ const OFF_PORT = await freePort();
 const ON_PORT = await freePort();
 const ENV_PORT = await freePort();
 const KEY_PORT = await freePort();
+const OVERRIDE_PORT = await freePort();
+const ALIAS_PORT = await freePort();
+const CREDITS_PORT = await freePort();
+const PIN_PORT = await freePort();
+const ADMIN_TOKEN = 'admin-token-for-the-test';
 
 const tmpHome = await mkdtemp(join(tmpdir(), 'dario-cc-only-'));
 process.env.HOME = tmpHome;
@@ -35,6 +45,8 @@ delete process.env.ANTHROPIC_UPSTREAM_API_KEY;
 delete process.env.DARIO_CREDITS_API_KEY;
 delete process.env.DARIO_API_KEY;
 delete process.env.DARIO_CLAUDE_CODE_ONLY;
+delete process.env.DARIO_ADMIN;
+delete process.env.DARIO_ADMIN_TOKEN;
 
 await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
 await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify({
@@ -43,7 +55,7 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
 }));
 
 const { carriesCCBillingLine } = await import('../dist/cc-template.js');
-const { claudeCodeOnlyRefusal, claudeCodeOnlyFromEnv, isClaudeCodeQuotaProbe } = await import('../dist/claude-code-only.js');
+const { claudeCodeOnlyVerdict, claudeCodeOnlyFromEnv, isClaudeCodeQuotaProbe } = await import('../dist/claude-code-only.js');
 const { createKey, emptyKeysFile, writeKeysFile, parseKeysFile, publicKey, setKeyClaudeCodeOnly } = await import('../dist/keys.js');
 const { startProxy } = await import('../dist/proxy.js');
 
@@ -67,6 +79,7 @@ const NEAR_MISSES = [
   ['a system block present', { ...PROBE, system: [{ type: 'text', text: 'You are a helpful assistant.' }] }],
   ['tools present', { ...PROBE, tools: [{ name: 'run', description: 'run a command', input_schema: { type: 'object', properties: {} } }] }],
 ];
+const COUNT = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'ping' }] };
 const SDK_ARRAY = { model: 'claude-sonnet-5', max_tokens: 16, system: [{ type: 'text', text: CLI_IDENTITY }], messages: [{ role: 'user', content: 'ping' }] };
 
 // ── the pure pieces ──
@@ -77,13 +90,24 @@ header('recognition and verdict');
   check('plain SDK body does not', !carriesCCBillingLine(SDK));
   check('CC identity without the billing line does not', !carriesCCBillingLine(SDK_ARRAY));
   check('null / no system does not', !carriesCCBillingLine(null) && !carriesCCBillingLine({ messages: [] }));
-  check('guard off: no refusal', claudeCodeOnlyRefusal(SDK, { proxyOn: false }) === null);
-  check('proxy guard: SDK refused', typeof claudeCodeOnlyRefusal(SDK, { proxyOn: true }) === 'string');
-  check('proxy guard: CC served', claudeCodeOnlyRefusal(MAIN, { proxyOn: true }) === null);
-  check('proxy guard: count_tokens exempt', claudeCodeOnlyRefusal(SDK, { proxyOn: true, countTokens: true }) === null);
-  const keyMsg = claudeCodeOnlyRefusal(SDK, { proxyOn: false, keyName: 'cc' });
+  const v = (body, o) => claudeCodeOnlyVerdict(body, { route: 'messages', anthropicBound: true, ...o });
+  const refusal = (body, o) => { const r = v(body, o); return r.kind === 'refuse' ? r.message : null; };
+  check('guard off: served', v(SDK, { proxyOn: false }).kind === 'serve');
+  check('proxy guard: SDK refused', typeof refusal(SDK, { proxyOn: true }) === 'string');
+  check('proxy guard: CC served', v(MAIN, { proxyOn: true }).kind === 'serve');
+  check('proxy guard: CC served on any route, any model', v(MAIN, { proxyOn: true, route: 'other', anthropicBound: false }).kind === 'serve');
+  const ct = v(SDK, { proxyOn: true, route: 'count_tokens' });
+  check('proxy guard: count_tokens bound for Anthropic is exempt', ct.kind === 'exempt' && ct.exemption === 'count_tokens', JSON.stringify(ct));
+  const ctElsewhere = refusal(SDK, { proxyOn: true, route: 'count_tokens', anthropicBound: false });
+  check('proxy guard: count_tokens bound elsewhere is refused, and says why',
+    typeof ctElsewhere === 'string' && ctElsewhere.includes('passes without one only for a claude-* model dario sends to Anthropic as written'), ctElsewhere);
+  check('proxy guard: SDK on another route is refused', typeof refusal(SDK, { proxyOn: true, route: 'other' }) === 'string');
+  const pinned = v(SDK, { proxyOn: true, route: 'other', anthropicBound: false, seatPinned: true });
+  check('proxy guard: a seat-pinned request is exempt', pinned.kind === 'exempt' && pinned.exemption === 'seat_pin', JSON.stringify(pinned));
+  const keyMsg = refusal(SDK, { proxyOn: false, keyName: 'cc' });
   check('key guard: message names the key and the off switch', typeof keyMsg === 'string' && keyMsg.includes('key "cc"') && keyMsg.includes('dario keys claude-code-only cc off'), keyMsg);
-  const proxyMsg = claudeCodeOnlyRefusal(SDK, { proxyOn: true, keyName: 'cc' });
+  check('key guard: a plain refusal does not mention the exemptions', !keyMsg.includes('quota probe'), keyMsg);
+  const proxyMsg = refusal(SDK, { proxyOn: true, keyName: 'cc' });
   check('proxy guard wins the message when both are on', proxyMsg.includes('--claude-code-only') && proxyMsg.includes('DARIO_CLAUDE_CODE_ONLY'), proxyMsg);
   check('env: 1/true/yes/on', ['1', 'true', 'YES', 'on'].every((v) => claudeCodeOnlyFromEnv({ DARIO_CLAUDE_CODE_ONLY: v })));
   check('env: unset / 0 / off are off', !claudeCodeOnlyFromEnv({}) && !claudeCodeOnlyFromEnv({ DARIO_CLAUDE_CODE_ONLY: '0' }) && !claudeCodeOnlyFromEnv({ DARIO_CLAUDE_CODE_ONLY: 'off' }));
@@ -109,10 +133,16 @@ header('quota probe: exempt, exactly');
   ];
   for (const [name, body] of misses) check(`not the probe: ${name}`, !isClaudeCodeQuotaProbe(body));
   check('null / array are not the probe', !isClaudeCodeQuotaProbe(null) && !isClaudeCodeQuotaProbe([]));
-  check('proxy guard serves the probe', claudeCodeOnlyRefusal(PROBE, { proxyOn: true }) === null);
-  check('key guard serves the probe', claudeCodeOnlyRefusal(PROBE, { proxyOn: false, keyName: 'cc' }) === null);
-  check('proxy guard refuses every near miss', NEAR_MISSES.every(([, b]) => typeof claudeCodeOnlyRefusal(b, { proxyOn: true }) === 'string'));
-  check('key guard refuses every near miss', NEAR_MISSES.every(([, b]) => typeof claudeCodeOnlyRefusal(b, { proxyOn: false, keyName: 'cc' }) === 'string'));
+  const v = (body, o) => claudeCodeOnlyVerdict(body, { route: 'messages', anthropicBound: true, ...o });
+  const refusal = (body, o) => { const r = v(body, o); return r.kind === 'refuse' ? r.message : null; };
+  const probe = v(PROBE, { proxyOn: true });
+  check('proxy guard: the probe on /v1/messages bound for Anthropic is exempt', probe.kind === 'exempt' && probe.exemption === 'quota_probe', JSON.stringify(probe));
+  check('key guard: likewise', v(PROBE, { proxyOn: false, keyName: 'cc' }).kind === 'exempt');
+  const probeElsewhere = refusal(PROBE, { proxyOn: true, anthropicBound: false });
+  check('the probe bound elsewhere is refused, and says why', typeof probeElsewhere === 'string' && probeElsewhere.includes('quota probe'), probeElsewhere);
+  check('the probe on another route is refused', typeof refusal(PROBE, { proxyOn: true, route: 'other' }) === 'string');
+  check('proxy guard refuses every near miss', NEAR_MISSES.every(([, b]) => typeof refusal(b, { proxyOn: true }) === 'string'));
+  check('key guard refuses every near miss', NEAR_MISSES.every(([, b]) => typeof refusal(b, { proxyOn: false, keyName: 'cc' }) === 'string'));
 }
 
 header('keys file: the per-key flag');
@@ -131,8 +161,17 @@ header('keys file: the per-key flag');
 }
 
 // ── fake Anthropic ──
-const anthropic = { calls: 0 };
-const fakeFetch = async (url) => {
+// Every model call is recorded as it went upstream: path, headers, body.
+const anthropic = { calls: 0, last: null };
+const headersOf = (init) => {
+  const h = init?.headers;
+  const pairs = Array.isArray(h) ? h : h instanceof Headers ? [...h.entries()] : Object.entries(h ?? {});
+  return Object.fromEntries(pairs.map(([k, val]) => [String(k).toLowerCase(), String(val)]));
+};
+const bodyOf = (init) => {
+  try { return JSON.parse(typeof init?.body === 'string' ? init.body : Buffer.from(init.body).toString()); } catch { return null; }
+};
+const fakeFetch = async (url, init) => {
   const target = String(url);
   if (target.includes('/v1/models')) {
     return new Response(JSON.stringify({ data: ['claude-sonnet-5', 'claude-haiku-4-5'].map((id) => ({ id, type: 'model' })) }), {
@@ -141,6 +180,7 @@ const fakeFetch = async (url) => {
   }
   if (!target.includes('/v1/messages')) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
   anthropic.calls++;
+  anthropic.last = { url: target, headers: headersOf(init), body: bodyOf(init) };
   if (target.includes('/count_tokens')) {
     return new Response(JSON.stringify({ input_tokens: 3 }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
@@ -164,14 +204,53 @@ process.env.DARIO_CLAUDE_CODE_ONLY = '1';
 await startProxy({ ...common, port: ENV_PORT });
 delete process.env.DARIO_CLAUDE_CODE_ONLY;
 await startProxy({ ...common, port: KEY_PORT });
-for (const port of [OFF_PORT, ON_PORT, ENV_PORT, KEY_PORT]) {
+// --model sends every request to a GPT model; an alias sends claude-sonnet-5 to one.
+await startProxy({ ...common, port: OVERRIDE_PORT, claudeCodeOnly: true, model: 'gpt-5.6-sol' });
+await startProxy({ ...common, port: ALIAS_PORT, claudeCodeOnly: true, modelAliases: { 'claude-sonnet-5': 'gpt-5.6-sol' } });
+// The seat always answers 429; the chain names a credits rung, served on its key.
+const credits = { calls: 0 };
+const seat429 = { calls: 0, last: null };
+const creditsFetch = async (url, init) => {
+  const target = String(url);
+  if (target.includes('/v1/models')) {
+    return new Response(JSON.stringify({ data: ['claude-sonnet-5', 'claude-opus-5-5'].map((id) => ({ id, type: 'model' })) }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  }
+  if (!target.includes('/v1/messages')) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+  const h = headersOf(init);
+  if (h['x-api-key'] === 'sk-ant-test-credits') {
+    credits.calls++;
+    return new Response(JSON.stringify({
+      id: 'msg_c', type: 'message', role: 'assistant', model: 'claude-opus-5-5',
+      content: [{ type: 'text', text: 'hi from credits' }], stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  seat429.calls++;
+  seat429.last = { url: target, body: bodyOf(init) };
+  return new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }), {
+    status: 429,
+    headers: {
+      'content-type': 'application/json', 'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-5h-status': 'rejected',
+      'anthropic-ratelimit-unified-5h-utilization': '1.0', 'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 3600), 'retry-after': '3600',
+    },
+  });
+};
+await startProxy({ ...common, port: CREDITS_PORT, claudeCodeOnly: true, poolFallbackModel: 'credits:claude-opus-5-5', creditsApiKey: 'sk-ant-test-credits', fetchImpl: creditsFetch });
+process.env.DARIO_ADMIN = '1';
+process.env.DARIO_ADMIN_TOKEN = ADMIN_TOKEN;
+await startProxy({ ...common, port: PIN_PORT, claudeCodeOnly: true });
+delete process.env.DARIO_ADMIN;
+delete process.env.DARIO_ADMIN_TOKEN;
+for (const port of [OFF_PORT, ON_PORT, ENV_PORT, KEY_PORT, OVERRIDE_PORT, ALIAS_PORT, CREDITS_PORT, PIN_PORT]) {
   for (let i = 0; i < 50; i++) {
     try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); }
   }
 }
 
-const post = async (port, path, body, key) => {
-  const headers = { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' };
+const post = async (port, path, body, key, extra = {}) => {
+  const headers = { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01', ...extra };
   if (key) headers['x-api-key'] = key;
   const res = await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
   const text = await res.text();
@@ -181,9 +260,9 @@ const post = async (port, path, body, key) => {
 };
 const refused = (r) => r.status === 403 && r.marker === 'claude_code_only';
 const show = (r) => `${r.status} ${r.marker} ${r.text.slice(0, 200)}`;
-const served = async (name, port, path, body, key) => {
+const served = async (name, port, path, body, key, extra) => {
   const before = anthropic.calls;
-  const r = await post(port, path, body, key);
+  const r = await post(port, path, body, key, extra);
   check(`${name} → 200`, r.status === 200 && r.marker === null, show(r));
   check(`${name} went upstream`, anthropic.calls === before + 1, `calls ${before} → ${anthropic.calls}`);
 };
@@ -192,6 +271,8 @@ header('guard off: nothing changes');
 {
   await served('plain SDK request', OFF_PORT, '/v1/messages', SDK);
   await served('Claude Code request', OFF_PORT, '/v1/messages', MAIN);
+  await served('quota probe', OFF_PORT, '/v1/messages', PROBE);
+  check('the probe is built from the template as before', Array.isArray(anthropic.last?.body?.system), JSON.stringify(anthropic.last?.body).slice(0, 200));
 }
 
 header('--claude-code-only: Claude Code is served');
@@ -218,13 +299,17 @@ header('--claude-code-only: other clients are refused, nothing upstream');
   check('OpenAI shape: {error:{message, type, code}}',
     typeof o.json?.error?.message === 'string' && o.json?.error?.type === 'permission_error' && o.json?.error?.code === 'claude_code_only', o.text.slice(0, 200));
   const rs = await post(ON_PORT, '/v1/responses', { model: 'claude-sonnet-5', input: 'ping' });
-  check('/v1/responses → 403', rs.status === 403, show(rs));
+  check('/v1/responses → 403 with the marker', refused(rs), show(rs));
+  check('Responses shape: {error:{message, type}}, the message readable',
+    typeof rs.json?.error?.message === 'string' && rs.json.error.message.includes('accepts only Claude Code requests') && rs.json.error.message.includes('--claude-code-only')
+      && typeof rs.json?.error?.type === 'string', rs.text.slice(0, 300));
   check('nothing went upstream', anthropic.calls === before, `calls ${before} → ${anthropic.calls}`);
 }
 
 header('--claude-code-only: exemptions');
 {
-  await served('count_tokens from a plain client', ON_PORT, '/v1/messages/count_tokens', { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'ping' }] });
+  await served('count_tokens from a plain client', ON_PORT, '/v1/messages/count_tokens', COUNT);
+  check('...to Anthropic\'s count_tokens, as written', anthropic.last?.url.includes('/v1/messages/count_tokens') && JSON.stringify(anthropic.last?.body) === JSON.stringify(COUNT), JSON.stringify(anthropic.last));
   const h = await fetch(`http://127.0.0.1:${ON_PORT}/health`);
   check('/health unaffected', h.status === 200, String(h.status));
   const a = await fetch(`http://127.0.0.1:${ON_PORT}/accounts`);
@@ -234,12 +319,81 @@ header('--claude-code-only: exemptions');
 header('--claude-code-only: the quota probe is served, its near misses are not');
 {
   await served('quota probe', ON_PORT, '/v1/messages', PROBE);
+  const up = anthropic.last;
+  const sent = up?.body ?? {};
+  check('upstream: /v1/messages', up?.url.includes('/v1/messages') && !up.url.includes('count_tokens'), up?.url);
+  check('upstream body: max_tokens 1', sent.max_tokens === 1, JSON.stringify(sent));
+  check('upstream body: the client\'s model and message, nothing added',
+    sent.model === 'claude-sonnet-5' && JSON.stringify(sent.messages) === JSON.stringify(PROBE.messages)
+      && Object.keys(sent).every((k) => ['model', 'max_tokens', 'messages', 'metadata'].includes(k)), JSON.stringify(sent));
+  let uid = null;
+  try { uid = JSON.parse(sent.metadata?.user_id); } catch { /* checked below */ }
+  check('upstream body: metadata.user_id is the seat\'s identity, not the client\'s',
+    uid?.device_id === 'dev-1' && uid?.account_uuid === 'uuid-1' && typeof uid?.session_id === 'string', String(sent.metadata?.user_id));
+  check('...and its session id is the session header\'s', uid?.session_id === up?.headers['x-claude-code-session-id'], `${uid?.session_id} vs ${up?.headers['x-claude-code-session-id']}`);
+  check('upstream beta: the OAuth flag, not the template set', up?.headers['anthropic-beta'] === 'oauth-2025-04-20', up?.headers['anthropic-beta']);
+  const { metadata, ...bare } = PROBE;
+  await served('quota probe without metadata', ON_PORT, '/v1/messages', bare);
+  let bareUid = null;
+  try { bareUid = JSON.parse(anthropic.last?.body?.metadata?.user_id); } catch { /* checked below */ }
+  check('...goes up with max_tokens 1 and the seat\'s identity', anthropic.last?.body?.max_tokens === 1 && bareUid?.device_id === 'dev-1', JSON.stringify(anthropic.last?.body));
   const before = anthropic.calls;
   for (const [name, body] of NEAR_MISSES) {
     const r = await post(ON_PORT, '/v1/messages', body);
     check(`${name} → 403`, refused(r), show(r));
   }
   check('no near miss went upstream', anthropic.calls === before, `calls ${before} → ${anthropic.calls}`);
+}
+
+header('--claude-code-only: the exemptions hold only on Anthropic');
+{
+  const before = anthropic.calls;
+  const gptCount = { ...COUNT, model: 'gpt-5.6-sol' };
+  const cases = [
+    ['quota probe on /v1/chat/completions', ON_PORT, '/v1/chat/completions', PROBE],
+    ['quota probe naming a GPT model', ON_PORT, '/v1/messages', { ...PROBE, model: 'gpt-5.6-sol' }],
+    ['quota probe with a codex: prefix', ON_PORT, '/v1/messages', { ...PROBE, model: 'codex:gpt-5.6-sol' }],
+    ['count_tokens naming a GPT model', ON_PORT, '/v1/messages/count_tokens', gptCount],
+    ['count_tokens with a codex: prefix', ON_PORT, '/v1/messages/count_tokens', { ...COUNT, model: 'codex:gpt-5.6-sol' }],
+    ['quota probe under --model gpt-5.6-sol', OVERRIDE_PORT, '/v1/messages', PROBE],
+    ['count_tokens under --model gpt-5.6-sol', OVERRIDE_PORT, '/v1/messages/count_tokens', COUNT],
+    ['quota probe whose model an alias sends to GPT', ALIAS_PORT, '/v1/messages', PROBE],
+    ['count_tokens whose model an alias sends to GPT', ALIAS_PORT, '/v1/messages/count_tokens', COUNT],
+  ];
+  for (const [name, port, path, body] of cases) {
+    const r = await post(port, path, body);
+    check(`${name} → 403`, refused(r), show(r));
+  }
+  const r = await post(ON_PORT, '/v1/messages/count_tokens', gptCount);
+  const msg = r.json?.error?.message ?? '';
+  check('the refusal says the exemption is for Anthropic only', msg.includes('only for a claude-* model dario sends to Anthropic as written'), msg);
+  check('none went upstream', anthropic.calls === before, `calls ${before} → ${anthropic.calls}`);
+}
+
+header('--claude-code-only: no fallback for an exempt request');
+{
+  // The seat answers 429. A Claude Code request then goes to the credits rung;
+  // the probe and count_tokens get the seat's answer and nothing else.
+  const probe = await post(CREDITS_PORT, '/v1/messages', PROBE);
+  check('probe, seat 429 mid-flight → not served by the credits rung', probe.status !== 200 && credits.calls === 0, `${show(probe)} credits ${credits.calls}`);
+  check('...after going to the seat with max_tokens 1', seat429.calls >= 1 && seat429.last?.body?.max_tokens === 1, JSON.stringify(seat429.last?.body));
+  const again = await post(CREDITS_PORT, '/v1/messages', PROBE);
+  check('probe, seat parked → not served by the credits rung', again.status !== 200 && credits.calls === 0, `${show(again)} credits ${credits.calls}`);
+  const ct = await post(CREDITS_PORT, '/v1/messages/count_tokens', COUNT);
+  check('count_tokens, seat parked → not served by the credits rung', ct.status !== 200 && credits.calls === 0, `${show(ct)} credits ${credits.calls}`);
+  const cc = await post(CREDITS_PORT, '/v1/messages', MAIN);
+  check('control: a Claude Code request is served by the credits rung', cc.status === 200 && credits.calls === 1 && cc.text.includes('hi from credits'), `${show(cc)} credits ${credits.calls}`);
+}
+
+header('--claude-code-only: dario accounts check (a seat pin with the admin token)');
+{
+  const pin = { 'x-dario-account': 'main', 'x-dario-admin-token': ADMIN_TOKEN };
+  const check8 = { model: 'claude-sonnet-5', max_tokens: 8, messages: [{ role: 'user', content: 'Reply with the single word PONG.' }] };
+  await served('the check\'s request, pinned', PIN_PORT, '/v1/messages', check8, undefined, pin);
+  const unpinned = await post(PIN_PORT, '/v1/messages', check8);
+  check('the same request unpinned → 403', refused(unpinned), show(unpinned));
+  const wrong = await post(PIN_PORT, '/v1/messages', check8, undefined, { ...pin, 'x-dario-admin-token': 'not-the-token' });
+  check('a pin with the wrong token is refused by the pin, before the guard', wrong.status === 403 && wrong.marker === null, show(wrong));
 }
 
 header('DARIO_CLAUDE_CODE_ONLY=1 turns it on');
@@ -267,6 +421,8 @@ header('per key: only the key that carries it');
     check(`cc key + ${name} → 403`, refused(r), show(r));
   }
   check('no near miss went upstream on the key', anthropic.calls === beforeMiss, `calls ${beforeMiss} → ${anthropic.calls}`);
+  const gpt = await post(KEY_PORT, '/v1/messages/count_tokens', { ...COUNT, model: 'gpt-5.6-sol' }, ccKey);
+  check('cc key + count_tokens naming a GPT model → 403', refused(gpt), show(gpt));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

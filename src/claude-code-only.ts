@@ -13,12 +13,20 @@
  * reaches dario too, and spends the subscription. Such a client sends no
  * billing line. A client that copies one gets through: the line is request
  * text, so this is not access control. A credential only Claude Code holds
- * (DARIO_API_KEY, or a named key) is.
+ * is: DARIO_API_KEY set on the proxy (without it, loopback serves a request
+ * with no credential), and that value or a named key in Claude Code's own
+ * settings.
  *
- * count_tokens is exempt: it spends no usage, so refusing it guards nothing.
- * So is Claude Code's quota probe (isClaudeCodeQuotaProbe), the one request a
- * session sends without the billing line: checked against a live Claude Code
- * 2.1.346, every other request it sent carried the line.
+ * Three requests pass without the line (claudeCodeOnlyVerdict):
+ *   - count_tokens, and Claude Code's quota probe (isClaudeCodeQuotaProbe), the
+ *     one request a session sends without the line (checked against a live
+ *     Claude Code 2.1.346: every other request it sent carried it). Each only
+ *     for a claude-* model dario sends to Anthropic as that model, and with
+ *     every fallback off, so neither can end up generating somewhere else; the
+ *     probe goes up as the client wrote it, max_tokens 1 included (proxy.ts).
+ *   - a request pinned to a seat with the admin token (seat-pin.ts), which is
+ *     what `dario accounts check` sends: it carries a stronger credential than
+ *     the billing line, and a pin goes to that one Claude seat or nowhere.
  */
 
 import { carriesCCBillingLine } from './cc-template.js';
@@ -55,32 +63,70 @@ export function isClaudeCodeQuotaProbe(body: Record<string, unknown> | null | un
   return only.role === 'user' && only.content === 'quota';
 }
 
+/** What passes the guard without the billing line. */
+export type ClaudeCodeOnlyExemption = 'count_tokens' | 'quota_probe' | 'seat_pin';
+
 /**
- * The guard's verdict on one request: null to serve it, or the message to
- * refuse it with. `proxyOn` is the proxy-wide setting; `keyName` names the
- * request's key when that key carries the guard.
+ * The guard's verdict on one request. `exempt` is served on the guard's
+ * terms: a count_tokens or quota_probe exemption holds only on Anthropic, with
+ * no fallback (proxy.ts denies every one for it).
  */
-export function claudeCodeOnlyRefusal(
+export type ClaudeCodeOnlyVerdict =
+  | { kind: 'serve' }
+  | { kind: 'exempt'; exemption: ClaudeCodeOnlyExemption }
+  | { kind: 'refuse'; message: string };
+
+/** Which model route the request came in on: the two the exemptions name, or any other. */
+export type ClaudeCodeOnlyRoute = 'messages' | 'count_tokens' | 'other';
+
+const SERVE: ClaudeCodeOnlyVerdict = { kind: 'serve' };
+
+/**
+ * `proxyOn` is the proxy-wide setting; `keyName` names the request's key when
+ * that key carries the guard. `anthropicBound` is true when the request names a
+ * claude-* model that dario sends to Anthropic as a claude-* model: no provider
+ * prefix, alias, --model or --fast-model sends it to another provider. Without
+ * it neither count_tokens nor the probe is exempt, since another provider's
+ * route would answer either by generating. `seatPinned` is a request pinned to
+ * a seat with a valid admin token.
+ */
+export function claudeCodeOnlyVerdict(
   body: Record<string, unknown> | null | undefined,
-  opts: { proxyOn: boolean; keyName?: string | null; countTokens?: boolean },
-): string | null {
-  if (opts.countTokens) return null;
+  opts: {
+    proxyOn: boolean;
+    keyName?: string | null;
+    route: ClaudeCodeOnlyRoute;
+    anthropicBound: boolean;
+    seatPinned?: boolean;
+  },
+): ClaudeCodeOnlyVerdict {
   const source: ClaudeCodeOnlySource | null = opts.proxyOn
     ? { kind: 'proxy' }
     : opts.keyName ? { kind: 'key', name: opts.keyName } : null;
-  if (!source) return null;
-  if (carriesCCBillingLine(body) || isClaudeCodeQuotaProbe(body)) return null;
-  return claudeCodeOnlyMessage(source);
+  if (!source || carriesCCBillingLine(body)) return SERVE;
+  if (opts.seatPinned) return { kind: 'exempt', exemption: 'seat_pin' };
+  const shaped: ClaudeCodeOnlyExemption | null = opts.route === 'count_tokens'
+    ? 'count_tokens'
+    : opts.route === 'messages' && isClaudeCodeQuotaProbe(body) ? 'quota_probe' : null;
+  if (shaped && opts.anthropicBound) return { kind: 'exempt', exemption: shaped };
+  return { kind: 'refuse', message: claudeCodeOnlyMessage(source, shaped !== null) };
 }
 
-export function claudeCodeOnlyMessage(source: ClaudeCodeOnlySource): string {
+/**
+ * The refusal. `exemptShaped` is a count_tokens request or a quota probe that
+ * was refused only because dario would not send it to Anthropic as written.
+ */
+export function claudeCodeOnlyMessage(source: ClaudeCodeOnlySource, exemptShaped = false): string {
   const who = source.kind === 'proxy'
     ? 'this dario proxy accepts only Claude Code requests'
     : `key "${source.name}" accepts only Claude Code requests`;
+  const why = exemptShaped
+    ? 'it carries no Claude Code billing line in its first system block, and a token count or quota probe passes without one only for a claude-* model dario sends to Anthropic as written'
+    : 'it carries no Claude Code billing line in its first system block';
   const off = source.kind === 'proxy'
     ? 'To serve other clients, start dario without --claude-code-only, DARIO_CLAUDE_CODE_ONLY or claudeCodeOnly in ~/.dario/config.json.'
     : `To let this key serve other clients: dario keys claude-code-only ${source.name} off.`;
-  return `Refused: ${who}, and this request is not shaped like one (it carries no Claude Code billing line in its first system block). `
+  return `Refused: ${who}, and this request is not shaped like one (${why}). `
     + 'If this client reached dario because ANTHROPIC_BASE_URL is set in your shell, set it in Claude Code\'s settings instead. '
     + off;
 }

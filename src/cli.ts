@@ -3181,7 +3181,8 @@ export const FULL_HELP = `
                              control: the line is request text. Use
                              DARIO_API_KEY or named keys for that.
                              count_tokens and Claude Code's quota
-                             probe are exempt. Per key:
+                             probe pass when bound for Anthropic,
+                             as does dario accounts check. Per key:
                              dario keys claude-code-only <name> on.
                              Env: DARIO_CLAUDE_CODE_ONLY.
 
