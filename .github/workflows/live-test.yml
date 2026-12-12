@@ -120,6 +120,19 @@ jobs:
           # version with the job's environment. DARIO_CC_PATH is read when run() is called, so it
           # carries the binary chosen below.
           run() { env -i PATH="$PATH" HOME="$WT_HOME" TMPDIR="$WT_HOME" LANG=C.UTF-8 DARIO_IGNORE_CC_CREDENTIALS=1 DARIO_CC_PATH="${CC_PATH:-}" CI=1 "$@"; }
+          # On a pull_request run this workflow is the PR merged into master, but the checkout is the
+          # PR head alone. A branch cut before a script below landed has no copy of it, and the stage
+          # that runs it failed on a missing module: a branch older than #2053 did, on the wire gate
+          # helper. Say what to do instead, and run nothing.
+          missing=""
+          for f in scripts/max-tested-wire-gate.mjs scripts/cc-verified-fetch.mjs scripts/check-wire-drift.mjs; do
+            [ -f "$f" ] || missing="${missing:+$missing, }$f"
+          done
+          if [ -n "$missing" ]; then
+            echo "branch: FAIL (the branch predates ${missing} on master, which this workflow runs. Merge master into the branch and push)" | tee "$WT_HOME/report.txt"
+            { echo "raises="; echo "fail=branch"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # The scrubbed HOME hides every HOME-relative place the CC OAuth
           # detector looks, and this runner's CC is under /usr/lib/node_modules
           # (Debian's npm prefix), which is not in its fixed candidate list
@@ -269,7 +282,8 @@ jobs:
             echo "$wline" | tee -a "$report"
             # A pass is exit 0 and a PASS line: a helper that exits 0 having printed nothing judged nothing.
             if [ $wok -ne 0 ] || [[ "$wline" != "wire: PASS "* ]]; then
-              run node scripts/max-tested-wire-gate.mjs findings "$WT_HOME/wire-report.json" 2>&1 | head -20 | sed 's/^/    /' | tee -a "$report"
+              # Every finding, uncut: the stage's verdict names categories only, so this is the one list.
+              run node scripts/max-tested-wire-gate.mjs findings "$WT_HOME/wire-report.json" 2>&1 | sed 's/^/    /' | tee -a "$report"
               grep -v "^\[dario\]" "$WT_HOME/wire.log" 2> /dev/null | tail -20 | sed 's/^/    /' | tee -a "$report"
               fail="${fail:+$fail,}wire"
             fi
@@ -417,7 +431,19 @@ jobs:
             echo "<details><summary>Stages</summary>"
             echo
             echo '```'
-            cat "${WT_HOME:-/nonexistent}/report.txt" 2>/dev/null || echo "(no report — the stages step did not start)"
+            # GitHub refuses a comment body over 65536 characters, and a refused update would leave
+            # the last run's verdict standing. A report past 60000 bytes is cut here at a line end,
+            # so no character is split, and says so; every stage tees its lines to the run log,
+            # which keeps all of it.
+            report_txt="${WT_HOME:-/nonexistent}/report.txt"
+            if [ ! -f "$report_txt" ]; then
+              echo "(no report — the stages step did not start)"
+            elif [ "$(wc -c < "$report_txt")" -le 60000 ]; then
+              cat "$report_txt"
+            else
+              LC_ALL=C awk '{ n += length($0) + 1; if (n > 60000) exit; print }' "$report_txt"
+              echo "(cut here: the report is $(wc -c < "$report_txt") bytes, more than a comment holds, and the full workflow run's log has all of it)"
+            fi
             echo '```'
             echo
             echo "</details>"

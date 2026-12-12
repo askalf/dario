@@ -9,14 +9,16 @@
  * this a raise, does this report vouch for this claim) are tested here. The
  * workflow step cannot run outside Actions, so its claim block is read out of
  * live-test.yml and run in bash against stub helpers, and the lines that hold
- * the rest of the gate together are asserted.
+ * the rest of the gate together are asserted. live-test does not run a fork's
+ * or Dependabot's PR, so ci.yml's no-live-test step, which fails a raise there,
+ * is run in bash too, in a scratch git checkout.
  */
 import { readFileSync, mkdtempSync, writeFileSync, mkdirSync, cpSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { raisedClaim, parseWireReport, wireVerdict, findingLines } from '../scripts/max-tested-wire-gate.mjs';
+import { raisedClaim, parseWireReport, wireVerdict, findingLines, noLiveTestVerdict } from '../scripts/max-tested-wire-gate.mjs';
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra) => {
@@ -42,6 +44,21 @@ header('raisedClaim');
   check('a base with no claim counts as a raise', raisedClaim('export const X = 1;\n', source('2.1.346')).raises === true);
   check('a head with no claim raises nothing', raisedClaim(source('2.1.341'), 'nothing here').raises === false);
   check('a non-plain head claim raises nothing', raisedClaim(source('2.1.341'), source('2.1.346-beta')).raises === false);
+}
+
+header('noLiveTestVerdict');
+{
+  const up = noLiveTestVerdict(source('2.1.341'), source('2.1.346'));
+  check('a raise fails, and says live-test does not run the PR and what to do',
+    up.pass === false && /^maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346, and live-test/.test(up.line)
+      && /fork's head or a Dependabot PR/.test(up.line) && /cc-drift bot/.test(up.line), up.line);
+  const flat = noLiveTestVerdict(source('2.1.346'), source('2.1.346'));
+  check('an unchanged claim passes', flat.pass === true && flat.line === 'maxTested: ok (maxTested stays at 2.1.346)', flat.line);
+  check('a lowered claim passes', noLiveTestVerdict(source('2.1.346'), source('2.1.341')).pass === true);
+  const noHead = noLiveTestVerdict(source('2.1.346'), 'export const X = 1;\n');
+  check('a head with no readable claim fails: the gate decides, it does not skip',
+    noHead.pass === false && /no decision: the head has no readable maxTested/.test(noHead.line), noHead.line);
+  check('an unreadable base counts as a raise, and fails', noLiveTestVerdict(null, source('2.1.346')).pass === false);
 }
 
 header('parseWireReport');
@@ -128,6 +145,14 @@ header('CLI');
     writeFileSync(join(dir, 'drift.json'), report({ drift: true, findings: [{ severity: 'high', category: 'cch.gate', message: 'm' }] }));
     const fl = cli('findings', join(dir, 'drift.json'));
     check('findings prints the lines', fl.status === 0 && fl.stdout === '[high] cch.gate: m\n', JSON.stringify(fl.stdout));
+    const nl = cli('no-live-test', join(dir, 'base.ts'), join(dir, 'head.ts'));
+    check('no-live-test on a raise exits 1 with the reason on stderr',
+      nl.status === 1 && nl.stdout === '' && /^maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346, /.test(nl.stderr), JSON.stringify(nl));
+    const nlFlat = cli('no-live-test', join(dir, 'head.ts'), join(dir, 'head.ts'));
+    check('no-live-test with no raise exits 0', nlFlat.status === 0 && nlFlat.stdout === 'maxTested: ok (maxTested stays at 2.1.346)\n', JSON.stringify(nlFlat));
+    const nlGone = cli('no-live-test', join(dir, 'base.ts'), join(dir, 'gone.ts'));
+    check('no-live-test with a missing head file exits 1', nlGone.status === 1 && /no decision/.test(nlGone.stderr), JSON.stringify(nlGone));
+    check('no-live-test with one file is a usage error', cli('no-live-test', join(dir, 'head.ts')).status === 2);
     check('usage exits 2', cli('nope').status === 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -198,6 +223,147 @@ header('live-test.yml claim block, run in bash');
   }
 }
 
+// The lines of a workflow from the first matching `from` to the first matching `to` after it,
+// with the first line's indentation taken off, or null.
+const blockOf = (text, from, to) => {
+  const lines = text.split('\n');
+  const start = lines.findIndex((l) => from.test(l));
+  const end = lines.findIndex((l, i) => i > start && to.test(l));
+  if (start < 0 || end <= start) return null;
+  const indent = lines[start].match(/^\s*/)[0].length;
+  return lines.slice(start, end + 1).map((l) => l.slice(indent)).join('\n');
+};
+
+header('live-test.yml branch check, run in bash');
+{
+  const block = blockOf(wf, /^\s*missing=""$/, /^\s*fi$/);
+  check('the branch check is found', block !== null && /exit 0\nfi$/.test(block), block);
+  const dir = mkdtempSync(join(tmpdir(), 'wire-gate-branch-'));
+  try {
+    mkdirSync(join(dir, 'home'));
+    const runBlock = (present) => {
+      rmSync(join(dir, 'scripts'), { recursive: true, force: true });
+      mkdirSync(join(dir, 'scripts'));
+      for (const f of present) writeFileSync(join(dir, 'scripts', f), '');
+      const out = join(dir, 'github-output');
+      writeFileSync(out, '');
+      rmSync(join(dir, 'home', 'report.txt'), { force: true });
+      const script = ['set +e -uo pipefail', `WT_HOME=${JSON.stringify(join(dir, 'home'))}`, `GITHUB_OUTPUT=${JSON.stringify(out)}`, block ?? 'false', 'echo CONTINUED'].join('\n');
+      const r = spawnSync('bash', ['-c', script], { cwd: dir, encoding: 'utf-8' });
+      let report = null;
+      try { report = readFileSync(join(dir, 'home', 'report.txt'), 'utf-8'); } catch { /* none written */ }
+      return { status: r.status, stdout: r.stdout, output: readFileSync(out, 'utf-8'), report, all: r.stdout + r.stderr };
+    };
+    const old = runBlock(['cc-verified-fetch.mjs', 'check-wire-drift.mjs']);
+    check('a branch without the gate helper fails as a stale branch, says to merge master and runs nothing more',
+      old.status === 0 && !/CONTINUED/.test(old.stdout) && old.output === 'raises=\nfail=branch\n'
+        && old.report === 'branch: FAIL (the branch predates scripts/max-tested-wire-gate.mjs on master, which this workflow runs. Merge master into the branch and push)\n',
+      old.all);
+    const older = runBlock([]);
+    check('every missing script is named', /predates scripts\/max-tested-wire-gate\.mjs, scripts\/cc-verified-fetch\.mjs, scripts\/check-wire-drift\.mjs on master/.test(older.report ?? ''), older.all);
+    const current = runBlock(['max-tested-wire-gate.mjs', 'cc-verified-fetch.mjs', 'check-wire-drift.mjs']);
+    check('a current branch goes on, with nothing written', /CONTINUED/.test(current.stdout) && current.output === '' && current.report === null, current.all);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+header('live-test.yml comment report, run in bash');
+{
+  const block = blockOf(wf, /^\s*report_txt="\$\{WT_HOME:-\/nonexistent\}\/report\.txt"$/, /^\s*fi$/);
+  check('the report block is found', block !== null, block);
+  const dir = mkdtempSync(join(tmpdir(), 'wire-gate-report-'));
+  try {
+    const runBlock = (report) => {
+      rmSync(join(dir, 'report.txt'), { force: true });
+      if (report !== null) writeFileSync(join(dir, 'report.txt'), report);
+      return spawnSync('bash', ['-c', ['set +e -uo pipefail', `WT_HOME=${JSON.stringify(dir)}`, block ?? 'false'].join('\n')], { encoding: 'utf-8' }).stdout;
+    };
+    check('a report that fits is printed whole', runBlock('install: PASS\nwire: FAIL (x)\n') === 'install: PASS\nwire: FAIL (x)\n');
+    const big = Array.from({ length: 2000 }, (_, i) => `    [high] beta.transform: finding ${String(i).padStart(4, '0')} ${'x'.repeat(16)}`);
+    const text = big.join('\n') + '\n';
+    const out = runBlock(text).split('\n');
+    const note = out[out.length - 2];
+    const kept = out.slice(0, -2);
+    check('a report past 60000 bytes is cut at a line end, under the limit',
+      kept.length > 0 && kept.every((l, i) => l === big[i]) && Buffer.byteLength(kept.join('\n') + '\n') <= 60000, `${kept.length} lines`);
+    check('and says it is cut, how big it is, and where the rest is',
+      note === `(cut here: the report is ${Buffer.byteLength(text)} bytes, more than a comment holds, and the full workflow run's log has all of it)`, note);
+    check('no report says the stages step did not start', /^\(no report/.test(runBlock(null)));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const ci = readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf-8');
+const STEP = 'maxTested — a PR live-test does not run may not raise it';
+
+header('ci.yml no-live-test step, run in bash in a scratch checkout');
+{
+  const nameAt = ci.indexOf(`- name: ${STEP}`);
+  const runAt = ci.indexOf('run: |', nameAt);
+  const lines = nameAt >= 0 && runAt > nameAt ? ci.slice(runAt).split('\n').slice(1) : [];
+  const body = [];
+  for (const l of lines) { if (!/^ {10}\S/.test(l)) break; body.push(l.slice(10)); }
+  const block = body.join('\n');
+  check('the step and its script are found', /no-live-test/.test(block), block);
+  const root = mkdtempSync(join(tmpdir(), 'wire-gate-ci-'));
+  const git = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=master', ...a], { cwd, encoding: 'utf-8' });
+  try {
+    const origin = join(root, 'origin');
+    const work = join(root, 'work');
+    mkdirSync(join(origin, 'src'), { recursive: true });
+    cpSync(join(REPO, 'scripts'), join(origin, 'scripts'), { recursive: true });
+    writeFileSync(join(origin, 'src', 'live-fingerprint.ts'), source('2.1.341'));
+    git(origin, 'init', '-q');
+    git(origin, 'add', '-A');
+    git(origin, 'commit', '-qm', 'base');
+    const baseSha = git(origin, 'rev-parse', 'HEAD').stdout.trim();
+    git(root, 'clone', '-q', origin, work);
+    check('the scratch checkout is set up', /^[0-9a-f]{40}$/.test(baseSha) && readFileSync(join(work, 'src', 'live-fingerprint.ts'), 'utf-8') === source('2.1.341'), baseSha);
+    let n = 0;
+    const runStep = (head, helper) => {
+      git(work, 'checkout', '-q', '--', '.');
+      if (head === null) rmSync(join(work, 'src', 'live-fingerprint.ts'), { force: true });
+      else writeFileSync(join(work, 'src', 'live-fingerprint.ts'), head);
+      if (helper !== undefined) writeFileSync(join(work, 'scripts', 'max-tested-wire-gate.mjs'), helper);
+      const temp = join(root, `runner-temp-${n++}`);
+      mkdirSync(temp);
+      // Actions runs a `run:` step with `bash -e`.
+      const r = spawnSync('bash', ['-e', '-c', block], { cwd: work, encoding: 'utf-8', env: { ...process.env, BASE_SHA: baseSha, RUNNER_TEMP: temp } });
+      return { status: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr };
+    };
+    const raise = runStep(source('2.1.346'));
+    check('a raise fails the step, with the reason',
+      raise.status === 1 && /maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346, and live-test/.test(raise.stderr), raise.all);
+    const flat = runStep(source('2.1.341'));
+    check('an unchanged claim passes', flat.status === 0 && /maxTested: ok \(maxTested stays at 2\.1\.341\)/.test(flat.stdout), flat.all);
+    const lower = runStep(source('2.1.300'));
+    check('a lowered claim passes', lower.status === 0, lower.all);
+    const edited = runStep(source('2.1.346'), 'process.exit(0);\n');
+    check("the PR's own edit to the helper does not pass its raise: master's copy judges it",
+      edited.status === 1 && /maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346/.test(edited.stderr), edited.all);
+    const gone = runStep(null);
+    check('a head with no live-fingerprint.ts fails', gone.status === 1 && /no decision/.test(gone.stderr), gone.all);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+header('ci.yml wiring');
+{
+  const job = ci.slice(ci.indexOf('  validate-package-json:'), ci.indexOf('\n  build:'));
+  check('the step is in validate-package-json, a required check', job.includes(`- name: ${STEP}`));
+  check("it runs on exactly the PRs live-test's condition skips, less the draft clause",
+    /if: >-\n\s+github\.event_name == 'pull_request' &&\n\s+\(github\.event\.pull_request\.head\.repo\.full_name != github\.repository \|\|\n\s+github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\)\n\s+env:/.test(job));
+  check("live-test's condition is the one it negates",
+    wf.includes("github.event.pull_request.head.repo.full_name == github.repository &&") && wf.includes("github.event.pull_request.user.login != 'dependabot[bot]')"));
+  check("it runs master's copy of the helper on master's claim",
+    job.includes('git archive "$BASE_SHA" scripts src/live-fingerprint.ts | tar -x -C "$base"')
+      && job.includes('node "$base/scripts/max-tested-wire-gate.mjs" no-live-test "$base/src/live-fingerprint.ts" src/live-fingerprint.ts'));
+  check('a failed archive fails the step', /run: \|\n\s+set -o pipefail\n/.test(job.slice(job.indexOf(STEP))));
+}
+
 header('live-test.yml wiring');
 {
   check('reads the base commit', /baseRefOid/.test(wf) && /contents\/src\/live-fingerprint\.ts\?ref=\$BASE/.test(wf));
@@ -220,6 +386,11 @@ header('live-test.yml wiring');
   check('a failed verdict fails the job', /fail="\$\{fail:\+\$fail,\}wire"/.test(wf));
   check('a pass needs exit 0 and a PASS line', /if \[ \$wok -ne 0 \] \|\| \[\[ "\$wline" != "wire: PASS "\* \]\]; then/.test(wf));
   check('a failure lists the findings, in the scrubbed environment', /run node scripts\/max-tested-wire-gate\.mjs findings "\$WT_HOME\/wire-report\.json"/.test(wf));
+  check('every finding is listed, uncut', /findings "\$WT_HOME\/wire-report\.json" 2>&1 \| sed /.test(wf) && !/findings "\$WT_HOME\/wire-report\.json"[^\n]*\| head/.test(wf));
+  check('a stale branch is caught before the first helper call',
+    wf.indexOf('missing=""') >= 0 && wf.indexOf('missing=""') < wf.indexOf('run node scripts/max-tested-wire-gate.mjs claim'));
+  check('a stale branch skips the live probe and fails the verdict', /\{ echo "raises="; echo "fail=branch"; \} >> "\$GITHUB_OUTPUT"/.test(wf)
+    && /if: steps\.stages\.outputs\.fail == ''/.test(wf));
   check('the job exit status is still the verdict', /\[ "\$state" = "success" \]\s*\n\s*\n\s*- name: Cleanup/.test(wf));
 }
 

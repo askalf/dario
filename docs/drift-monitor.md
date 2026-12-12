@@ -233,7 +233,9 @@ had been brought up to it.
   measured the claimed version. A report with no findings list fails. A clean run against another version fails: it vouches for
   nothing about this claim. The check spawns `claude` against a loopback stub
   with a stub key, so it needs no credential and runs in `live-test`'s
-  scrubbed, non-root environment.
+  scrubbed, non-root environment. A failed stage lists every finding in the
+  PR comment. A report past 60000 bytes, more than a comment holds, is cut
+  there at a line end and says so; the run log keeps all of it.
 - **What it covers.** The per-model `anthropic-beta` sets, the header set and
   values, the body key order and the `cch` gate, as the hourly watcher does.
   It does not cover the tools Claude Code offers: a tool the template restores
@@ -248,10 +250,23 @@ had been brought up to it.
   then Re-run failed jobs). Do not dispatch `live-test.yml` instead: a
   dispatched run attaches its check run to the ref it was dispatched on, not to
   the PR head, and only comments, so the PR's required check stays red.
-- **What it trusts.** The stage, like the rest of `live-test`, runs the PR
-  head's copy of the workflow and the scripts, so it is a check on the code
-  under review and not a lock against it. Fork PRs get no `live-test` run and
-  stay with the operator.
+- **Where `live-test` does not run.** `live-test` never executes a fork's
+  head or a Dependabot PR on the self-hosted runner, and GitHub counts its
+  skipped job as a pass, so on those PRs the required check alone let a raise
+  through unmeasured. There, a step in `ci.yml`'s `validate-package-json` job,
+  also a required check, fails any raise
+  (`scripts/max-tested-wire-gate.mjs no-live-test`). It runs master's copy of
+  the helper on master's claim, both read out of the base commit, so a PR's
+  edit to the helper cannot pass its own raise. The cc-drift bot raises
+  `maxTested` from a branch of this repository, where the stage runs; a
+  contributor's raise is carried the same way by a maintainer.
+- **When the branch is old.** `live-test` runs the workflow from the PR merged
+  into master but checks out the PR head alone. A branch cut before a script the workflow
+  runs fails at a `branch` stage that names the script and says to merge
+  master into the branch, rather than on a missing module.
+- **What it trusts.** The stage, like the rest of `live-test`, runs the PR's
+  copy of the workflow and the scripts, so it is a check on the code under
+  review and not a lock against it.
 
 ## The rebake PR
 
