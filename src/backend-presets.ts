@@ -1,6 +1,10 @@
 /**
- * OpenAI-compatible provider presets: everything dario knows about a provider
- * by name, in one table.
+ * OpenAI-compatible provider presets, in one table: the source for the
+ * compatible model prefixes, the base URL a preset saves, the /v1/models
+ * catalog, the bare-name model shorthand and the examples `dario backend add`
+ * prints.
+ * Not everything about a provider lives here: see docs/routing.md, "Adding a
+ * provider", for what stays outside it.
  *
  * A preset is reached through the single OpenAI-compatible backend slot
  * (`dario backend add <name> --key=...`, src/openai-backend.ts). What a preset
