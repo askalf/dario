@@ -85,6 +85,29 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           node scripts/check-release-authority.mjs
 
+      # A maxTested raise is vouched for by live-test.yml's wire stage, and live-test runs only
+      # same-repo PRs that Dependabot did not open: it executes the head on the self-hosted runner.
+      # GitHub counts its skipped job as a pass, so on a fork's or Dependabot's PR the required
+      # check alone let a raise through unmeasured (review on #2053). Here, on those PRs, a raise
+      # fails. The condition is live-test's own, negated, less its draft clause: a draft cannot
+      # merge, and marking it ready runs live-test. The script and the base claim are master's,
+      # read out of the base commit, so a PR's edit to the helper cannot pass its own raise. The
+      # cc-drift bot raises maxTested from a branch of this repository, where the stage runs.
+      - name: maxTested — a PR live-test does not run may not raise it
+        if: >-
+          github.event_name == 'pull_request' &&
+          (github.event.pull_request.head.repo.full_name != github.repository ||
+           github.event.pull_request.user.login == 'dependabot[bot]')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -o pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          base="$RUNNER_TEMP/max-tested-base"
+          mkdir -p "$base"
+          git archive "$BASE_SHA" scripts src/live-fingerprint.ts | tar -x -C "$base"
+          node "$base/scripts/max-tested-wire-gate.mjs" no-live-test "$base/src/live-fingerprint.ts" src/live-fingerprint.ts
+
       # A PR may not auto-close an issue somebody else filed. #1245 merged with
       # a closing keyword on #1244 while the reporter was still mid-conversation,
       # and GitHub closed the thread on him. `Addresses #N` links without

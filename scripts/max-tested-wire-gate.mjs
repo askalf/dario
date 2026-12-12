@@ -21,6 +21,15 @@
  *     prints the stage's report line; exits 0 on a pass, 1 otherwise
  *   node scripts/max-tested-wire-gate.mjs findings <report file>
  *     prints one line per finding in the report, for the stage's failure report
+ *   node scripts/max-tested-wire-gate.mjs no-live-test <base source file> <head source file>
+ *     for a PR live-test does not run (a fork's head, a Dependabot PR): prints one
+ *     line and exits 1 when the head raises maxTested or has no readable claim, 0
+ *     otherwise. ci.yml runs it there, with master's copy of this script
+ *
+ * live-test never executes a fork's head or a Dependabot PR on the self-hosted
+ * runner, and GitHub counts its skipped job as a pass, so on those PRs the
+ * required check alone would let a raise through unmeasured. The no-live-test
+ * gate in ci.yml's validate-package-json job closes that: no wire stage, no raise.
  *
  * Pure functions are exported for test/max-tested-wire-gate.mjs.
  */
@@ -45,6 +54,24 @@ export function raisedClaim(baseSource, headSource) {
   if (isOlderThan(from, to)) return { raises: true, from, to, reason: `maxTested moves from ${from} to ${to}` };
   if (isOlderThan(to, from)) return { raises: false, from, to, reason: `maxTested moves down from ${from} to ${to}` };
   return { raises: false, from, to, reason: `maxTested stays at ${to}` };
+}
+
+/**
+ * The verdict for a PR that live-test does not run: such a PR may not raise
+ * maxTested, because the wire stage that vouches for a raise never runs on it.
+ * A head with no readable claim fails too: the gate must decide, not skip. An
+ * unreadable base counts as a raise, as it does for live-test.
+ */
+export function noLiveTestVerdict(baseSource, headSource) {
+  const c = raisedClaim(baseSource, headSource);
+  if (c.to === null) return { pass: false, line: `maxTested: FAIL (no decision: ${c.reason})` };
+  if (!c.raises) return { pass: true, line: `maxTested: ok (${c.reason})` };
+  return {
+    pass: false,
+    line: `maxTested: FAIL (${c.reason}, and live-test, whose wire stage vouches for a raise, does not run this PR: `
+      + 'it never executes a fork\'s head or a Dependabot PR. Leave maxTested to the cc-drift bot, '
+      + 'or have a maintainer carry the raise on a branch of this repository)',
+  };
 }
 
 /** The JSON report check-wire-drift.mjs printed, which may follow banner lines, or null. */
@@ -107,7 +134,7 @@ function readOrNull(path) {
 function main(argv) {
   const [cmd, ...rest] = argv;
   const usage = () => {
-    process.stderr.write('usage: max-tested-wire-gate.mjs claim <base file> <head file> | verdict <X.Y.Z> <report file> <exit code> | findings <report file>\n');
+    process.stderr.write('usage: max-tested-wire-gate.mjs claim <base file> <head file> | verdict <X.Y.Z> <report file> <exit code> | findings <report file> | no-live-test <base file> <head file>\n');
     process.exit(2);
   };
   if (cmd === 'claim' && rest.length === 2) {
@@ -123,6 +150,11 @@ function main(argv) {
     const exitCode = /^\d+$/.test(rest[2]) ? Number(rest[2]) : -1;
     const v = wireVerdict({ claimed: rest[0], reportText: readOrNull(rest[1]), exitCode });
     process.stdout.write(v.line + '\n');
+    process.exit(v.pass ? 0 : 1);
+  }
+  if (cmd === 'no-live-test' && rest.length === 2) {
+    const v = noLiveTestVerdict(readOrNull(rest[0]), readOrNull(rest[1]));
+    (v.pass ? process.stdout : process.stderr).write(v.line + '\n');
     process.exit(v.pass ? 0 : 1);
   }
   if (cmd === 'findings' && rest.length === 1) {
