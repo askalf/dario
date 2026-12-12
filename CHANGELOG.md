@@ -15,7 +15,7 @@ and CI fails a bump that strands one.
 
 ## [6.29.2] - 2026-12-12
 
-- **The OpenAI API fallback now caches the system prompt.** GPT-6.2 and later models place a request's top-level `instructions` after its input, where the prompt cache does not reach, so the API billed the whole system prompt as uncached input on every turn. A request sent to the `openai` backend through `DARIO_CODEX_API_FALLBACK` now carries it as the first input item, a developer message, which is part of the cached prefix. Requests to the ChatGPT seats are sent as before.
+- **The OpenAI API fallback now caches the system prompt.** GPT-6.2 and later models place a request's top-level `instructions` after its input, where the prompt cache does not reach, so the API billed the whole system prompt as uncached input on every turn. A Messages or Chat Completions request that dario translates and sends to the `openai` backend through `DARIO_CODEX_API_FALLBACK` now carries it as the first input item, a developer message, which is part of the cached prefix. A raw `/v1/responses` request keeps its `instructions` where the client put them, and requests to the ChatGPT seats are sent as before.
 
 ## [6.29.1] - 2026-12-11
 

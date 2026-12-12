@@ -1985,6 +1985,8 @@ async function forwardToCodexUntracked(
   // cache breakpoints, so a per-token key bills them as uncached input on every
   // turn (OpenAI's prompt caching guide). Sent as the first input item they are
   // part of the cached prefix. The subscription backend gets the body unchanged.
+  // The cache trace still compares the system prompt itself, not where it went.
+  const promptInstructions = scrubbed.instructions;
   if (apiKeySeatBase(creds) !== undefined && typeof scrubbed.instructions === 'string' && Array.isArray(scrubbed.input)) {
     scrubbed.input = [{ type: 'message', role: 'developer', content: scrubbed.instructions }, ...scrubbed.input];
     delete scrubbed.instructions;
@@ -2000,7 +2002,7 @@ async function forwardToCodexUntracked(
       // Kept as is only when dario derived it; a client's own key is digested
       // whatever it looks like.
       const derived = !(typeof ownCacheKey === 'string' && ownCacheKey.length > 0);
-      traced = { key, alias: creds.alias, prefix: prefixHash(scrubbed), items: input.map(itemHash), at: Date.now() };
+      traced = { key, alias: creds.alias, prefix: prefixHash({ ...scrubbed, instructions: promptInstructions }), items: input.map(itemHash), at: Date.now() };
       cache = { key: traceKey(key, derived), ...cacheTrace.peek(traced) };
     }
   } catch { /* the trace is a reading, not a step of the request */ }
