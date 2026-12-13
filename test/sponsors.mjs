@@ -3,7 +3,7 @@
 // thank-you and the README block, and the fetch's handling of the API.
 // Pure: fixtures in, markdown out; the one network path takes a fetchImpl.
 
-import { normalizeSponsors, renderThanks, renderReadmeBlock, replaceReadmeBlock, fetchSponsors, README_START, README_END, README_TIER_MIN_USD }
+import { normalizeSponsors, normalizeGoal, renderGoal, renderThanks, renderReadmeBlock, replaceReadmeBlock, fetchSponsors, fetchGoal, README_START, README_END, README_TIER_MIN_USD }
   from '../scripts/sponsors.mjs';
 
 let pass = 0, fail = 0;
@@ -67,6 +67,26 @@ header('renderReadmeBlock: the $25+ monthly tiers, wrapped in markers');
   }
 }
 
+header('the goal: normalised, worded, and closing the README block');
+{
+  check('no listing / no goal → null', normalizeGoal(null) === null && normalizeGoal(undefined) === null);
+  check('an unknown kind or a broken target → null (never worded wrong)',
+    normalizeGoal({ kind: 'SOMETHING_NEW', targetValue: 5, percentComplete: 1 }) === null
+    && normalizeGoal({ kind: 'MONTHLY_SPONSORSHIP_AMOUNT', targetValue: 0, percentComplete: 0 }) === null
+    && normalizeGoal({ kind: 'MONTHLY_SPONSORSHIP_AMOUNT', targetValue: 300 }) === null);
+  const money = normalizeGoal({ kind: 'MONTHLY_SPONSORSHIP_AMOUNT', targetValue: 1200, percentComplete: 40 });
+  check('a monthly amount goal', renderGoal(money) === 'Sponsors cover 40% of the $1,200/month goal.', renderGoal(money));
+  const count = normalizeGoal({ kind: 'TOTAL_SPONSORS_COUNT', targetValue: 10, percentComplete: 130 });
+  check('a sponsor count goal, its percent held to 100', renderGoal(count) === 'The goal is 10 sponsors, and it is 100% of the way there.', renderGoal(count));
+  check('no goal → no sentence', renderGoal(null) === '');
+  const empty = renderReadmeBlock([], money);
+  check('the empty block ends with the goal, inside the markers', empty.endsWith(`\n\nSponsors cover 40% of the $1,200/month goal.\n${README_END}`), empty);
+  const named = renderReadmeBlock(normalizeSponsors([node('amy', 25)]), money);
+  check('the named block ends with it too, after the list', named.includes('- [@amy](https://github.com/amy)\n\nSponsors cover 40%'), named);
+  check('without a goal the block is what it was', renderReadmeBlock([], null) === renderReadmeBlock([]));
+  check('no em or en dash in either goal sentence', !/[–—]/.test(renderGoal(money) + renderGoal(count)));
+}
+
 header('replaceReadmeBlock');
 {
   const readme = `# dario\n\nintro\n\n### Sponsors\n\n${README_START}\nold\n${README_END}\n\n## License\n`;
@@ -93,6 +113,20 @@ header('fetchSponsors: token, shape, failure');
   err = null;
   try { await fetchSponsors('askalf', async () => new Response(JSON.stringify({ errors: [{ message: 'x' }] }), { status: 200 })); } catch (e) { err = e.message; }
   check('an unexpected shape throws rather than reading as "no sponsors"', err && err.startsWith('unexpected GraphQL shape'), err);
+  check('the sponsor query never asks for the goal (a release never depends on it)', !body.query.includes('activeGoal'));
+
+  const reply = (json) => async (url, init) => { calls.push({ url, init }); return new Response(JSON.stringify(json), { status: 200 }); };
+  calls.length = 0;
+  const goal = await fetchGoal('askalf', reply({ data: { user: { sponsorsListing: { activeGoal: { kind: 'MONTHLY_SPONSORSHIP_AMOUNT', targetValue: 300, percentComplete: 12 } } } } }));
+  check('fetchGoal: asks for the active goal and normalises it', JSON.parse(calls[0].init.body).query.includes('activeGoal') && goal && goal.target === 300 && goal.percent === 12, JSON.stringify(goal));
+  check('fetchGoal: no listing yet → null', await fetchGoal('askalf', reply({ data: { user: { sponsorsListing: null } } })) === null);
+  check('fetchGoal: a listing without a goal → null', await fetchGoal('askalf', reply({ data: { user: { sponsorsListing: { activeGoal: null } } } })) === null);
+  err = null;
+  try { await fetchGoal('askalf', reply({ data: { user: { sponsorsListing: null } }, errors: [{ message: 'denied' }] })); } catch (e) { err = e.message; }
+  check('fetchGoal: an error throws rather than reading as "no goal"', err && err.startsWith('unexpected GraphQL shape'), err);
+  err = null;
+  try { await fetchGoal('askalf', async () => new Response('nope', { status: 503 })); } catch (e) { err = e.message; }
+  check('fetchGoal: HTTP failure throws', err === 'GraphQL HTTP 503', err);
   delete process.env.GH_TOKEN;
 }
 
