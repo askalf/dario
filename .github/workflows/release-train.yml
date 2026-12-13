@@ -60,6 +60,9 @@ jobs:
       - name: Check out with an identity whose pushes trigger CI
         uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
         with:
+          # master's tip, not the commit the run was started at: a run started again later would
+          # otherwise cut an older master and close the release PR that is current.
+          ref: master
           # A push made with GITHUB_TOKEN fires no pull_request event, so the release PR would get
           # no checks. The step below refuses to run without the PAT.
           token: ${{ secrets.DARIO_DRIFT_BOT_PAT || secrets.GITHUB_TOKEN }}
@@ -92,14 +95,11 @@ jobs:
             exit 0
           fi
 
-          # 2. The open release PRs. A list that may be cut short could hide one, so it is refused.
-          gh pr list --repo "$REPO" --state open --limit 1000 \
-            --json number,headRefName,headRepositoryOwner,isCrossRepository > "$tmp/prs.json"
-          if [ "$(jq 'length' "$tmp/prs.json")" -ge 1000 ]; then
-            echo "1000 or more open PRs: the list may be cut short, and a release PR could be missed. Nothing cut."
-            exit 1
-          fi
-          node scripts/release-train.mjs in-flight "${REPO%%/*}" < "$tmp/prs.json" > "$tmp/in-flight.txt"
+          # 2. The open release PRs, read from every page of the open PRs: however many PRs forks
+          # have open, none of ours is missed and the run is not stopped by their number.
+          gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            | jq -c '.[] | {number, head: {ref: .head.ref, repo: (.head.repo.full_name // null)}}' > "$tmp/pulls.jsonl"
+          node scripts/release-train.mjs in-flight "$REPO" < "$tmp/pulls.jsonl" > "$tmp/in-flight.txt"
           drift=$(awk '$2 == "drift" { printf "%s#%s", sep, $1; sep = " " }' "$tmp/in-flight.txt")
           if [ -n "$drift" ]; then
             echo "A drift release PR is open ($drift): its release carries the waiting notes. Nothing cut."
@@ -125,7 +125,15 @@ jobs:
           while read -r number kind head; do
             if [ "$kind" != "train" ]; then continue; fi
             git fetch --quiet --no-tags --depth=1 origin "+refs/heads/$head:refs/remotes/origin/$head"
-            if [ "$release" = "true" ] && [ -z "$kept" ] && git diff --quiet "refs/remotes/origin/$head" --; then
+            # 0 = the same files, 1 = they differ. Anything else is a diff that could not be made,
+            # which says nothing about the PR, so the run stops before it closes one.
+            same=0
+            git diff --quiet "refs/remotes/origin/$head" -- || same=$?
+            if [ "$same" -gt 1 ]; then
+              echo "Could not compare #$number with this cut (git diff ended $same). Nothing closed or opened."
+              exit 1
+            fi
+            if [ "$release" = "true" ] && [ -z "$kept" ] && [ "$same" -eq 0 ]; then
               kept="$number"
               continue
             fi

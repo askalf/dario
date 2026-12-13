@@ -23,13 +23,15 @@
 // that rule is under test and not in the workflow's shell. A head branch
 // counts only when it lives in this repository: a fork can name a branch
 // anything, and one named like a release branch must neither stop the train
-// nor be closed by it.
+// nor be closed by it. A head whose repository is gone (a deleted fork) is
+// not ours either.
 //
 // Usage:
 //   node scripts/release-train.mjs release [--level patch|minor] [--date YYYY-MM-DD]
 //     One JSON line: {"release":true,"version","before","notes"} or {"release":false}.
-//   node scripts/release-train.mjs in-flight <owner> < prs.json
-//     prs.json is `gh pr list --json number,headRefName,headRepositoryOwner,isCrossRepository`.
+//   node scripts/release-train.mjs in-flight <owner/repo> < pulls.jsonl
+//     pulls.jsonl holds every open pull request, one JSON object a line:
+//     {"number": n, "head": {"ref": "<branch>", "repo": "<owner/repo>" or null}}.
 //     One line per release PR: `<number> <train|drift> <head branch>`.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -65,14 +67,14 @@ export function nextVersion(version, level) {
 
 /**
  * The open release PRs of ours among `prs`, as `{ number, head, kind }` with kind `train` or
- * `drift`. `owner` is this repository's owner; a head anywhere else is left out.
+ * `drift`. `repo` is this repository (`owner/name`); a head in any other, or in none, is left out.
  */
-export function releasePrsInFlight(prs, owner) {
+export function releasePrsInFlight(prs, repo) {
   const out = [];
   for (const pr of prs) {
     if (!Number.isInteger(pr?.number) || pr.number < 1) throw new Error(`a pull request without a number: ${JSON.stringify(pr?.number)}`);
-    if (pr.isCrossRepository !== false || pr.headRepositoryOwner?.login !== owner) continue;
-    const head = String(pr.headRefName ?? '');
+    if (typeof pr.head?.repo !== 'string' || pr.head.repo !== repo) continue;
+    const head = String(pr.head.ref ?? '');
     if (head.startsWith(TRAIN_PREFIX)) out.push({ number: pr.number, head, kind: 'train' });
     else if (DRIFT_PREFIXES.some((p) => head.startsWith(p))) out.push({ number: pr.number, head, kind: 'drift' });
   }
@@ -104,28 +106,33 @@ export function cutRelease(root, { level = 'patch', date = new Date().toISOStrin
   return { release: true, version, before, notes };
 }
 
-function flag(args, name) {
-  const i = args.indexOf(name);
-  return i === -1 ? undefined : args[i + 1];
+/** `--level <v>` and `--date <v>`, each at most once; anything else, or a flag with no value, is refused. */
+function releaseOptions(args) {
+  const out = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const name = args[i];
+    if (name !== '--level' && name !== '--date') throw new Error(`release takes --level and --date, not: ${name}`);
+    if (args[i + 1] === undefined) throw new Error(`${name} needs a value`);
+    if (name.slice(2) in out) throw new Error(`${name} is given twice`);
+    out[name.slice(2)] = args[i + 1];
+  }
+  return out;
 }
 
 export function main(argv, root = join(dirname(fileURLToPath(import.meta.url)), '..'), stdin = () => readFileSync(0, 'utf-8')) {
   const [form, ...args] = argv;
   if (form === 'release') {
-    const level = flag(args, '--level') ?? 'patch';
-    const date = flag(args, '--date');
+    const { level = 'patch', date } = releaseOptions(args);
     if (level !== 'patch' && level !== 'minor') throw new Error(`--level must be patch or minor, got: ${level}`);
     if (date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`--date must be YYYY-MM-DD, got: ${date}`);
     return JSON.stringify(cutRelease(root, date === undefined ? { level } : { level, date })) + '\n';
   }
   if (form === 'in-flight') {
-    const owner = args[0];
-    if (!owner) throw new Error('in-flight needs the repository owner');
-    const prs = JSON.parse(stdin());
-    if (!Array.isArray(prs)) throw new Error('in-flight reads a JSON array of pull requests');
-    return releasePrsInFlight(prs, owner).map((p) => `${p.number} ${p.kind} ${p.head}\n`).join('');
+    if (args.length !== 1 || !/^[^/\s]+\/[^/\s]+$/.test(args[0])) throw new Error('in-flight needs the repository as owner/name, and nothing else');
+    const prs = stdin().split('\n').filter((l) => l.trim() !== '').map((l) => JSON.parse(l));
+    return releasePrsInFlight(prs, args[0]).map((p) => `${p.number} ${p.kind} ${p.head}\n`).join('');
   }
-  throw new Error('usage: release-train.mjs release [--level patch|minor] [--date YYYY-MM-DD] | in-flight <owner>');
+  throw new Error('usage: release-train.mjs release [--level patch|minor] [--date YYYY-MM-DD] | in-flight <owner/repo>');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

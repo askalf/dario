@@ -1,7 +1,8 @@
 // A stand-in for gh, for test/release-train.mjs. It answers the calls release-train.yml's step
 // makes, from the fixture in TRAIN_FIXTURE, and logs each with the token it carried:
 //   gh issue list ... --label release-hold ... --json number -> fixture.holds (default [])
-//   gh pr list ... --json ...                                -> fixture.prs (default [])
+//   gh api --paginate repos/<o>/<r>/pulls?state=open&per_page=100
+//        -> fixture.pulls (default []) as the REST API lists them, 100 a page, one JSON array a page
 //   gh pr close <n> ... --comment <text>                     -> logged
 //   gh pr create ... --body-file <path>                      -> logged with the file's text; prints a URL
 // Anything else fails, so a call the step was not expected to make shows up in the test.
@@ -16,9 +17,11 @@ const after = (name) => args[args.indexOf(name) + 1];
 if (args[0] === 'issue' && args[1] === 'list' && after('--label') === 'release-hold' && after('--state') === 'open') {
   log();
   answer(fixture.holds ?? []);
-} else if (args[0] === 'pr' && args[1] === 'list' && after('--state') === 'open') {
+} else if (args[0] === 'api' && args[1] === '--paginate' && /^repos\/[^/]+\/[^/]+\/pulls\?state=open&per_page=100$/.test(args[2] ?? '') && args.length === 3) {
   log();
-  answer(fixture.prs ?? []);
+  const pulls = fixture.pulls ?? [];
+  if (pulls.length === 0) answer([]);
+  for (let i = 0; i < pulls.length; i += 100) answer(pulls.slice(i, i + 100));
 } else if (args[0] === 'pr' && args[1] === 'close' && /^\d+$/.test(args[2] ?? '') && args.includes('--comment')) {
   log();
 } else if (args[0] === 'pr' && args[1] === 'create' && args.includes('--body-file')) {
