@@ -22,7 +22,9 @@
 // hatch.
 //
 // Inputs via env so it is trivially runnable by hand:
-//   BASE_SHA            the PR base branch tip (fetched by the workflow)
+//   BASE_SHA            what the PR merges into; in CI the merge commit's first
+//                       parent (fetched by the workflow), not pull_request.base.sha,
+//                       which can be older than a release merged since
 //   HEAD_SHA            what to judge; in CI the pull_request merge commit
 //   HEAD_REPO           owner/repo the PR head lives in
 //   HEAD_REF            the PR's head branch
