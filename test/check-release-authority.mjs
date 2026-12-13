@@ -1,6 +1,7 @@
-// scripts/check-release-authority.mjs — the CI gate that keeps an outside
-// contributor's PR from cutting a release (dario#1450 bumped to 6.12.8 on its
-// own and the merge published it). Pure helpers are tested directly; the
+// scripts/check-release-authority.mjs: the CI gate that keeps any PR but a
+// release PR from cutting a release (dario#1450 bumped to 6.12.8 on its own
+// and the merge published it; dario#2043 did the same from a branch here).
+// Pure helpers are tested directly; the
 // end-to-end cases build a throwaway git repo per scenario so `git show` sees
 // real commits. No network, no dist/ import.
 
@@ -20,22 +21,29 @@ function header(label) {
   console.log(`======================================================================`);
 }
 
-const { isOutsideContributor, newReleaseHeadings, releaseChanges, main } = await import('../scripts/check-release-authority.mjs');
+const { isReleaseBranch, RELEASE_BRANCH_PREFIXES, newReleaseHeadings, releaseChanges, main } = await import('../scripts/check-release-authority.mjs');
+const { TRAIN_PREFIX } = await import('../scripts/release-train.mjs');
+const { DRIFT_PREFIXES } = await import('../scripts/drift-heal-plan.mjs');
 
 const REPO = 'askalf/dario';
 const FORK = 'someone/dario';
 
-header('isOutsideContributor — who may cut a release');
+header('isReleaseBranch: which PRs may cut a release');
 {
-  check('fork + CONTRIBUTOR is outside (the #1450 shape)', isOutsideContributor({ headRepo: FORK, baseRepo: REPO, association: 'CONTRIBUTOR' }));
-  check('fork + FIRST_TIME_CONTRIBUTOR is outside', isOutsideContributor({ headRepo: FORK, baseRepo: REPO, association: 'FIRST_TIME_CONTRIBUTOR' }));
-  check('fork + NONE is outside', isOutsideContributor({ headRepo: FORK, baseRepo: REPO, association: 'NONE' }));
-  check('fork + missing association fails closed (outside)', isOutsideContributor({ headRepo: FORK, baseRepo: REPO }));
-  check('fork + OWNER may release', !isOutsideContributor({ headRepo: FORK, baseRepo: REPO, association: 'OWNER' }));
-  check('fork + MEMBER may release', !isOutsideContributor({ headRepo: FORK, baseRepo: REPO, association: 'MEMBER' }));
-  check('fork + COLLABORATOR may release', !isOutsideContributor({ headRepo: FORK, baseRepo: REPO, association: 'COLLABORATOR' }));
-  check('same-repo branch may release (drift bot PRs)', !isOutsideContributor({ headRepo: REPO, baseRepo: REPO, association: 'CONTRIBUTOR' }));
-  check('deleted fork (no head repo) fails closed', isOutsideContributor({ headRepo: '', baseRepo: REPO, association: 'CONTRIBUTOR' }));
+  const here = (headRef) => isReleaseBranch({ headRepo: REPO, baseRepo: REPO, headRef });
+  check('the release prefixes are the train\'s, the drift bots\' and a hand-made release\'s',
+    JSON.stringify(RELEASE_BRANCH_PREFIXES) === JSON.stringify([TRAIN_PREFIX, ...DRIFT_PREFIXES, 'release-']));
+  check('the release train\'s branch here may', here(`${TRAIN_PREFIX}v6.29.7-49121823957-1`));
+  check('each drift bot\'s branch here may', here('bot/cc-drift-v2.1.400') && here('bot/template-label-20261213-101500') && here('bot/template-rebake-20261213-101500'));
+  check('a release made by hand on a release-* branch here may (the #2035 shape)', here('release-v6.29.0') && here('release-6.28.0'));
+  check('a fix branch here may not (the #2043 shape)', !here('codex-api-instructions-cached') && !here('fix/pool-floor'));
+  check('another bot branch here may not', !here('bot/other-thing') && !here('bot/release-trainer'));
+  check('a name that holds a release prefix past its start may not', !here('fix/release-v6.29.0') && !here('my-bot/cc-drift-v2'));
+  check('a fork\'s branch named like a release branch may not (the #1450 shape, renamed)',
+    !isReleaseBranch({ headRepo: FORK, baseRepo: REPO, headRef: 'release-v6.12.8' }) && !isReleaseBranch({ headRepo: FORK, baseRepo: REPO, headRef: `${TRAIN_PREFIX}v1-1-1` }));
+  check('a deleted fork (no head repo), or no base repo, may not',
+    !isReleaseBranch({ headRepo: '', baseRepo: REPO, headRef: 'release-v1' }) && !isReleaseBranch({ headRepo: REPO, baseRepo: '', headRef: 'release-v1' }));
+  check('no head branch may not', !here('') && !here(undefined));
 }
 
 const LOG = [
@@ -79,7 +87,7 @@ async function writeState(dir, v, log) {
   await writeFile(join(dir, 'package-lock.json'), JSON.stringify(lock(v), null, 2) + '\n');
   await writeFile(join(dir, 'CHANGELOG.md'), log);
 }
-async function scenario(label, { version, log, headRepo = FORK, association = 'CONTRIBUTOR' }, expectExit) {
+async function scenario(label, { version, log, headRepo = FORK, headRef = 'fix/pool-floor' }, expectExit) {
   const dir = await mkdtemp(join(tmpdir(), 'dario-release-authority-'));
   git(dir, ['init', '-q', '-b', 'master']);
   git(dir, ['config', 'user.email', 't@example.invalid']);
@@ -98,7 +106,7 @@ async function scenario(label, { version, log, headRepo = FORK, association = 'C
   console.log = () => {}; console.error = () => {};
   let code;
   try {
-    code = main({ BASE_SHA: base, HEAD_SHA: head, HEAD_REPO: headRepo, GITHUB_REPOSITORY: REPO, AUTHOR_ASSOCIATION: association });
+    code = main({ BASE_SHA: base, HEAD_SHA: head, HEAD_REPO: headRepo, HEAD_REF: headRef, GITHUB_REPOSITORY: REPO });
   } finally { console.log = origLog; console.error = origErr; process.chdir(prev); }
   check(`${label} → exit ${expectExit}`, code === expectExit);
   await rm(dir, { recursive: true, force: true });
@@ -109,9 +117,14 @@ await scenario('fork contributor bumps and cuts a heading (#1450)', { version: '
 await scenario('fork contributor bumps package.json only', { version: '6.12.8', log: NOTED }, 1);
 await scenario('fork contributor cuts a heading only', { version: '6.12.7', log: CUT }, 1);
 await scenario('fork contributor with notes under Unreleased', { version: '6.12.7', log: NOTED }, 0);
-await scenario('owner bump from a same-repo branch', { version: '6.12.8', log: CUT, headRepo: REPO, association: 'OWNER' }, 0);
-await scenario('collaborator bump from a fork', { version: '6.12.8', log: CUT, association: 'COLLABORATOR' }, 0);
-check('no BASE_SHA → exit 0', main({ HEAD_SHA: 'HEAD', HEAD_REPO: FORK, GITHUB_REPOSITORY: REPO, AUTHOR_ASSOCIATION: 'NONE' }) === 0);
+await scenario('a fix branch here bumps and cuts a heading (#2043)', { version: '6.12.8', log: CUT, headRepo: REPO }, 1);
+await scenario('a fix branch here bumps package.json only', { version: '6.12.8', log: NOTED, headRepo: REPO }, 1);
+await scenario('a fix branch here with notes under Unreleased', { version: '6.12.7', log: NOTED, headRepo: REPO }, 0);
+await scenario('the release train\'s PR', { version: '6.12.8', log: CUT, headRepo: REPO, headRef: `${TRAIN_PREFIX}v6.12.8-700-1` }, 0);
+await scenario('a drift bot\'s PR', { version: '6.12.8', log: CUT, headRepo: REPO, headRef: 'bot/cc-drift-v2.1.400' }, 0);
+await scenario('a release made by hand on a release-* branch here', { version: '6.12.8', log: CUT, headRepo: REPO, headRef: 'release-v6.12.8' }, 0);
+await scenario('a fork\'s branch named like a release branch', { version: '6.12.8', log: CUT, headRef: 'release-v6.12.8' }, 1);
+check('no BASE_SHA → exit 0', main({ HEAD_SHA: 'HEAD', HEAD_REPO: FORK, HEAD_REF: 'fix/x', GITHUB_REPOSITORY: REPO }) === 0);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

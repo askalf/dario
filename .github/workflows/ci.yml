@@ -119,17 +119,18 @@ jobs:
           node scripts/check-changelog.mjs
 
       # The version bump on master IS the release (cc-drift-auto-release tags
-      # and publishes on merge), so an outside contributor's fork PR may not
-      # carry one. dario#1450 bumped to 6.12.8 unasked and the merge published
-      # it. Same-repo branches (maintainers, the drift bots) are exempt.
+      # and publishes on merge), so only a release PR may carry one: a head
+      # branch in this repository named for the release train, a drift bot, or
+      # a release made by hand (release-*). dario#1450 (a fork) and dario#2043
+      # (a branch here) bumped unasked and the merges published them.
       # pull_request only, like the changelog gate above.
-      - name: release authority — an outside contributor's PR does not cut a release
+      - name: release authority, only a release PR cuts a release
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           node scripts/check-release-authority.mjs
