@@ -73,8 +73,10 @@ const google = createServer((req, res) => {
       // Sent without that wait, the count is the kernel's: its socket buffers take what the proxy has
       // not read, tens of mebibytes of it on some machines, and a stub can hand a whole answer to a
       // proxy that stopped reading at its bound. The two byte counts are of one connection, from its
-      // two ends. False, with nothing sent, once the proxy has closed its connection, when its socket
-      // was never seen, and when it has read nothing for half a minute.
+      // two ends. False, with nothing sent, once the proxy has closed its connection or the stub's
+      // answer is gone, and when the proxy's socket was never seen. False too, with the piece sent and
+      // counted, when half a minute after the write the proxy has still not read all of it, whatever
+      // it read in between.
       const sendPiece = async (piece) => {
         const theirs = call.proxySocket;
         if (!theirs || theirs.destroyed || res.destroyed) return false;
