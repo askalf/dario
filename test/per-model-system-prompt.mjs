@@ -3,7 +3,7 @@
 // model-specific system prompt than the shared base. dario must inject Fable's
 // prompt for Fable requests and the base for everything else.
 
-import { buildCCRequest, systemPromptForModel, resolveSystemPrompt, CC_SYSTEM_PROMPT, CC_SYSTEM_PROMPT_FABLE, CC_SYSTEM_PROMPT_OPUS5, CC_SYSTEM_PROMPT_SONNET5, CC_TEMPLATE, withoutPasteOnlyExemption } from '../dist/cc-template.js';
+import { buildCCRequest, systemPromptForModel, resolveSystemPrompt, CC_SYSTEM_PROMPT, CC_SYSTEM_PROMPT_FABLE, CC_SYSTEM_PROMPT_OPUS5, CC_SYSTEM_PROMPT_SONNET5, CC_TEMPLATE, outboundSystemPrompt } from '../dist/cc-template.js';
 import { VARIANT_FAMILIES, missingVariantFamilies, promptVariantsOf, variantFor } from '../dist/live-fingerprint.js';
 
 let pass = 0, fail = 0;
@@ -227,7 +227,7 @@ header('a model version within a family: its own prompt, else the family\'s');
 
   // With the loaded template: the model version's own variant when it holds one, else the family's.
   const loaded = promptVariantsOf(CC_TEMPLATE);
-  const plain = (key) => (typeof loaded[key] === 'string' && loaded[key].length > 0 ? withoutPasteOnlyExemption(loaded[key]) : undefined);
+  const plain = (key) => (typeof loaded[key] === 'string' && loaded[key].length > 0 ? outboundSystemPrompt(loaded[key]) : undefined);
   for (const f of VARIANT_FAMILIES.filter((x) => x.within !== undefined)) {
     check(`${f.captureModel} gets ${plain(f.key) ? 'its own variant' : `the ${f.within} variant`}`,
       systemPromptForModel(f.captureModel) === (plain(f.key) ?? plain(f.within) ?? CC_SYSTEM_PROMPT));

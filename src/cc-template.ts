@@ -236,10 +236,36 @@ export function withoutPasteOnlyExemption(prompt: string): string {
   return prompt.slice(0, from) + prompt.slice(end + PASTE_ONLY_RULE_END.length);
 }
 
+const MEMORY_HEADING = '\n# Memory\n';
+export const CREDENTIAL_MEMORY_RULE = 'Never save a password, token or key; save where it is kept instead.';
+
+/**
+ * A prompt that directs the agent to keep a persistent `# Memory` must also
+ * forbid saving credentials there: a memory file is a plaintext copy on disk
+ * that outlives the session. When the section lacks the rule, it is added as
+ * the section's last paragraph. A prompt with no memory section, or one that
+ * already holds the rule, is returned unchanged, so a second pass is a no-op.
+ * Applied to the exported prompts, never to the bundle, which stays as captured.
+ */
+export function withCredentialMemoryRule(prompt: string): string {
+  const start = prompt.indexOf(MEMORY_HEADING);
+  if (start === -1 || prompt.includes(CREDENTIAL_MEMORY_RULE)) return prompt;
+  const next = prompt.indexOf('\n# ', start + MEMORY_HEADING.length);
+  const end = next === -1 ? prompt.length : next;
+  const body = prompt.slice(0, end).replace(/\s+$/, '');
+  return `${body}\n\n${CREDENTIAL_MEMORY_RULE}${next === -1 ? '' : '\n'}${prompt.slice(end)}`;
+}
+
+/** The prompt as dario sends it: the capture without the paste-only sentence
+ *  and with the credential rule in its memory section. */
+export function outboundSystemPrompt(prompt: string): string {
+  return withCredentialMemoryRule(withoutPasteOnlyExemption(prompt));
+}
+
 /** CC's static system prompt (~25KB). The shared base — baked from a non-Fable
  *  model (Opus). CC ships some models a larger, model-specific prompt; see
  *  CC_SYSTEM_PROMPT_FABLE / systemPromptForModel. */
-export const CC_SYSTEM_PROMPT = withoutPasteOnlyExemption(TEMPLATE.system_prompt);
+export const CC_SYSTEM_PROMPT = outboundSystemPrompt(TEMPLATE.system_prompt);
 
 /**
  * Fable-family system-prompt variant. CC 2.1.198 sends Fable a materially larger,
@@ -249,7 +275,7 @@ export const CC_SYSTEM_PROMPT = withoutPasteOnlyExemption(TEMPLATE.system_prompt
  * the base when the variant isn't present in the template (older bundles).
  */
 const _variants: Record<string, string> = Object.fromEntries(
-  Object.entries(promptVariantsOf(TEMPLATE)).map(([k, v]) => [k, withoutPasteOnlyExemption(v)]),
+  Object.entries(promptVariantsOf(TEMPLATE)).map(([k, v]) => [k, outboundSystemPrompt(v)]),
 );
 export const CC_SYSTEM_PROMPT_FABLE: string = _variants.fable ?? CC_SYSTEM_PROMPT;
 
