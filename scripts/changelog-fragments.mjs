@@ -23,8 +23,8 @@
 // The fold. Every path that turns `## [Unreleased]` into a release heading
 // first moves the waiting entries to the top of `## [Unreleased]`, in file
 // name order, and deletes their files in the same commit:
-// fold-unreleased.mjs, rebake-release-prep.mjs, label-sync.mjs and
-// auto-draft-drift-fix.mjs. Each plans the fold (planFragmentFold: read and
+// fold-unreleased.mjs, release-train.mjs, rebake-release-prep.mjs,
+// label-sync.mjs and auto-draft-drift-fix.mjs. Each plans the fold (planFragmentFold: read and
 // check every entry, compute the new changelog) before it writes anything,
 // so one bad entry leaves the release files as they were, then applies it
 // (applyFragmentFold: write the changelog, then delete the files).

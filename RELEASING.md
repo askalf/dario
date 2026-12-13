@@ -8,6 +8,15 @@ Dario uses **inline auto-release**: bumping `package.json.version` on master fir
 
 No manual `git tag` / `npm publish` step. The version bump on master is the release.
 
+Two kinds of PR bump the version without a person. A drift bot's PR (`bot/cc-drift-*`, `bot/template-label-*`, `bot/template-rebake-*`) is opened when Claude Code changes. Everything else merges without a bump and waits in `changelog.d/` for the release train: `.github/workflows/release-train.yml` runs at 14:33 UTC each day and, when a bullet is waiting, opens a `release: vX.Y.Z` PR cut by `scripts/release-train.mjs` (the waiting entries folded under the new heading, their files deleted, the patch version bumped). The review gate merges the train's PR by the rules it applies to a drift bot's version bump: Redline's approval at its head, the required checks, and a version above master's. The train's rules:
+
+- **Hold.** It opens nothing while an issue labelled `release-hold` is open. Close the issue to lift the hold.
+- **One release at a time.** It opens nothing while a drift bot's release PR is open: that release folds the waiting notes, so a second one would carry nothing.
+- **Sooner, or a minor version.** Run it by hand on master: `gh workflow run release-train.yml` for a patch, `gh workflow run release-train.yml -f level=minor` for `X.(Y+1).0`.
+- **A release PR it opened earlier** is kept while its files are exactly what that run's cut from master holds. Otherwise the run closes it, and opens a new one when a bullet is still waiting: every note the closed PR carried is in a release since, or in the PR that replaces it.
+
+A release PR can still be made by hand, as the checklist below describes.
+
 Homebrew follows on its own. Once a run of the release workflow has published a release, `homebrew-tap-notify.yml` waits for npm to report the new version, then sends a `dario-release` event to [askalf/homebrew-tap](https://github.com/askalf/homebrew-tap). It is a workflow of its own so that its wait for npm does not hold the release run open: the deploy of the hosted instance starts when that run ends. The tap's bump workflow checks the npm release's integrity and provenance and opens a formula pull request. Without the `TAP_DISPATCH_TOKEN` secret, the tap still picks the release up on its six-hourly schedule.
 
 The flow chosen because `GITHUB_TOKEN`-created releases don't fire `release:published`, so a separate workflow listening for that event would never trigger — the standalone `publish.yml`/`docker-publish.yml` that did were removed in #369 and folded inline. Cost: lost the v0.3.0-equivalent of [deepdive#3.0](https://github.com/askalf/deepdive) once via that mistake; not making it twice. A manual `gh release create` will NOT publish — only the version-bump path does.
