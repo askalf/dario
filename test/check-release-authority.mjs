@@ -43,6 +43,8 @@ header('isReleaseBranch: which PRs may cut a release');
     !isReleaseBranch({ headRepo: FORK, baseRepo: REPO, headRef: 'release-v6.12.8' }) && !isReleaseBranch({ headRepo: FORK, baseRepo: REPO, headRef: `${TRAIN_PREFIX}v1-1-1` }));
   check('a deleted fork (no head repo), or no base repo, may not',
     !isReleaseBranch({ headRepo: '', baseRepo: REPO, headRef: 'release-v1' }) && !isReleaseBranch({ headRepo: REPO, baseRepo: '', headRef: 'release-v1' }));
+  check('neither repo (a run by hand with no repository set) may not',
+    !isReleaseBranch({ headRef: 'release-v1' }) && !isReleaseBranch({ headRepo: '', baseRepo: '', headRef: 'release-v1' }));
   check('no head branch may not', !here('') && !here(undefined));
 }
 
