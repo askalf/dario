@@ -1,0 +1,1 @@
+- **`dario --help` and `npm fund` say where to sponsor dario.** The short help ends with the GitHub Sponsors link under the docs link, and the package declares it as its `funding`, so `npm fund` lists it. The README's sponsors block now says what the money covers: the live-test seats every release is checked against and the server its CI runs on.

@@ -80,8 +80,8 @@ export function renderThanks(sponsors) {
 }
 
 /**
- * The README block: the sponsors whose tier promised a line, or a single
- * sentence pointing at the listing when there are none yet. Always wrapped
+ * The README block: the sponsors whose tier promised a line, or the ask
+ * (who pays for what today, and where to help) when there are none yet. Always wrapped
  * in the markers so `--write` can find it again.
  */
 /** A display name is the sponsor's own text, and the README is public text: its dashes become hyphens. */
@@ -91,9 +91,9 @@ export function renderReadmeBlock(sponsors) {
   const named = sponsors.filter((s) => !s.oneTime && s.monthly >= README_TIER_MIN_USD);
   const lines = [README_START];
   if (named.length === 0) {
-    lines.push(`dario is funded by its users through [GitHub Sponsors](https://github.com/sponsors/${MAINTAINER}): the live-test seats it is checked against before every release are the biggest line item. Sponsors at $${README_TIER_MIN_USD}/month and up are listed here.`);
+    lines.push(`Nobody sponsors dario yet: the maintainer pays for the live-test seats it is checked against before every release and for the server its CI runs on. [GitHub Sponsors](https://github.com/sponsors/${MAINTAINER}) is how to help cover them. Sponsors at $${README_TIER_MIN_USD}/month and up are listed here.`);
   } else {
-    lines.push(`dario is funded by its users through [GitHub Sponsors](https://github.com/sponsors/${MAINTAINER}). Thank you:`);
+    lines.push(`dario's sponsors help cover the live-test seats it is checked against before every release and the server its CI runs on, through [GitHub Sponsors](https://github.com/sponsors/${MAINTAINER}). Thank you:`);
     lines.push('');
     for (const s of named) lines.push(`- ${mention(s)}${s.name ? ` (${plainName(s.name)})` : ''}`);
   }

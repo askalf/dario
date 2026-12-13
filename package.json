@@ -87,6 +87,10 @@
   "bugs": {
     "url": "https://github.com/askalf/dario/issues"
   },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/askalf"
+  },
   "engines": {
     "node": ">=18.0.0"
   },

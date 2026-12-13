@@ -13,6 +13,7 @@
   <a href="https://pitlane.askalf.org/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fpitlane.askalf.org%2Fbadge.json" alt="CI measured"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/askalf/dario"><img src="https://api.scorecard.dev/projects/github.com/askalf/dario/badge" alt="OpenSSF Scorecard"></a>
   <a href="https://github.com/askalf/dario/blob/master/LICENSE"><img src="https://img.shields.io/npm/l/@askalf/dario?color=6f42c1" alt="License"></a>
+  <a href="https://github.com/sponsors/askalf"><img src="https://img.shields.io/badge/sponsor-dario-6f42c1?logo=githubsponsors&logoColor=white" alt="Sponsor dario"></a>
 </p>
 
 <p><strong>One local endpoint. Every AI tool you own. Your Claude seats first, your ChatGPT plan and a metered key as the rungs you chain behind them, and a ledger of who paid for what.</strong></p>
@@ -180,7 +181,7 @@ npm run cch:calibrate  # re-derive the billing-tag cch seed for a new Claude Cod
 npm run readme:assets  # regenerate the diagrams and TUI screenshots (README + docs/)
 ```
 
-Two easy ways to help beyond code: **star the repo**, the clearest signal this is useful, and **file drift**: open an issue when a rate-limit header flips or a tool that worked yesterday breaks today, and it gets documented in public alongside the fix.
+Three ways to help beyond code: **star the repo**, the clearest signal this is useful; **file drift**: open an issue when a rate-limit header flips or a tool that worked yesterday breaks today, and it gets documented in public alongside the fix; and **[sponsor it](https://github.com/sponsors/askalf)**, which goes to the live-test seats and the server every release is checked on.
 
 
 Everyone whose issue, pull request or audit shaped dario is credited in [CONTRIBUTORS.md](CONTRIBUTORS.md).
@@ -212,7 +213,7 @@ dario is part of **Own Your Stack**, built by Thomas Sprayberry at **[Sprayberry
 ### Sponsors
 
 <!-- sponsors:start -->
-dario is funded by its users through [GitHub Sponsors](https://github.com/sponsors/askalf): the live-test seats it is checked against before every release are the biggest line item. Sponsors at $25/month and up are listed here.
+Nobody sponsors dario yet: the maintainer pays for the live-test seats it is checked against before every release and for the server its CI runs on. [GitHub Sponsors](https://github.com/sponsors/askalf) is how to help cover them. Sponsors at $25/month and up are listed here.
 <!-- sponsors:end -->
 
 <sub>This block and the thank-you in each release's notes come from <a href="scripts/sponsors.mjs"><code>scripts/sponsors.mjs</code></a>, which reads the public sponsor list; <code>sponsors-readme.yml</code> opens a PR when it changes. Private sponsors are never named.</sub>

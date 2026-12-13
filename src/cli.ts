@@ -2537,6 +2537,7 @@ export const SHORT_HELP = `
 
   Every command and flag: dario --help --all
   Docs: https://github.com/askalf/dario#readme
+  Sponsor: https://github.com/sponsors/askalf
 `;
 
 /** The help `argv` asks for: the full reference with `--all`, else the short one. Pure, exported for tests. */
