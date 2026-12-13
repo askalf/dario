@@ -48,7 +48,7 @@ import {
   isOlderThan,
   syncLockfileVersion,
   appendUnreleased,
-  bumpPackageJsonPatch,
+  bumpPackageJsonVersion,
   promoteUnreleased,
   buildPrBody,
   addPinnedVersion,
@@ -58,7 +58,7 @@ import {
 } from './_drift-patch-helpers.mjs';
 import { patchMaxTested } from './_max-tested-source.mjs';
 import { compareRelease } from './_cc-release.mjs';
-import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
+import { planFragmentFold, applyFragmentFold, releaseLevel } from './changelog-fragments.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -211,7 +211,8 @@ try {
   labelSkipped = err && err.code === 'ENOENT' ? `there is no ${templateRel}` : (err instanceof Error ? err.message : String(err));
 }
 
-// Bump package.json's patch version. The downstream `cc-drift-auto-
+// Bump package.json's version: the patch number, or the minor one when an
+// entry the fold ships is named `*.minor.md` (releaseLevel). The downstream `cc-drift-auto-
 // release.yml` workflow fires on merge of this PR, reads the bumped
 // version from master, and tags + cuts the GitHub release from it —
 // which triggers the existing publish workflow on release:published.
@@ -221,7 +222,7 @@ const pkgPath = join(repoRoot, 'package.json');
 let packageBumpResult = null;
 try {
   const pkgSource = readFileSync(pkgPath, 'utf-8');
-  packageBumpResult = bumpPackageJsonPatch(pkgSource);
+  packageBumpResult = bumpPackageJsonVersion(pkgSource, releaseLevel(fold.deletions));
   writeFileSync(pkgPath, packageBumpResult.content, 'utf-8');
 } catch (err) {
   emit({

@@ -31,7 +31,7 @@ on:
   workflow_dispatch:
     inputs:
       level:
-        description: 'patch (6.29.5 to 6.29.6) or minor (6.29.5 to 6.30.0)'
+        description: 'patch (6.29.5 to 6.29.6) or minor (6.29.5 to 6.30.0). A waiting changelog.d/*.minor.md entry makes either a minor.'
         type: choice
         options:
           - patch

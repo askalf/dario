@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TRAIN_PREFIX, waitingBullets, nextVersion, releasePrsInFlight, cutRelease, main } from '../scripts/release-train.mjs';
 import { DRIFT_PREFIXES } from '../scripts/drift-heal-plan.mjs';
+import { MINOR_SUFFIX, releaseLevel } from '../scripts/changelog-fragments.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -73,6 +74,25 @@ console.log('\n=== nextVersion ===');
   check('any other level is refused', /level must be patch or minor/.test(throws(() => nextVersion('6.29.5', 'major'))));
 }
 
+console.log('\n=== releaseLevel ===');
+{
+  check('the marker is the end of an entry\'s name', MINOR_SUFFIX === '.minor.md');
+  check('no entry, or none named for a minor, is a patch', releaseLevel([]) === 'patch' && releaseLevel(['changelog.d/fix-a.md', 'changelog.d/b.md']) === 'patch');
+  check('one entry named for a minor among others makes a minor, as a path or a name',
+    releaseLevel(['changelog.d/fix-a.md', 'changelog.d/feat-b.minor.md']) === 'minor' && releaseLevel(['feat-b.minor.md']) === 'minor');
+  check('only that end counts: not `minor` elsewhere in the name, nor another case',
+    releaseLevel(['changelog.d/minor-fix.md', 'changelog.d/a.minor.txt.md', 'changelog.d/b-minor.md', 'changelog.d/c.MINOR.md']) === 'patch');
+  // The drift bots' drafters fold the waiting entries before they bump the version; each bumps at
+  // the level of the entries it folds.
+  for (const f of ['auto-draft-drift-fix.mjs', 'label-sync.mjs', 'rebake-release-prep.mjs']) {
+    const src = readFileSync(join(ROOT, 'scripts', f), 'utf8');
+    const bumpAt = src.search(/bumpPackageJsonVersion\([^;]*, releaseLevel\(fold\.deletions\)\)/);
+    const foldAt = src.indexOf('fold = planFragmentFold(');
+    check(`${f} bumps at the level of the entries it folds, once it has planned the fold`,
+      bumpAt !== -1 && foldAt !== -1 && foldAt < bumpAt && !src.includes('bumpPackageJsonPatch'));
+  }
+}
+
 console.log('\n=== releasePrsInFlight ===');
 {
   const pr = (number, ref, repo = 'askalf/dario') => ({ number, head: { ref, repo } });
@@ -118,6 +138,17 @@ console.log('\n=== cutRelease ===');
   check('minor cuts x.(y+1).0', r.version === '1.1.0' && readFileSync(join(dir, 'package.json'), 'utf8') === pkgText('1.1.0'));
   check('a bullet already under `## [Unreleased]` ships with the entries', r.notes === 2
     && log === '# Changelog\n\n## [Unreleased]\n\n## [1.1.0] - 2026-12-13\n\n- **A.**\n- **Older.** Under the heading.\n\n' + OLD, JSON.stringify(log));
+}
+{
+  const dir = temp({ entries: { 'a-fix.md': '- **A.**\n', 'b-feature.minor.md': '- **B.** A feature.\n' } });
+  const r = cutRelease(dir, { date: '2026-12-13' });
+  const log = readFileSync(join(dir, 'CHANGELOG.md'), 'utf8');
+  check('an entry named *.minor.md makes the cut x.(y+1).0 at the default level',
+    r.version === '1.1.0' && readFileSync(join(dir, 'package.json'), 'utf8') === pkgText('1.1.0') && readFileSync(join(dir, 'package-lock.json'), 'utf8') === lockText('1.1.0'), JSON.stringify(r));
+  check('and is folded like any other entry, its file deleted',
+    log === '# Changelog\n\n## [Unreleased]\n\n## [1.1.0] - 2026-12-13\n\n- **A.**\n- **B.** A feature.\n\n' + OLD && readdirSync(join(dir, 'changelog.d')).join(',') === 'README.md', JSON.stringify(log));
+  const asked = temp({ entries: { 'b-feature.minor.md': '- **B.**\n' } });
+  check('asked for a patch, it is still a minor', cutRelease(asked, { level: 'patch', date: '2026-12-13' }).version === '1.1.0');
 }
 {
   const dir = temp();
@@ -282,10 +313,11 @@ function train(fx, spec, env = {}) {
   copyFileSync(join(ROOT, 'test', 'fixtures', 'release-train-gh.mjs'), join(stub, 'release-train-gh.mjs'));
   writeFileSync(join(stub, 'gh'), `#!/bin/sh\nexec node "${join(stub, 'release-train-gh.mjs')}" "$@"\n`);
   chmodSync(join(stub, 'gh'), 0o755);
-  // With spec.diffFails, a git whose `diff --quiet` ends 128, as when a tree cannot be read; every other git call is the real one.
+  // With spec.diffFails (a head branch), a git whose `diff --quiet` with that branch ends 128, as when
+  // a tree cannot be read; every other git call is the real one.
   rmSync(join(stub, 'git'), { force: true });
   if (spec.diffFails) {
-    writeFileSync(join(stub, 'git'), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --quiet ]; then echo "fatal: unable to read tree" >&2; exit 128; fi\nexec "${REAL_GIT}" "$@"\n`);
+    writeFileSync(join(stub, 'git'), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --quiet ] && [ "$3" = "refs/remotes/origin/${spec.diffFails}" ]; then echo "fatal: unable to read tree" >&2; exit 128; fi\nexec "${REAL_GIT}" "$@"\n`);
     chmodSync(join(stub, 'git'), 0o755);
   }
   const fixturePath = join(fx.top, `fixture-${runs}.json`);
@@ -339,6 +371,14 @@ console.log('\n=== by hand with level minor ===');
   const fx = fixture();
   const r = train(fx, {}, { LEVEL: 'minor' });
   check('the cut is x.(y+1).0', r.status === 0 && branches(fx).includes(`${TRAIN_PREFIX}v1.1.0-700-1`) && after(called(r, 'pr', 'create')[0], '--title') === 'release: v1.1.0', r.out);
+}
+
+console.log('\n=== a waiting entry named for a minor ===');
+{
+  const fx = fixture({ 'a.md': '- **A.**\n', 'feat-b.minor.md': '- **B.**\n' });
+  const r = train(fx, {});
+  check('the scheduled run, which asks for a patch, cuts x.(y+1).0',
+    r.status === 0 && r.out.includes('The cut is v1.0.0 to v1.1.0.') && branches(fx).includes(`${TRAIN_PREFIX}v1.1.0-700-1`) && after(called(r, 'pr', 'create')[0], '--title') === 'release: v1.1.0', r.out);
 }
 
 console.log('\n=== a hold ===');
@@ -453,13 +493,15 @@ console.log('\n=== a release PR an earlier run opened ===');
     r.status === 0 && called(r, 'api').length === 2 && r.out.includes('#20 already holds this cut') && called(r, 'pr', 'close').length === 0 && called(r, 'pr', 'create').length === 0, r.out);
 }
 {
-  // Two stale ones and a branch that cannot be compared: the first is not closed before the failure.
+  // Two stale ones, and the second cannot be compared: the first, compared and found stale, is not
+  // closed before the failure.
   const fx = fixture();
   trainBranch(fx, `${TRAIN_PREFIX}v1.0.1-600-1`, { date: '2026-12-01' });
   trainBranch(fx, `${TRAIN_PREFIX}v1.0.1-601-1`, { date: '2026-12-02' });
-  const r = train(fx, { diffFails: true, pulls: [openPr(20, `${TRAIN_PREFIX}v1.0.1-600-1`), openPr(21, `${TRAIN_PREFIX}v1.0.1-601-1`)] });
-  check('when a compare cannot be made the run fails with every PR still open, and says so',
-    r.status === 1 && r.out.includes('Could not compare #20 with this cut (git diff ended 128). Nothing closed or opened.') && called(r, 'pr', 'close').length === 0 && called(r, 'pr', 'create').length === 0, r.out);
+  const r = train(fx, { diffFails: `${TRAIN_PREFIX}v1.0.1-601-1`, pulls: [openPr(20, `${TRAIN_PREFIX}v1.0.1-600-1`), openPr(21, `${TRAIN_PREFIX}v1.0.1-601-1`)] });
+  check('when a later compare cannot be made the run fails with every PR still open, an earlier stale one included, and says so',
+    r.status === 1 && r.out.includes('Could not compare #21 with this cut (git diff ended 128). Nothing closed or opened.') && !r.out.includes('#20')
+    && called(r, 'pr', 'close').length === 0 && called(r, 'pr', 'create').length === 0, r.out);
 }
 
 console.log('\n=== nothing waiting ===');
