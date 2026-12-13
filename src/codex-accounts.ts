@@ -386,6 +386,15 @@ export function codexAccountNeedsRefresh(creds: CodexAccountCredentials): boolea
 }
 
 export async function refreshCodexAccount(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
+  return (await refreshCodexAccountWithCommit(creds)).credentials;
+}
+
+interface CodexRefreshCommit {
+  credentials: CodexAccountCredentials;
+  committedFrom?: CodexAccountCredentials;
+}
+
+async function refreshCodexAccountWithCommit(creds: CodexAccountCredentials): Promise<CodexRefreshCommit> {
   const path = safeAliasPath(creds.alias);
   if (!path) throw new Error(`invalid codex account alias: ${creds.alias}`);
   // Taken and let go before the request: a lock that stays held then stops the refresh before a
@@ -424,16 +433,21 @@ class CodexSeatRemovedError extends Error {
  * token the backend refused, which may have looked good for longer than the
  * new one.
  */
-async function commitCodexRefresh(before: CodexAccountCredentials, updated: CodexAccountCredentials): Promise<CodexAccountCredentials> {
+async function commitCodexRefresh(before: CodexAccountCredentials, updated: CodexAccountCredentials): Promise<CodexRefreshCommit> {
   const path = safeAliasPath(before.alias);
   if (!path) throw new Error(`invalid codex account alias: ${before.alias}`);
   return lockedCodexWrite(before.alias, path, async () => {
     const current = await loadCodexAccount(before.alias);
     if (!current) throw new CodexSeatRemovedError(before.alias);
     const changed = current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken;
-    if (!sameCodexLogin(before, current) || (changed && credentialsAreNewer(current, updated))) return current;
+    if (!sameCodexLogin(before, current) || (changed && credentialsAreNewer(current, updated))) {
+      return { credentials: current };
+    }
+    if (['mismatch', 'unconfirmed'].includes(compareCodexIdentity(before.idToken, updated.idToken))) {
+      throw new Error(`codex account ${before.alias}: refresh returned another identity`);
+    }
     await writeCodexFile(path, updated);
-    return updated;
+    return { credentials: updated, committedFrom: current };
   });
 }
 
@@ -629,7 +643,7 @@ export function noteCodexSeatServed(alias: string, sent: { expiresAt: number; gr
  * on disk, holding the seat file's lock, so processes sharing a directory
  * weigh their results against each other's as one process does.
  */
-const inflightRefresh = new Map<string, Promise<CodexAccountCredentials>>();
+const inflightRefresh = new Map<string, Promise<CodexRefreshCommit>>();
 
 /**
  * Return credentials guaranteed fresh enough to send upstream, refreshing (once,
@@ -647,7 +661,7 @@ export async function getFreshCodexAccount(creds: CodexAccountCredentials): Prom
   // the seat in again from another process, or another process refreshed it.
   const stale = refreshFailures.get(creds.alias);
   if (stale && storedSince(creds, stale)) noteRefreshRecovered(creds.alias, 'newer credentials are stored for it');
-  if (codexAccountNeedsRefresh(creds)) return refreshNow(creds);
+  if (codexAccountNeedsRefresh(creds)) return (await refreshNow(creds)).credentials;
   // A token that is not near its expiry is no sign that a remembered failure is
   // over: the backend may have rejected this very token. The failure stays, so
   // the forced refresh after the backend's next 401 waits out
@@ -664,18 +678,18 @@ export async function getFreshCodexAccount(creds: CodexAccountCredentials): Prom
  * a dead refresh token must not become a token-endpoint storm, one per request.
  */
 export async function forceRefreshCodexAccount(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
-  return refreshNow(creds);
+  return (await refreshNow(creds)).credentials;
 }
 
 /** The refresh itself: one in flight per alias, and a remembered failure short-circuits. */
-async function refreshNow(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
+async function refreshNow(creds: CodexAccountCredentials): Promise<CodexRefreshCommit> {
   const existing = inflightRefresh.get(creds.alias);
   if (existing) return existing;
   const remembered = refreshFailures.get(creds.alias);
   if (remembered && Date.now() < remembered.retryAt) {
     throw new CodexCredentialsUnavailableError(creds.alias, remembered);
   }
-  const p = refreshCodexAccount(creds)
+  const p = refreshCodexAccountWithCommit(creds)
     .then((fresh) => {
       noteRefreshRecovered(creds.alias, 'a refresh succeeded');
       return fresh;
@@ -867,16 +881,13 @@ function leastBusyCodexSeat(
   return best;
 }
 
-/** conversation sticky key -> alias. Bounded; swept when it exceeds the cap. */
-const codexSticky = new Map<string, string>();
-/**
- * conversation sticky key -> the mark of the pick that bound it, for as long
- * as no other pick has read that binding and nothing has bound the key again.
- * Only such a binding may move to a seat load chose: once a second request of
- * the conversation has been given the bound seat, moving the binding would
- * put one conversation on two seats. Holds keys of codexSticky only.
- */
-const codexUnsharedBindings = new Map<string, symbol>();
+interface CodexStickyBinding {
+  alias: string;
+  revision: symbol;
+  shared: boolean;
+}
+
+const codexSticky = new Map<string, CodexStickyBinding>();
 const CODEX_STICKY_MAX = 500;
 
 /** Record that `alias` declined, for as long as the upstream asked. */
@@ -885,7 +896,7 @@ export function noteCodexDecline(alias: string, retryAfterMs?: number | null): n
 }
 
 function usableCodexRetrySeat(seat: CodexAccountCredentials | null): seat is CodexAccountCredentials {
-  return seat !== null && codexSeatStatus(seat.alias).status === 'ok'
+  return seat !== null
     && typeof seat.accessToken === 'string' && seat.accessToken.length > 0
     && typeof seat.refreshToken === 'string' && seat.refreshToken.length > 0
     && Number.isFinite(seat.expiresAt);
@@ -894,14 +905,20 @@ function usableCodexRetrySeat(seat: CodexAccountCredentials | null): seat is Cod
 export async function validateCodexRetrySeat(selected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
   const current = await loadCodexAccount(selected.alias);
   if (!usableCodexRetrySeat(current) || !sameCodexLogin(selected, current)) return null;
-  if (!codexAccountNeedsRefresh(current)) return current;
-  if (!Number.isFinite(current.grantedAt) && extractChatGPTSubject(current.idToken) === null) return null;
+  const state = codexSeatStatus(current.alias, Date.now(), current);
+  if (state.cooldownRemainingMs > 0) return null;
+  if (!codexAccountNeedsRefresh(current)) return state.lastRefreshError ? null : current;
+  if (state.refreshRetryInMs > 0) return null;
 
-  const fresh = await getFreshCodexAccount(current).catch(() => null);
-  if (!fresh || !sameCodexLogin(current, fresh)) return null;
+  const result = await refreshNow(current).catch(() => null);
+  if (!result) return null;
+  const { credentials: fresh, committedFrom } = result;
+  const legacy = !Number.isFinite(current.grantedAt) && extractChatGPTSubject(current.idToken) === null;
+  if (legacy ? !committedFrom || !sameCodexLogin(current, committedFrom) : !sameCodexLogin(current, fresh)) return null;
   const stored = await loadCodexAccount(selected.alias);
-  return usableCodexRetrySeat(stored) && sameCodexLogin(fresh, stored) && !codexAccountNeedsRefresh(stored)
-    ? stored : null;
+  if (!usableCodexRetrySeat(stored) || !sameCodexLogin(fresh, stored) || codexAccountNeedsRefresh(stored)) return null;
+  if (legacy && (stored.accessToken !== fresh.accessToken || stored.refreshToken !== fresh.refreshToken)) return null;
+  return codexSeatStatus(stored.alias, Date.now(), stored).status === 'ok' ? stored : null;
 }
 
 /** A seat that just served is not rate-limited — clear it. */
@@ -917,7 +934,6 @@ export function codexCooldownRemainingMs(alias: string): number {
 /** Test seam — forget every cool-down and binding. */
 export function _resetCodexPoolForTest(): void {
   codexSticky.clear();
-  codexUnsharedBindings.clear();
   codexInFlight.clear();
   codexHolds.clear();
   // A fresh instance rather than clearing per alias: the previous version
@@ -928,23 +944,20 @@ export function _resetCodexPoolForTest(): void {
 
 /** The alias currently bound to a conversation, or null. */
 export function codexStickyAliasFor(key: string | null | undefined): string | null {
-  return key ? codexSticky.get(key) ?? null : null;
+  return key ? codexSticky.get(key)?.alias ?? null : null;
 }
 
-function bindCodexSticky(key: string, alias: string): void {
+function bindCodexSticky(key: string, alias: string, shared = true): symbol {
   if (codexSticky.size >= CODEX_STICKY_MAX && !codexSticky.has(key)) {
     // Oldest-first eviction: Map preserves insertion order, so the first key is
     // the least recently bound. Losing a binding costs one cache miss, never
     // correctness, so a cheap sweep beats an LRU.
     const oldest = codexSticky.keys().next().value;
-    if (oldest !== undefined) {
-      codexSticky.delete(oldest);
-      codexUnsharedBindings.delete(oldest);
-    }
+    if (oldest !== undefined) codexSticky.delete(oldest);
   }
-  codexSticky.set(key, alias);
-  // Bound by this call, so no longer the binding an earlier pick marked.
-  codexUnsharedBindings.delete(key);
+  const revision = Symbol(key);
+  codexSticky.set(key, { alias, revision, shared });
+  return revision;
 }
 
 /**
@@ -960,6 +973,10 @@ function bindCodexSticky(key: string, alias: string): void {
 export function rebindCodexSticky(key: string | null | undefined, alias: string): void {
   if (!key) return;
   bindCodexSticky(key, alias);
+}
+
+export function rebindCodexStickyIfUnchanged(key: string | null, revision: symbol | null, alias: string): void {
+  if (key && revision !== null && codexSticky.get(key)?.revision === revision) bindCodexSticky(key, alias);
 }
 
 /**
@@ -989,6 +1006,7 @@ export interface CodexPick {
   fromOrder: boolean;
   /** The mark of the binding this pick made for its conversation; null when it made none. */
   binding: symbol | null;
+  stickyRevision: symbol | null;
 }
 
 /** selectCodexAccount, also saying which step gave the seat. */
@@ -999,7 +1017,7 @@ export async function pickCodexAccount(
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
     const one = await loadCodexAccount(alias);
-    if (one) return { account: one, fromOrder: false, binding: null };
+    if (one) return { account: one, fromOrder: false, binding: null, stickyRevision: null };
   }
   const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
@@ -1008,26 +1026,21 @@ export async function pickCodexAccount(
   const key = opts?.stickyKey ?? null;
   if (key) {
     const bound = codexSticky.get(key);
-    if (bound && !codexCooldowns.isCooled(bound)) {
-      const hit = byAlias.find((c) => c.alias === bound);
+    if (bound && !codexCooldowns.isCooled(bound.alias)) {
+      const hit = byAlias.find((c) => c.alias === bound.alias);
       // A second request now relies on the binding, so it stays where it is.
-      codexUnsharedBindings.delete(key);
+      bound.shared = true;
       // A binding to a seat that has since been removed falls through to a
       // fresh pick rather than failing the request.
-      if (hit) return { account: hit, fromOrder: false, binding: null };
+      if (hit) return { account: hit, fromOrder: false, binding: null, stickyRevision: bound.revision };
       codexSticky.delete(key);
     }
   }
 
   const free = newConversationCodexSeat(byAlias);
   if (!free) return null;
-  let binding: symbol | null = null;
-  if (key) {
-    bindCodexSticky(key, free.alias);
-    binding = Symbol(key);
-    codexUnsharedBindings.set(key, binding);
-  }
-  return { account: free, fromOrder: true, binding };
+  const binding = key ? bindCodexSticky(key, free.alias, false) : null;
+  return { account: free, fromOrder: true, binding, stickyRevision: binding };
 }
 
 /** Step 3 of selectCodexAccount: the first seat in orderCodexSeats' order that is not cooling. */
@@ -1071,6 +1084,7 @@ export interface CodexSeatClaim {
    * has the routed seat.
    */
   settle(loaded?: CodexAccountCredentials): boolean;
+  settledRevision: symbol | null;
   /**
    * Give a seat load chose back for the seat the request was routed on, moving
    * the hold with it. The request then forwards to the seat it would have had
@@ -1103,8 +1117,11 @@ export async function claimCodexSeat(
   },
 ): Promise<CodexSeatClaim> {
   const key = opts?.stickyKey ?? null;
-  const ownsBinding = (): boolean =>
-    key === null || (opts?.binding != null && codexUnsharedBindings.get(key) === opts.binding);
+  const ownsBinding = (): boolean => {
+    if (key === null) return true;
+    const bound = codexSticky.get(key);
+    return bound !== undefined && !bound.shared && bound.revision === opts?.binding;
+  };
   let chosen = routed;
   // A routed seat with no load keeps the request: no seat can be less busy.
   if (opts?.standsIn && codexStrategySharesLoad() && ownsBinding() && !codexCooldowns.isCooled(routed.alias) && codexSeatLoad(routed.alias) > 0) {
@@ -1114,13 +1131,14 @@ export async function claimCodexSeat(
   let drop = holdCodexSeat(chosen.alias);
   const claim: CodexSeatClaim = {
     account: chosen,
+    settledRevision: null,
     release: () => drop(),
     settle: (loaded) => {
       if (claim.account.alias === routed.alias) return true;
       if (codexCooldowns.isCooled(claim.account.alias) || !ownsBinding()) return false;
       // A reading taken while the seat's credentials were loading may have put it under the floor.
       if (!codexSeatAboveFloor(loaded ?? claim.account, Date.now())) return false;
-      if (key) bindCodexSticky(key, claim.account.alias);
+      if (key) claim.settledRevision = bindCodexSticky(key, claim.account.alias);
       return true;
     },
     backToRouted: () => {

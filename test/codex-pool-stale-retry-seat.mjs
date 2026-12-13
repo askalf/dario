@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
@@ -15,6 +15,7 @@ const model = 'gpt-test';
 const home = await mkdtemp(join(tmpdir(), 'dario-stale-retry-'));
 const root = join(home, '.dario');
 const seats = join(root, 'codex-accounts');
+const logFile = join(home, 'requests.ndjson');
 const expiresAt = Date.now() + 6 * 3_600_000;
 const grant = Date.now() - 3_600_000;
 const idToken = (sub) => `test.${Buffer.from(JSON.stringify({
@@ -50,7 +51,7 @@ const stub = createServer(async (req, res) => {
     state.refreshes++;
     await state.onRefresh?.();
     if (state.failRefresh) {
-      res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'invalid_grant' }));
+      res.writeHead(state.failRefresh === true ? 400 : state.failRefresh, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'mock refresh failure' }));
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
@@ -61,7 +62,7 @@ const stub = createServer(async (req, res) => {
   if (req.url.startsWith('/models')) {
     if (token === 'test-at-bravo') await state.onBravoCatalog?.();
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-      models: [{ slug: model, visibility: 'list' }],
+      models: [{ slug: state.alphaOtherModel && token === 'test-at-alpha' ? 'gpt-other' : model, visibility: 'list' }],
     }));
     return;
   }
@@ -113,7 +114,7 @@ const anthropicFetch = async (url) => {
 for (const alias of ['alpha', 'bravo', 'charlie']) await writeSeat(alias);
 await startProxy({
   port: proxyPort, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
-  poolFallbackModel: model, fetchImpl: anthropicFetch,
+  poolFallbackModel: model, fetchImpl: anthropicFetch, logFile,
 });
 const routes = [
   { name: 'chat', path: 'chat/completions', body: (text) => ({ model, messages: [{ role: 'user', content: text }] }) },
@@ -131,12 +132,28 @@ const raceCases = [
     onDecline: () => writeSeat('bravo', { idToken: idToken('replacement'), accessToken: 'test-at-bravo-new' }), success: charlie },
   { name: 'malformed credentials', onDecline: () => writeFile(seatPath('bravo'), JSON.stringify({ alias: 'bravo', grantedAt: grant })), success: charlie },
   { name: 'HTTP-date retry with no peer left', noCharlie: true, retryAfter: () => new Date(Date.now() + 60_000).toUTCString(), onDecline: () => rm(seatPath('bravo')) },
+  { name: 'RFC 850 Retry-After', noCharlie: true, retryAfter: 'Sunday, 06-Nov-94 08:49:37 GMT', onDecline: () => rm(seatPath('bravo')) },
+  { name: 'asctime Retry-After', noCharlie: true, retryAfter: 'Sun Nov  6 08:49:37 1994', onDecline: () => rm(seatPath('bravo')) },
   { name: 'cooled', onDecline: () => accounts.noteCodexDecline('bravo', 60_000), success: charlie },
   { name: 'invalid Retry-After', noCharlie: true, retryAfter: '1.5', invalidRetryAfter: true, onDecline: () => rm(seatPath('bravo')) },
   { name: 'peer enters refresh window after selection', expiryOffset: 10 * 60_000, refreshes: 1, success: freshBravo },
   { name: 'expired peer refreshes', expiryOffset: -1, refreshes: 1, success: freshBravo },
   { name: 'legacy login with identity refreshes', expiryOffset: -1, legacy: true, idToken: idToken('original'), refreshes: 1, success: freshBravo },
-  { name: 'legacy login without identity is skipped', expiryOffset: -1, legacy: true, success: charlie },
+  { name: 'unchanged legacy token pair refreshes', expiryOffset: -1, legacy: true, refreshes: 1, success: freshBravo },
+  { name: 'replacement legacy token pair stays in place', expiryOffset: -1, legacy: true, refreshes: 1,
+    onRefresh: () => writeSeat('bravo', { grantedAt: undefined, accessToken: 'test-at-bravo-new', refreshToken: 'test-rt-bravo-new' }),
+    success: charlie, bravoReplacement: true },
+  { name: 'retry refresh recovers after a transient error', expiryOffset: -1, failRefresh: 502, refreshes: 2, success: freshBravo,
+    onDecline: async () => {
+      await assert.rejects(accounts.forceRefreshCodexAccount(await accounts.loadCodexAccount('bravo')));
+      state.failRefresh = false;
+      elapsed += 61_000;
+    } },
+  { name: 'newer stored credentials clear an earlier refresh failure', failRefresh: 502, refreshes: 1, success: freshBravo,
+    onDecline: async () => {
+      await assert.rejects(accounts.forceRefreshCodexAccount(await accounts.loadCodexAccount('bravo')));
+      await writeSeat('bravo', { accessToken: freshBravo, refreshToken: 'test-rt-bravo-fresh', expiresAt: expiresAt + 60_000 });
+    } },
   { name: 'failed refresh skips to healthy third seat', expiryOffset: -1, failRefresh: true, refreshes: 1, success: charlie },
   { name: 'removed during refresh stays removed', expiryOffset: -1, refreshes: 1, onRefresh: () => rm(seatPath('bravo')), success: charlie, bravoRemoved: true },
   { name: 'replacement during refresh is preserved', expiryOffset: -1, legacy: true, idToken: idToken('original'), refreshes: 1,
@@ -146,6 +163,7 @@ const raceCases = [
     onDecline: () => writeSeat('bravo', { accessToken: freshBravo, refreshToken: 'test-rt-bravo-fresh' }) },
   { name: 'binding follows acceptance before stream completion', retryAfter: '0', streaming: true, success: 'test-at-bravo' },
   { name: 'two declines move the binding only on acceptance', onBravoDecline: () => {}, success: charlie },
+  { name: 'a binding changed away and back stays put', rebound: true, success: charlie },
   { name: 'declining peer does not take the binding if the next peer is removed',
     onBravoDecline: () => rm(seatPath('charlie')) },
   { name: 'remembered refresh failure on an unexpired token', failRefresh: true, refreshes: 1, success: charlie,
@@ -180,6 +198,7 @@ try {
     const cases = route.name !== 'Claude fallback' ? raceCases : [
       ...raceCases,
       { name: 'removed while reading the catalog', onBravoCatalog: () => rm(seatPath('bravo')), success: charlie },
+      { name: 'a bound seat without the fallback model can move on acceptance', alphaOtherModel: true, onBravoDecline: () => {}, success: charlie },
     ];
     for (const scenario of cases) {
       elapsed += 65_000;
@@ -191,18 +210,25 @@ try {
       await writeSeat('bravo', bravoGrant);
       if (scenario.noCharlie) await rm(seatPath('charlie'), { force: true });
       else await writeSeat('charlie');
+      const title = `${route.name}: ${scenario.name}`;
       let finishStream;
       const streamGate = scenario.streaming ? new Promise((resolve) => { finishStream = resolve; }) : undefined;
       Object.assign(state, {
         posts: [], refreshes: 0, status: scenario.status ?? 429, retryAfter: typeof scenario.retryAfter === 'function' ? scenario.retryAfter() : scenario.retryAfter ?? '43',
         onDecline: async () => {
           if (scenario.expiryOffset !== undefined) await writeSeat('bravo', { ...bravoGrant, expiresAt: Date.now() + scenario.expiryOffset });
+          if (scenario.rebound) {
+            await rm(seatPath('bravo'));
+            const key = computeStickyKey(title);
+            accounts.rebindCodexSticky(key, 'charlie');
+            accounts.rebindCodexSticky(key, 'alpha');
+          }
           await scenario.onDecline?.();
         },
         onBravoCatalog: scenario.onBravoCatalog, failRefresh: scenario.failRefresh, onRefresh: scenario.onRefresh, streamGate,
         onBravoAuthFailure: scenario.onBravoAuthFailure, onBravoDecline: scenario.onBravoDecline,
+        alphaOtherModel: scenario.alphaOtherModel,
       });
-      const title = `${route.name}: ${scenario.name}`;
       const response = await fetch(`http://127.0.0.1:${proxyPort}/v1/${route.path}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
@@ -218,7 +244,7 @@ try {
       }
       check(`${title}, status`, response.status, scenario.success ? 200 : scenario.status ? 503 : 429);
       check(`${title}, Retry-After`, response.headers.get('retry-after'), scenario.success || scenario.status || scenario.invalidRetryAfter ? null : state.retryAfter);
-      const expectedPosts = ['test-at-alpha'];
+      const expectedPosts = scenario.alphaOtherModel ? [] : ['test-at-alpha'];
       if (scenario.onBravoAuthFailure || scenario.onBravoDecline) expectedPosts.push('test-at-bravo');
       if (scenario.success) expectedPosts.push(scenario.success);
       check(`${title}, forwarded credentials`, state.posts, expectedPosts);
@@ -227,9 +253,12 @@ try {
       if (scenario.bravoReplacement) {
         check(`${title}, replacement remains stored`, (await accounts.loadCodexAccount('bravo'))?.accessToken, 'test-at-bravo-new');
       }
-      check(`${title}, sticky seat`, accounts.codexStickyAliasFor(computeStickyKey(title)), scenario.success === charlie ? 'charlie' : scenario.success ? 'bravo' : 'alpha');
+      check(`${title}, sticky seat`, accounts.codexStickyAliasFor(computeStickyKey(title)), scenario.rebound || !scenario.success ? 'alpha' : scenario.success === charlie ? 'charlie' : 'bravo');
     }
   }
+  const log = (await readFile(logFile, 'utf8')).trim().split('\n').map(JSON.parse);
+  check('terminal auth refusals and exhausted bravo retries each write one Codex row', log.filter((row) => row.account === 'bravo' && row.status === 429).length, 12);
+  check('local exhaustion records a previously deferred seat', log.some((row) => row.account === 'alpha' && row.status === 503), true);
   check('Claude fallback ran through the Claude upstream', state.claudePosts > 0, true);
   accounts._resetCodexPoolForTest();
   accounts._resetCodexRefreshFailuresForTest();
@@ -238,7 +267,7 @@ try {
   await writeSeat('bravo');
   await rm(seatPath('charlie'), { force: true });
   Object.assign(state, {
-    posts: [], status: 429, retryAfter: '43', claudeServes: true,
+    posts: [], status: 429, retryAfter: '43', claudeServes: true, alphaOtherModel: false,
     onDecline: () => rm(seatPath('bravo')),
   });
   const fallbackPort = await freePort();

@@ -63,10 +63,10 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   previewCodexSeat,
-  setCodexRouting, codexStickyAliasFor, validateCodexRetrySeat,
+  setCodexRouting, validateCodexRetrySeat,
 } from './codex-accounts.js';
 import { codexUsageView, codexUsageFor, resolveCodexUsagePollMs } from './codex-usage.js';
 import { buildUsageReport } from './usage-report.js';
@@ -3272,9 +3272,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     res: ServerResponse,
     shape: 'openai' | 'anthropic',
     decline: CodexDecline | null,
-  ): true => {
-    if (res.destroyed || res.writableEnded) return true;
+  ): number => {
+    if (res.destroyed || res.writableEnded) return 499;
     const limited = decline?.status === 429;
+    const status = limited ? 429 : 503;
     console.log(`[dario] codex retry unavailable; returning ${limited ? 429 : 503}`);
     const retryAfter = limited && decline.retryAfter && decline.retryAfterMs !== null
       ? { 'retry-after': decline.retryAfter }
@@ -3282,8 +3283,18 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const error = limited
       ? { type: 'rate_limit_error', message: 'The ChatGPT seat is rate-limited.' }
       : { type: 'upstream_unavailable', message: 'The ChatGPT backend is unavailable.' };
-    res.writeHead(limited ? 429 : 503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...retryAfter });
+    res.writeHead(status, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...retryAfter });
     res.end(JSON.stringify(shape === 'anthropic' ? { type: 'error', error } : { error }));
+    return status;
+  };
+
+  const writeExhaustedCodexRetry = (
+    res: ServerResponse,
+    shape: 'openai' | 'anthropic',
+    decline: CodexDecline,
+  ): true => {
+    const status = writeUnavailableCodexRetry(res, shape, decline);
+    decline.report?.(status);
     return true;
   };
 
@@ -3291,10 +3302,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const current = await validateCodexRetrySeat(seat);
     if (!current) console.log(`[dario] codex seat ${seat.alias} unavailable before retry; skipping`);
     return current;
-  };
-
-  const rebindValidatedCodexRetry = (key: string | null, initialAlias: string, alias: string): void => {
-    if (codexStickyAliasFor(key) === initialAlias) rebindCodexSticky(key, alias);
   };
 
   /** What the row of a codex request needs from the request handler. */
@@ -3427,8 +3434,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // that reaches the subscription twice lands on the same seat both times,
     // so the second turn reads the prefix the first one paid to create.
     const stickyKey = codexKeyFor(req, codexStickyKeyForBody(body));
-    const stored = await selectCodexAccount(undefined, { stickyKey }).catch(() => null);
-    if (!stored) return false;
+    const pick = await pickCodexAccount(undefined, { stickyKey }).catch(() => null);
+    if (!pick) return false;
+    const stored = pick.account;
     let seat: CodexAccountCredentials | null;
     try {
       seat = await getFreshCodexAccount(stored);
@@ -3552,16 +3560,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         initialAlias !== undefined ? {
           onAuthUnavailable: () => {
             retryAuthUnavailable = true;
-            writeUnavailableCodexRetry(res, shape, priorDecline);
+            return writeUnavailableCodexRetry(res, shape, priorDecline);
           },
-          onAccepted: () => rebindValidatedCodexRetry(stickyKey, initialAlias, acceptedAlias),
+          onAccepted: () => rebindCodexStickyIfUnchanged(stickyKey, pick.stickyRevision, acceptedAlias),
         } : undefined,
       );
       if (retryAuthUnavailable) return true;
       if (served) break;
       seat = peer;
     }
-    if (!served && !hasNextOption && decline) return writeUnavailableCodexRetry(res, shape, decline);
+    if (!served && !hasNextOption && decline) return writeExhaustedCodexRetry(res, shape, decline);
     if (served) {
       providerCooldowns.clear('codex');
     }
@@ -5843,6 +5851,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // be swapped for a less busy one when the request forwards.
           let codexFromOrder = false;
           let codexBinding: symbol | null = null;
+          let codexStickyRevision: symbol | null = null;
           if (await hasAnyCodexAccount()) {
             // With every seat cooling there is no free seat, but the request is
             // still the subscription's: routed on the seat that recovers first,
@@ -5850,6 +5859,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             const codexPick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey });
             codexFromOrder = codexPick?.fromOrder ?? false;
             codexBinding = codexPick?.binding ?? null;
+            codexStickyRevision = codexPick?.stickyRevision ?? null;
             const stored = codexPick?.account ?? await soonestCodexSeat();
             if (stored) {
               try {
@@ -6079,9 +6089,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 decline = info;
                 codexOnDecline(info);
               };
-              const writeRetryUnavailable = (info: CodexDecline | null = decline): true =>
-                writeUnavailableCodexRetry(isResponses ? rawRes : res, isOpenAI || isResponses ? 'openai' : 'anthropic', info);
+              const codexRes = isResponses ? rawRes : res;
+              const codexShape = isOpenAI || isResponses ? 'openai' : 'anthropic';
               const initialAlias = codexSeat.alias;
+              const stickyRevision = codexClaim.settledRevision ?? codexStickyRevision;
               const nextCodexPeer = async (): Promise<CodexAccountCredentials | null> => {
                 const peerTried = new Set(codexTried);
                 for (;;) {
@@ -6124,9 +6135,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 const retryPeer = retrying ? {
                   onAuthUnavailable: () => {
                     retryAuthUnavailable = true;
-                    writeRetryUnavailable(priorDecline);
+                    return writeUnavailableCodexRetry(codexRes, codexShape, priorDecline);
                   },
-                  onAccepted: () => rebindValidatedCodexRetry(codexStickyKey, initialAlias, acceptedAlias),
+                  onAccepted: () => rebindCodexStickyIfUnchanged(codexStickyKey, stickyRevision, acceptedAlias),
                 } : undefined;
                 decline = null;
                 if (isResponses && responsesBodyRaw) {
@@ -6161,7 +6172,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 if (served) break;
                 codexSeat = codexPeer;
               }
-              if (!served && !seatsMayDecline && decline) { writeRetryUnavailable(); return; }
+              if (!served && !seatsMayDecline && decline) {
+                writeExhaustedCodexRetry(codexRes, codexShape, decline);
+                return;
+              }
             }
             if (served) {
               // A provider that just served is not rate-limited.

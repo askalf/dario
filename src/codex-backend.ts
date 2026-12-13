@@ -596,21 +596,30 @@ export interface CodexDecline {
   status: number;
   retryAfterMs: number | null;
   retryAfter?: string;
+  report?: (status: number) => void;
   /** The seat that declined. Without it a caller can cool the provider but
    *  not the account, which is the whole point of a pool. */
   alias: string;
 }
 
 interface CodexRetryPeer {
-  onAuthUnavailable(): void;
+  onAuthUnavailable(): number;
   onAccepted(): void;
 }
 
-function codexRetryAfter(value: string | null): string | undefined {
-  if (!value) return undefined;
-  if (/^\d+$/.test(value)) return value;
-  const date = new Date(value);
-  return date.toUTCString() === value && Number.isFinite(date.getTime()) ? value : undefined;
+function codexDecline(response: Response, alias: string, report: (status: number) => void): CodexDecline {
+  const value = response.headers.get('retry-after');
+  let retryAfter: string | undefined;
+  let retryAfterMs: number | null = null;
+  if (value) {
+    const asctime = /^[A-Z][a-z]{2} [A-Z][a-z]{2} (?: [1-9]|[12]\d|3[01]) \d{2}:\d{2}:\d{2} \d{4}$/.test(value);
+    const rfc850 = /^[A-Z][a-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT$/.test(value);
+    if (/^\d+$/.test(value) || asctime || rfc850 || new Date(value).toUTCString() === value) {
+      retryAfterMs = parseRetryAfterMs(asctime ? value + ' GMT' : value);
+      if (retryAfterMs !== null) retryAfter = value;
+    }
+  }
+  return { status: response.status, retryAfter, retryAfterMs, alias, report };
 }
 
 /** The cached slug list for an alias WITHOUT fetching. For the admin surface:
@@ -1750,7 +1759,8 @@ async function forwardResponsesToCodexUntracked(
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       if (retryPeer) {
         finished = true;
-        retryPeer.onAuthUnavailable();
+        const status = retryPeer.onAuthUnavailable();
+        report(status, null);
         return true;
       }
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
@@ -1770,8 +1780,7 @@ async function forwardResponsesToCodexUntracked(
       const unavailable = upstream.status === 429 || upstream.status >= 500 || isCodexAuthFailure(upstream.status);
       if (unavailable && onDecline) {
         try {
-          const retryAfter = upstream.headers.get('retry-after');
-          onDecline({ status: upstream.status, retryAfterMs: parseRetryAfterMs(retryAfter), retryAfter: codexRetryAfter(retryAfter), alias: creds.alias });
+          onDecline(codexDecline(upstream, creds.alias, (status) => report(status, null)));
         } catch { /* a reporting failure must never break a request */ }
       }
       if (deferOnUnavailable && unavailable) {
@@ -2089,7 +2098,8 @@ async function forwardToCodexUntracked(
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       if (retryPeer) {
         finished = true;
-        retryPeer.onAuthUnavailable();
+        const status = retryPeer.onAuthUnavailable();
+        report(status, null, clientWantsStream, model);
         return true;
       }
       const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
@@ -2134,8 +2144,7 @@ async function forwardToCodexUntracked(
       // account forever (found writing the proxy-level test for #1288).
       if (unavailable && onDecline) {
         try {
-          const retryAfter = upstream.headers.get('retry-after');
-          onDecline({ status: upstream.status, retryAfterMs: parseRetryAfterMs(retryAfter), retryAfter: codexRetryAfter(retryAfter), alias: creds.alias });
+          onDecline(codexDecline(upstream, creds.alias, (status) => report(status, null, clientWantsStream, model)));
         } catch { /* a reporting failure must never break a request */ }
       }
       if (deferOnUnavailable && unavailable) {
