@@ -14,9 +14,10 @@ name: PR description footer
 # description, so a write made from an earlier read overwrites an edit
 # somebody saved in between. A run on every `opened` or `edited` event would
 # make that write unattended, on descriptions people are still editing
-# (review on #2065). So it runs when somebody asks, for PRs whose descriptions
-# are done: the session that wrote one, once its text is final, or a
-# maintainer over a list, open or closed.
+# (review on #2065). So it runs when somebody asks, and the script writes
+# only where a description is done being edited: the PR is closed and nothing
+# has touched it for ten minutes. A footer on any other PR is reported and
+# left, and the run fails so the miss is seen.
 #
 #   gh workflow run pr-description-footer.yml -f prs="2063 2064"
 #

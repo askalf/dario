@@ -11,7 +11,7 @@ function check(label, cond, detail) {
 }
 const header = (label) => console.log(`\n=== ${label} ===`);
 
-const { isFooter, stripFooter, parseNumbers, main } = await import('../scripts/pr-description-footer.mjs');
+const { isFooter, stripFooter, parseNumbers, notDone, QUIET_MS, main } = await import('../scripts/pr-description-footer.mjs');
 
 // The two lines as they stand at the end of real descriptions, written out
 // here and not taken from the script: a typo in the script's pattern must
@@ -104,6 +104,26 @@ header('parseNumbers');
   check('a decimal throws', throws('20.5'));
 }
 
+const NOW = Date.parse('2026-12-13T12:00:00Z');
+const at = (offsetMs) => new Date(NOW + offsetMs).toISOString();
+
+header('notDone: only a closed PR nothing has touched for ten minutes is written');
+{
+  const closed = (updated_at) => ({ state: 'closed', updated_at });
+  check('ten minutes is the wait', QUIET_MS === 600000);
+  check('closed and an hour quiet may be written', notDone(closed(at(-3600000)), NOW) === null);
+  check('closed and exactly ten minutes quiet may be written', notDone(closed(at(-QUIET_MS)), NOW) === null);
+  check('closed and a second short of ten minutes may not', notDone(closed(at(-QUIET_MS + 1000)), NOW) !== null);
+  check('closed and touched this second may not', notDone(closed(at(0)), NOW) !== null);
+  check('an updated_at ahead of the clock is not quiet', notDone(closed(at(60000)), NOW) !== null);
+  check('nor is one an hour ahead of it', notDone(closed(at(3600000)), NOW) !== null);
+  check('open may not, however quiet', notDone({ state: 'open', updated_at: at(-86400000) }, NOW) !== null);
+  check('no state may not', notDone({ updated_at: at(-86400000) }, NOW) !== null);
+  check('no updated_at may not', notDone({ state: 'closed' }, NOW) !== null);
+  check('an updated_at that is not a time may not', notDone(closed('soon'), NOW) !== null);
+  check('no PR may not', notDone(undefined, NOW) !== null);
+}
+
 // Runs main() over `pulls` (number -> PR object, or an Error to throw on read)
 // and returns { code, reads, writes }.
 async function run(pulls, env = {}, { failWrite = new Set() } = {}) {
@@ -125,14 +145,15 @@ async function run(pulls, env = {}, { failWrite = new Set() } = {}) {
   console.log = () => {}; console.error = () => {};
   let code;
   try {
-    code = await main({ GITHUB_REPOSITORY: 'askalf/dario', ...env }, api);
+    code = await main({ GITHUB_REPOSITORY: 'askalf/dario', ...env }, api, () => NOW);
   } finally {
     console.log = log; console.error = error;
   }
   return { code, reads, writes };
 }
 
-const own = (body) => ({ body, head: { repo: { full_name: 'askalf/dario' } } });
+// A PR of this repository, closed and untouched for an hour unless `over` says otherwise.
+const own = (body, over = {}) => ({ body, state: 'closed', updated_at: at(-60 * 60 * 1000), head: { repo: { full_name: 'askalf/dario' } }, ...over });
 const footed = (text) => `${text}\n\n---\n${PLAIN}`;
 
 header('main: one pull request');
@@ -148,14 +169,29 @@ header('main: one pull request');
   r = await run({ 5: own(null) }, { PR_NUMBERS: '5' });
   check('no description at all: nothing written', r.code === 0 && r.writes.length === 0, r);
 
-  r = await run({ 5: { body: footed('Text.'), head: { repo: { full_name: 'someone/dario' } } } }, { PR_NUMBERS: '5' });
+  r = await run({ 5: own(footed('Text.'), { head: { repo: { full_name: 'someone/dario' } } }) }, { PR_NUMBERS: '5' });
   check('a fork PR: nothing written', r.code === 0 && r.writes.length === 0, r);
 
-  r = await run({ 5: { body: footed('Text.'), head: { repo: null } } }, { PR_NUMBERS: '5' });
+  r = await run({ 5: own(footed('Text.'), { head: { repo: null } }) }, { PR_NUMBERS: '5' });
   check('a PR whose fork is gone: nothing written', r.code === 0 && r.writes.length === 0, r);
 
   r = await run({ 5: own(footed('Text.')) }, { PR_NUMBERS: '5', DRY_RUN: '1' });
   check('DRY_RUN: nothing written', r.code === 0 && r.writes.length === 0, r);
+
+  r = await run({ 5: own(footed('Text.'), { state: 'open' }) }, { PR_NUMBERS: '5' });
+  check('an open PR with a footer: nothing written, and the run fails', r.code === 1 && r.writes.length === 0, r);
+
+  r = await run({ 5: own(footed('Text.'), { updated_at: at(-3 * 60 * 1000) }) }, { PR_NUMBERS: '5' });
+  check('a closed PR touched three minutes ago: nothing written, and the run fails', r.code === 1 && r.writes.length === 0, r);
+
+  r = await run({ 5: own(footed('Text.'), { updated_at: at(-QUIET_MS) }) }, { PR_NUMBERS: '5' });
+  check('a closed PR ten minutes quiet: written', r.code === 0 && r.writes.length === 1, r);
+
+  r = await run({ 5: own(footed('Text.'), { state: 'open' }) }, { PR_NUMBERS: '5', DRY_RUN: '1' });
+  check('DRY_RUN reports an open PR as left, too', r.code === 1 && r.writes.length === 0, r);
+
+  r = await run({ 5: own('Text.', { state: 'open', updated_at: at(0) }) }, { PR_NUMBERS: '5' });
+  check('an open PR with no footer is no failure', r.code === 0 && r.writes.length === 0, r);
 }
 
 header('main: a sweep');
@@ -163,6 +199,10 @@ header('main: a sweep');
   let r = await run({ 1: own(footed('One.')), 2: own('Two.'), 3: own(footed('Three.')) }, { PR_NUMBERS: '1 2,3' });
   check('each PR is read once', JSON.stringify(r.reads) === '[1,2,3]', r.reads);
   check('only the two with a footer are written', r.code === 0 && r.writes.map((w) => w.number).join() === '1,3', r.writes);
+
+  r = await run({ 1: own(footed('One.')), 2: own(footed('Two.'), { state: 'open' }), 3: own(footed('Three.')) }, { PR_NUMBERS: '1 2 3' });
+  check('an open PR in a sweep is left, fails the run, and the others are still cleaned',
+    r.code === 1 && r.writes.map((w) => w.number).join() === '1,3', r);
 
   r = await run({ 1: own(footed('One.')), 3: own(footed('Three.')) }, { PR_NUMBERS: '1 2 3' });
   check('a PR that cannot be read fails the run', r.code === 1, r.code);
@@ -179,6 +219,14 @@ header('main: a sweep');
   check('no number named fails with nothing read', r.code === 1 && r.reads.length === 0, r);
 }
 
+// The events a workflow runs on: every key of its block-style `on:` mapping,
+// quotes dropped. A workflow with no such block (a one-line `on:`) gives none.
+function eventsOf(code) {
+  const block = /^on:\n((?:[ \t].*\n|\n)*)/m.exec(code)?.[1] ?? '';
+  return block.split('\n').filter((l) => /^ {2}\S/.test(l))
+    .map((l) => l.trim().replace(/:.*$/, '').replace(/^(['"])(.*)\1$/, '$2'));
+}
+
 header('the workflow that runs it');
 {
   const yml = readFileSync(new URL('../.github/workflows/pr-description-footer.yml', import.meta.url), 'utf8');
@@ -186,9 +234,11 @@ header('the workflow that runs it');
   check('runs by dispatch over PR numbers', /\non:\n  workflow_dispatch:\n    inputs:\n      prs:/.test(code));
   // A write made from an earlier read can overwrite an edit saved in between,
   // so no PR event may start one (review on #2065).
-  check('and on nothing else: no PR event, no schedule, no push',
-    !/^\s+(pull_request|pull_request_target|pull_request_review|issue_comment|schedule|push|workflow_run):/m.test(code)
-    && code.match(/^  [a-z_]+:$/gm).filter((k) => k !== '  strip:').join() === '  workflow_dispatch:');
+  check('and on nothing else: no PR event, no schedule, no push', eventsOf(code).join() === 'workflow_dispatch', eventsOf(code));
+  const withEvent = (line) => code.replace('\non:\n', `\non:\n${line}\n`);
+  check('an event key in quotes is still read as an event', eventsOf(withEvent("  'push': {}")).join() === 'push,workflow_dispatch');
+  check('so is one in double quotes', eventsOf(withEvent('  "pull_request_target":')).join() === 'pull_request_target,workflow_dispatch');
+  check('a one-line event list is not read as dispatch only', eventsOf(code.replace('\non:\n', '\non: [push, workflow_dispatch]\n')).join() !== 'workflow_dispatch');
   check('the workflow token reads only', /\npermissions:\n  contents: read\n\n/.test(code));
   check('the job alone may edit a PR', /\n    permissions:\n      contents: read\n      pull-requests: write\n/.test(code));
   check('the checkout holds this one script', code.includes('sparse-checkout: scripts/pr-description-footer.mjs'));
