@@ -295,7 +295,7 @@ const ciStep = (() => {
 
 header('ci.yml step for a PR live-test does not run, in bash on a scratch merge commit');
 {
-  check('the step and its script are found', /git ls-tree HEAD -- "\$file"/.test(ciStep), ciStep);
+  check('the step and its script are found', /git ls-tree "\$MERGE_SHA" -- "\$file"/.test(ciStep), ciStep);
   const root = mkdtempSync(join(tmpdir(), 'wire-gate-ci-'));
   const git = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=master', ...a], { cwd, encoding: 'utf-8' });
   const sha = (cwd, rev) => git(cwd, 'rev-parse', rev).stdout.trim();
@@ -328,16 +328,24 @@ header('ci.yml step for a PR live-test does not run, in bash on a scratch merge 
       return { ref: `refs/pull/${n}/merge`, head: `refs/heads/pr-${n}`, merged: m.status === 0 };
     };
     const edit = (text) => () => { writeFileSync(file, text); git(origin, 'add', '-A'); };
-    // The checkout Actions makes: the one commit, at depth 1, detached. Then the step, under `bash -e`.
-    const runStep = (ref) => {
-      const work = join(root, `work-${prs}-${ref.replace(/\W/g, '_')}`);
+    // The checkout Actions makes: the one commit, at depth 1, detached. Then the step, under `bash -e`,
+    // with the commit's name in MERGE_SHA, where ci.yml puts github.sha. `first`, when given, runs in
+    // the checkout ahead of the step and says whether it did what it set out to: it stands for a
+    // script out of the PR that got to run first. `script` is the step, or a variant of it.
+    let runs = 0;
+    const runStep = (ref, { first, script = ciStep, named = true } = {}) => {
+      const work = join(root, `work-${++runs}-${ref.replace(/\W/g, '_')}`);
       git(root, 'init', '-q', work);
       git(work, 'remote', 'add', 'origin', `file://${origin}`);
       git(work, 'fetch', '-q', '--no-tags', '--depth=1', 'origin', ref);
       git(work, 'checkout', '-q', '--detach', 'FETCH_HEAD');
+      const merge = sha(work, 'HEAD');
       const shallow = git(work, 'rev-list', '--count', 'HEAD').stdout.trim() === '1';
-      const r = spawnSync('bash', ['-e', '-c', ciStep], { cwd: work, encoding: 'utf-8' });
-      return { status: r.status, all: r.stdout + r.stderr, shallow };
+      const did = first ? first(work, merge) : undefined;
+      const env = { ...process.env, MERGE_SHA: merge };
+      if (!named) delete env.MERGE_SHA;
+      const r = spawnSync('bash', ['-e', '-c', script], { cwd: work, encoding: 'utf-8', env });
+      return { status: r.status, all: r.stdout + r.stderr, shallow, did };
     };
     const FAIL = /::error file=src\/live-fingerprint\.ts::maxTested: FAIL \(this PR changes src\/live-fingerprint\.ts, which holds SUPPORTED_CC_RANGE\.maxTested, and live-test/;
 
@@ -368,6 +376,37 @@ header('ci.yml step for a PR live-test does not run, in bash on a scratch merge 
       git(origin, 'add', '-A');
     }).ref);
     check("the PR's own scripts have no say: a raise beside an edited helper fails", helper.status === 1 && FAIL.test(helper.all), helper.all);
+
+    // The review on #2061: a script out of the PR that ran ahead of the step fetches the base, makes
+    // a second merge onto it whose tree is the base's own, and leaves HEAD there, with the raised file
+    // still in the working tree. A step that read HEAD compared that merge with its first parent.
+    const tree = (cwd, rev) => git(cwd, 'ls-tree', rev, '--', 'src/live-fingerprint.ts').stdout.trim();
+    const decoy = (work, merge) => {
+      const base = git(work, 'cat-file', '-p', merge).stdout.match(/^parent ([0-9a-f]+)$/m)[1];
+      git(work, 'fetch', '-q', '--no-tags', '--depth=1', 'origin', base);
+      const other = git(work, 'commit-tree', `${base}^{tree}`, '-p', base, '-p', merge, '-m', 'another merge').stdout.trim();
+      git(work, 'update-ref', '--no-deref', 'HEAD', other);
+      return sha(work, 'HEAD') === other && other !== merge && tree(work, 'HEAD') !== '' && tree(work, 'HEAD') === tree(work, base)
+        && tree(work, merge) !== tree(work, base) && readFileSync(join(work, 'src', 'live-fingerprint.ts'), 'utf-8') === source('2.1.347');
+    };
+    const raised = pull(edit(source('2.1.347')));
+    const fooled = runStep(raised.ref, { first: decoy, script: ciStep.replaceAll('"$MERGE_SHA"', 'HEAD') });
+    check('the hole: with HEAD left on another merge, the same step reading HEAD passes a raise',
+      fooled.did === true && fooled.status === 0 && /maxTested: ok/.test(fooled.all), fooled.all);
+    const movedHead = runStep(raised.ref, { first: decoy });
+    check("the step names the event's commit, so the moved HEAD hides nothing: the raise fails",
+      movedHead.did === true && movedHead.status === 1 && FAIL.test(movedHead.all), movedHead.all);
+    // And from the other side: a HEAD and a working tree that changed the file are not the PR.
+    const strayed = runStep(other.ref, { first: (work, merge) => {
+      writeFileSync(join(work, 'src', 'live-fingerprint.ts'), source('9.9.9'));
+      git(work, 'commit', '-qam', 'not the event');
+      return sha(work, 'HEAD') !== merge && tree(work, 'HEAD') !== tree(work, merge);
+    } });
+    check('nor does a HEAD that changed the file fail a PR whose merge left it alone',
+      strayed.did === true && strayed.status === 0 && /maxTested: ok/.test(strayed.all), strayed.all);
+    const unnamed = runStep(raised.ref, { named: false });
+    check('with no commit named there is no decision, and it fails',
+      unnamed.status === 1 && /maxTested: FAIL \(no decision: the event's commit is not a pull request merged into its base\)/.test(unnamed.all), unnamed.all);
     const gone = runStep(pull(() => { git(origin, 'rm', '-q', 'src/live-fingerprint.ts'); }).ref);
     check('a PR that deletes the file fails', gone.status === 1 && FAIL.test(gone.all), gone.all);
     const moved = runStep(pull(() => { git(origin, 'mv', 'src/live-fingerprint.ts', 'src/fingerprint.ts'); }).ref);
@@ -398,8 +437,8 @@ header('ci.yml step for a PR live-test does not run, in bash on a scratch merge 
     check('and one that changes it too fails', staleEdit.merged && staleEditRun.status === 1 && FAIL.test(staleEditRun.all), staleEditRun?.all);
 
     const plain = runStep(other.head);
-    check('a checkout that is not a merge is no decision, and fails',
-      plain.status === 1 && /maxTested: FAIL \(no decision: the checkout is not a pull request merged into its base\)/.test(plain.all), plain.all);
+    check('a commit that is not a merge is no decision, and fails',
+      plain.status === 1 && /maxTested: FAIL \(no decision: the event's commit is not a pull request merged into its base\)/.test(plain.all), plain.all);
     // A base with no such file: master before the file existed, with a PR that adds it.
     git(origin, 'rm', '-q', 'src/live-fingerprint.ts');
     git(origin, 'commit', '-qm', 'master without the file');
@@ -416,11 +455,19 @@ header('ci.yml wiring');
   const job = ci.slice(ci.indexOf('  validate-package-json:'), ci.indexOf('\n  build:'));
   check('the step is in validate-package-json, a required check', job.includes(`- name: ${STEP}`));
   check("it runs on exactly the PRs live-test's condition skips, less the draft clause",
-    /if: >-\n\s+github\.event_name == 'pull_request' &&\n\s+\(github\.event\.pull_request\.head\.repo\.full_name != github\.repository \|\|\n\s+github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\)\n\s+run: \|/.test(job.slice(job.indexOf(STEP))));
+    /if: >-\n\s+github\.event_name == 'pull_request' &&\n\s+\(github\.event\.pull_request\.head\.repo\.full_name != github\.repository \|\|\n\s+github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\)\n\s+env:\n/.test(job.slice(job.indexOf(STEP))));
+  // Every later step of the job runs a script out of the checkout, the PR's own on these PRs.
+  const steps = job.split('\n').filter((l) => /^ {6}- /.test(l));
+  check("it is the job's first step after the checkout: nothing out of the checkout has run before it",
+    /^ {6}- uses: askalf\/ci\/actions\/checkout-with-retry@[0-9a-f]{40}\b/.test(steps[0] ?? '') && steps[1] === `      - name: ${STEP}`
+      && steps.slice(2).some((l) => l.includes('package.json is valid JSON')), steps.slice(0, 3).join('\n'));
+  check("it is handed the event's commit, github.sha, and reads neither HEAD nor the working tree",
+    /\n {8}env:\n {10}MERGE_SHA: \$\{\{ github\.sha \}\}\n {8}run: \|\n/.test(job.slice(job.indexOf(STEP))) && !/\bHEAD\b/.test(ciStep) && !/\bcat\b(?!-file)|\bgrep\b|<\s*"?\$file/.test(ciStep), ciStep);
   check("live-test's condition is the one it negates",
     wf.includes("github.event.pull_request.head.repo.full_name == github.repository &&") && wf.includes("github.event.pull_request.user.login != 'dependabot[bot]')"));
   check("it compares the file's entry in the merge and in the merge's first parent",
-    ciStep.includes('read -r base head more <<< "$parents"') && ciStep.includes('before="$(git ls-tree "$base" -- "$file" || true)"') && ciStep.includes('after="$(git ls-tree HEAD -- "$file" || true)"'));
+    ciStep.includes('parents="$(git cat-file -p "$MERGE_SHA" |') && ciStep.includes('read -r base head more <<< "$parents"')
+      && ciStep.includes('before="$(git ls-tree "$base" -- "$file" || true)"') && ciStep.includes('after="$(git ls-tree "$MERGE_SHA" -- "$file" || true)"'));
   check('it runs nothing out of the checkout, and reads no claim', !/\bnode\b|\bnpm\b|scripts\/|\.mjs/.test(ciStep), ciStep);
   check('the gate script no longer judges such a PR', cli('no-live-test', 'a', 'b').status === 2);
 }

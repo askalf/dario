@@ -8,15 +8,15 @@
  * a bump for auto-draft-drift-fix.mjs and rebake-release-prep.mjs, finds the
  * claim the same way, so a bump lands where the gates read it.
  *
- * This is not a parser, and nothing asks it to read hostile TypeScript. Every
- * source it is given comes from a branch of this repository: ci.yml fails a
- * fork's PR or a Dependabot PR that changes the file at all. #2061 first tried
- * to read such a PR's source, and each scanner had a shape it misread. So the
- * read knows the one statement the file writes, counts it in the raw text,
- * comments and strings included, and gives null for anything else: a caller
- * fails on null, and the author writes the statement the plain way. The unit
- * suite (test/range-bump-carrier.mjs) holds what is read here to what the
- * built module exports.
+ * What it is given: the file as a branch of this repository has it. ci.yml
+ * fails a fork's PR or a Dependabot PR that changes the file at all, so no
+ * source that reaches here was written to mislead the read, and this is not a
+ * TypeScript parser. What it reads: the one statement the file writes, in the
+ * one shape maxTestedEntry documents below, with the declaring words counted
+ * in the raw text, comments and strings included. What it gives for anything
+ * else: null. Every caller fails on null, and the author writes the statement
+ * the plain way. The unit suite (test/range-bump-carrier.mjs) holds what is
+ * read here to what the built module exports.
  */
 
 import { isOlderThan } from './_drift-patch-helpers.mjs';

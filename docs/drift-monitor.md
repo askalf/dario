@@ -273,11 +273,16 @@ had been brought up to it.
   `src/live-fingerprint.ts` at all: a raise, a lowered claim, a comment, a
   rename, a mode. It compares the file's entry in the PR's merge commit with
   the entry in that merge's first parent, the master it merges into, so it
-  reads no claim and runs nothing the PR wrote. A fork's change to that file
-  is carried by a maintainer on a branch of this repository, where the stage
-  runs; the cc-drift bot raises `maxTested` from such a branch already. What
-  the step does not see is a PR that changes what the program does with the
-  claim from another file. That is in the diff a reviewer reads.
+  reads no claim and runs nothing the PR wrote. It is the job's first step
+  after the checkout and names the merge commit by `github.sha`: the steps
+  after it run scripts out of the checkout, the PR's own on these PRs, and
+  none of them has run yet or can point it at another commit. A fork's change
+  to that file is carried by a maintainer on a branch of this repository,
+  where the stage runs; the cc-drift bot raises `maxTested` from such a branch
+  already. What the step does not see is a PR that changes what the program
+  does with the claim from another file, or one that edits `ci.yml` to take
+  the step out: a `pull_request` run uses the PR's copy of the workflow. Both
+  are in the diff a reviewer reads.
 - **When the branch is old.** `live-test` runs the workflow from the PR merged
   into master but checks out the PR head alone. A branch cut before a script the workflow
   runs fails at a `branch` stage that names the script and says to merge
