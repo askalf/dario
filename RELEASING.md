@@ -15,7 +15,7 @@ Two kinds of PR bump the version without a person. A drift bot's PR (`bot/cc-dri
 - **Sooner, or a minor version.** Run it by hand on master: `gh workflow run release-train.yml` for a patch, `gh workflow run release-train.yml -f level=minor` for `X.(Y+1).0`. A waiting entry named `*.minor.md` (`changelog.d/README.md`) makes any run, the daily one included, cut `X.(Y+1).0`.
 - **A release PR it opened earlier** is kept while its files are exactly what that run's cut from master holds. Otherwise the run closes it, and opens a new one when a bullet is still waiting: every note the closed PR carried is in a release since, or in the PR that replaces it.
 
-A release PR can still be made by hand, as the checklist below describes.
+A release PR can still be made by hand, on a branch named `release-<version>` in this repository, as the checklist below describes.
 
 Homebrew follows on its own. Once a run of the release workflow has published a release, `homebrew-tap-notify.yml` waits for npm to report the new version, then sends a `dario-release` event to [askalf/homebrew-tap](https://github.com/askalf/homebrew-tap). It is a workflow of its own so that its wait for npm does not hold the release run open: the deploy of the hosted instance starts when that run ends. The tap's bump workflow checks the npm release's integrity and provenance and opens a formula pull request. Without the `TAP_DISPATCH_TOKEN` secret, the tap still picks the release up on its six-hourly schedule.
 
@@ -26,7 +26,7 @@ The flow chosen because `GITHUB_TOKEN`-created releases don't fire `release:publ
 - [ ] `npm run build` — clean
 - [ ] `npm test`: all green (339 test files via `test/all.test.mjs`)
 - [ ] `package.json.version` bumped if and only if the PR is a release
-- [ ] The release is a maintainer's: an outside contributor's fork PR keeps the version and files its entry in `changelog.d/`, and CI fails it otherwise (`scripts/check-release-authority.mjs`, dario#1450). Ship a merged contribution with a follow-up release PR.
+- [ ] Only a release PR changes the version or adds a release heading to `CHANGELOG.md`: the release train's (`bot/release-train-*`), a drift bot's, or one made by hand on a `release-*` branch in this repository. CI fails any other PR, ours or a contributor's, that does (`scripts/check-release-authority.mjs`; dario#1450 from a fork, dario#2043 from a branch here). Such a PR puts its note in `changelog.d/` (`changelog.d/README.md`), and the daily release PR ships it.
 - [ ] `CHANGELOG.md` promotes `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` with at least one bullet, and leaves `## [Unreleased]` and `changelog.d/` empty, including notes from PRs that merged while this one was open: `node scripts/fold-unreleased.mjs` moves the waiting `changelog.d/` entries and the Unreleased bullets into the release and deletes the entry files, then `git add CHANGELOG.md changelog.d`. CI fails a bump that strands a note; 6.8.7 and 6.10.3 shipped code whose notes sat in Unreleased. If one still slips through (a bot bump auto-merged on stale CI), the release job lists it under "Also in this build" and the next release does not repeat it.
 - [ ] No `Co-Authored-By:` trailers in commits
 - [ ] `package-lock.json` re-synced (`npm install --package-lock-only`)
@@ -66,7 +66,7 @@ If anything is silent, ships an `Unknown command:` error from `commands[command]
 
 ## Hotfix releases
 
-When a release ships broken (the dario#143 case): branch from master, fix, version-bump to next patch, re-run the post-publish smoke above against the new version. Don't try to `npm unpublish` an already-released version — npm allows it for 72 hours but downstream caches and lockfiles are unpredictable; the fix-and-fast-follow pattern is more honest. Mention the broken version range in the new release's CHANGELOG with an explicit "anyone on vX.Y.Z–vA.B.C should upgrade" line.
+When a release ships broken (the dario#143 case): branch from master, fix with an entry in `changelog.d/`, and once the fix merges run the release train by hand (`gh workflow run release-train.yml`) for the next patch, then re-run the post-publish smoke above against the new version. Don't try to `npm unpublish` an already-released version: npm allows it for 72 hours but downstream caches and lockfiles are unpredictable; the fix-and-fast-follow pattern is more honest. Mention the broken version range in the new release's CHANGELOG with an explicit "anyone on vX.Y.Z to vA.B.C should upgrade" line.
 
 ## Out of scope (lessons we already absorbed)
 
