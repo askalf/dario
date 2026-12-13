@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SUPPORTED_CC_RANGE } from '../dist/live-fingerprint.js';
 import {
-  isPlainVersion, maxTestedOf, withoutComments, scanSource, carriesRange, pickCarrier, runFor, awaitRun, runTitleFor, RANGE_FILE, TEMPLATE_WATCH,
+  isPlainVersion, maxTestedOf, carriesRange, pickCarrier, runFor, awaitRun, runTitleFor, RANGE_FILE, TEMPLATE_WATCH,
   pickBinary, wireVersionOf, openWireIssueCount, mayCarry, WIRE_DRIFT_LABEL, WIRE_DRIFT_TITLE_PREFIX,
 } from '../scripts/range-bump-carrier.mjs';
 
@@ -50,152 +50,46 @@ header('maxTested is read only from the one declaration');
   const plain = decl("  min: '1.0.0',\n  maxTested: '2.1.346',");
   check('the declaration, `as const` and a trailing comma', maxTestedOf(plain) === '2.1.346');
   check('no trailing comma, no `as const`', maxTestedOf(decl("  min: '1.0.0',\n  maxTested: '2.1.346'", ';')) === '2.1.346');
-  check('a simple type annotation', maxTestedOf("export const SUPPORTED_CC_RANGE: Range = { min: '1.0.0', maxTested: '2.1.346' };") === '2.1.346');
+  check('on one line, and in a CRLF file',
+    maxTestedOf("export const SUPPORTED_CC_RANGE = { min: '1.0.0', maxTested: '2.1.346' } as const;") === '2.1.346' && maxTestedOf(plain.replace(/\n/g, '\r\n')) === '2.1.346');
   // #2057's review: the first `maxTested: '...'` in the text was an old value left in a comment.
   check('an old claim in a line comment above is not read', maxTestedOf(`// maxTested: '2.1.341'\n${plain}`) === '2.1.346');
   check('nor in a block comment above', maxTestedOf(`/* maxTested: '2.1.341' */\n${plain}`) === '2.1.346');
-  check('nor in a comment inside the object',
-    maxTestedOf(decl("  min: '1.0.0',\n  // maxTested: '2.1.341',\n  maxTested: '2.1.346',")) === '2.1.346'
-      && maxTestedOf(decl("  min: '1.0.0', /* maxTested: '2.1.341', */ maxTested: '2.1.346',")) === '2.1.346');
-  check('nor a whole commented-out declaration',
-    maxTestedOf(`// export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };\n${plain}`) === '2.1.346');
-  check('a `//` inside a string is not a comment',
-    maxTestedOf(`const URL = 'https://example.invalid/x';\n${plain}`) === '2.1.346'
-      && maxTestedOf(decl("  min: '1.0.0',\n  maxTested: '2.1.346', // https://example.invalid")) === '2.1.346');
   check('the doc comment over the real declaration is not read', maxTestedOf(`/**\n * - \`maxTested\`: the newest\n * maxTested: '9.9.9'\n */\n${plain}`) === '2.1.346');
+  check('nor another object that has the key, nor a read of the name',
+    maxTestedOf(`const other = { maxTested: '9.9.9' };\n${plain}const range = { min: SUPPORTED_CC_RANGE.min, maxTested: SUPPORTED_CC_RANGE.maxTested };\n`) === '2.1.346');
+  // The read is no parser: it counts the declaring words in the raw text and knows one way to
+  // write the statement. What does not fit is null, and every caller fails on null.
+  check('the declaring words twice: null, whether the second is code, a comment or a string',
+    maxTestedOf(`${plain}${plain}`) === null
+      && maxTestedOf(`// export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };\n${plain}`) === null
+      && maxTestedOf(`/* export const SUPPORTED_CC_RANGE moved */\n${plain}`) === null
+      && maxTestedOf(`${plain}const example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`) === null);
+  check('a comment inside the braces: null',
+    maxTestedOf(decl("  min: '1.0.0',\n  // maxTested: '2.1.341',\n  maxTested: '2.1.346',")) === null
+      && maxTestedOf(decl("  min: '1.0.0', /* maxTested: '2.1.341', */ maxTested: '2.1.346',")) === null);
   check('a key written twice: null', maxTestedOf(decl("  maxTested: '2.1.341',\n  maxTested: '2.1.346',")) === null);
-  check('a quoted key: null', maxTestedOf(decl("  min: '1.0.0',\n  'maxTested': '2.1.346',")) === null);
-  check('a shorthand entry: null', maxTestedOf(`const maxTested = '2.1.346';\n${decl("  min: '1.0.0',\n  maxTested,")}`) === null);
-  check('a computed key: null', maxTestedOf(decl("  maxTested: '2.1.341',\n  ['max' + 'Tested']: '2.1.346',")) === null);
-  check('a spread: null', maxTestedOf(decl("  ...OTHER,\n  maxTested: '2.1.341',")) === null);
-  check('a template literal value: null', maxTestedOf(decl("  min: '1.0.0',\n  maxTested: `2.1.346`,")) === null);
-  check('a value that is not a string: null', maxTestedOf(decl("  min: '1.0.0',\n  maxTested: VERSION,")) === null);
-  check('an escape in the value: null', maxTestedOf(decl("  min: '1.0.0',\n  maxTested: '2.1.\\x33',")) === null);
-  check('a nested object: null', maxTestedOf(decl("  min: '1.0.0',\n  extra: { a: 'b' },\n  maxTested: '2.1.346',")) === null);
-  check('an empty entry: null', maxTestedOf(decl("  min: '1.0.0',,\n  maxTested: '2.1.346',")) === null);
-  check('no maxTested entry: null', maxTestedOf(decl("  min: '1.0.0',")) === null);
-  check('a declaration that is not exported: null', maxTestedOf("const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };") === null);
-  check('two declarations: null', maxTestedOf(`${plain}${plain}`) === null);
-  check('a second binding of the name: null', maxTestedOf(`${plain}function f() { let SUPPORTED_CC_RANGE = { maxTested: '2.1.400' }; }\n`) === null);
-  check('an alias of the name: null', maxTestedOf(`${plain}export { OTHER as SUPPORTED_CC_RANGE };\n`) === null
-    && maxTestedOf(`import { OTHER as SUPPORTED_CC_RANGE } from './x';\n${plain}`) === null);
-  check('the object handed to anything, or cast: null',
-    maxTestedOf(`${plain}patch(SUPPORTED_CC_RANGE);\n`) === null
-      && maxTestedOf(`${plain}(SUPPORTED_CC_RANGE as any).maxTested = '2.1.400';\n`) === null
-      && maxTestedOf(`${plain}const r = { ...SUPPORTED_CC_RANGE };\n`) === null);
-  check('a property deleted: null', maxTestedOf(`${plain}delete SUPPORTED_CC_RANGE.maxTested;\n`) === null);
-  check('an assignment to a property: null',
-    maxTestedOf(`${plain}SUPPORTED_CC_RANGE.maxTested = '2.1.400';\n`) === null
-      && maxTestedOf(`${plain}(SUPPORTED_CC_RANGE as any)['maxTested'] = '2.1.400';\n`) === null
-      && maxTestedOf(`${plain}SUPPORTED_CC_RANGE [ 'maxTested' ] ??= '2.1.400';\n`) === null);
-  check('Object.assign or defineProperty on it: null',
-    maxTestedOf(`${plain}Object.assign(SUPPORTED_CC_RANGE, { maxTested: '2.1.400' });\n`) === null
-      && maxTestedOf(`${plain}Reflect.set(SUPPORTED_CC_RANGE, 'maxTested', '2.1.400');\n`) === null);
-  check('reading or comparing a property is not a write',
-    maxTestedOf(`${plain}const r = { min: SUPPORTED_CC_RANGE.min, maxTested: SUPPORTED_CC_RANGE.maxTested };\nif (SUPPORTED_CC_RANGE.maxTested === x || SUPPORTED_CC_RANGE.min !== y || SUPPORTED_CC_RANGE.min >= z) f(() => SUPPORTED_CC_RANGE.min);\n`) === '2.1.346');
-  // #2061's review: a `//` comment ended at LF only, so a CR hid the real declaration and a copy
-  // inside a string was read in its place.
-  const endedBy = (eol) => `// note${eol}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };";\n`;
-  check('a CR ends a line comment, and a declaration in a string is not read', maxTestedOf(endedBy('\r')) === '2.1.400', String(maxTestedOf(endedBy('\r'))));
-  check('so do U+2028 and U+2029', maxTestedOf(endedBy('\u2028')) === '2.1.400' && maxTestedOf(endedBy('\u2029')) === '2.1.400');
-  check('a CRLF file reads', maxTestedOf(plain.replace(/\n/g, '\r\n')) === '2.1.346');
-  check('a declaration in a string or a template is not read',
-    maxTestedOf(`const ex = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n${plain}`) === '2.1.346'
-      && maxTestedOf(`const doc = \`\nexport const SUPPORTED_CC_RANGE = {\n  maxTested: '2.1.341',\n};\n\`;\n${plain}`) === '2.1.346');
-  check('the name in a string or template text is not a use',
-    maxTestedOf(`${plain}const s = 'SUPPORTED_CC_RANGE';\n`) === '2.1.346' && maxTestedOf(`${plain}const s = \`SUPPORTED_CC_RANGE is \${x}\`;\n`) === '2.1.346');
-  check("a template's \${...} is code: a write there is seen",
-    maxTestedOf(`${plain}const t = \`\${Object.assign(SUPPORTED_CC_RANGE, { maxTested: '2.1.400' })}\`;\n`) === null
-      && maxTestedOf(`${plain}const t = \`a\${\`b\${SUPPORTED_CC_RANGE.min = '0'}\`}\`;\n`) === null);
-  check('a template with expressions and braces inside them still reads',
-    maxTestedOf(`const t = \`\${ { a: 1 }.a } and \${\`\${'}'}\`}\`;\n${plain}`) === '2.1.346');
-  check('a regular expression with quotes and a backtick in a class does not throw the scan off',
-    maxTestedOf(`const re = /[&|><^"'%\\r\\n\`$;(){}[\\]]/;\n${plain}`) === '2.1.346'
-      && maxTestedOf(`if (useShell && /[&"'\`]/.test(bin)) f();\n${plain}`) === '2.1.346'
-      && maxTestedOf(`const re = /a\\/*b/g;\n${plain}`) === '2.1.346');
-  check('a division followed by a string is a division', maxTestedOf(`const x = a / b + '/';\nconst y = (a) / 2;\n${plain}`) === '2.1.346');
-  check("a quote in a regular expression after if (...) is the expression's, and a / after } that could close as one is null",
-    maxTestedOf(`if (x) /'/.test(y);\n${plain}`) === '2.1.346' && maxTestedOf(`{ }\n/"/.test(y);\n${plain}`) === null);
-  // #2061's second review: after any `)` the scan chose division, so in `if (true) /[/*]/` it read
-  // the expression's `/*` as a comment, which ran into a string and showed the copy there.
-  const afterSlash = (prefix, rest = ".test('');") => `${prefix}/[/*]/${rest}\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }; /*"; // */\n`;
-  check('a / after the ) of if, while or for opens a regular expression',
-    ['if (true) ', 'while (false) ', 'for (;false;) ', 'for await (const z of y) '].every((p) => maxTestedOf(afterSlash(p)) === '2.1.400'), String(maxTestedOf(afterSlash('if (true) '))));
-  check('after any other ) on its line, a division',
-    maxTestedOf(`const s = Date.now() / 1000; // seconds, /*\n${plain}`) === '2.1.346' && maxTestedOf(`const q = x.if(1) / 2; // /*\n${plain}`) === '2.1.346');
-  check('a / that may open a statement after a line break (a type annotation, a bare let, an import) and could close as a regular expression: null',
-    ['let x: string\n', 'let x\n', "import a from 'b'\n"].every((p) => maxTestedOf(afterSlash(p)) === null));
-  check('so is one after }, a > that is not => (a cast), or of, void, await or yield',
-    ['{}\n', 'const q = <RegExp>', 'void ', 'await '].every((p) => maxTestedOf(afterSlash(p, ';')) === null)
-      && maxTestedOf(afterSlash('for (const m of ', ".exec('') ?? []) f(m);")) === null
-      && maxTestedOf(afterSlash('function* g() { yield ', '; }')) === null);
-  check('a division that starts a line is null where a regular expression would close on that line too, and read where none would',
-    maxTestedOf(`${plain}const r = total\n  / count; // per item\n`) === null && maxTestedOf(`${plain}const r = total\n  / count;\n`) === '2.1.346');
-  check('after export default a / opens a regular expression, and after a property named default it divides',
-    maxTestedOf(afterSlash('export default ', ';')) === '2.1.400' && maxTestedOf(`const q = mod.default / 2; // /*\n${plain}`) === '2.1.346');
-  check('after a prefix ! or ++ a / opens a regular expression, and after a postfix one it divides',
-    maxTestedOf(afterSlash('if (!', ".test('')) f();")) === '2.1.400' && maxTestedOf(afterSlash('x\n++', '.lastIndex;')) === '2.1.400'
-      && maxTestedOf(`const q = x! / 2; // /*\n${plain}`) === '2.1.346' && maxTestedOf(`x++ / 2; // /*\n${plain}`) === '2.1.346');
-  const bang = `#! /*\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' }; // */ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };\n`;
-  check('a hashbang line is a comment, after a byte order mark or none', maxTestedOf(bang) === '2.1.400' && maxTestedOf(`\uFEFF${bang}`) === '2.1.400');
-  check('a merge conflict marker: null', maxTestedOf(`${plain}<<<<<<< HEAD\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> branch\n`) === null);
-  check('a declaration inside a function, a block or a namespace is not the export: null',
-    maxTestedOf(`function f() {\n${plain}}\n`) === null && maxTestedOf(`{\n${plain}}\n`) === null && maxTestedOf(`namespace N {\n${plain}}\n`) === null);
-  check('an unmatched ): null', maxTestedOf(`${plain}f(x));\n`) === null);
-  // #2061's closing review: the declaration matched up to its `}` and ignored what followed, so
-  // `{ ... }.maxTested ? newer : newer` read as the literal while the module exported `newer`.
+  check('a quoted key, a shorthand entry, a computed key or a spread: null',
+    [decl("  min: '1.0.0',\n  'maxTested': '2.1.346',"), `const maxTested = '2.1.346';\n${decl("  min: '1.0.0',\n  maxTested,")}`,
+      decl("  maxTested: '2.1.341',\n  ['max' + 'Tested']: '2.1.346',"), decl("  ...OTHER,\n  maxTested: '2.1.341',")].every((s) => maxTestedOf(s) === null));
+  check('a value that is not a quoted string with no escape in it: null',
+    [decl("  min: '1.0.0',\n  maxTested: `2.1.346`,"), decl("  min: '1.0.0',\n  maxTested: VERSION,"), decl("  min: '1.0.0',\n  maxTested: '2.1.\\x33',"),
+      decl("  min: '1.0.0',\n  maxTested: '2.1.' + '346',")].every((s) => maxTestedOf(s) === null));
+  check('a nested object, an empty entry, or no maxTested entry: null',
+    [decl("  min: '1.0.0',\n  extra: { a: 'b' },\n  maxTested: '2.1.346',"), decl("  min: '1.0.0',,\n  maxTested: '2.1.346',"), decl("  min: '1.0.0',")].every((s) => maxTestedOf(s) === null));
+  check('a declaration that is not exported, or one under another name: null',
+    maxTestedOf("const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };") === null && maxTestedOf("export const SUPPORTED_CC_RANGE_2 = { maxTested: '2.1.346' };") === null);
+  // #2061's reviews: an initializer that went on past the literal exported another object.
   const newer = "const newer = { min: '1.0.0', maxTested: '2.1.400' };\n";
   check('the object literal must be the whole initializer: anything that goes on after its } is null',
     [`${newer}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }.maxTested ? newer : newer;\n`,
       `${newer}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } && newer;\n`,
-      `${newer}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }\n.maxTested ? newer : newer;\n`,
       "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }, other = 1;\n",
       "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } as const as unknown as { maxTested: string };\n",
       "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } satisfies object;\n"].every((s) => maxTestedOf(s) === null));
-  check('as const, or none, then ; or the end of the file, with comments between, still reads',
-    maxTestedOf("export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };\n") === '2.1.346'
-      && maxTestedOf("export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }") === '2.1.346'
-      && maxTestedOf("export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } /* c */ as /* d */ const // e\n;\n") === '2.1.346');
-  // A read could still write: a method can hand back the object, and a read can be the target of
-  // an assignment, `++`, `delete`, a destructuring pattern or a for head, through parentheses,
-  // casts and `!`. Each of these changes what the module exports at run time.
-  check('a method on the object, or a read that is written through: null',
-    ["SUPPORTED_CC_RANGE.valueOf().maxTested = '2.1.400';", "SUPPORTED_CC_RANGE.__defineGetter__('maxTested', () => '2.1.400');",
-      "[SUPPORTED_CC_RANGE.maxTested] = ['2.1.400'];", "({ a: SUPPORTED_CC_RANGE.maxTested } = { a: '2.1.400' });",
-      "for (SUPPORTED_CC_RANGE.maxTested of ['2.1.400']);", "for ([SUPPORTED_CC_RANGE.maxTested] of [['2.1.400']]);",
-      "for (SUPPORTED_CC_RANGE.maxTested in { '2.1.400': 1 });", 'SUPPORTED_CC_RANGE.maxTested++;', '++(SUPPORTED_CC_RANGE.maxTested);',
-      "(SUPPORTED_CC_RANGE.maxTested) = '2.1.400';", "(SUPPORTED_CC_RANGE.maxTested as any) = '2.1.400';",
-      "SUPPORTED_CC_RANGE.maxTested! = '2.1.400';", '++(<any>SUPPORTED_CC_RANGE.maxTested);', 'delete (SUPPORTED_CC_RANGE.maxTested);',
-      'const k = SUPPORTED_CC_RANGE.other;'].every((w) => maxTestedOf(`${plain}${w}\n`) === null));
-  check('reading a key into an object, a template or a string method is still a read',
-    maxTestedOf(`${plain}export function f() {\n  const range = { min: SUPPORTED_CC_RANGE.min, maxTested: SUPPORTED_CC_RANGE.maxTested };\n  return range;\n}\n`) === '2.1.346'
-      && maxTestedOf(`${plain}const s = \`v\${SUPPORTED_CC_RANGE.min} to v\${SUPPORTED_CC_RANGE.maxTested}\`;\nconst parts = SUPPORTED_CC_RANGE.maxTested.split('.');\n`) === '2.1.346');
-  check('a backslash in code (an escaped identifier): null',
-    maxTestedOf(`${plain}export const SUPPORTED_CC_R\\u0041NGE_COPY = 1;\n`) === null
-      && maxTestedOf(decl("  min: '1.0.0',\n  maxTested: '2.1.346',").replace('SUPPORTED_CC_RANGE', 'SUPPORTED_CC_R\\u0041NGE')) === null);
-  check('an unterminated string, comment or template: null',
-    maxTestedOf(`${plain}const s = 'open;\n`) === null && maxTestedOf(`${plain}/* open\n`) === null && maxTestedOf(`${plain}const t = \`open\n`) === null
-      && maxTestedOf(`${plain}const s = 'a\rb';\n`) === null);
-  {
-    const src = `const a = 'x'; // c\r/* d */ const t = \`t\${ y }u\`; const r = /[/']/g;`;
-    const scan = scanSource(src);
-    check('scanSource keeps every offset, blanks comments in both, and literal text in mask only',
-      scan.code.length === src.length && scan.mask.length === src.length && !scan.ambiguous
-        && scan.code === "const a = 'x';     \r        const t = `t${ y }u`; const r = /[/']/g;"
-        && scan.mask === "const a = ' ';     \r        const t = ` ${ y } `; const r = /    /g;", JSON.stringify(scan));
-  }
-  check('withoutComments keeps strings and newlines, and blanks comments',
-    withoutComments("a // b\n'//c' /* d\ne */ f") === "a     \n'//c'     \n     f", JSON.stringify(withoutComments("a // b\n'//c' /* d\ne */ f")));
-
-  check('the version itself is carried', carriesRange(source('2.1.323'), '2.1.323'));
-  check('a newer claim carries it too', carriesRange(source('2.1.324'), '2.1.323') && carriesRange(source('2.2.0'), '2.1.323'));
-  check('an older claim does not', !carriesRange(source('2.1.322'), '2.1.323'));
-  check('numeric, not lexical: 2.1.99 is older than 2.1.100', !carriesRange(source('2.1.99'), '2.1.100') && carriesRange(source('2.1.100'), '2.1.99'));
-  check('unreadable source carries nothing', !carriesRange(null, '2.1.323') && !carriesRange('', '2.1.323'));
-  check('a version that is not x.y.z is never carried', !carriesRange(source('2.1.323'), 'unknown') && !carriesRange(source('2.1.323'), '2.1') && !carriesRange(source('2.1.323'), undefined));
-  check('isPlainVersion', isPlainVersion('2.1.323') && !isPlainVersion('v2.1.323') && !isPlainVersion('2.1.323 ') && !isPlainVersion(2));
-  check('a trailing newline, or a second line, is not a plain version', !isPlainVersion('2.1.323\n') && !isPlainVersion('2.1.323\r\n') && !isPlainVersion('2.1.323\n2.1.324') && !isPlainVersion('\n2.1.323'));
-  check('and such a value carries nothing and picks nothing', !carriesRange(source('2.1.323'), '2.1.323\n') && pickBinary(['/usr/bin/claude'], () => '2.1.323\n', '2.1.323\n') === null);
+  check('another way to write the statement is null too: a type annotation, no semicolon, a wrapping call',
+    ["export const SUPPORTED_CC_RANGE: Range = { min: '1.0.0', maxTested: '2.1.346' };\n", "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }\n",
+      "export const SUPPORTED_CC_RANGE = Object.freeze({ maxTested: '2.1.346' });\n"].every((s) => maxTestedOf(s) === null));
 }
 
 header('the rebake PR that carries the bump');

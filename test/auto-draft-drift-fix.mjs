@@ -87,8 +87,8 @@ header('patchMaxTested — no maxTested property → null');
   check('before null',    before === null);
 }
 
-// #2057's review: the gates read the claim from the one declaration, comments ignored, so the
-// bump has to land there too, not on an old value left in a comment above it.
+// #2057's review: the gates read the claim from the one declaration, so the bump has to land
+// there too, not on an old value left in a comment above it.
 header('patchMaxTested — patches the entry the gates read');
 {
   const decl = `export const SUPPORTED_CC_RANGE = {\n  min: '1.0.0',\n  maxTested: '2.1.117',\n} as const;`;
@@ -97,9 +97,10 @@ header('patchMaxTested — patches the entry the gates read');
   check('before is the declared value, not the comment', before === '2.1.117', before);
   check('the declaration is patched and the comments are left alone',
     patched === `// maxTested: '2.1.100'\n/* maxTested: '2.1.101' */\n${decl.replace("'2.1.117'", "'2.1.118'")}\n`, JSON.stringify(patched));
+  // The read knows one way to write the statement, and the writer patches only what it reads.
   const inside = `export const SUPPORTED_CC_RANGE = {\n  // maxTested: '2.1.100',\n  maxTested: '2.1.117', // was 2.1.116\n};`;
-  check('a comment inside the object is left alone too',
-    patchMaxTested(inside, null, '2.1.118').patched === inside.replace("'2.1.117'", "'2.1.118'"));
+  const insideResult = patchMaxTested(inside, null, '2.1.118');
+  check('a declaration with a comment inside its braces is not patched', insideResult.patched === null && insideResult.before === null, JSON.stringify(insideResult));
   const twice = `export const SUPPORTED_CC_RANGE = {\n  maxTested: '2.1.117',\n  maxTested: '2.1.116',\n};`;
   const refused = patchMaxTested(twice, null, '2.1.118');
   check('a source the gates cannot read is not patched', refused.patched === null && refused.before === null, JSON.stringify(refused));
@@ -110,16 +111,12 @@ header('patchMaxTested — patches the entry the gates read');
     const r = patchMaxTested(`export const SUPPORTED_CC_RANGE = {\n  maxTested: '${v}',\n};`, null, '2.1.347');
     check(`a value that is not X.Y.Z ('${v}') is not patched`, r.patched === null && r.before === null, JSON.stringify(r));
   }
-  const cr = `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.100' };";\n`;
-  check('after a CR-ended comment, the declaration is patched, not the copy in a string',
-    patchMaxTested(cr, null, '2.1.118').patched === cr.replace("'2.1.117'", "'2.1.118'"));
-  const classed = `if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.100' }; /*"; // */\n`;
-  check('after a regular expression holding /* in a class, the declaration is patched, not the copy in a string',
-    patchMaxTested(classed, null, '2.1.118').patched === classed.replace("'2.1.117'", "'2.1.118'"));
+  const copied = `export const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.100' };";\n`;
+  const commented = `// export const SUPPORTED_CC_RANGE = { maxTested: '2.1.100' };\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' };\n`;
+  check('a source that holds the declaration twice, once in a string or a comment, is not patched',
+    patchMaxTested(copied, null, '2.1.118').patched === null && patchMaxTested(commented, null, '2.1.118').patched === null);
   const compound = `const newer = { min: '1.0.0', maxTested: '2.1.400' };\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' }.maxTested ? newer : newer;\n`;
-  const written = `export const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' } as const;\nSUPPORTED_CC_RANGE.valueOf().maxTested = '2.1.100';\n`;
-  check('a declaration whose initializer goes on past the literal, or an object written through, is not patched',
-    patchMaxTested(compound, null, '2.1.118').patched === null && patchMaxTested(written, null, '2.1.118').patched === null);
+  check('a declaration whose initializer goes on past the literal is not patched', patchMaxTested(compound, null, '2.1.118').patched === null);
 }
 
 header('patchMaxTested — stale report version tolerated');

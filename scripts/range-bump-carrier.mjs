@@ -37,7 +37,7 @@ import { isPlainVersion, maxTestedOf } from './_max-tested-source.mjs';
 
 // The claim's reader lives in _max-tested-source.mjs, beside patchMaxTested, which writes a
 // bump at the same place; these names stay importable from here.
-export { isPlainVersion, maxTestedOf, withoutComments, scanSource } from './_max-tested-source.mjs';
+export { isPlainVersion, maxTestedOf } from './_max-tested-source.mjs';
 
 export const TEMPLATE_WATCH = 'cc-drift-template-watch.yml';
 export const REBAKE_HEAD = /^bot\/template-rebake-/;

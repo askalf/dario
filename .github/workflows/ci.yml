@@ -89,25 +89,42 @@ jobs:
       # run skips a fork's PR and a Dependabot PR. GitHub counts the skipped job as a pass, so on
       # those PRs the required check alone let a raise through unmeasured (review on #2053); a
       # dispatched live-test lands its check run on the ref it was dispatched on, not on the PR.
-      # Here, on those PRs, a raise fails. The condition is live-test's own, negated, less its
-      # draft clause: a draft cannot merge, and marking it ready runs live-test. The script and the
-      # base claim are master's, read out of the base commit, so a PR's edit to the helper cannot
-      # pass its own raise. The cc-drift bot raises maxTested from a branch of this repository,
-      # where the stage runs.
-      - name: maxTested — a PR live-test does not run may not raise it
+      # Here, those PRs may not change src/live-fingerprint.ts, the file that holds the claim, at
+      # all. Reading the claim out of such a PR's source came first, and each reader had a
+      # TypeScript shape it took for another (#2061); a file's entry in two commits is the same or
+      # it is not. The checkout is the PR merged into master, so the merge's first parent is the
+      # master it merges into (pull_request.base.sha can be an older one), and the step compares
+      # the file's mode and blob in the two commits: it runs nothing the PR wrote. The condition
+      # is live-test's own, negated, less its draft clause: a draft cannot merge, and marking it
+      # ready runs live-test. The cc-drift bot raises maxTested from a branch of this repository,
+      # where the stage runs, and a maintainer carries a contributor's change to the file the
+      # same way.
+      - name: maxTested — a PR live-test does not run may not change the file that claims it
         if: >-
           github.event_name == 'pull_request' &&
           (github.event.pull_request.head.repo.full_name != github.repository ||
            github.event.pull_request.user.login == 'dependabot[bot]')
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          set -o pipefail
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          base="$RUNNER_TEMP/max-tested-base"
-          mkdir -p "$base"
-          git archive "$BASE_SHA" scripts src/live-fingerprint.ts | tar -x -C "$base"
-          node "$base/scripts/max-tested-wire-gate.mjs" no-live-test "$base/src/live-fingerprint.ts" src/live-fingerprint.ts
+          file=src/live-fingerprint.ts
+          # The parents in the commit's own header, which a shallow checkout still holds.
+          parents="$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p' | tr '\n' ' ')"
+          read -r base head more <<< "$parents"
+          if [ -z "$head" ] || [ -n "$more" ]; then
+            echo "::error::maxTested: FAIL (no decision: the checkout is not a pull request merged into its base)"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$base"
+          before="$(git ls-tree "$base" -- "$file" || true)"
+          after="$(git ls-tree HEAD -- "$file" || true)"
+          if [ -z "$before" ]; then
+            echo "::error::maxTested: FAIL (no decision: the base commit has no $file)"
+            exit 1
+          fi
+          if [ "$before" != "$after" ]; then
+            echo "::error file=$file::maxTested: FAIL (this PR changes $file, which holds SUPPORTED_CC_RANGE.maxTested, and live-test, whose wire stage vouches for that claim, does not run this PR: its pull_request run skips a fork's PR and a Dependabot PR. Take the change to that file out of this PR and ask a maintainer to carry it on a branch of this repository)"
+            exit 1
+          fi
+          echo "maxTested: ok ($file is as the base has it)"
 
       # A PR may not auto-close an issue somebody else filed. #1245 merged with
       # a closing keyword on #1244 while the reporter was still mid-conversation,
