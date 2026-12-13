@@ -41,7 +41,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  bumpPackageJsonPatch,
+  bumpPackageJsonVersion,
   promoteUnreleased,
   appendUnreleased,
   syncLockfileVersion,
@@ -50,7 +50,7 @@ import {
 } from './_drift-patch-helpers.mjs';
 import { patchMaxTested } from './_max-tested-source.mjs';
 import { describeBundleChange, formatRebakeChangelog, formatRebakeSummary } from './drift-report.mjs';
-import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
+import { planFragmentFold, applyFragmentFold, releaseLevel } from './changelog-fragments.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pkgPath = join(repoRoot, 'package.json');
@@ -69,7 +69,8 @@ try {
   process.exit(1);
 }
 
-const { content: bumpedPkg, before, after } = bumpPackageJsonPatch(readFileSync(pkgPath, 'utf-8'));
+// The minor number when an entry folded above is named `*.minor.md` (releaseLevel), else the patch number.
+const { content: bumpedPkg, before, after } = bumpPackageJsonVersion(readFileSync(pkgPath, 'utf-8'), releaseLevel(fold.deletions));
 writeFileSync(pkgPath, bumpedPkg, 'utf-8');
 
 // Keep the lockfile's two version slots in step — preflight.mjs, run by the

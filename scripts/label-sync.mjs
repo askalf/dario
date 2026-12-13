@@ -25,12 +25,12 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
+import { planFragmentFold, applyFragmentFold, releaseLevel } from './changelog-fragments.mjs';
 
 import {
   bumpTemplateLabels,
   labelNote,
-  bumpPackageJsonPatch,
+  bumpPackageJsonVersion,
   promoteUnreleased,
   appendUnreleased,
   syncLockfileVersion,
@@ -77,10 +77,12 @@ console.error(
   `(+ _supportedMaxTested${result.agent === null ? '; no user-agent value to move' : ', user-agent'}); wire shape untouched`,
 );
 
-// 2) Release-prep: patch-bump package.json + promote the CHANGELOG, so the PR
-//    is version-bumping and cc-drift-auto-release.yml ships it on merge.
+// 2) Release-prep: bump package.json (the minor number when an entry folded in
+//    step 0 is named `*.minor.md`, releaseLevel; else the patch number) +
+//    promote the CHANGELOG, so the PR is version-bumping and
+//    cc-drift-auto-release.yml ships it on merge.
 const { content: bumpedPkg, before: pkgBefore, after: pkgAfter } =
-  bumpPackageJsonPatch(readFileSync(pkgPath, 'utf-8'));
+  bumpPackageJsonVersion(readFileSync(pkgPath, 'utf-8'), releaseLevel(fold.deletions));
 writeFileSync(pkgPath, bumpedPkg, 'utf-8');
 
 // Keep the lockfile's two version slots in step — preflight.mjs, run by the

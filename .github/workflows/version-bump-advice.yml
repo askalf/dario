@@ -51,7 +51,7 @@ jobs:
     runs-on: ${{ (github.repository != 'askalf/dario' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","dario-exec"]') }}
     timeout-minutes: 5
     # Bot PRs already carry their bump by construction (the drift drafters
-    # call bumpPackageJsonPatch) and are gated on ordering by
+    # call bumpPackageJsonVersion) and are gated on ordering by
     # auto-merge-bot-prs.yml. Commenting on them would be noise on a PR nobody
     # reads before it auto-merges.
     if: |

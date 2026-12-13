@@ -13,7 +13,8 @@
 // `release`, in the checkout it is run from: folds the entries in
 // changelog.d/ into `## [Unreleased]` (planFragmentFold), and when a bullet is
 // waiting there it bumps package.json (the patch number, or the minor one
-// with --level minor), mirrors the version into package-lock.json, renames
+// with --level minor or when an entry it folds is named `*.minor.md`:
+// releaseLevel), mirrors the version into package-lock.json, renames
 // `## [Unreleased]` to `## [x.y.z] - date` under a new empty
 // `## [Unreleased]`, and deletes the entry files. With no bullet waiting it
 // writes nothing. An entry the fold refuses stops it before any file is
@@ -29,6 +30,7 @@
 // Usage:
 //   node scripts/release-train.mjs release [--level patch|minor] [--date YYYY-MM-DD]
 //     One JSON line: {"release":true,"version","before","notes"} or {"release":false}.
+//     --level patch, the default, still cuts a minor version for a `*.minor.md` entry.
 //   node scripts/release-train.mjs in-flight <owner/repo> < pulls.jsonl
 //     pulls.jsonl holds the open pull requests of this repository's release
 //     branches, one JSON object a line:
@@ -37,7 +39,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { planFragmentFold, applyFragmentFold } from './changelog-fragments.mjs';
+import { planFragmentFold, applyFragmentFold, releaseLevel } from './changelog-fragments.mjs';
 import { promoteUnreleased, syncLockfileVersion } from './_drift-patch-helpers.mjs';
 import { DRIFT_PREFIXES } from './drift-heal-plan.mjs';
 
@@ -89,7 +91,8 @@ export function releasePrsInFlight(prs, repo) {
 /**
  * Cut the release in `root`. Returns `{ release: false }` and writes nothing when no bullet is
  * waiting; otherwise writes package.json, package-lock.json and CHANGELOG.md, deletes the folded
- * entry files, and returns the two versions and the count of bullets shipped.
+ * entry files, and returns the two versions and the count of bullets shipped. The cut is at
+ * `level`, or minor when an entry it folds is named `*.minor.md` (releaseLevel).
  */
 export function cutRelease(root, { level = 'patch', date = new Date().toISOString().slice(0, 10) } = {}) {
   const pkgPath = join(root, 'package.json');
@@ -100,7 +103,8 @@ export function cutRelease(root, { level = 'patch', date = new Date().toISOStrin
 
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
   const before = pkg.version;
-  const version = nextVersion(before, level);
+  // Only a patch is raised to a minor: any other level goes to nextVersion as asked, which refuses one it does not know.
+  const version = nextVersion(before, level === 'patch' && releaseLevel(fold.deletions) === 'minor' ? 'minor' : level);
   const lockText = syncLockfileVersion(readFileSync(lockPath, 'utf-8'), version);
   const promoted = promoteUnreleased(fold.text, version, date);
 
