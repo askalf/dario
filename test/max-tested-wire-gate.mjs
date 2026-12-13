@@ -10,15 +10,15 @@
  * workflow step cannot run outside Actions, so its claim block is read out of
  * live-test.yml and run in bash against stub helpers, and the lines that hold
  * the rest of the gate together are asserted. live-test does not run a fork's
- * or Dependabot's PR, so ci.yml's no-live-test step, which fails a raise there,
- * is run in bash too, in a scratch git checkout.
+ * or Dependabot's PR, so ci.yml has a step that fails one that changes the file
+ * holding the claim at all; it is run in bash too, on scratch merge commits.
  */
 import { readFileSync, mkdtempSync, writeFileSync, mkdirSync, cpSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { raisedClaim, parseWireReport, wireVerdict, findingLines, noLiveTestVerdict } from '../scripts/max-tested-wire-gate.mjs';
+import { raisedClaim, parseWireReport, wireVerdict, findingLines } from '../scripts/max-tested-wire-gate.mjs';
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra) => {
@@ -44,21 +44,16 @@ header('raisedClaim');
   check('a base with no claim counts as a raise', raisedClaim('export const X = 1;\n', source('2.1.346')).raises === true);
   check('a head with no claim raises nothing', raisedClaim(source('2.1.341'), 'nothing here').raises === false);
   check('a non-plain head claim raises nothing', raisedClaim(source('2.1.341'), source('2.1.346-beta')).raises === false);
-}
-
-header('noLiveTestVerdict');
-{
-  const up = noLiveTestVerdict(source('2.1.341'), source('2.1.346'));
-  check('a raise fails, and says live-test does not run the PR and what to do',
-    up.pass === false && /^maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346, and live-test/.test(up.line)
-      && /fork's head or a Dependabot PR/.test(up.line) && /cc-drift bot/.test(up.line), up.line);
-  const flat = noLiveTestVerdict(source('2.1.346'), source('2.1.346'));
-  check('an unchanged claim passes', flat.pass === true && flat.line === 'maxTested: ok (maxTested stays at 2.1.346)', flat.line);
-  check('a lowered claim passes', noLiveTestVerdict(source('2.1.346'), source('2.1.341')).pass === true);
-  const noHead = noLiveTestVerdict(source('2.1.346'), 'export const X = 1;\n');
-  check('a head with no readable claim fails: the gate decides, it does not skip',
-    noHead.pass === false && /no decision: the head has no readable maxTested/.test(noHead.line), noHead.line);
-  check('an unreadable base counts as a raise, and fails', noLiveTestVerdict(null, source('2.1.346')).pass === false);
+  // #2057's review: an old claim left in a comment above a raised one read as unchanged.
+  const shadowed = raisedClaim(source('2.1.341'), `// maxTested: '2.1.341'\n${source('2.1.400')}`);
+  check('an old claim in a comment does not hide a raise', shadowed.raises === true && shadowed.to === '2.1.400', JSON.stringify(shadowed));
+  const twice = raisedClaim(source('2.1.341'), source('2.1.341').replace("maxTested: '2.1.341',", "maxTested: '2.1.341',\n  maxTested: '2.1.400',"));
+  check('a head that writes the key twice has no readable claim', twice.to === null && twice.raises === false, JSON.stringify(twice));
+  // The reader is no parser: a head it cannot place for certain has no claim, and live-test fails on that.
+  const copied = raisedClaim(source('2.1.341'), `${source('2.1.400')}const example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`);
+  check('a head that holds the declaration twice, once in a string, has no readable claim', copied.to === null && copied.raises === false, JSON.stringify(copied));
+  const compound = raisedClaim(source('2.1.341'), `const newer = { min: '1.0.0', maxTested: '2.1.400' };\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }.maxTested ? newer : newer;\n`);
+  check('a head whose initializer goes on past the literal has no readable claim', compound.to === null, JSON.stringify(compound));
 }
 
 header('parseWireReport');
@@ -145,14 +140,6 @@ header('CLI');
     writeFileSync(join(dir, 'drift.json'), report({ drift: true, findings: [{ severity: 'high', category: 'cch.gate', message: 'm' }] }));
     const fl = cli('findings', join(dir, 'drift.json'));
     check('findings prints the lines', fl.status === 0 && fl.stdout === '[high] cch.gate: m\n', JSON.stringify(fl.stdout));
-    const nl = cli('no-live-test', join(dir, 'base.ts'), join(dir, 'head.ts'));
-    check('no-live-test on a raise exits 1 with the reason on stderr',
-      nl.status === 1 && nl.stdout === '' && /^maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346, /.test(nl.stderr), JSON.stringify(nl));
-    const nlFlat = cli('no-live-test', join(dir, 'head.ts'), join(dir, 'head.ts'));
-    check('no-live-test with no raise exits 0', nlFlat.status === 0 && nlFlat.stdout === 'maxTested: ok (maxTested stays at 2.1.346)\n', JSON.stringify(nlFlat));
-    const nlGone = cli('no-live-test', join(dir, 'base.ts'), join(dir, 'gone.ts'));
-    check('no-live-test with a missing head file exits 1', nlGone.status === 1 && /no decision/.test(nlGone.stderr), JSON.stringify(nlGone));
-    check('no-live-test with one file is a usage error', cli('no-live-test', join(dir, 'head.ts')).status === 2);
     check('usage exits 2', cli('nope').status === 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -296,55 +283,168 @@ header('live-test.yml comment report, run in bash');
 }
 
 const ci = readFileSync(join(REPO, '.github/workflows/ci.yml'), 'utf-8');
-const STEP = 'maxTested — a PR live-test does not run may not raise it';
-
-header('ci.yml no-live-test step, run in bash in a scratch checkout');
-{
+const STEP = 'maxTested — a PR live-test does not run may not change the file that claims it';
+const ciStep = (() => {
   const nameAt = ci.indexOf(`- name: ${STEP}`);
   const runAt = ci.indexOf('run: |', nameAt);
   const lines = nameAt >= 0 && runAt > nameAt ? ci.slice(runAt).split('\n').slice(1) : [];
   const body = [];
-  for (const l of lines) { if (!/^ {10}\S/.test(l)) break; body.push(l.slice(10)); }
-  const block = body.join('\n');
-  check('the step and its script are found', /no-live-test/.test(block), block);
+  for (const l of lines) { if (!/^ {10}/.test(l)) break; body.push(l.slice(10)); }
+  return body.join('\n');
+})();
+
+header('ci.yml step for a PR live-test does not run, in bash on a scratch merge commit');
+{
+  check('the step and its script are found', /git ls-tree "\$MERGE_SHA" -- "\$file"/.test(ciStep), ciStep);
   const root = mkdtempSync(join(tmpdir(), 'wire-gate-ci-'));
   const git = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=master', ...a], { cwd, encoding: 'utf-8' });
+  const sha = (cwd, rev) => git(cwd, 'rev-parse', rev).stdout.trim();
   try {
     const origin = join(root, 'origin');
-    const work = join(root, 'work');
+    const file = join(origin, 'src', 'live-fingerprint.ts');
     mkdirSync(join(origin, 'src'), { recursive: true });
-    cpSync(join(REPO, 'scripts'), join(origin, 'scripts'), { recursive: true });
-    writeFileSync(join(origin, 'src', 'live-fingerprint.ts'), source('2.1.341'));
+    mkdirSync(join(origin, 'scripts'));
+    writeFileSync(file, source('2.1.341'));
+    writeFileSync(join(origin, 'scripts', 'max-tested-wire-gate.mjs'), '// the helper\n');
+    writeFileSync(join(origin, 'README.md'), 'base\n');
     git(origin, 'init', '-q');
     git(origin, 'add', '-A');
     git(origin, 'commit', '-qm', 'base');
-    const baseSha = git(origin, 'rev-parse', 'HEAD').stdout.trim();
-    git(root, 'clone', '-q', origin, work);
-    check('the scratch checkout is set up', /^[0-9a-f]{40}$/.test(baseSha) && readFileSync(join(work, 'src', 'live-fingerprint.ts'), 'utf-8') === source('2.1.341'), baseSha);
-    let n = 0;
-    const runStep = (head, helper) => {
-      git(work, 'checkout', '-q', '--', '.');
-      if (head === null) rmSync(join(work, 'src', 'live-fingerprint.ts'), { force: true });
-      else writeFileSync(join(work, 'src', 'live-fingerprint.ts'), head);
-      if (helper !== undefined) writeFileSync(join(work, 'scripts', 'max-tested-wire-gate.mjs'), helper);
-      const temp = join(root, `runner-temp-${n++}`);
-      mkdirSync(temp);
-      // Actions runs a `run:` step with `bash -e`.
-      const r = spawnSync('bash', ['-e', '-c', block], { cwd: work, encoding: 'utf-8', env: { ...process.env, BASE_SHA: baseSha, RUNNER_TEMP: temp } });
-      return { status: r.status, stdout: r.stdout, stderr: r.stderr, all: r.stdout + r.stderr };
+    let prs = 0;
+    // A pull request as Actions sees it: a head cut from `from` with `change` staged and committed,
+    // and GitHub's test merge of that head into master's tip (first parent master, second the head),
+    // under a ref of its own. `change` stages what it changes.
+    const pull = (change, from = 'master') => {
+      const n = ++prs;
+      git(origin, 'checkout', '-qf', '-b', `pr-${n}`, from);
+      change();
+      git(origin, 'commit', '-qm', `head ${n}`);
+      const head = sha(origin, 'HEAD');
+      git(origin, 'checkout', '-qf', '--detach', 'master');
+      const m = git(origin, 'merge', '-q', '--no-ff', '-m', `Merge ${head} into ${sha(origin, 'master')}`, head);
+      const merge = sha(origin, 'HEAD');
+      git(origin, 'update-ref', `refs/pull/${n}/merge`, merge);
+      git(origin, 'checkout', '-qf', 'master');
+      return { ref: `refs/pull/${n}/merge`, head: `refs/heads/pr-${n}`, merged: m.status === 0 };
     };
-    const raise = runStep(source('2.1.346'));
-    check('a raise fails the step, with the reason',
-      raise.status === 1 && /maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346, and live-test/.test(raise.stderr), raise.all);
-    const flat = runStep(source('2.1.341'));
-    check('an unchanged claim passes', flat.status === 0 && /maxTested: ok \(maxTested stays at 2\.1\.341\)/.test(flat.stdout), flat.all);
-    const lower = runStep(source('2.1.300'));
-    check('a lowered claim passes', lower.status === 0, lower.all);
-    const edited = runStep(source('2.1.346'), 'process.exit(0);\n');
-    check("the PR's own edit to the helper does not pass its raise: master's copy judges it",
-      edited.status === 1 && /maxTested: FAIL \(maxTested moves from 2\.1\.341 to 2\.1\.346/.test(edited.stderr), edited.all);
-    const gone = runStep(null);
-    check('a head with no live-fingerprint.ts fails', gone.status === 1 && /no decision/.test(gone.stderr), gone.all);
+    const edit = (text) => () => { writeFileSync(file, text); git(origin, 'add', '-A'); };
+    // The checkout Actions makes: the one commit, at depth 1, detached. Then the step, under `bash -e`,
+    // with the commit's name in MERGE_SHA, where ci.yml puts github.sha. `first`, when given, runs in
+    // the checkout ahead of the step and says whether it did what it set out to: it stands for a
+    // script out of the PR that got to run first. `script` is the step, or a variant of it.
+    let runs = 0;
+    const runStep = (ref, { first, script = ciStep, named = true } = {}) => {
+      const work = join(root, `work-${++runs}-${ref.replace(/\W/g, '_')}`);
+      git(root, 'init', '-q', work);
+      git(work, 'remote', 'add', 'origin', `file://${origin}`);
+      git(work, 'fetch', '-q', '--no-tags', '--depth=1', 'origin', ref);
+      git(work, 'checkout', '-q', '--detach', 'FETCH_HEAD');
+      const merge = sha(work, 'HEAD');
+      const shallow = git(work, 'rev-list', '--count', 'HEAD').stdout.trim() === '1';
+      const did = first ? first(work, merge) : undefined;
+      const env = { ...process.env, MERGE_SHA: merge };
+      if (!named) delete env.MERGE_SHA;
+      const r = spawnSync('bash', ['-e', '-c', script], { cwd: work, encoding: 'utf-8', env });
+      return { status: r.status, all: r.stdout + r.stderr, shallow, did };
+    };
+    const FAIL = /::error file=src\/live-fingerprint\.ts::maxTested: FAIL \(this PR changes src\/live-fingerprint\.ts, which holds SUPPORTED_CC_RANGE\.maxTested, and live-test/;
+
+    const other = pull(() => { writeFileSync(join(origin, 'README.md'), 'a fork was here\n'); git(origin, 'add', '-A'); });
+    const otherRun = runStep(other.ref);
+    check('the scratch checkout is the merge commit alone, as in Actions', other.merged && otherRun.shallow, otherRun.all);
+    check('a PR that leaves the file alone passes', otherRun.status === 0 && /maxTested: ok \(src\/live-fingerprint\.ts is as the base has it\)/.test(otherRun.all), otherRun.all);
+
+    const raise = runStep(pull(edit(source('2.1.346'))).ref);
+    check('a raise fails the step, and the line says why and what to do',
+      raise.status === 1 && FAIL.test(raise.all) && /pull_request run skips a fork's PR and a Dependabot PR/.test(raise.all)
+        && /ask a maintainer to carry it on a branch of this repository/.test(raise.all), raise.all);
+    const lower = runStep(pull(edit(source('2.1.300'))).ref);
+    check('so does a lowered claim: any change to the file fails', lower.status === 1 && FAIL.test(lower.all), lower.all);
+    const comment = runStep(pull(edit(`// a note\n${source('2.1.341')}`)).ref);
+    check('and a comment, with the claim as it was', comment.status === 1 && FAIL.test(comment.all), comment.all);
+    // Each of these read as no raise, or as a lower claim, to one of the readers #2061 went through.
+    const shapes = [
+      `// maxTested: '2.1.341'\n${source('2.1.400')}`,
+      `// note\rexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`,
+      `if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }; /*"; // */\n`,
+      `const newer = { min: '1.0.0', maxTested: '2.1.400' };\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }.maxTested ? newer : newer;\n`,
+    ].map((text) => runStep(pull(edit(text)).ref));
+    check('the shapes a reader of the source misread all fail: nothing is read', shapes.every((r) => r.status === 1 && FAIL.test(r.all)), shapes.map((r) => r.all).join('\n'));
+    const helper = runStep(pull(() => {
+      writeFileSync(file, source('2.1.346'));
+      writeFileSync(join(origin, 'scripts', 'max-tested-wire-gate.mjs'), 'process.exit(0);\n');
+      git(origin, 'add', '-A');
+    }).ref);
+    check("the PR's own scripts have no say: a raise beside an edited helper fails", helper.status === 1 && FAIL.test(helper.all), helper.all);
+
+    // The review on #2061: a script out of the PR that ran ahead of the step fetches the base, makes
+    // a second merge onto it whose tree is the base's own, and leaves HEAD there, with the raised file
+    // still in the working tree. A step that read HEAD compared that merge with its first parent.
+    const tree = (cwd, rev) => git(cwd, 'ls-tree', rev, '--', 'src/live-fingerprint.ts').stdout.trim();
+    const decoy = (work, merge) => {
+      const base = git(work, 'cat-file', '-p', merge).stdout.match(/^parent ([0-9a-f]+)$/m)[1];
+      git(work, 'fetch', '-q', '--no-tags', '--depth=1', 'origin', base);
+      const other = git(work, 'commit-tree', `${base}^{tree}`, '-p', base, '-p', merge, '-m', 'another merge').stdout.trim();
+      git(work, 'update-ref', '--no-deref', 'HEAD', other);
+      return sha(work, 'HEAD') === other && other !== merge && tree(work, 'HEAD') !== '' && tree(work, 'HEAD') === tree(work, base)
+        && tree(work, merge) !== tree(work, base) && readFileSync(join(work, 'src', 'live-fingerprint.ts'), 'utf-8') === source('2.1.347');
+    };
+    const raised = pull(edit(source('2.1.347')));
+    const fooled = runStep(raised.ref, { first: decoy, script: ciStep.replaceAll('"$MERGE_SHA"', 'HEAD') });
+    check('the hole: with HEAD left on another merge, the same step reading HEAD passes a raise',
+      fooled.did === true && fooled.status === 0 && /maxTested: ok/.test(fooled.all), fooled.all);
+    const movedHead = runStep(raised.ref, { first: decoy });
+    check("the step names the event's commit, so the moved HEAD hides nothing: the raise fails",
+      movedHead.did === true && movedHead.status === 1 && FAIL.test(movedHead.all), movedHead.all);
+    // And from the other side: a HEAD and a working tree that changed the file are not the PR.
+    const strayed = runStep(other.ref, { first: (work, merge) => {
+      writeFileSync(join(work, 'src', 'live-fingerprint.ts'), source('9.9.9'));
+      git(work, 'commit', '-qam', 'not the event');
+      return sha(work, 'HEAD') !== merge && tree(work, 'HEAD') !== tree(work, merge);
+    } });
+    check('nor does a HEAD that changed the file fail a PR whose merge left it alone',
+      strayed.did === true && strayed.status === 0 && /maxTested: ok/.test(strayed.all), strayed.all);
+    const unnamed = runStep(raised.ref, { named: false });
+    check('with no commit named there is no decision, and it fails',
+      unnamed.status === 1 && /maxTested: FAIL \(no decision: the event's commit is not a pull request merged into its base\)/.test(unnamed.all), unnamed.all);
+    const gone = runStep(pull(() => { git(origin, 'rm', '-q', 'src/live-fingerprint.ts'); }).ref);
+    check('a PR that deletes the file fails', gone.status === 1 && FAIL.test(gone.all), gone.all);
+    const moved = runStep(pull(() => { git(origin, 'mv', 'src/live-fingerprint.ts', 'src/fingerprint.ts'); }).ref);
+    check('and one that renames it', moved.status === 1 && FAIL.test(moved.all), moved.all);
+    const mode = runStep(pull(() => { git(origin, 'update-index', '--chmod=+x', 'src/live-fingerprint.ts'); }).ref);
+    check('and one that changes its mode alone', mode.status === 1 && FAIL.test(mode.all), mode.all);
+    // The same bytes behind a symbolic link: the compiler would follow it to a file the PR wrote.
+    const linked = runStep(pull(() => {
+      writeFileSync(join(origin, 'src', 'elsewhere.ts'), source('2.1.400'));
+      git(origin, 'add', '-A');
+      const target = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: origin, encoding: 'utf-8', input: 'elsewhere.ts' }).stdout.trim();
+      git(origin, 'update-index', '--cacheinfo', `120000,${target},src/live-fingerprint.ts`);
+    }).ref);
+    check('and one that puts a symbolic link in its place', linked.status === 1 && FAIL.test(linked.all), linked.all);
+
+    // master moves on, and changes the file, after a PR was cut: the merge is into the new master.
+    const before = sha(origin, 'master');
+    writeFileSync(file, source('2.1.346'));
+    writeFileSync(join(origin, 'CHANGELOG.md'), 'a bump\n');
+    git(origin, 'add', '-A');
+    git(origin, 'commit', '-qm', 'the bot raises maxTested on master');
+    const stale = pull(() => { writeFileSync(join(origin, 'README.md'), 'cut before the bump\n'); git(origin, 'add', '-A'); }, before);
+    const staleRun = runStep(stale.ref);
+    check('a PR cut before master changed the file, which leaves it alone, passes: the base is the master it merges into',
+      stale.merged && staleRun.status === 0 && /maxTested: ok/.test(staleRun.all), staleRun.all);
+    const staleEdit = pull(() => { writeFileSync(file, `${source('2.1.341')}\n// more\n`); writeFileSync(join(origin, 'README.md'), 'x\n'); git(origin, 'add', '-A'); }, before);
+    const staleEditRun = staleEdit.merged ? runStep(staleEdit.ref) : null;
+    check('and one that changes it too fails', staleEdit.merged && staleEditRun.status === 1 && FAIL.test(staleEditRun.all), staleEditRun?.all);
+
+    const plain = runStep(other.head);
+    check('a commit that is not a merge is no decision, and fails',
+      plain.status === 1 && /maxTested: FAIL \(no decision: the event's commit is not a pull request merged into its base\)/.test(plain.all), plain.all);
+    // A base with no such file: master before the file existed, with a PR that adds it.
+    git(origin, 'rm', '-q', 'src/live-fingerprint.ts');
+    git(origin, 'commit', '-qm', 'master without the file');
+    const added = runStep(pull(() => { mkdirSync(join(origin, 'src'), { recursive: true }); writeFileSync(file, source('2.1.346')); git(origin, 'add', '-A'); }).ref);
+    check('a base with no such file is no decision, and fails',
+      added.status === 1 && /maxTested: FAIL \(no decision: the base commit has no src\/live-fingerprint\.ts\)/.test(added.all), added.all);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -355,13 +455,21 @@ header('ci.yml wiring');
   const job = ci.slice(ci.indexOf('  validate-package-json:'), ci.indexOf('\n  build:'));
   check('the step is in validate-package-json, a required check', job.includes(`- name: ${STEP}`));
   check("it runs on exactly the PRs live-test's condition skips, less the draft clause",
-    /if: >-\n\s+github\.event_name == 'pull_request' &&\n\s+\(github\.event\.pull_request\.head\.repo\.full_name != github\.repository \|\|\n\s+github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\)\n\s+env:/.test(job));
+    /if: >-\n\s+github\.event_name == 'pull_request' &&\n\s+\(github\.event\.pull_request\.head\.repo\.full_name != github\.repository \|\|\n\s+github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'\)\n\s+env:\n/.test(job.slice(job.indexOf(STEP))));
+  // Every later step of the job runs a script out of the checkout, the PR's own on these PRs.
+  const steps = job.split('\n').filter((l) => /^ {6}- /.test(l));
+  check("it is the job's first step after the checkout: nothing out of the checkout has run before it",
+    /^ {6}- uses: askalf\/ci\/actions\/checkout-with-retry@[0-9a-f]{40}\b/.test(steps[0] ?? '') && steps[1] === `      - name: ${STEP}`
+      && steps.slice(2).some((l) => l.includes('package.json is valid JSON')), steps.slice(0, 3).join('\n'));
+  check("it is handed the event's commit, github.sha, and reads neither HEAD nor the working tree",
+    /\n {8}env:\n {10}MERGE_SHA: \$\{\{ github\.sha \}\}\n {8}run: \|\n/.test(job.slice(job.indexOf(STEP))) && !/\bHEAD\b/.test(ciStep) && !/\bcat\b(?!-file)|\bgrep\b|<\s*"?\$file/.test(ciStep), ciStep);
   check("live-test's condition is the one it negates",
     wf.includes("github.event.pull_request.head.repo.full_name == github.repository &&") && wf.includes("github.event.pull_request.user.login != 'dependabot[bot]')"));
-  check("it runs master's copy of the helper on master's claim",
-    job.includes('git archive "$BASE_SHA" scripts src/live-fingerprint.ts | tar -x -C "$base"')
-      && job.includes('node "$base/scripts/max-tested-wire-gate.mjs" no-live-test "$base/src/live-fingerprint.ts" src/live-fingerprint.ts'));
-  check('a failed archive fails the step', /run: \|\n\s+set -o pipefail\n/.test(job.slice(job.indexOf(STEP))));
+  check("it compares the file's entry in the merge and in the merge's first parent",
+    ciStep.includes('parents="$(git cat-file -p "$MERGE_SHA" |') && ciStep.includes('read -r base head more <<< "$parents"')
+      && ciStep.includes('before="$(git ls-tree "$base" -- "$file" || true)"') && ciStep.includes('after="$(git ls-tree "$MERGE_SHA" -- "$file" || true)"'));
+  check('it runs nothing out of the checkout, and reads no claim', !/\bnode\b|\bnpm\b|scripts\/|\.mjs/.test(ciStep), ciStep);
+  check('the gate script no longer judges such a PR', cli('no-live-test', 'a', 'b').status === 2);
 }
 
 header('live-test.yml wiring');

@@ -222,7 +222,21 @@ had been brought up to it.
   the stage; an unchanged or lowered claim does not. A base that cannot be read
   counts as a raise, so the stage runs. A comparison that does not finish with
   a readable head version fails `live-test` with the helper's error: it never
-  reads as "no raise". The helper runs in the scrubbed environment, without the
+  reads as "no raise". The claim is read from the text, before any build
+  (`maxTestedOf` in `scripts/_max-tested-source.mjs`): from the one `export
+  const SUPPORTED_CC_RANGE = { ... } as const;` the file holds (`as const`
+  optional), so an old `maxTested: '...'` left in a comment above it is not
+  read. The read is not a parser. It knows that one way to write the statement
+  and counts the declaring words in the raw text, comments and strings
+  included, and anything else has no readable claim: the words twice, a
+  commented-out copy included; a comment, a nested object, a spread or a
+  computed key inside the braces; a key written twice; a value that is not a
+  quoted string; an initializer that goes on past the object. Every source it
+  reads is a branch of this repository's (see where `live-test` does not run,
+  below). The bump the drift bot drafts and a rebake carries is written at the
+  same entry (`patchMaxTested`, beside the reader), so it lands where every
+  gate reads it. The unit suite holds the text's claim to the value the built
+  module exports. The helper runs in the scrubbed environment, without the
   token; only the API read of the base keeps it.
 - **Which binary.** For a raise, `live-test` fetches the claimed build through
   `scripts/cc-verified-fetch.mjs` whenever the runner's `claude` reports any
@@ -250,16 +264,25 @@ had been brought up to it.
   then Re-run failed jobs). Do not dispatch `live-test.yml` instead: a
   dispatched run attaches its check run to the ref it was dispatched on, not to
   the PR head, and only comments, so the PR's required check stays red.
-- **Where `live-test` does not run.** `live-test` never executes a fork's
-  head or a Dependabot PR on the self-hosted runner, and GitHub counts its
-  skipped job as a pass, so on those PRs the required check alone let a raise
-  through unmeasured. There, a step in `ci.yml`'s `validate-package-json` job,
-  also a required check, fails any raise
-  (`scripts/max-tested-wire-gate.mjs no-live-test`). It runs master's copy of
-  the helper on master's claim, both read out of the base commit, so a PR's
-  edit to the helper cannot pass its own raise. The cc-drift bot raises
-  `maxTested` from a branch of this repository, where the stage runs; a
-  contributor's raise is carried the same way by a maintainer.
+- **Where `live-test` does not run.** `live-test`'s `pull_request` run skips
+  a fork's PR and a Dependabot PR, and GitHub counts the skipped job as a pass,
+  so on those PRs the required check alone let a raise through unmeasured. A
+  dispatch can run a Dependabot branch, but its check run lands on the
+  dispatched ref, not on the PR. There, a step in `ci.yml`'s
+  `validate-package-json` job, also a required check, fails a PR that changes
+  `src/live-fingerprint.ts` at all: a raise, a lowered claim, a comment, a
+  rename, a mode. It compares the file's entry in the PR's merge commit with
+  the entry in that merge's first parent, the master it merges into, so it
+  reads no claim and runs nothing the PR wrote. It is the job's first step
+  after the checkout and names the merge commit by `github.sha`: the steps
+  after it run scripts out of the checkout, the PR's own on these PRs, and
+  none of them has run yet or can point it at another commit. A fork's change
+  to that file is carried by a maintainer on a branch of this repository,
+  where the stage runs; the cc-drift bot raises `maxTested` from such a branch
+  already. What the step does not see is a PR that changes what the program
+  does with the claim from another file, or one that edits `ci.yml` to take
+  the step out: a `pull_request` run uses the PR's copy of the workflow. Both
+  are in the diff a reviewer reads.
 - **When the branch is old.** `live-test` runs the workflow from the PR merged
   into master but checks out the PR head alone. A branch cut before a script the workflow
   runs fails at a `branch` stage that names the script and says to merge
