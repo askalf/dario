@@ -149,6 +149,10 @@ console.log('\n=== cutRelease ===');
     log === '# Changelog\n\n## [Unreleased]\n\n## [1.1.0] - 2026-12-13\n\n- **A.**\n- **B.** A feature.\n\n' + OLD && readdirSync(join(dir, 'changelog.d')).join(',') === 'README.md', JSON.stringify(log));
   const asked = temp({ entries: { 'b-feature.minor.md': '- **B.**\n' } });
   check('asked for a patch, it is still a minor', cutRelease(asked, { level: 'patch', date: '2026-12-13' }).version === '1.1.0');
+  const odd = temp({ entries: { 'b-feature.minor.md': '- **B.**\n' } });
+  const untouched = snapshot(odd);
+  check('a level it does not know is still refused when a marker waits, and no file is written',
+    /level must be patch or minor/.test(throws(() => cutRelease(odd, { level: 'major', date: '2026-12-13' }))) && snapshot(odd) === untouched);
 }
 {
   const dir = temp();

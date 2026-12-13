@@ -103,7 +103,8 @@ export function cutRelease(root, { level = 'patch', date = new Date().toISOStrin
 
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
   const before = pkg.version;
-  const version = nextVersion(before, releaseLevel(fold.deletions) === 'minor' ? 'minor' : level);
+  // Only a patch is raised to a minor: any other level goes to nextVersion as asked, which refuses one it does not know.
+  const version = nextVersion(before, level === 'patch' && releaseLevel(fold.deletions) === 'minor' ? 'minor' : level);
   const lockText = syncLockfileVersion(readFileSync(lockPath, 'utf-8'), version);
   const promoted = promoteUnreleased(fold.text, version, date);
 

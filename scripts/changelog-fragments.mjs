@@ -35,7 +35,8 @@
 // A minor release. An entry named `<name>.minor.md` (MINOR_SUFFIX) asks for
 // one: release-train.mjs, rebake-release-prep.mjs, label-sync.mjs and
 // auto-draft-drift-fix.mjs bump the minor number when such an entry is among
-// those they fold (releaseLevel), and the patch number otherwise.
+// those they fold (releaseLevel), and otherwise the patch number (the train
+// also cuts a minor when it is run with --level minor).
 // fold-unreleased.mjs folds it into the release in flight and leaves that
 // release's version as it is.
 //
