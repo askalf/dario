@@ -13,7 +13,7 @@
 | `dario codex list` / `add` / `remove` | ChatGPT accounts (the long form of `dario add altman`); `add <alias> --force-reauth` signs a seat in again in place |
 | `dario add grok [NAME]` · `dario grok list` / `remove` | A Grok subscription, served on `/v1/chat/completions` ([grok.md](grok.md)) |
 | `dario add antigravity [NAME] --accept-risk` · `dario antigravity list` / `remove` | An Antigravity account, against Google's terms; without `--accept-risk` the command prints the warning and stops ([antigravity.md](antigravity.md)) |
-| `dario usage` · `dario compare` · `dario config` · `dario status` | Lifetime API-equivalent spend + burn rate for the last hour (`--card` writes the share card, `--by-key` splits it per key) · read the shadow-compare log · effective config, redacted · token health |
+| `dario usage` · `dario compare` · `dario config` · `dario status` | Lifetime API-equivalent spend + burn rate for the last hour (`--card` writes the share card, `--by-key` splits it per key, `--statusline` prints each provider's lead seat, with its windows and pace, as one line) · read the shadow-compare log · effective config, redacted · token health |
 | `dario resume` · `dario refresh` · `dario logout` · `dario upgrade` | Clear an overage halt · force a token refresh · delete credentials · safe self-update |
 | `dario mcp` · `dario subagent install` / `remove` / `status` | Reach dario from inside any MCP client, or from inside a Claude Code session, read-only |
 
@@ -23,6 +23,7 @@
 | `GET /v1/models` | Live model list: the Claude catalog plus whatever your ChatGPT plan lists |
 | `GET /health` · `GET /livez` | Serviceability (503 when not) · liveness. `/health?probe=1` sends one real request |
 | `GET /status` · `GET /accounts` · `GET /analytics` | OAuth detail · per-seat utilization and grant age · per-account / per-model stats and burn rate |
+| `GET /usage` | Every seat, Claude and ChatGPT, in one shape: each measured window's used % and reset, when it was measured, and a weekly pace. `dario usage --statusline` prints each provider's lead seat from it as one line. [limits-and-pace.md](limits-and-pace.md) |
 | `POST /v1/messages/count_tokens` · `POST /v1/complete` | Token counting and the legacy Text Completions shape |
 | `GET /analytics/stream` · `GET /analytics/requests` · `GET /analytics/ledger` · `GET /codex` | Live analytics over SSE · the `--log-file` request log by byte offset · the ledger's per-day table · ChatGPT-seat status and utilisation (used %, window, reset, headroom), read without spending or exposing a token |
 | `GET /analytics/transcripts` | What armed keys said and got back, by `?after=<next>`. Its own token only (`--transcript-token`), off without one. [keys.md](keys.md#transcripts) |

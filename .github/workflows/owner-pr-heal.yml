@@ -1,0 +1,205 @@
+name: Owner PR heal (changelog conflict)
+
+# Merges master into the maintainer's own approved pull requests that a release put in conflict on
+# CHANGELOG.md, so they reach the merge sweep without a hand merge.
+#
+# WHY. A release renames `## [Unreleased]`, so a pull request that added its note there conflicts
+# with every release cut while it is open, and a pull request in conflict runs none of its checks
+# and waits for a person. New notes go in changelog.d/ and conflict with nothing; this clears the
+# pull requests that still carry theirs in CHANGELOG.md. The merge sweep already brings master into
+# an approved pull request that is only behind; one in conflict needs the resolution done here.
+#
+# SCOPE. An open pull request is healed only when all of these hold:
+#   - its author is the repository owner and its head branch is in this repository (an outside
+#     contributor's branch is theirs: a push there would make us a co-author of their work);
+#   - it targets master, is no draft, has no "[hold]" in its title, and its branch is neither a
+#     bot's (bot/; drift-pr-heal.yml heals the release bots' pull requests) nor the head of another
+#     open pull request from this repository;
+#   - GitHub calls it DIRTY, and Redline's newest verdict at its head, by a model read, approves it;
+#   - Redline is not reviewing or fixing that head, and no fix run finished there in the last six
+#     hours (drift-heal-plan.mjs check, read again just before the push);
+#   - merging master conflicts in CHANGELOG.md alone, and resolve-pr-changelog.mjs resolves it:
+#     master's changelog with the pull request's own added lines on top of `## [Unreleased]`.
+# Anything else is left as it was, for a person. The merge is pushed on top of the approved head,
+# its history kept, with a lease on that head: a push since makes it fail, and the next run reads
+# the pull request again.
+#
+# AFTER THE PUSH. The new head is a merge of master on top of the approved head; Redline and CI read
+# it as any new head.
+
+on:
+  schedule:
+    # 7 past the hour: clear of this repository's other hourly jobs.
+    - cron: '7 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: owner-pr-heal
+  cancel-in-progress: false
+
+jobs:
+  heal:
+    name: Heal the owner's approved PRs in changelog conflict
+    # Never from a fork, and only from master: this pushes to branches with the PAT, and the
+    # scripts it runs are the checkout's, so a dispatch on another branch would run that branch's.
+    if: github.repository == 'askalf/dario' && github.ref == 'refs/heads/master'
+    # It runs scripts copied from master's checkout only, never a candidate branch's.
+    runs-on: [self-hosted, dario-exec]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Redline's runs are read with the job's own token.
+      actions: read
+    steps:
+      - name: Check out with an identity whose pushes trigger CI
+        uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
+        with:
+          fetch-depth: 0
+          # A push made with GITHUB_TOKEN fires no pull_request event, so the healed head would get
+          # no checks. The step below refuses to run without the PAT.
+          token: ${{ secrets.DARIO_DRIFT_BOT_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Require the drift-bot PAT
+        env:
+          HAVE_PAT: ${{ secrets.DARIO_DRIFT_BOT_PAT != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_PAT" != "true" ]; then
+            echo "DARIO_DRIFT_BOT_PAT is not configured: a push with GITHUB_TOKEN would leave the PR with no checks."
+            exit 1
+          fi
+
+      - name: Heal
+        env:
+          GH_TOKEN: ${{ secrets.DARIO_DRIFT_BOT_PAT }}
+          RUNS_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          git config user.name  "askalf"
+          git config user.email "263217947+askalf@users.noreply.github.com"
+          owner="${REPO%%/*}"
+
+          # The scripts this step runs, copied out of master's checkout before any branch is checked out.
+          tools="$RUNNER_TEMP/owner-pr-heal"
+          mkdir -p "$tools"
+          cp scripts/drift-heal-plan.mjs scripts/_drift-patch-helpers.mjs scripts/_cc-release.mjs scripts/resolve-pr-changelog.mjs "$tools/"
+
+          all=$(gh pr list --repo "$REPO" --state open --limit 1000 \
+            --json number,isDraft,title,author,headRefName,headRefOid,baseRefName,headRepositoryOwner,isCrossRepository,mergeStateStatus)
+          if [ "$(jq 'length' <<< "$all")" -ge 1000 ]; then
+            echo "1000 or more open PRs: the list may be cut short, and a shared branch could be missed. Nothing healed."
+            exit 1
+          fi
+          candidates=$(jq -c --arg owner "$owner" '[.[]
+                   | select(.author.login == $owner and .headRepositoryOwner.login == $owner and .isCrossRepository == false)
+                   | select(.isDraft == false and .baseRefName == "master" and .mergeStateStatus == "DIRTY")
+                   | select(.title | ascii_downcase | contains("[hold]") | not)
+                   | select(.headRefName | startswith("bot/") | not)]' <<< "$all")
+          count=$(jq 'length' <<< "$candidates")
+          echo "Owner PRs in conflict: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "Nothing to do."
+            exit 0
+          fi
+
+          # Redline's newest verdict by a model read at PR #$1's head $2: APPROVED, CHANGES_REQUESTED
+          # or nothing. A deterministic approval is no read of the code, so it does not count.
+          redline_verdict() {
+            gh api --paginate "repos/$REPO/pulls/$1/reviews?per_page=100" \
+              | jq -rs --arg h "$2" '[.[][]
+                  | select(.user.login == "sprayberry-redline" and .commit_id == $h)
+                  | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED")
+                  | select((.body // "") | test("^\\s*\\*\\*Deterministic approval") | not)]
+                  | last | .state // ""'
+          }
+          redline_busy() {
+            node "$tools/drift-heal-plan.mjs" check "$REPO" "$1" "$2"
+          }
+
+          healed=0
+          refused=0
+          skipped=0
+          for i in $(seq 0 $((count - 1))); do
+            pr=$(jq -r ".[$i].number" <<< "$candidates")
+            head=$(jq -r ".[$i].headRefName" <<< "$candidates")
+            oid=$(jq -r ".[$i].headRefOid" <<< "$candidates")
+            echo "=== #$pr ($head) ==="
+
+            # Another open PR from this repository's same branch, any target or state: a push moves it
+            # too. A fork's branch of the same name is another branch, which a push here cannot move.
+            shared=$(jq -r --arg h "$head" --argjson n "$pr" '[.[] | select(.isCrossRepository == false and .headRefName == $h and .number != $n) | "#\(.number)"] | join(", ")' <<< "$all")
+            if [ -n "$shared" ]; then
+              echo "  SKIPPED: its branch is also the head of $shared; a push would move both"
+              skipped=$((skipped + 1))
+              continue
+            fi
+            verdict=$(redline_verdict "$pr" "$oid")
+            if [ "$verdict" != "APPROVED" ]; then
+              echo "  SKIPPED: Redline's verdict at ${oid:0:7} is ${verdict:-none}, not an approval"
+              skipped=$((skipped + 1))
+              continue
+            fi
+            busy=$(redline_busy "$pr" "$oid")
+            if [ -n "$busy" ]; then
+              echo "  SKIPPED: Redline is at work on this head ($busy)"
+              skipped=$((skipped + 1))
+              continue
+            fi
+
+            git fetch -q origin "+refs/heads/$head:refs/remotes/origin/$head" "+refs/heads/master:refs/remotes/origin/master"
+            if [ "$(git rev-parse "refs/remotes/origin/$head")" != "$oid" ]; then
+              echo "  SKIPPED: the branch moved since the list was read; the next run reads it again"
+              skipped=$((skipped + 1))
+              continue
+            fi
+            git checkout -q --detach "$oid"
+            if ! git merge -q --no-edit -m "Merge branch 'master' into $head" origin/master >/dev/null 2>&1; then
+              outside=$(git diff --name-only --diff-filter=U | grep -vx 'CHANGELOG\.md' || true)
+              if [ -n "$outside" ]; then
+                echo "  REFUSED: conflicts outside CHANGELOG.md:"
+                echo "$outside" | while IFS= read -r p; do echo "    $p"; done
+                git merge --abort || true
+                refused=$((refused + 1))
+                continue
+              fi
+              if [ -z "$(git diff --name-only --diff-filter=U)" ] || ! node "$tools/resolve-pr-changelog.mjs"; then
+                echo "  REFUSED: the conflict is not one resolve-pr-changelog.mjs handles; leaving it for a person"
+                git merge --abort || true
+                refused=$((refused + 1))
+                continue
+              fi
+              git add CHANGELOG.md
+              if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+                echo "  REFUSED: unmerged paths remain after the resolve"
+                git merge --abort || true
+                refused=$((refused + 1))
+                continue
+              fi
+              git commit -q --no-edit
+            fi
+            if [ "$(git rev-parse HEAD)" = "$oid" ]; then
+              echo "  nothing to push: master is already in the branch"
+              continue
+            fi
+
+            # Redline may have started on this head while it was healed: read again just before the push.
+            busy=$(redline_busy "$pr" "$oid")
+            if [ -n "$busy" ]; then
+              echo "  SKIPPED: Redline started on this head while it was healed ($busy)"
+              skipped=$((skipped + 1))
+              continue
+            fi
+            if ! git push -q --force-with-lease="refs/heads/$head:$oid" origin "HEAD:refs/heads/$head"; then
+              echo "  SKIPPED: the push was refused (the branch moved); the next run reads it again"
+              skipped=$((skipped + 1))
+              continue
+            fi
+            echo "  HEALED: merged master into ${oid:0:7}, now $(git rev-parse --short HEAD)"
+            healed=$((healed + 1))
+          done
+          echo "healed=$healed refused=$refused skipped=$skipped"

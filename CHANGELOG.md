@@ -3,17 +3,52 @@
 All notable changes to this project will be documented in this file.
 
 <!--
-Release convention: land changes under `## [Unreleased]`. At release
-time, rename that heading to `## [X.Y.Z] - YYYY-MM-DD` and add a fresh
-`## [Unreleased]` above it. See CONTRIBUTING for the full release
-checklist. A bump leaves `## [Unreleased]` empty, notes merged while the
-release PR was open included: `node scripts/fold-unreleased.mjs` moves them,
-and CI fails a bump that strands one.
+Release convention: a PR adds its entry as changelog.d/<branch>.md, not
+here (changelog.d/README.md). At release time, rename `## [Unreleased]`
+to `## [X.Y.Z] - YYYY-MM-DD` and add a fresh `## [Unreleased]` above it.
+See CONTRIBUTING for the full release checklist. A bump leaves
+`## [Unreleased]` and changelog.d/ empty, notes merged while the release
+PR was open included: `node scripts/fold-unreleased.mjs` moves them and
+deletes the entry files, and CI fails a bump that strands one.
 -->
 
 ## [Unreleased]
 
-- **Codex skips unavailable peers in its existing seat failover.** If a preselected seat was removed, changed sign-in, started cooling or could not refresh, dario skips it and checks the remaining configured targets. Seats near expiry can refresh before forwarding when their stored sign-in is still verifiable. A retry rejected at authentication ends there. The conversation moves only when a retry seat accepts, even if several seats declined first. An upstream 429 keeps its valid Retry-After when no remaining target can serve.
+## [6.29.5] - 2026-12-12
+
+- **The bundled Fable system prompt is the one captured from Claude Code 2.1.346.** It is 10679 characters; the bundle held a 10496-character one. Requests for Fable models built from the bundled template carry it.
+- **The bundled Fable 5.1 system prompt is the one captured from Claude Code 2.1.346.** It is 12424 characters; the bundle held a 12241-character one. Requests for Fable 5.1 models built from the bundled template carry it.
+- **The bundled Fable 5.2 system prompt is the one captured from Claude Code 2.1.346.** It is 11176 characters; the bundle held a 10993-character one. Requests for Fable 5.2 models built from the bundled template carry it.
+- **The bundled Haiku 5.5 system prompt is the one captured from Claude Code 2.1.346.** It is 9177 characters; the bundle held a 8994-character one. Requests for Haiku 5.5 models built from the bundled template carry it.
+- **The bundled Opus 5 system prompt is the one captured from Claude Code 2.1.346.** It is 9765 characters; the bundle held a 9582-character one. Requests for Opus 5 models built from the bundled template carry it.
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.346.** It is 6652 characters; the bundle held a 6469-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.346.** It is 7987 characters; the bundle held a 7804-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+- **The bundled base system prompt is the one captured from Claude Code 2.1.346.** It is 6327 characters; the bundle held a 6144-character one.
+- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+
+- **A pull request's release note goes in `changelog.d/<branch>.md`, not `CHANGELOG.md`.** Every release used to put every open pull request into conflict on the top of `## [Unreleased]`, and a pull request in conflict runs none of its CI. Each release now folds the waiting entries into its own section and deletes them; CI still accepts a bullet added to `CHANGELOG.md` directly. `changelog.d/README.md` has the format.
+- **`GET /usage` lists every seat's limits and weekly pace, and `dario usage --statusline` prints each provider's lead seat as one line (#2000).** Claude and ChatGPT seats come in one shape: each window's used percent and reset, when it was measured, the Claude plan tier where the profile states it, and the seat a new conversation would go to, read from routing's own selection without giving the seat. A window is listed only when a response or a background read stated its usage; a Claude response that leaves a utilization header out no longer counts as a fresh 0% here, though routing still reads it as 0. Pace is the formula from #2000 on the seat's 7-day window, from -100 to +100, and is `null` with a reason unless the weekly measurement is under an hour old and inside the week its reset closes, since an older one misses use from outside dario and reads as ahead. The endpoint is gated like `GET /accounts`. The status line suits Claude Code's `statusLine` command, always prints one line, says so when a provider has no seat to give, and follows no redirect. Details in [docs/limits-and-pace.md](docs/limits-and-pace.md).
+- **`--claude-code-only` refuses requests that are not Claude Code's (#2039).** A script or SDK started from a shell that exports `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` for Claude Code reached dario too and spent the subscription. With `--claude-code-only` (`DARIO_CLAUDE_CODE_ONLY=1`, or `"claudeCodeOnly": true` in `~/.dario/config.json`), a model request whose first system block carries no Claude Code billing line is refused with `403` and `x-dario-upstream-rejection: claude_code_only`, in its own wire shape, before anything goes upstream; the message says which setting refused it and how to turn it off. A named key can carry the same guard: `dario keys create <name> --claude-code-only`, `dario keys claude-code-only <name> on|off`, `claude_code_only` on `POST /admin/keys`, and a CC column in `dario keys list`. The non-model routes are not affected. `count_tokens` and Claude Code's one-token quota probe (the one request a Claude Code 2.1.346 session sends without the billing line, matched exactly) pass only for a `claude-*` model that every dispatch decision sends to Anthropic as written (a provider prefix on an alias target counts), with every fallback and any shadow comparison off, and the probe goes up as the client wrote it, `max_tokens` 1 included; `dario accounts check`, pinned to a seat with the admin token, passes too. The billing line is request text a client can copy, so this stops an accident, not an attacker: a credential only Claude Code holds is the boundary, and on loopback that needs `DARIO_API_KEY` set on the proxy ([docs/keys.md](docs/keys.md#claude-code-requests-only)).
+
+- **The OpenAI-compatible providers are one table, `src/backend-presets.ts`.** `dario backend add`, the `openai:` / `groq:` / `openrouter:` / `minimax:` model prefixes, the MiniMax shorthand and the `/v1/models` catalog all read it, and each routes as before. A new provider is one entry there; [docs/routing.md](docs/routing.md#adding-a-provider) says what an entry holds.
+
+## [6.29.4] - 2026-12-12
+
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.346.** The stored capture is 7804 characters; the bundle held a 6525-character one. In the default system-prompt mode, requests for Sonnet 5.5 models built from the bundled template carry it with the sentence that starts "When a message is nothing but pasted text" removed, as dario does for every bundled prompt, so the prompt sent upstream is shorter than the stored capture. The aggressive mode removes further paragraphs, and a custom prompt replaces it.
+- **The bundle now records the hash of the new Sonnet 5.5 prompt in `_variantShapeHashes`,** beside the three Sonnet 5.5 hashes it already held. The drift watcher treats a capture whose prompt matches a recorded hash as a known shape rather than drift, so Claude Code serving either the new prompt or an earlier one does not open another rebake.
+
+- **A Codex seat whose sign-in was refused stays `refresh-failed` until it works again (#2034).** It used to read `ok` once the 60-second retry wait ended. And a request that found the seat's token unexpired took that for a recovery, so the forced refresh after the backend's next 401 called the token endpoint again on every request. The failure now stays until a refresh succeeds, newer credentials are stored for the seat, or the backend accepts a request sent with those credentials or newer ones, and no request calls the token endpoint for the seat while the wait runs. The seat lists in `GET /codex` and `GET /admin/codex/accounts` add `refreshRetryInMs`, the time left before the next try, and `dario codex list --live` prints it; the dashboard no longer calls such a seat's token ok.
+
+## [6.29.3] - 2026-12-12
+
+- **Claude Code 2.1.346 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.341.
+- **The bundled `Bash` and `Workflow` tool definitions changed.** With the capture from Claude Code 2.1.346: `Bash` (description and input schema) and `Workflow` (description).
+- **The bundled template is labelled Claude Code 2.1.346.** It was labelled 2.1.341. Its `user-agent` value is `claude-cli/2.1.346 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
+## [6.29.2] - 2026-12-12
+
+- **The OpenAI API fallback now caches the system prompt.** GPT-6.2 and later models place a request's top-level `instructions` after its input, where the prompt cache does not reach, so the API billed the whole system prompt as uncached input on every turn. A Messages or Chat Completions request that dario translates and sends to the `openai` backend through `DARIO_CODEX_API_FALLBACK` now carries it as the first input item, a developer message, which is part of the cached prefix. A raw `/v1/responses` request keeps its `instructions` where the client put them, and requests to the ChatGPT seats are sent as before.
 
 ## [6.29.1] - 2026-12-11
 

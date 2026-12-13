@@ -44,6 +44,8 @@ header('shipping vs non-shipping paths');
     'reviews/2026-08-25.md',
     'cloudflare/worker.js',
     'redis-lock/lock.lua',
+    'changelog.d/fix-pool-floor.md',
+    'changelog.d/README.md',
     'CHANGELOG.md',
     'CONTRIBUTING.md',
     'RELEASING.md',

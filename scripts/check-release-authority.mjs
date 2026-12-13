@@ -12,8 +12,8 @@
 // Rule: a PR whose head lives on a fork, opened by someone who is not an
 // OWNER / MEMBER / COLLABORATOR, fails when it changes the version in
 // package.json or package-lock.json, or adds a release heading
-// (`## [x.y.z] - date`) to CHANGELOG.md. Its notes go under `## [Unreleased]`
-// and a maintainer cuts the release afterwards. Same-repo branches are exempt:
+// (`## [x.y.z] - date`) to CHANGELOG.md. Its notes go in changelog.d/ (or
+// under `## [Unreleased]`) and a maintainer cuts the release afterwards. Same-repo branches are exempt:
 // pushing one takes write access, and the drift bots' bump PRs are built that
 // way. No label escape hatch: a maintainer who wants a contributor's bump
 // can push it to the branch, and it still has to be their decision.
@@ -104,7 +104,7 @@ export function main(env = process.env) {
   console.error('');
   console.error('Merging a version bump publishes to npm and GHCR with no further step, so a maintainer');
   console.error('decides when to ship. Revert the version in package.json and package-lock.json, and put');
-  console.error('your CHANGELOG bullet under `## [Unreleased]` instead of a new release heading.');
+  console.error('your note in changelog.d/<branch>.md (changelog.d/README.md) instead of a new release heading.');
   return 1;
 }
 

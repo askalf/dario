@@ -1,0 +1,138 @@
+/**
+ * OpenAI-compatible provider presets, in one table: the source for the
+ * compatible model prefixes, the base URL a preset saves, the /v1/models
+ * catalog, the bare-name model shorthand and the examples `dario backend add`
+ * prints.
+ * Not everything about a provider lives here: see docs/routing.md, "Adding a
+ * provider", for what stays outside it.
+ *
+ * A preset is reached through the single OpenAI-compatible backend slot
+ * (`dario backend add <name> --key=...`, src/openai-backend.ts). What a preset
+ * can carry, and what reads it:
+ *
+ *   name           the `dario backend add <name>` name and the `<name>:<model>`
+ *                  prefix, which sends a request to the configured compatible
+ *                  backend (parseProviderPrefix in src/proxy.ts). A prefix routes;
+ *                  it never picks the host. The host is whatever backend is saved.
+ *   prefixAliases  more prefixes with the same route.
+ *   baseUrl        what `dario backend add <name>` saves when no --base-url is
+ *                  given (defaultBackendBaseUrl). Without one the name saves
+ *                  OpenAI's URL, as any unlisted name does.
+ *   regions        more `backend add` names for the same provider at another
+ *                  endpoint (minimax-cn). A region name is not a prefix.
+ *   catalog        models a direct endpoint of this provider serves: listed in
+ *                  /v1/models with `owner` as owned_by, routed bare when they
+ *                  match `bareModel`, and, with `shorthand`, the bare model
+ *                  `<name>` selects the first. The catalog applies only when the
+ *                  saved base URL is the preset's baseUrl, a region's, or one in
+ *                  `alsoDirect`: a custom gateway keeps its own model ids.
+ *   example        the line `dario backend add` prints for this preset in its usage.
+ *
+ * Accounts that sign in rather than take an API key (Codex, Grok, Antigravity)
+ * are routes of their own and are not presets. test/backend-presets.mjs pins
+ * the results of this table and checks every entry; docs/routing.md#adding-a-provider
+ * says how to add one.
+ */
+
+export type ProviderRoute = 'openai' | 'claude' | 'codex';
+
+export interface PresetCatalog {
+  readonly models: readonly string[];
+  readonly owner: string;
+  readonly bareModel?: RegExp;
+  readonly shorthand?: boolean;
+  readonly alsoDirect?: readonly string[];
+}
+
+export interface BackendPreset {
+  readonly name: string;
+  readonly prefixAliases?: readonly string[];
+  readonly baseUrl?: string;
+  readonly regions?: readonly { readonly name: string; readonly baseUrl: string }[];
+  readonly catalog?: PresetCatalog;
+  readonly example?: string;
+}
+
+export const BACKEND_PRESETS: readonly BackendPreset[] = [
+  {
+    name: 'openai',
+    // Generic names for whatever compatible backend is saved.
+    prefixAliases: ['compat', 'local'],
+    baseUrl: 'https://api.openai.com/v1',
+    example: 'dario backend add openai --key=sk-proj-...',
+  },
+  {
+    name: 'groq',
+    example: 'dario backend add groq   --key=gsk_... --base-url=https://api.groq.com/openai/v1',
+  },
+  {
+    name: 'openrouter',
+    example: 'dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1',
+  },
+  {
+    name: 'minimax',
+    baseUrl: 'https://api.minimax.io/v1',
+    regions: [{ name: 'minimax-cn', baseUrl: 'https://api.minimax.cn/v1' }],
+    catalog: {
+      models: ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
+      owner: 'minimax',
+      // Saved legacy ids (MiniMax-M2.7) route bare too.
+      bareModel: /^MiniMax-M/i,
+      shorthand: true,
+      alsoDirect: ['https://api.minimaxi.com/v1'],
+    },
+    example: 'dario backend add minimax --key=<api-key>  (global; minimax-cn for China)',
+  },
+];
+
+/** Prefixes that are not compatible-backend presets: the Claude pool and the Codex engine. */
+export const CORE_PREFIXES: Readonly<Record<string, ProviderRoute>> = {
+  codex: 'codex',
+  chatgpt: 'codex',
+  claude: 'claude',
+  anthropic: 'claude',
+};
+
+/** Every recognised `<prefix>:` and the route it forces. Read with Object.hasOwn. */
+export const PROVIDER_PREFIXES: Readonly<Record<string, ProviderRoute>> = (() => {
+  const out: Record<string, ProviderRoute> = {};
+  for (const preset of BACKEND_PRESETS) {
+    for (const name of [preset.name, ...(preset.prefixAliases ?? [])]) out[name] = 'openai';
+  }
+  return Object.freeze({ ...out, ...CORE_PREFIXES });
+})();
+
+const FALLBACK_BASE_URL = 'https://api.openai.com/v1';
+
+/** The base URL `dario backend add <name>` saves when no --base-url is given. */
+export function presetBaseUrl(name: string): string {
+  const n = name.toLowerCase();
+  for (const preset of BACKEND_PRESETS) {
+    if (preset.name === n && preset.baseUrl) return preset.baseUrl;
+    const region = preset.regions?.find((r) => r.name === n);
+    if (region) return region.baseUrl;
+  }
+  return FALLBACK_BASE_URL;
+}
+
+/** The preset whose catalog a saved base URL carries, or null for any other endpoint. */
+export function catalogPresetForUrl(baseUrl: string): (BackendPreset & { catalog: PresetCatalog }) | null {
+  const url = baseUrl.replace(/\/$/, '');
+  for (const preset of BACKEND_PRESETS) {
+    const c = preset.catalog;
+    if (!c) continue;
+    const direct = [preset.baseUrl, ...(preset.regions ?? []).map((r) => r.baseUrl), ...(c.alsoDirect ?? [])];
+    if (direct.includes(url)) return preset as BackendPreset & { catalog: PresetCatalog };
+  }
+  return null;
+}
+
+/** Presets whose bare name is a model shorthand, keyed by that name. */
+export const SHORTHAND_PRESETS: ReadonlyMap<string, BackendPreset & { catalog: PresetCatalog }> = new Map(
+  BACKEND_PRESETS.filter((p) => p.catalog?.shorthand).map((p) => [p.name, p as BackendPreset & { catalog: PresetCatalog }]),
+);
+
+/** The usage lines `dario backend add` prints, in table order. */
+export function presetExamples(): string[] {
+  return BACKEND_PRESETS.flatMap((p) => (p.example ? [p.example] : []));
+}

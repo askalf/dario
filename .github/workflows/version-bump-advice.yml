@@ -194,8 +194,8 @@ jobs:
           decides when to ship, and CI fails a contributor PR that carries one.
 
           Revert the version in \`package.json\` and \`package-lock.json\`, and put
-          your \`CHANGELOG.md\` bullet under \`## [Unreleased]\` instead of a new
-          release heading. A maintainer cuts the release after merge.
+          your note in \`changelog.d/<branch>.md\` (\`changelog.d/README.md\`)
+          instead of a new release heading. A maintainer cuts the release after merge.
           EOF
           )
           elif [ "$outside" = "true" ] && [ "$VERDICT" = "true" ]; then
@@ -206,8 +206,8 @@ jobs:
           $REASON
 
           That is expected for a contributor PR: leave the version alone and keep
-          your \`CHANGELOG.md\` bullet under \`## [Unreleased]\`. Merging this ships
-          nothing on its own; a maintainer cuts the release that carries it.
+          your note in \`changelog.d/\`. Merging this ships nothing on its own; a
+          maintainer cuts the release that carries it.
           EOF
           )
           elif [ "$VERDICT" = "true" ]; then
@@ -233,7 +233,7 @@ jobs:
 
           - \`package.json\` → \`$NEXT\`
           - \`package-lock.json\` → \`.version\` **and** \`.packages[""].version\`
-          - \`CHANGELOG.md\` → a \`## [$NEXT] - $(date -u +%Y-%m-%d)\` section under \`## [Unreleased]\`
+          - \`CHANGELOG.md\` → a \`## [$NEXT] - $(date -u +%Y-%m-%d)\` section under \`## [Unreleased]\`, with the \`changelog.d/\` entries folded into it (\`node scripts/fold-unreleased.mjs\`)
 
           This comment is advisory and updates itself on every push; it never
           blocks the merge.

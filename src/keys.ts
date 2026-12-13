@@ -81,6 +81,12 @@ export interface KeyRecord {
    * Absent = nothing is kept, and only `dario keys transcript` can set it.
    */
   transcript?: boolean;
+  /**
+   * Refuse this key's requests that carry no Claude Code billing line
+   * (claude-code-only.ts, dario#2039). Against a tool that picked the key up
+   * by accident, not access control. Absent = any client.
+   */
+  claudeCodeOnly?: boolean;
 }
 
 /**
@@ -294,6 +300,14 @@ export function setKeyModels(file: KeysFile, name: string, models: readonly stri
   return k;
 }
 
+/** Turn a key's Claude-Code-only guard on or off. Returns null when there is no such key. */
+export function setKeyClaudeCodeOnly(file: KeysFile, name: string, on: boolean): KeyRecord | null {
+  const k = file.keys.find((x) => x.name === name);
+  if (!k) return null;
+  if (on) k.claudeCodeOnly = true; else delete k.claudeCodeOnly;
+  return k;
+}
+
 /** Arm or disarm a key's transcripts. Returns null when there is no such key. */
 export function setKeyTranscript(file: KeysFile, name: string, on: boolean): KeyRecord | null {
   const k = file.keys.find((x) => x.name === name);
@@ -380,6 +394,7 @@ export function parseKeysFile(text: string): KeysFile {
     if (isKeyEffort(k.effort)) rec.effort = k.effort;
     // Only a real true arms it: a key must never start keeping text by accident.
     if (k.transcript === true) rec.transcript = true;
+    if (k.claudeCodeOnly === true) rec.claudeCodeOnly = true;
     seen.add(rec.name);
     keys.push(rec);
   }
@@ -416,6 +431,8 @@ export interface CreateKeyOptions {
   expiresAt?: number;
   /** Default effort; one of KEY_EFFORT_VALUES, validated. */
   effort?: string;
+  /** Refuse requests without a Claude Code billing line; see KeyRecord.claudeCodeOnly. */
+  claudeCodeOnly?: boolean;
   now?: number;
 }
 
@@ -442,6 +459,7 @@ export function createKey(file: KeysFile, name: string, opts: CreateKeyOptions =
     if (!isKeyEffort(opts.effort)) throw new Error(`invalid effort "${opts.effort}": one of ${KEY_EFFORT_VALUES.join(', ')}`);
     record.effort = opts.effort;
   }
+  if (opts.claudeCodeOnly === true) record.claudeCodeOnly = true;
   if (opts.expiresAt !== undefined) {
     if (!Number.isFinite(opts.expiresAt) || opts.expiresAt <= (opts.now ?? Date.now())) throw new Error('expiry must be in the future');
     record.expires = new Date(opts.expiresAt).toISOString();
@@ -548,12 +566,14 @@ export interface KeyPublic {
   effort: KeyEffort | null;
   /** Whether this key's requests are kept as transcripts. */
   transcript: boolean;
+  /** Whether this key refuses requests that are not Claude Code's. */
+  claude_code_only: boolean;
 }
 
 export function publicKey(k: KeyRecord, now: number = Date.now()): KeyPublic {
   const status: KeyPublic['status'] = k.disabled ? 'revoked' : k.expires && Date.parse(k.expires) <= now ? 'expired' : 'active';
   const budget = k.budget ? { usd_per_day: k.budget.usdPerDay ?? null, tokens_per_day: k.budget.tokensPerDay ?? null } : null;
-  return { id: k.id, name: k.name, created: k.created, last_used: k.lastUsed ?? null, status, expires: k.expires ?? null, seat: k.seat ?? null, budget, effort: k.effort ?? null, transcript: k.transcript === true, models: k.models ?? [] };
+  return { id: k.id, name: k.name, created: k.created, last_used: k.lastUsed ?? null, status, expires: k.expires ?? null, seat: k.seat ?? null, budget, effort: k.effort ?? null, transcript: k.transcript === true, claude_code_only: k.claudeCodeOnly === true, models: k.models ?? [] };
 }
 
 /** `--expires=30d` / `12h` / `2026-12-31` → epoch ms, or null when unparseable. */

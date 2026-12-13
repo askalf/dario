@@ -1842,14 +1842,30 @@ const CC_ORIGIN_SYSTEM_OPENERS = [
 ] as const;
 
 export function isGenuineCCClient(clientBody: Record<string, unknown>): boolean {
-  const sys = clientBody.system;
-  if (!Array.isArray(sys) || sys.length < 2) return false;
-  const first = sys[0] as { text?: unknown } | undefined;
-  if (typeof first?.text !== 'string' || !first.text.includes('x-anthropic-billing-header:')) return false;
+  if (!carriesCCBillingLine(clientBody)) return false;
+  const sys = clientBody.system as unknown[];
+  if (sys.length < 2) return false;
   const second = sys[1] as { text?: unknown } | undefined;
   if (typeof second?.text !== 'string') return false;
   const text = second.text;
   return CC_ORIGIN_SYSTEM_OPENERS.some((opener) => text.startsWith(opener)) || text.includes('Claude Agent SDK');
+}
+
+/**
+ * The first half of isGenuineCCClient: Claude Code's billing line
+ * (`x-anthropic-billing-header: cc_version=...; cc_entrypoint=...;`) in the
+ * first system block. Claude Code puts it on the requests a session sends,
+ * custom agents (~/.claude/agents) included, which have no stable opener at
+ * system[1] and so miss isGenuineCCClient. It is request text, so any client
+ * can copy it: the --claude-code-only guard (claude-code-only.ts) keys on it
+ * to stop a tool that inherited ANTHROPIC_BASE_URL by accident, never as
+ * access control. Exported for that guard and its tests.
+ */
+export function carriesCCBillingLine(clientBody: Record<string, unknown> | null | undefined): boolean {
+  const sys = clientBody?.system;
+  if (!Array.isArray(sys) || sys.length < 1) return false;
+  const first = sys[0] as { text?: unknown } | undefined;
+  return typeof first?.text === 'string' && first.text.includes('x-anthropic-billing-header:');
 }
 
 /**

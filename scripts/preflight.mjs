@@ -23,15 +23,27 @@
  * Usage:  node scripts/preflight.mjs [--fix-hint]
  * Exit 0 = clean, 1 = at least one finding (each printed with its file).
  */
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, lstatSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { FRAGMENT_DIR, listFragmentDir, fragmentProblem } from './changelog-fragments.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 let findings = 0;
 const fail = (file, msg) => { console.error(`  ✗ ${file}: ${msg}`); findings++; };
 const ok = (msg) => console.log(`  ✓ ${msg}`);
+
+/**
+ * Whether a tracked path is a regular file in the checkout, read without
+ * following a link. The scans below read only those: a link's target can sit
+ * anywhere on the runner (a fork can commit `changelog.d/x.md` pointing
+ * outside the checkout), and the file it names, when tracked, is read on its
+ * own.
+ */
+function isRegularFile(p) {
+  try { return lstatSync(p).isFile(); } catch { return false; }
+}
 
 /** Tracked files, via git — never walks node_modules or untracked scratch. */
 function trackedFiles() {
@@ -52,7 +64,7 @@ function trackedFiles() {
   for (const f of trackedFiles()) {
     if (skip.test(f)) continue;
     const p = join(repoRoot, f);
-    if (!existsSync(p)) continue;
+    if (!isRegularFile(p)) continue;
     let text;
     try { text = readFileSync(p, 'utf8'); } catch { continue; }
     // A file may hold marker-shaped text on purpose — the resolver's own test
@@ -75,7 +87,7 @@ function trackedFiles() {
   for (const f of trackedFiles()) {
     if (!f.endsWith('.json')) continue;
     const p = join(repoRoot, f);
-    if (!existsSync(p)) continue;
+    if (!isRegularFile(p)) continue;
     try { JSON.parse(readFileSync(p, 'utf8')); }
     catch (e) { fail(f, `invalid JSON — ${String(e.message).slice(0, 90)}`); bad++; }
   }
@@ -158,6 +170,28 @@ let pkgVersion = null;
     const dupes = rel.filter((h, i) => rel.indexOf(h) !== i);
     if (dupes.length) fail('CHANGELOG.md', `duplicate release heading(s): ${[...new Set(dupes)].join(', ')}`);
   }
+}
+
+// changelog.d/: every file there but the guide is an entry the next release
+// folds as written (scripts/changelog-fragments.mjs). check-changelog.mjs reads
+// the ones a PR adds; this reads them all, so a bad one on master shows too.
+// listFragmentDir lstats the directory first: a changelog.d that is a link is
+// refused without being followed, so nothing outside the checkout is listed.
+{
+  const { entries, problems } = listFragmentDir(join(repoRoot, FRAGMENT_DIR));
+  for (const p of problems) {
+    const at = p.indexOf(': ');
+    if (at !== -1 && p.startsWith(`${FRAGMENT_DIR}/`)) fail(p.slice(0, at), p.slice(at + 2));
+    else fail(FRAGMENT_DIR, p);
+  }
+  let bad = problems.length;
+  for (const name of entries) {
+    const rel = `${FRAGMENT_DIR}/${name}`;
+    const problem = fragmentProblem(readFileSync(join(repoRoot, rel), 'utf8'));
+    if (problem) { fail(rel, problem); bad++; }
+  }
+  if (bad === 0 && entries.length) ok(`${FRAGMENT_DIR}/ holds ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}, each one the release can fold`);
+  else if (bad === 0) ok(`${FRAGMENT_DIR}/ holds no entry`);
 }
 
 console.log('');
