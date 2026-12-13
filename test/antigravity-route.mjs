@@ -6,7 +6,7 @@
 // and for Google's token endpoint; Anthropic via fetchImpl. No network.
 
 import { createServer } from 'node:http';
-import { subscribe } from 'node:diagnostics_channel';
+import { channel } from 'node:diagnostics_channel';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rename, unlink } from 'node:fs/promises';
@@ -27,17 +27,13 @@ const GOOGLE_PORT = await freePort();
 const PROXY_PORT = await freePort();
 const PROXY_PORT_2 = await freePort();
 const ROOT_KEY = 'root-secret-for-the-test';
-const MIB = 1024 * 1024;
 
-// How much of an answer the proxy took is counted on the proxy's own connection to the stub, kept from
-// the moment Node opens it. What the stub wrote is no measure of that: the kernel's socket buffers take
-// what the proxy has not read, tens of mebibytes of it on some machines, so the stub can hand over a
-// whole answer to a proxy that stopped reading at its bound.
-const clientSockets = new Set();
-subscribe('net.client.socket', ({ socket }) => {
-  clientSockets.add(socket);
-  socket.once('close', () => clientSockets.delete(socket));
-});
+// The proxy's own connections to the stub, by local port, from the moment undici opens them: the
+// stub paces an answer with no end by the proxy's socket (sendPiece, below). The channel object is
+// held here because, before Node 18.7, a channel nothing refers to can be collected, subscriber and all.
+const proxySockets = new Map();
+const undiciConnected = channel('undici:client:connected');
+undiciConnected.subscribe(({ socket }) => { if (socket.remotePort === GOOGLE_PORT) proxySockets.set(socket.localPort, socket); });
 
 // The stub. Records each inference call and each token request.
 const calls = [];
@@ -49,7 +45,6 @@ let tokenDelayMs = 50;
 let tokenAnswer = () => ({ status: 200, body: { access_token: 'agy-at-2', expires_in: 3600 } });
 const event = (response) => `data: ${JSON.stringify({ response })}\n\n`;
 let keepalivesSent = 0;
-const oneCall = event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'p'.repeat(1024) } } }] } }] });
 const text = (t, more = {}) => ({ candidates: [{ content: { role: 'model', parts: [{ text: t }] }, ...more }] });
 const google = createServer((req, res) => {
   let raw = '';
@@ -71,8 +66,27 @@ const google = createServer((req, res) => {
     }
     if (req.method === 'POST' && req.url === '/v1internal:streamGenerateContent?alt=sse') {
       const sent = JSON.parse(raw);
-      const proxySocket = [...clientSockets].find((s) => s.remotePort === GOOGLE_PORT && s.localPort === req.socket.remotePort);
-      calls.push({ auth: req.headers.authorization, headers: req.headers, sent, proxySocket, readBefore: proxySocket?.bytesRead });
+      const call = { auth: req.headers.authorization, headers: req.headers, sent, proxySocket: proxySockets.get(req.socket.remotePort), pieces: 0 };
+      calls.push(call);
+      // An answer with no end goes out a piece at a time, each once the proxy's socket has read every
+      // byte before it, so the pieces sent are the pieces the proxy took, the last of them in part.
+      // Sent without that wait, the count is the kernel's: its socket buffers take what the proxy has
+      // not read, tens of mebibytes of it on some machines, and a stub can hand a whole answer to a
+      // proxy that stopped reading at its bound. The two byte counts are of one connection, from its
+      // two ends. False, with nothing sent, once the proxy has closed its connection, when its socket
+      // was never seen, and when it has read nothing for half a minute.
+      const sendPiece = async (piece) => {
+        const theirs = call.proxySocket;
+        if (!theirs || theirs.destroyed || res.destroyed) return false;
+        call.pieces++;
+        await new Promise((resolve) => res.write(piece, () => resolve()));
+        const patience = Date.now() + 30000;
+        while (!theirs.destroyed && theirs.bytesRead < req.socket.bytesWritten) {
+          if (Date.now() > patience) return false;
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        return true;
+      };
       if (sent.model === 'agy-redirect') {
         res.writeHead(307, { Location: `http://127.0.0.1:${GOOGLE_PORT}/elsewhere` });
         res.end();
@@ -139,9 +153,9 @@ const google = createServer((req, res) => {
       }
       if (sent.model === 'agy-bigthoughts') {
         // Whole events with a mebibyte of thinking, which is left out, beside a few characters of text and a
-        // small call, which are kept; no finish. Two hundred of them, or until the proxy lets the connection go.
+        // small call, which are kept; no finish. Two hundred of them, or until the proxy lets go.
         const one = event({ candidates: [{ content: { parts: [{ thought: true, text: 't'.repeat(1024 * 1024) }, { text: 'ok ' }, { functionCall: { name: 'read', args: { path: 'a' } } }] } }] });
-        for (let i = 0; i < 200 && !res.destroyed; i++) await new Promise((resolve) => res.write(one, () => resolve()));
+        while (call.pieces < 200 && await sendPiece(one));
         if (!res.destroyed) res.end();
         return;
       }
@@ -160,16 +174,17 @@ const google = createServer((req, res) => {
         return;
       }
       if (sent.model === 'agy-manycalls') {
-        // Whole calls with no finish after them: twenty thousand, or until the proxy lets the connection go.
-        for (let i = 0; i < 20000 && !res.destroyed; i++) await new Promise((resolve) => res.write(oneCall, () => resolve()));
+        // Whole calls with no finish after them: twenty thousand, or until the proxy lets go.
+        const one = event({ candidates: [{ content: { parts: [{ functionCall: { name: 'read', args: { path: 'p'.repeat(1024) } } }] } }] });
+        while (call.pieces < 20000 && await sendPiece(one));
         if (!res.destroyed) res.end();
         return;
       }
       if (sent.model === 'agy-endless') {
-        // One data line that never ends, a mebibyte at a time: sixty-four of them, or until the proxy lets the connection go.
-        const chunk = 'x'.repeat(MIB);
+        // One data line that never ends, a mebibyte at a time: sixty-four of them, or until the proxy lets go.
+        const chunk = 'x'.repeat(1024 * 1024);
         res.write('data: ');
-        for (let i = 0; i < 64 && !res.destroyed; i++) await new Promise((resolve) => res.write(chunk, () => resolve()));
+        while (call.pieces < 64 && await sendPiece(chunk));
         if (!res.destroyed) res.end();
         return;
       }
@@ -282,15 +297,16 @@ const post = async (path, body, key = ROOT_KEY, extraHeaders = {}, port = PROXY_
   return { status: r.status, headers: r.headers, body: await r.text().catch(() => '') };
 };
 const chat = (model, extra = {}) => post('/v1/chat/completions', { model, messages: [{ role: 'user', content: `probe ${Math.random()}` }], ...extra });
-// The bytes of the latest answer that the proxy took off its connection to the stub, counted once the proxy
-// has closed that connection. NaN when the proxy kept the connection open, or the connection was never seen.
-const takenByProxy = async () => {
-  const { proxySocket, readBefore } = calls.at(-1);
-  for (let i = 0; i < 250 && proxySocket?.destroyed === false; i++) await sleep(20);
-  return proxySocket?.destroyed ? proxySocket.bytesRead - readBefore : NaN;
+// A chat whose answer has no end, with the pieces of it the stub had sent when the proxy closed its
+// connection to the stub (sendPiece). NaN when the request did not reach the stub exactly once, when
+// the proxy's connection was never seen, and when the proxy kept it open.
+const cutOff = async (model, extra) => {
+  const before = calls.length;
+  const answer = await chat(model, extra);
+  const call = calls.length === before + 1 ? calls[before] : undefined;
+  for (let i = 0; i < 250 && call?.proxySocket?.destroyed === false; i++) await sleep(20);
+  return { ...answer, pieces: call?.proxySocket?.destroyed ? call.pieces : NaN };
 };
-// Past a bound, and less than a mebibyte past it: the proxy stops at the read that crosses the bound.
-const stoppedAt = (taken, bound) => taken > bound && taken < bound + MIB;
 
 header('with no Antigravity account stored');
 {
@@ -381,27 +397,24 @@ header('a stored account serves /v1/chat/completions under the prefix');
     sseError.status === 502 && sseError.body.includes('upstream_incomplete') && !sseError.body.includes('tool_calls') && keepalivesWhole < 100
     && sseErrorStream.status === 200 && !sseErrorStream.body.includes('tool_calls') && !sseErrorStream.body.includes('[DONE]') && keepalivesSent < 100,
     `${sseError.status} ${sseError.body.slice(0, 200)} | ${sseErrorStream.status} ${sseErrorStream.body.slice(0, 200)}`);
-  // A turn holds 1024 calls, so the proxy lets the upstream go once it has read that many of the stub's twenty thousand.
-  const many = await chat('antigravity:agy-manycalls', readTool);
-  const manyWhole = await takenByProxy();
-  const manyStream = await chat('antigravity:agy-manycalls', { ...readTool, stream: true });
-  const manyStreamed = await takenByProxy();
-  check('calls with no finish after them are cut off at the turn\'s bound in both shapes, and the upstream is let go there',
-    many.status === 502 && many.body.includes('upstream_incomplete') && stoppedAt(manyWhole, 1024 * oneCall.length)
-    && manyStream.status === 200 && !manyStream.body.includes('tool_calls') && !manyStream.body.includes('[DONE]') && stoppedAt(manyStreamed, 1024 * oneCall.length),
-    `${many.status} ${many.body.slice(0, 200)} ${manyWhole} | ${manyStream.status} ${manyStreamed} (1024 calls are ${1024 * oneCall.length})`);
-  const big = await chat('antigravity:agy-bigthoughts', readTool);
-  const bigWhole = await takenByProxy();
-  const bigStream = await chat('antigravity:agy-bigthoughts', { ...readTool, stream: true });
-  const bigStreamed = await takenByProxy();
+  // A turn holds 1024 calls, so the call that makes it 1025 is the last the proxy takes.
+  const many = await cutOff('antigravity:agy-manycalls', readTool);
+  const manyStream = await cutOff('antigravity:agy-manycalls', { ...readTool, stream: true });
+  check('calls with no finish after them are cut off at the turn\'s bound in both shapes, and the upstream is let go on the call past it',
+    many.status === 502 && many.body.includes('upstream_incomplete') && many.pieces === 1025
+    && manyStream.status === 200 && !manyStream.body.includes('tool_calls') && !manyStream.body.includes('[DONE]') && manyStream.pieces === 1025,
+    `${many.status} ${many.body.slice(0, 200)} ${many.pieces} | ${manyStream.status} ${manyStream.pieces}`);
+  // Each event is a little over a mebibyte, so the answer passes 32 MiB inside the thirty-second.
+  const big = await cutOff('antigravity:agy-bigthoughts', readTool);
+  const bigStream = await cutOff('antigravity:agy-bigthoughts', { ...readTool, stream: true });
   check('an answer is read up to a bound on its bytes: large left-out fields beside small kept ones are cut off at 32 MiB in both shapes, with no call released',
-    big.status === 502 && big.body.includes('upstream_incomplete') && !big.body.includes('tool_calls') && stoppedAt(bigWhole, 32 * MIB)
-    && bigStream.status === 200 && !bigStream.body.includes('tool_calls') && !bigStream.body.includes('[DONE]') && stoppedAt(bigStreamed, 32 * MIB),
-    `${big.status} ${big.body.slice(0, 200)} ${bigWhole} | ${bigStream.status} ${bigStreamed}`);
-  const endless = await chat('antigravity:agy-endless');
-  const endlessTaken = await takenByProxy();
+    big.status === 502 && big.body.includes('upstream_incomplete') && !big.body.includes('tool_calls') && big.pieces === 32
+    && bigStream.status === 200 && !bigStream.body.includes('tool_calls') && !bigStream.body.includes('[DONE]') && bigStream.pieces === 32,
+    `${big.status} ${big.body.slice(0, 200)} ${big.pieces} | ${bigStream.status} ${bigStream.pieces}`);
+  // The line is `data: ` and then a mebibyte a piece, so it passes an event's 16 MiB inside the sixteenth.
+  const endless = await cutOff('antigravity:agy-endless');
   check('an event that never ends is cut off: the answer is a 502, and the upstream is let go at 16 MiB of it',
-    endless.status === 502 && endless.body.includes('upstream_incomplete') && stoppedAt(endlessTaken, 16 * MIB), `${endless.status} ${endless.body.slice(0, 200)} ${endlessTaken}`);
+    endless.status === 502 && endless.body.includes('upstream_incomplete') && endless.pieces === 16, `${endless.status} ${endless.body.slice(0, 200)} ${endless.pieces}`);
   const noBlank = await chat('antigravity:agy-noblank', readTool);
   const noBlankStream = await chat('antigravity:agy-noblank', { ...readTool, stream: true });
   check('a call and its STOP in an event the stream ends inside are released in neither shape',
