@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.29.6] - 2026-12-13
+
+- **The bundled base system prompt is the one captured from Claude Code 2.1.346.** It is 6144 characters; the bundle held a 6327-character one.
+- **Requests built from the bundle still tell the agent never to save a password, token or key to its memory.** The 2.1.346 base prompt dropped that sentence but kept the `# Memory` section that has the agent write facts to disk. Every exported prompt with a memory section that lacks the sentence now gets it as the section's last paragraph; the bundle stays as captured.
+
 ## [6.29.5] - 2026-12-12
 
 - **The bundled Fable system prompt is the one captured from Claude Code 2.1.346.** It is 10679 characters; the bundle held a 10496-character one. Requests for Fable models built from the bundled template carry it.
