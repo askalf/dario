@@ -3,8 +3,8 @@
 // First the script's functions and its two forms, on temporary directories. Then the workflow's
 // step as it stands, against throwaway repositories: a bare origin that holds master and the
 // release PRs' branches, a fresh clone of it as the job's checkout, and a stand-in for gh
-// (test/fixtures/release-train-gh.mjs) that answers from a fixture, the open pull requests a
-// hundred a page as the API does, and logs every call. bash, git,
+// (test/fixtures/release-train-gh.mjs) that answers from a fixture, a branch's open pull requests
+// as the API filters them, and logs every call. bash, git,
 // jq, node and the repository's own scripts are the real ones. Without bash, jq and git the step's
 // part is skipped, except in CI, where it fails. The fixtures are removed when the test ends.
 
@@ -94,6 +94,8 @@ console.log('\n=== releasePrsInFlight ===');
   check('a fork\'s branch named like a release branch is left out, as is one in another repository of ours, and one whose repository is gone or not given',
     !got.some((p) => [6, 7, 8, 9, 10].includes(p.number)));
   check('the drift kinds are the ones drift-pr-heal.yml heals', DRIFT_PREFIXES.length === 3 && DRIFT_PREFIXES.every((p) => p.startsWith('bot/')));
+  check('a pull request listed twice is found once',
+    JSON.stringify(releasePrsInFlight([pr(2, `${TRAIN_PREFIX}v1-1-1`), pr(3, 'bot/cc-drift-v2'), pr(2, `${TRAIN_PREFIX}v1-1-1`)], 'askalf/dario').map((x) => x.number)) === '[2,3]');
   check('a pull request without a number is refused', /without a number/.test(throws(() => releasePrsInFlight([{ head: { ref: 'x', repo: 'askalf/dario' } }], 'askalf/dario'))));
 }
 
@@ -186,6 +188,8 @@ const WORKFLOW = readFileSync(join(ROOT, '.github', 'workflows', 'release-train.
   check('its branches carry the prefix the script calls a train PR', WORKFLOW.includes(`          branch="${TRAIN_PREFIX}v$version-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"\n`));
   check('it checks out the tip of master, so a run started again later does not cut the commit it was first started at',
     /checkout-with-retry@[0-9a-f]{40} [^\n]*\n        with:\n(?:          #[^\n]*\n)*          ref: master\n/.test(WORKFLOW));
+  check('it asks for the branches of exactly the kinds the script calls release PRs',
+    WORKFLOW.includes(`          git ls-remote --heads origin \\\n            ${[TRAIN_PREFIX, ...DRIFT_PREFIXES].map((x) => `'refs/heads/${x}*'`).join(' ').replace("' 'refs/heads/bot/template-label", "' \\\n            'refs/heads/bot/template-label")} > "$tmp/heads.txt"\n`));
   check('one run at a time', /concurrency:\n  group: release-train\n  cancel-in-progress: false\n/.test(WORKFLOW));
 }
 
@@ -259,10 +263,15 @@ function trainBranch(fx, name, opts = {}) {
   git(fx.work, 'checkout', '-q', 'master');
 }
 // An open pull request as the REST API lists one: `repo` is the head's repository, null when it is gone.
+// A branch on origin at master's tip: a drift bot's.
+function plainBranch(fx, name) {
+  git(fx.work, 'push', '-q', 'origin', `master:refs/heads/${name}`);
+}
 const openPr = (number, ref, repo = 'askalf/fx') => ({
   number, state: 'open', title: `PR ${number}`, head: { ref, repo: repo === null ? null : { full_name: repo } }, base: { ref: 'master', repo: { full_name: 'askalf/fx' } },
 });
 
+const REAL_GIT = execFileSync('bash', ['--noprofile', '--norc', '-c', 'command -v git'], { encoding: 'utf8' }).trim();
 let runs = 0;
 function train(fx, spec, env = {}) {
   runs++;
@@ -273,6 +282,12 @@ function train(fx, spec, env = {}) {
   copyFileSync(join(ROOT, 'test', 'fixtures', 'release-train-gh.mjs'), join(stub, 'release-train-gh.mjs'));
   writeFileSync(join(stub, 'gh'), `#!/bin/sh\nexec node "${join(stub, 'release-train-gh.mjs')}" "$@"\n`);
   chmodSync(join(stub, 'gh'), 0o755);
+  // With spec.diffFails, a git whose `diff --quiet` ends 128, as when a tree cannot be read; every other git call is the real one.
+  rmSync(join(stub, 'git'), { force: true });
+  if (spec.diffFails) {
+    writeFileSync(join(stub, 'git'), `#!/bin/sh\nif [ "$1" = diff ] && [ "$2" = --quiet ]; then echo "fatal: unable to read tree" >&2; exit 128; fi\nexec "${REAL_GIT}" "$@"\n`);
+    chmodSync(join(stub, 'git'), 0o755);
+  }
   const fixturePath = join(fx.top, `fixture-${runs}.json`);
   writeFileSync(fixturePath, JSON.stringify(spec));
   const runnerTemp = join(fx.top, `runner-temp-${runs}`);
@@ -313,8 +328,8 @@ console.log('\n=== notes are waiting and no release PR is open: the release PR i
     create.length === 1 && after(create[0], '--head') === name && after(create[0], '--base') === 'master' && after(create[0], '--title') === 'release: v1.0.1' && after(create[0], '--repo') === 'askalf/fx');
   check('its description names the versions and the bullet count, and none of the notes\' text',
     create.length === 1 && create[0].body.includes('- Version: `1.0.0` to `1.0.1`') && create[0].body.includes('- Bullets shipped: 2 ') && !create[0].body.includes('**A.**'), create[0]?.body);
-  check('every gh call carries the PAT, and no PR is closed', r.calls.length === 3 && r.calls.every((c) => c.token === 'pat-token' && !c.unexpected) && called(r, 'pr', 'close').length === 0
-    && called(r, 'issue', 'list').length === 1 && called(r, 'api', '--paginate').length === 1, JSON.stringify(r.calls.map((c) => c.args.slice(0, 2))));
+  check('every gh call carries the PAT, and no PR is closed', r.calls.length === 2 && r.calls.every((c) => c.token === 'pat-token' && !c.unexpected) && called(r, 'pr', 'close').length === 0
+    && called(r, 'issue', 'list').length === 1 && called(r, 'pr', 'create').length === 1, JSON.stringify(r.calls.map((c) => c.args.slice(0, 2))));
   check('the author of the commit is the repository owner\'s identity',
     git(fx.top, '--git-dir', fx.origin, 'log', '-1', '--format=%an <%ae>', name) === 'askalf <263217947+askalf@users.noreply.github.com>');
 }
@@ -338,15 +353,39 @@ console.log('\n=== a hold ===');
 console.log('\n=== an open drift release PR ===');
 {
   const fx = fixture();
+  plainBranch(fx, 'bot/cc-drift-v2.1.400');
+  plainBranch(fx, 'bot/template-rebake-v2.1.400');
+  plainBranch(fx, 'bot/template-label-v2.1.399');
   const r = train(fx, { pulls: [openPr(7, 'feat/x'), openPr(8, 'bot/cc-drift-v2.1.400'), openPr(9, 'bot/template-rebake-v2.1.400')] });
   check('it stops the run, which names the PRs', r.status === 0 && r.out.includes('A drift release PR is open (#8 #9): its release carries the waiting notes. Nothing cut.'), r.out);
-  check('nothing is pushed, opened or closed', JSON.stringify(branches(fx)) === JSON.stringify(['master']) && r.calls.length === 2);
+  check('nothing is pushed, opened or closed', branches(fx).length === 4 && called(r, 'pr').length === 0);
+  const asked = called(r, 'api').map((c) => c.args[7]).sort();
+  check('each release branch on origin is asked for its open PRs, in this owner\'s name, and no other list is read',
+    JSON.stringify(asked) === JSON.stringify(['head=askalf:bot/cc-drift-v2.1.400', 'head=askalf:bot/template-label-v2.1.399', 'head=askalf:bot/template-rebake-v2.1.400']), JSON.stringify(asked));
 }
 {
   const fx = fixture();
-  const r = train(fx, { pulls: [openPr(8, 'bot/cc-drift-v2.1.400', 'someone/fx'), openPr(9, `${TRAIN_PREFIX}v1.0.1-1-1`, 'someone/fx'), openPr(10, `${TRAIN_PREFIX}v1.0.1-2-1`, null)] });
-  check('a fork\'s branches named like release branches, and one whose fork is gone, neither stop the run nor are fetched or closed',
+  plainBranch(fx, 'bot/cc-drift-v2.1.400');
+  const r = train(fx, { pulls: [] });
+  check('a drift bot\'s branch with no open PR (merged, or closed) stops nothing', r.status === 0 && called(r, 'pr', 'create').length === 1, r.out);
+}
+{
+  // The branches exist here too, but the open PRs with those names are from forks, from a fork
+  // that is gone, and from another repository of this owner.
+  const fx = fixture();
+  plainBranch(fx, 'bot/cc-drift-v2.1.400');
+  trainBranch(fx, `${TRAIN_PREFIX}v1.0.1-600-1`);
+  const r = train(fx, { ignoreHeadFilter: true, pulls: [
+    openPr(8, 'bot/cc-drift-v2.1.400', 'someone/fx'), openPr(9, `${TRAIN_PREFIX}v1.0.1-600-1`, 'someone/fx'),
+    openPr(10, `${TRAIN_PREFIX}v1.0.1-600-1`, null), openPr(11, 'bot/cc-drift-v2.1.400', 'askalf/other'), openPr(12, `${TRAIN_PREFIX}v1.0.1-600-1`, 'askalf/other'),
+  ] });
+  check('a PR whose head is not in this repository neither stops the run nor is closed, even when the API hands it over',
     r.status === 0 && called(r, 'pr', 'create').length === 1 && called(r, 'pr', 'close').length === 0 && branches(fx).includes(`${TRAIN_PREFIX}v1.0.1-700-1`), r.out);
+}
+{
+  const fx = fixture();
+  const r = train(fx, { pulls: [openPr(8, 'bot/cc-drift-v2.1.400'), openPr(9, `${TRAIN_PREFIX}v1.0.1-1-1`)] });
+  check('with no release branch on origin no PR list is read at all', r.status === 0 && called(r, 'api').length === 0 && called(r, 'pr', 'create').length === 1 && called(r, 'pr', 'close').length === 0, r.out);
 }
 
 console.log('\n=== a release PR an earlier run opened ===');
@@ -401,8 +440,26 @@ console.log('\n=== a release PR an earlier run opened ===');
   trainBranch(fx, `${TRAIN_PREFIX}v1.0.1-601-1`);
   const r = train(fx, { pulls: [openPr(20, `${TRAIN_PREFIX}v1.0.1-600-1`), openPr(21, `${TRAIN_PREFIX}v1.0.1-601-1`)] });
   const close = called(r, 'pr', 'close');
-  check('of two that both hold this cut, the first is kept and the other closed',
+  check('of two that both hold this cut, one is kept and the other closed',
     r.status === 0 && close.length === 1 && close[0].args[2] === '21' && r.out.includes('#20 already holds this cut') && called(r, 'pr', 'create').length === 0, r.out);
+}
+{
+  // The API hands the kept PR over once for each branch asked: it is still one PR.
+  const fx = fixture();
+  trainBranch(fx, `${TRAIN_PREFIX}v1.0.1-600-1`);
+  plainBranch(fx, `${TRAIN_PREFIX}v0.9.9-1-1`);
+  const r = train(fx, { ignoreHeadFilter: true, pulls: [openPr(20, `${TRAIN_PREFIX}v1.0.1-600-1`)] });
+  check('a PR listed twice is kept once and never closed',
+    r.status === 0 && called(r, 'api').length === 2 && r.out.includes('#20 already holds this cut') && called(r, 'pr', 'close').length === 0 && called(r, 'pr', 'create').length === 0, r.out);
+}
+{
+  // Two stale ones and a branch that cannot be compared: the first is not closed before the failure.
+  const fx = fixture();
+  trainBranch(fx, `${TRAIN_PREFIX}v1.0.1-600-1`, { date: '2026-12-01' });
+  trainBranch(fx, `${TRAIN_PREFIX}v1.0.1-601-1`, { date: '2026-12-02' });
+  const r = train(fx, { diffFails: true, pulls: [openPr(20, `${TRAIN_PREFIX}v1.0.1-600-1`), openPr(21, `${TRAIN_PREFIX}v1.0.1-601-1`)] });
+  check('when a compare cannot be made the run fails with every PR still open, and says so',
+    r.status === 1 && r.out.includes('Could not compare #20 with this cut (git diff ended 128). Nothing closed or opened.') && called(r, 'pr', 'close').length === 0 && called(r, 'pr', 'create').length === 0, r.out);
 }
 
 console.log('\n=== nothing waiting ===');
@@ -410,7 +467,7 @@ console.log('\n=== nothing waiting ===');
   const fx = fixture({});
   const r = train(fx, {});
   check('the run says so, and pushes, opens and closes nothing',
-    r.status === 0 && r.out.includes('No bullet is waiting.') && r.out.trimEnd().endsWith('Nothing cut.') && r.calls.length === 2 && JSON.stringify(branches(fx)) === JSON.stringify(['master']), r.out);
+    r.status === 0 && r.out.includes('No bullet is waiting.') && r.out.trimEnd().endsWith('Nothing cut.') && r.calls.length === 1 && JSON.stringify(branches(fx)) === JSON.stringify(['master']), r.out);
   check('the checkout is left as it was', git(r.job, 'status', '--porcelain') === '' && git(r.job, 'rev-parse', '--abbrev-ref', 'HEAD') === 'master');
 }
 
@@ -422,38 +479,5 @@ console.log('\n=== what stops the run with an error ===');
   check('nothing is pushed or opened, and the checkout\'s files are as they were',
     JSON.stringify(branches(fx)) === JSON.stringify(['master']) && called(r, 'pr', 'create').length === 0 && git(r.job, 'status', '--porcelain') === '' && existsSync(join(r.job, 'changelog.d', 'a.md')));
 }
-{
-  const fx = fixture();
-  const r = train(fx, { pulls: [openPr(20, `${TRAIN_PREFIX}v1.0.1-600-1`)] });
-  check('a release PR whose branch cannot be fetched fails the run, and nothing is closed or opened',
-    r.status !== 0 && called(r, 'pr', 'close').length === 0 && called(r, 'pr', 'create').length === 0 && JSON.stringify(branches(fx)) === JSON.stringify(['master']), r.out);
-}
-
-console.log('\n=== many open pull requests from forks ===');
-{
-  // 1250 from forks, their branches named like ours: thirteen pages, none of them a release PR.
-  const fx = fixture();
-  const forks = Array.from({ length: 1250 }, (_, i) => openPr(i + 1, i % 2 ? `${TRAIN_PREFIX}v1.0.1-${i}-1` : `bot/cc-drift-v${i}`, `fork${i}/fx`));
-  const r = train(fx, { pulls: forks });
-  check('they neither stop the run nor are closed: the release PR is opened',
-    r.status === 0 && called(r, 'pr', 'create').length === 1 && called(r, 'pr', 'close').length === 0 && branches(fx).includes(`${TRAIN_PREFIX}v1.0.1-700-1`), r.out.slice(0, 400));
-}
-{
-  // The one drift PR of ours is on the third page, behind two pages of fork PRs.
-  const fx = fixture();
-  const forks = Array.from({ length: 230 }, (_, i) => openPr(i + 1, `feat/${i}`, `fork${i}/fx`));
-  const r = train(fx, { pulls: [...forks, openPr(900, 'bot/cc-drift-v2.1.400')] });
-  check('a release PR of ours on a later page is still found',
-    r.status === 0 && r.out.includes('A drift release PR is open (#900)') && called(r, 'pr', 'create').length === 0 && JSON.stringify(branches(fx)) === JSON.stringify(['master']), r.out.slice(0, 400));
-}
-{
-  // An earlier release PR of ours on the second page: kept, as on the first.
-  const fx = fixture();
-  trainBranch(fx, `${TRAIN_PREFIX}v1.0.1-600-1`);
-  const forks = Array.from({ length: 130 }, (_, i) => openPr(i + 1, `feat/${i}`, `fork${i}/fx`));
-  const r = train(fx, { pulls: [...forks, openPr(901, `${TRAIN_PREFIX}v1.0.1-600-1`)] });
-  check('and an earlier release PR there is kept', r.status === 0 && r.out.includes('#901 already holds this cut') && called(r, 'pr', 'create').length === 0 && called(r, 'pr', 'close').length === 0, r.out.slice(0, 400));
-}
-
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail === 0 ? 0 : 1);

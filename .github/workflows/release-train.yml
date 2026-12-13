@@ -95,10 +95,18 @@ jobs:
             exit 0
           fi
 
-          # 2. The open release PRs, read from every page of the open PRs: however many PRs forks
-          # have open, none of ours is missed and the run is not stopped by their number.
-          gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
-            | jq -c '.[] | {number, head: {ref: .head.ref, repo: (.head.repo.full_name // null)}}' > "$tmp/pulls.jsonl"
+          # 2. The open release PRs. A release PR's head is a branch of this repository, so the
+          # branches are listed (one answer, and only a writer here can add to it) and each is
+          # asked for its open PRs. The list of all open PRs is never read: anyone can lengthen
+          # it, and it moves under a reader that pages through it.
+          git ls-remote --heads origin \
+            'refs/heads/bot/release-train-*' 'refs/heads/bot/cc-drift-*' \
+            'refs/heads/bot/template-label-*' 'refs/heads/bot/template-rebake-*' > "$tmp/heads.txt"
+          : > "$tmp/pulls.jsonl"
+          while read -r _ ref; do
+            gh api -X GET "repos/$REPO/pulls" -f state=open -f "head=${REPO%%/*}:${ref#refs/heads/}" -f per_page=100 \
+              | jq -c '.[] | {number, head: {ref: .head.ref, repo: (.head.repo.full_name // null)}}' >> "$tmp/pulls.jsonl"
+          done < "$tmp/heads.txt"
           node scripts/release-train.mjs in-flight "$REPO" < "$tmp/pulls.jsonl" > "$tmp/in-flight.txt"
           drift=$(awk '$2 == "drift" { printf "%s#%s", sep, $1; sep = " " }' "$tmp/in-flight.txt")
           if [ -n "$drift" ]; then
@@ -120,13 +128,14 @@ jobs:
 
           # 4. The release PRs an earlier run opened. One whose files are exactly this cut is on
           # its way and is kept. Any other was cut from an older master, on an earlier day or at
-          # another level.
+          # another level. Every one is compared before any is closed: a compare that fails says
+          # nothing about a PR, and it stops the run with all of them still open.
           kept=""
+          : > "$tmp/stale.txt"
           while read -r number kind head; do
             if [ "$kind" != "train" ]; then continue; fi
             git fetch --quiet --no-tags --depth=1 origin "+refs/heads/$head:refs/remotes/origin/$head"
-            # 0 = the same files, 1 = they differ. Anything else is a diff that could not be made,
-            # which says nothing about the PR, so the run stops before it closes one.
+            # 0 = the same files, 1 = they differ, anything else = the diff could not be made.
             same=0
             git diff --quiet "refs/remotes/origin/$head" -- || same=$?
             if [ "$same" -gt 1 ]; then
@@ -135,12 +144,15 @@ jobs:
             fi
             if [ "$release" = "true" ] && [ -z "$kept" ] && [ "$same" -eq 0 ]; then
               kept="$number"
-              continue
+            else
+              echo "$number" >> "$tmp/stale.txt"
             fi
+          done < "$tmp/in-flight.txt"
+          while read -r number; do
             gh pr close "$number" --repo "$REPO" \
               --comment "Closed by the release train: this is no longer the release a cut from master gives today. Every note here is in a release since, or in the release PR that replaces this one."
             echo "Closed #$number: its files are not this cut."
-          done < "$tmp/in-flight.txt"
+          done < "$tmp/stale.txt"
           if [ -n "$kept" ]; then
             echo "#$kept already holds this cut (v$version). Nothing opened."
             exit 0

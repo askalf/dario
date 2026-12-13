@@ -24,13 +24,14 @@
 // counts only when it lives in this repository: a fork can name a branch
 // anything, and one named like a release branch must neither stop the train
 // nor be closed by it. A head whose repository is gone (a deleted fork) is
-// not ours either.
+// not ours either. A pull request listed twice is one pull request.
 //
 // Usage:
 //   node scripts/release-train.mjs release [--level patch|minor] [--date YYYY-MM-DD]
 //     One JSON line: {"release":true,"version","before","notes"} or {"release":false}.
 //   node scripts/release-train.mjs in-flight <owner/repo> < pulls.jsonl
-//     pulls.jsonl holds every open pull request, one JSON object a line:
+//     pulls.jsonl holds the open pull requests of this repository's release
+//     branches, one JSON object a line:
 //     {"number": n, "head": {"ref": "<branch>", "repo": "<owner/repo>" or null}}.
 //     One line per release PR: `<number> <train|drift> <head branch>`.
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -68,12 +69,16 @@ export function nextVersion(version, level) {
 /**
  * The open release PRs of ours among `prs`, as `{ number, head, kind }` with kind `train` or
  * `drift`. `repo` is this repository (`owner/name`); a head in any other, or in none, is left out.
+ * Each pull request is listed once, however many times `prs` holds it.
  */
 export function releasePrsInFlight(prs, repo) {
   const out = [];
+  const seen = new Set();
   for (const pr of prs) {
     if (!Number.isInteger(pr?.number) || pr.number < 1) throw new Error(`a pull request without a number: ${JSON.stringify(pr?.number)}`);
     if (typeof pr.head?.repo !== 'string' || pr.head.repo !== repo) continue;
+    if (seen.has(pr.number)) continue;
+    seen.add(pr.number);
     const head = String(pr.head.ref ?? '');
     if (head.startsWith(TRAIN_PREFIX)) out.push({ number: pr.number, head, kind: 'train' });
     else if (DRIFT_PREFIXES.some((p) => head.startsWith(p))) out.push({ number: pr.number, head, kind: 'drift' });
