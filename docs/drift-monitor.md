@@ -224,7 +224,8 @@ had been brought up to it.
   a readable head version fails `live-test` with the helper's error: it never
   reads as "no raise". The claim is read from the text, before any build
   (`maxTestedOf` in `scripts/_max-tested-source.mjs`): from the one `export
-  const SUPPORTED_CC_RANGE = { ... }` in code, at the top of the module. The
+  const SUPPORTED_CC_RANGE = { ... } as const;` in code, at the top of the
+  module, with the literal the whole initializer (`as const` optional). The
   scan tells comments, strings, templates and regular expressions apart as
   TypeScript does, all four line terminators and a hashbang included, so a copy
   of the claim in a comment or a string is not read. A `/` is a division or a
@@ -234,9 +235,12 @@ had been brought up to it.
   certain (an unterminated literal, an escaped identifier, an unmatched `)`, a
   merge conflict marker, or a `/` that could be either, after `}`, a cast's
   `>` or a line break where a statement can end, when a regular expression
-  would also close on its line), a declaration inside a block, a second
-  declaration, a key written twice, an entry that is not `key: 'string'`, or
-  any use of the object past the declaration other than reading a property. The bump the drift bot drafts and a rebake carries is
+  would also close on its line), a declaration inside a block, an initializer
+  that goes on past the literal, a second declaration, a key written twice, an
+  entry that is not `key: 'string'`, or any use of the object past the
+  declaration other than reading one of its keys where nothing can write
+  through the read (a method, an assignment, `++`, `delete`, or a place in a
+  destructuring pattern or a for head, through parentheses, casts and `!`). The bump the drift bot drafts and a rebake carries is
   written at the same entry (`patchMaxTested`, beside the reader in
   `scripts/_max-tested-source.mjs`), so it lands where every gate reads it. The
   unit suite holds the text's claim to the value the built module exports. The helper runs in the scrubbed environment, without the

@@ -58,6 +58,9 @@ header('raisedClaim');
   // as a comment, which ran into a string and showed an unchanged copy there.
   const classed = raisedClaim(source('2.1.341'), `if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }; /*"; // */\n`);
   check('a raise after a regular expression holding /* in a class is a raise', classed.raises === true && classed.to === '2.1.400', JSON.stringify(classed));
+  // #2061's closing review: an initializer that went on past the literal exported another object.
+  const compound = raisedClaim(source('2.1.341'), `const newer = { min: '1.0.0', maxTested: '2.1.400' };\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }.maxTested ? newer : newer;\n`);
+  check('a head whose initializer goes on past the literal has no readable claim', compound.to === null, JSON.stringify(compound));
 }
 
 header('noLiveTestVerdict');
@@ -79,6 +82,9 @@ header('noLiveTestVerdict');
   const classedVerdict = noLiveTestVerdict(source('2.1.341'), `if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }; /*"; // */\n`);
   check('a raise after a regular expression holding /* in a class fails',
     classedVerdict.pass === false && /maxTested moves from 2\.1\.341 to 2\.1\.400/.test(classedVerdict.line), classedVerdict.line);
+  const compoundVerdict = noLiveTestVerdict(source('2.1.341'), `const newer = { min: '1.0.0', maxTested: '2.1.400' };\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }.maxTested ? newer : newer;\n`);
+  check('a head whose initializer goes on past the literal fails: no decision',
+    compoundVerdict.pass === false && /no decision: the head has no readable maxTested/.test(compoundVerdict.line), compoundVerdict.line);
 }
 
 header('parseWireReport');
@@ -372,6 +378,9 @@ header('ci.yml no-live-test step, run in bash in a scratch checkout');
     const classedStep = runStep(`if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.400' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }; /*"; // */\n`);
     check('a raise after a regular expression holding /* in a class fails the step',
       classedStep.status === 1 && /maxTested moves from 2\.1\.341 to 2\.1\.400/.test(classedStep.stderr), classedStep.all);
+    const compoundStep = runStep(`const newer = { min: '1.0.0', maxTested: '2.1.400' };\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' }.maxTested ? newer : newer;\n`);
+    check('a head whose initializer goes on past the literal fails the step',
+      compoundStep.status === 1 && /no decision/.test(compoundStep.stderr), compoundStep.all);
     const gone = runStep(null);
     check('a head with no live-fingerprint.ts fails', gone.status === 1 && /no decision/.test(gone.stderr), gone.all);
   } finally {

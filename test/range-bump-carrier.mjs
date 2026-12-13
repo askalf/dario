@@ -142,6 +142,34 @@ header('maxTested is read only from the one declaration');
   check('a declaration inside a function, a block or a namespace is not the export: null',
     maxTestedOf(`function f() {\n${plain}}\n`) === null && maxTestedOf(`{\n${plain}}\n`) === null && maxTestedOf(`namespace N {\n${plain}}\n`) === null);
   check('an unmatched ): null', maxTestedOf(`${plain}f(x));\n`) === null);
+  // #2061's closing review: the declaration matched up to its `}` and ignored what followed, so
+  // `{ ... }.maxTested ? newer : newer` read as the literal while the module exported `newer`.
+  const newer = "const newer = { min: '1.0.0', maxTested: '2.1.400' };\n";
+  check('the object literal must be the whole initializer: anything that goes on after its } is null',
+    [`${newer}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }.maxTested ? newer : newer;\n`,
+      `${newer}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } && newer;\n`,
+      `${newer}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }\n.maxTested ? newer : newer;\n`,
+      "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }, other = 1;\n",
+      "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } as const as unknown as { maxTested: string };\n",
+      "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } satisfies object;\n"].every((s) => maxTestedOf(s) === null));
+  check('as const, or none, then ; or the end of the file, with comments between, still reads',
+    maxTestedOf("export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };\n") === '2.1.346'
+      && maxTestedOf("export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }") === '2.1.346'
+      && maxTestedOf("export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } /* c */ as /* d */ const // e\n;\n") === '2.1.346');
+  // A read could still write: a method can hand back the object, and a read can be the target of
+  // an assignment, `++`, `delete`, a destructuring pattern or a for head, through parentheses,
+  // casts and `!`. Each of these changes what the module exports at run time.
+  check('a method on the object, or a read that is written through: null',
+    ["SUPPORTED_CC_RANGE.valueOf().maxTested = '2.1.400';", "SUPPORTED_CC_RANGE.__defineGetter__('maxTested', () => '2.1.400');",
+      "[SUPPORTED_CC_RANGE.maxTested] = ['2.1.400'];", "({ a: SUPPORTED_CC_RANGE.maxTested } = { a: '2.1.400' });",
+      "for (SUPPORTED_CC_RANGE.maxTested of ['2.1.400']);", "for ([SUPPORTED_CC_RANGE.maxTested] of [['2.1.400']]);",
+      "for (SUPPORTED_CC_RANGE.maxTested in { '2.1.400': 1 });", 'SUPPORTED_CC_RANGE.maxTested++;', '++(SUPPORTED_CC_RANGE.maxTested);',
+      "(SUPPORTED_CC_RANGE.maxTested) = '2.1.400';", "(SUPPORTED_CC_RANGE.maxTested as any) = '2.1.400';",
+      "SUPPORTED_CC_RANGE.maxTested! = '2.1.400';", '++(<any>SUPPORTED_CC_RANGE.maxTested);', 'delete (SUPPORTED_CC_RANGE.maxTested);',
+      'const k = SUPPORTED_CC_RANGE.other;'].every((w) => maxTestedOf(`${plain}${w}\n`) === null));
+  check('reading a key into an object, a template or a string method is still a read',
+    maxTestedOf(`${plain}export function f() {\n  const range = { min: SUPPORTED_CC_RANGE.min, maxTested: SUPPORTED_CC_RANGE.maxTested };\n  return range;\n}\n`) === '2.1.346'
+      && maxTestedOf(`${plain}const s = \`v\${SUPPORTED_CC_RANGE.min} to v\${SUPPORTED_CC_RANGE.maxTested}\`;\nconst parts = SUPPORTED_CC_RANGE.maxTested.split('.');\n`) === '2.1.346');
   check('a backslash in code (an escaped identifier): null',
     maxTestedOf(`${plain}export const SUPPORTED_CC_R\\u0041NGE_COPY = 1;\n`) === null
       && maxTestedOf(decl("  min: '1.0.0',\n  maxTested: '2.1.346',").replace('SUPPORTED_CC_RANGE', 'SUPPORTED_CC_R\\u0041NGE')) === null);

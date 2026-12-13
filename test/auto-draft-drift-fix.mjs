@@ -116,6 +116,10 @@ header('patchMaxTested — patches the entry the gates read');
   const classed = `if (true) /[/*]/.test('');\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' };\nconst example = "*/ export const SUPPORTED_CC_RANGE = { maxTested: '2.1.100' }; /*"; // */\n`;
   check('after a regular expression holding /* in a class, the declaration is patched, not the copy in a string',
     patchMaxTested(classed, null, '2.1.118').patched === classed.replace("'2.1.117'", "'2.1.118'"));
+  const compound = `const newer = { min: '1.0.0', maxTested: '2.1.400' };\nexport const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' }.maxTested ? newer : newer;\n`;
+  const written = `export const SUPPORTED_CC_RANGE = { maxTested: '2.1.117' } as const;\nSUPPORTED_CC_RANGE.valueOf().maxTested = '2.1.100';\n`;
+  check('a declaration whose initializer goes on past the literal, or an object written through, is not patched',
+    patchMaxTested(compound, null, '2.1.118').patched === null && patchMaxTested(written, null, '2.1.118').patched === null);
 }
 
 header('patchMaxTested — stale report version tolerated');

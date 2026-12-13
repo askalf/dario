@@ -249,14 +249,68 @@ export function scanSource(source) {
 export const withoutComments = (source) => scanSource(source).code;
 
 const RANGE_NAME = 'SUPPORTED_CC_RANGE';
-const RANGE_DECLARATION = new RegExp(`\\bexport\\s+const\\s+${RANGE_NAME}\\s*(?::[^=;{]*)?=\\s*\\{([^{}]*)\\}`, 'dg');
+// The whole statement: the object literal is the entire initializer, with at most `as const` after
+// it and then `;` or the end of the file. Anything else that continues it (`.maxTested ? a : b`,
+// `|| other`, a second declarator, a cast to another type, a line that goes on without a `;`)
+// could make the export something other than the object, so it is not matched.
+const RANGE_DECLARATION = new RegExp(`\\bexport\\s+const\\s+${RANGE_NAME}\\s*(?::[^=;{]*)?=\\s*\\{([^{}]*)\\}(?:\\s*as\\s+const)?\\s*(?:;|$)`, 'dg');
 const RANGE_USE = new RegExp(`\\b${RANGE_NAME}\\b`, 'g');
-// Past its declaration the name may only be read: `SUPPORTED_CC_RANGE.<key>`, with no
-// assignment after it and no `delete` before it. Any other use (a second binding, an alias, a
-// cast, a bracket, a call that is handed the object) could change what the module exports.
-const RANGE_READ = new RegExp(`${RANGE_NAME}\\s*\\.\\s*[A-Za-z_$][\\w$]*(?![\\w$])(?!\\s*(?:\\*\\*|<<|>>>?|&&|\\|\\||\\?\\?|[-+*/%&|^])?=(?![=>]))`, 'y');
+const RANGE_READ = new RegExp(`${RANGE_NAME}\\s*\\.\\s*([A-Za-z_$][\\w$]*)(?![\\w$])`, 'y');
+// What may not stand straight before a read (past any `(`), or straight after it (past any `)`),
+// because it writes through the read or hides one: `++`, `--`, `delete`, or the `>` of a cast
+// such as `<any>` (a `>` that is not `=>`) before it; an assignment, `++`, `--`, a non-null `!`,
+// `as`, `satisfies`, or the `of` or `in` of a for head after it.
+const WRITES_BEFORE = /(?:\+\+|--|\bdelete|(?<!=)>)$/;
+const WRITES_AFTER = /^(?:=(?![=>])|(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])=|\+\+|--|!(?!=)|(?:as|satisfies|of|in)(?![\w$]))/;
+// After the closing bracket of an array or object around a read: `=` or a for head's `of` or `in`
+// makes that literal a destructuring pattern, and the read a place it writes.
+const PATTERN_AFTER = /^(?:=(?![=>])|(?:of|in)(?![\w$]))/;
 // One entry of the declared object: a plain key and a single- or double-quoted string, no escapes.
 const RANGE_ENTRY = /^\s*([A-Za-z_$][\w$]*)\s*:\s*(['"])([^'"\\\n\r\u2028\u2029]*)\2\s*$/d;
+
+// The innermost bracket open around offset `at` in `mask`, or -1 at the top level; and the offset
+// of the bracket that closes the one opening at `open`, or -1.
+const openAround = (mask, at) => {
+  let depth = 0;
+  for (let k = at - 1; k >= 0; k--) {
+    if (')]}'.includes(mask[k])) depth++;
+    else if ('([{'.includes(mask[k])) { if (depth === 0) return k; depth--; }
+  }
+  return -1;
+};
+const closeOf = (mask, open) => {
+  let depth = 0;
+  for (let k = open; k < mask.length; k++) {
+    if ('([{'.includes(mask[k])) depth++;
+    else if (')]}'.includes(mask[k]) && --depth === 0) return k;
+  }
+  return -1;
+};
+
+// Whether the mention of the name at `at` reads one of the object's own keys and nothing can write
+// through it. Only `SUPPORTED_CC_RANGE.<key>` for a key the object declares, each a string: a
+// method (`valueOf()` hands back the object itself, `__defineGetter__` replaces a key), or the
+// object handed anywhere, could change what the module exports.
+function readsOnly(mask, at, keys) {
+  RANGE_READ.lastIndex = at;
+  const read = RANGE_READ.exec(mask);
+  if (!read || !keys.has(read[1])) return false;
+  let b = at;
+  while (b > 0 && /[\s(]/.test(mask[b - 1])) b--;
+  if (WRITES_BEFORE.test(mask.slice(Math.max(0, b - 8), b))) return false;
+  let a = RANGE_READ.lastIndex;
+  while (a < mask.length && /[\s)]/.test(mask[a])) a++;
+  if (WRITES_AFTER.test(mask.slice(a, a + 12))) return false;
+  for (let open = openAround(mask, at); open >= 0; open = openAround(mask, open)) {
+    if (mask[open] === '(') continue;
+    let c = closeOf(mask, open);
+    if (c < 0) return false;
+    c += 1;
+    while (c < mask.length && /[\s)]/.test(mask[c])) c++;
+    if (PATTERN_AFTER.test(mask.slice(c, c + 4))) return false;
+  }
+  return true;
+}
 
 /**
  * The maxTested entry of the one SUPPORTED_CC_RANGE declaration, as
@@ -267,12 +321,16 @@ const RANGE_ENTRY = /^\s*([A-Za-z_$][\w$]*)\s*:\s*(['"])([^'"\\\n\r\u2028\u2029]
  * treats as the failing side, for anything else. The scan (scanSource) must
  * place every character for certain. In code, outside every comment and
  * literal, the source must hold exactly one `export const SUPPORTED_CC_RANGE =
- * { ... }`, at the top of the module, every other mention of the name must read a property
- * (`SUPPORTED_CC_RANGE.min`) and write nothing, and the object may hold only
- * `key: 'string'` entries with plain keys, each key once, maxTested among them.
+ * { ... } as const;` (`as const` optional), at the top of the module, with the
+ * object literal the entire initializer; the object may hold only
+ * `key: 'string'` entries with plain keys, each key once, maxTested among them;
+ * and every other mention of the name must read one of those keys
+ * (`SUPPORTED_CC_RANGE.min`) where nothing can write through it (readsOnly).
  * A copy of the claim in a comment or a string is not read at all. What it
- * cannot see: another module that imports the object and changes it at run
- * time. That is in the diff a reviewer reads, not in this file.
+ * cannot see: code that reaches the object without naming it, such as another
+ * module that imports it, or this one through a computed key on its own
+ * namespace, and changes it at run time. That is in the diff a reviewer reads,
+ * not in this file.
  */
 export function maxTestedEntry(source) {
   if (typeof source !== 'string') return null;
@@ -281,30 +339,26 @@ export function maxTestedEntry(source) {
   const declared = [...mask.matchAll(RANGE_DECLARATION)];
   if (declared.length !== 1) return null;
   // Only a declaration at the top of the module is its export: one inside a block, a function or
-  // a namespace is not. Every bracket left in mask is code, so their count is the depth.
-  let depth = 0;
-  for (const ch of mask.slice(0, declared[0].index)) depth += '{(['.includes(ch) ? 1 : ')]}'.includes(ch) ? -1 : 0;
-  if (depth !== 0) return null;
-  const at = declared[0].index + declared[0][0].indexOf(RANGE_NAME);
-  for (const use of mask.matchAll(RANGE_USE)) {
-    if (use.index === at) continue;
-    RANGE_READ.lastIndex = use.index;
-    if (!RANGE_READ.test(mask) || /\bdelete\s*$/.test(mask.slice(Math.max(0, use.index - 16), use.index))) return null;
-  }
+  // a namespace is not.
+  if (openAround(mask, declared[0].index) >= 0) return null;
   // The object's entries are read from `code`, where the strings are still there, at the offsets
   // the declaration was found at in `mask`.
   const [bodyStart, bodyEnd] = declared[0].indices[1];
   const entries = code.slice(bodyStart, bodyEnd).split(',');
   if (entries.length > 1 && entries[entries.length - 1].trim() === '') entries.pop();
-  const seen = new Set();
+  const keys = new Set();
   let offset = bodyStart;
   let found = null;
   for (const entry of entries) {
     const e = RANGE_ENTRY.exec(entry);
-    if (!e || seen.has(e[1])) return null;
-    seen.add(e[1]);
+    if (!e || keys.has(e[1])) return null;
+    keys.add(e[1]);
     if (e[1] === 'maxTested') found = { value: e[3], start: offset + e.indices[3][0], end: offset + e.indices[3][1] };
     offset += entry.length + 1;
+  }
+  const at = declared[0].index + declared[0][0].indexOf(RANGE_NAME);
+  for (const use of mask.matchAll(RANGE_USE)) {
+    if (use.index !== at && !readsOnly(mask, use.index, keys)) return null;
   }
   return found;
 }
