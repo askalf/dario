@@ -1,0 +1,166 @@
+name: Release train
+
+# Opens the release PR for the notes that are waiting, once a day and on request.
+#
+# WHY. A feature or fix merges with its note in changelog.d/ and no version bump, so it ships
+# only when something else bumps the version: a drift bot's release, or a release PR opened by
+# hand. Between 2026-11-13 and 12-13 the oldest commit waiting for a release sat a median of 7
+# hours and at worst 105. This opens that release PR on a schedule, so a note waits about a day
+# at most. Merging the PR is the release (cc-drift-auto-release.yml); the platform review gate
+# merges it by the rules it applies to a drift bot's version bump: Redline's approval at its
+# head, the required checks, and a version above master's.
+#
+# EACH RUN, in order:
+#   1. An open issue labelled `release-hold` stops it. Close the issue to lift the hold.
+#   2. An open drift release PR (bot/cc-drift-*, bot/template-label-*, bot/template-rebake-*)
+#      stops it: that release folds the waiting notes, so a second release would carry nothing.
+#   3. It cuts the release in the checkout (scripts/release-train.mjs): the waiting entries
+#      folded, the version bumped, `## [Unreleased]` renamed. No bullet waiting, no release.
+#   4. A release PR it opened earlier (bot/release-train-*) is kept when its files are exactly
+#      this cut, and the run ends there. Any other one is closed: it was cut from an older
+#      master, on an earlier day or at another level, and every note it carried is in a release
+#      since or in this cut.
+#   5. It pushes the cut as a new branch and opens the PR.
+#
+# BY HAND. Run workflow, on master. `level: minor` cuts x.(y+1).0 where the schedule cuts a patch.
+
+on:
+  schedule:
+    # 14:33 UTC. The minute is clear of this repository's hourly jobs (0, 7, 15, 27, 41, 47).
+    - cron: '33 14 * * *'
+  workflow_dispatch:
+    inputs:
+      level:
+        description: 'patch (6.29.5 to 6.29.6) or minor (6.29.5 to 6.30.0)'
+        type: choice
+        options:
+          - patch
+          - minor
+        default: patch
+
+permissions:
+  contents: read
+
+# One run at a time: two would cut the same version twice.
+concurrency:
+  group: release-train
+  cancel-in-progress: false
+
+jobs:
+  train:
+    name: Open the release PR for the waiting notes
+    # Never from a fork, and only from master: this pushes a branch with the PAT, and the release
+    # is cut from the checkout, so a dispatch on another branch would cut that branch's files.
+    if: github.repository == 'askalf/dario' && github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, dario-exec]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out with an identity whose pushes trigger CI
+        uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
+        with:
+          # A push made with GITHUB_TOKEN fires no pull_request event, so the release PR would get
+          # no checks. The step below refuses to run without the PAT.
+          token: ${{ secrets.DARIO_DRIFT_BOT_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Require the drift-bot PAT
+        env:
+          HAVE_PAT: ${{ secrets.DARIO_DRIFT_BOT_PAT != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAVE_PAT" != "true" ]; then
+            echo "DARIO_DRIFT_BOT_PAT is not configured: a PR opened with GITHUB_TOKEN would get no checks."
+            exit 1
+          fi
+
+      - name: Cut the release, or say why not
+        env:
+          GH_TOKEN: ${{ secrets.DARIO_DRIFT_BOT_PAT }}
+          REPO: ${{ github.repository }}
+          # Empty on the schedule, which cuts a patch.
+          LEVEL: ${{ inputs.level || 'patch' }}
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/release-train"
+          mkdir -p "$tmp"
+
+          # 1. The hold. Only the number is printed: an issue's title is anybody's text.
+          held=$(gh issue list --repo "$REPO" --state open --label release-hold --limit 1 --json number | jq -r '.[0].number // ""')
+          if [ -n "$held" ]; then
+            echo "Held by issue #$held (label release-hold). Nothing cut."
+            exit 0
+          fi
+
+          # 2. The open release PRs. A list that may be cut short could hide one, so it is refused.
+          gh pr list --repo "$REPO" --state open --limit 1000 \
+            --json number,headRefName,headRepositoryOwner,isCrossRepository > "$tmp/prs.json"
+          if [ "$(jq 'length' "$tmp/prs.json")" -ge 1000 ]; then
+            echo "1000 or more open PRs: the list may be cut short, and a release PR could be missed. Nothing cut."
+            exit 1
+          fi
+          node scripts/release-train.mjs in-flight "${REPO%%/*}" < "$tmp/prs.json" > "$tmp/in-flight.txt"
+          drift=$(awk '$2 == "drift" { printf "%s#%s", sep, $1; sep = " " }' "$tmp/in-flight.txt")
+          if [ -n "$drift" ]; then
+            echo "A drift release PR is open ($drift): its release carries the waiting notes. Nothing cut."
+            exit 0
+          fi
+
+          # 3. The cut, in this checkout. Nothing is committed yet.
+          node scripts/release-train.mjs release --level "$LEVEL" > "$tmp/cut.json"
+          release=$(jq -r '.release' "$tmp/cut.json")
+          version=$(jq -r '.version // ""' "$tmp/cut.json")
+          before=$(jq -r '.before // ""' "$tmp/cut.json")
+          notes=$(jq -r '.notes // 0' "$tmp/cut.json")
+          if [ "$release" = "true" ]; then
+            echo "Waiting: $notes bullets. The cut is v$before to v$version."
+          else
+            echo "No bullet is waiting."
+          fi
+
+          # 4. The release PRs an earlier run opened. One whose files are exactly this cut is on
+          # its way and is kept. Any other was cut from an older master, on an earlier day or at
+          # another level.
+          kept=""
+          while read -r number kind head; do
+            if [ "$kind" != "train" ]; then continue; fi
+            git fetch --quiet --no-tags --depth=1 origin "+refs/heads/$head:refs/remotes/origin/$head"
+            if [ "$release" = "true" ] && [ -z "$kept" ] && git diff --quiet "refs/remotes/origin/$head" --; then
+              kept="$number"
+              continue
+            fi
+            gh pr close "$number" --repo "$REPO" \
+              --comment "Closed by the release train: this is no longer the release a cut from master gives today. Every note here is in a release since, or in the release PR that replaces this one."
+            echo "Closed #$number: its files are not this cut."
+          done < "$tmp/in-flight.txt"
+          if [ -n "$kept" ]; then
+            echo "#$kept already holds this cut (v$version). Nothing opened."
+            exit 0
+          fi
+          if [ "$release" != "true" ]; then
+            echo "Nothing cut."
+            exit 0
+          fi
+
+          # 5. The branch and the PR. The run id and attempt keep the name from meeting an earlier
+          # run's branch for the same version.
+          branch="bot/release-train-v$version-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git config user.name  "askalf"
+          git config user.email "263217947+askalf@users.noreply.github.com"
+          git checkout -q -b "$branch"
+          # What the cut changed and deleted, and nothing else: it creates no file.
+          git add -u
+          git commit -q -m "release: v$version"
+          git push -q origin "$branch"
+
+          {
+            echo "The release for the notes that were waiting in \`changelog.d/\` and under \`## [Unreleased]\`, cut by \`.github/workflows/release-train.yml\`."
+            echo
+            echo "- Version: \`$before\` to \`$version\`"
+            echo "- Bullets shipped: $notes (the \`## [$version]\` section of \`CHANGELOG.md\`)"
+            echo
+            echo "Merging this publishes v$version to npm and GHCR (RELEASING.md)."
+          } > "$tmp/pr-body.md"
+          url=$(gh pr create --repo "$REPO" --base master --head "$branch" \
+            --title "release: v$version" --body-file "$tmp/pr-body.md")
+          echo "Opened $url"
