@@ -29,7 +29,7 @@ const { startProxy, parseProviderPrefix, presetShorthand } = await import('../di
 const servers = [];
 const start = async (opts = {}) => {
   const port = await freePort();
-  const server = await startProxy({ port, host: '127.0.0.1', noClaudeAuth: true, noLiveCapture: true, ...opts });
+  const server = await startProxy({ port, host: '127.0.0.1', noClaudeAuth: true, ...opts, noLiveCapture: true });
   servers.push(server);
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 50; i++) {

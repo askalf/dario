@@ -116,6 +116,7 @@ header('through the proxy, on a template without the flag');
   await startProxy({
     port: PORT,
     host: '127.0.0.1',
+    noLiveCapture: true,
     upstreamApiKey: 'sk-ant-test-not-a-real-key',
     noClaudeAuth: true,
     fetchImpl: fakeFetch,
