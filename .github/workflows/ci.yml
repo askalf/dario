@@ -104,35 +104,61 @@ jobs:
       # changes and its release notes listed two — four PRs skipped the
       # convention. Escape hatch: the `no-changelog` label. pull_request only:
       # a push to master has no base to diff against.
+      #
+      # github.sha is the PR merged into master, so that commit's first parent
+      # is the master it merges into. pull_request.base.sha can be an older
+      # one: 6.29.6 merged to master after dario#2026's, and the step read the
+      # release as that PR's own and failed it for the notes still waiting in
+      # changelog.d/. So the step judges the merge commit against its first
+      # parent, read from the commit's header as the maxTested step above does.
       - name: changelog — src/ changes carry a CHANGELOG entry
         if: github.event_name == 'pull_request'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           # github.sha on pull_request is the MERGE commit checkout put at HEAD:
           # base with this PR applied. Diffing base against the PR's own head
           # instead would surface unrelated commits merged to base since the
           # fork, in reverse, and fail a docs-only PR.
-          HEAD_SHA: ${{ github.sha }}
+          MERGE_SHA: ${{ github.sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          node scripts/check-changelog.mjs
+          # The parents in the commit's own header, which a shallow checkout still holds.
+          parents="$(git cat-file -p "$MERGE_SHA" | sed -n '/^$/q; s/^parent //p' | tr '\n' ' ')"
+          read -r base head more <<< "$parents"
+          if [ -z "$head" ] || [ -n "$more" ]; then
+            echo "::error::changelog: FAIL (no decision: the event's commit is not a pull request merged into its base)"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$base"
+          BASE_SHA="$base" HEAD_SHA="$MERGE_SHA" node scripts/check-changelog.mjs
 
       # The version bump on master IS the release (cc-drift-auto-release tags
-      # and publishes on merge), so an outside contributor's fork PR may not
-      # carry one. dario#1450 bumped to 6.12.8 unasked and the merge published
-      # it. Same-repo branches (maintainers, the drift bots) are exempt.
+      # and publishes on merge), so only a release PR may carry one: a head
+      # branch in this repository named for the release train, a drift bot, or
+      # a release made by hand (release-*). dario#1450 (a fork) and dario#2043
+      # (a branch here) bumped unasked and the merges published them.
       # pull_request only, like the changelog gate above.
-      - name: release authority — an outside contributor's PR does not cut a release
+      #
+      # github.sha is the PR merged into master, so that commit's first parent
+      # is the master it merges into. pull_request.base.sha can be an older
+      # one, and a release merged to master since would then read as this
+      # PR's own bump. So the step judges the merge commit against its first
+      # parent, read from the commit's header as the maxTested step above does.
+      - name: release authority, only a release PR cuts a release
         if: github.event_name == 'pull_request'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.sha }}
+          MERGE_SHA: ${{ github.sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          node scripts/check-release-authority.mjs
+          # The parents in the commit's own header, which a shallow checkout still holds.
+          parents="$(git cat-file -p "$MERGE_SHA" | sed -n '/^$/q; s/^parent //p' | tr '\n' ' ')"
+          read -r base head more <<< "$parents"
+          if [ -z "$head" ] || [ -n "$more" ]; then
+            echo "::error::release authority: FAIL (no decision: the event's commit is not a pull request merged into its base)"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$base"
+          BASE_SHA="$base" HEAD_SHA="$MERGE_SHA" node scripts/check-release-authority.mjs
 
       # A PR may not auto-close an issue somebody else filed. #1245 merged with
       # a closing keyword on #1244 while the reporter was still mid-conversation,

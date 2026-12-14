@@ -4,9 +4,10 @@
 // No network, no dist/ import.
 
 import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { join, dirname } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 let pass = 0, fail = 0;
@@ -443,6 +444,106 @@ header('releaseNoteProblems: a bump folds every waiting entry');
   }
 }
 
+// ------------------------------------------------- the ci.yml step, in bash
+// The step judges GitHub's test merge (github.sha) against that commit's own first parent, the
+// master it merges into. pull_request.base.sha can be older: 6.29.6 merged to master after
+// dario#2026's, the step read the release as that PR's own, and failed it for the notes waiting
+// in changelog.d/, its own among them.
+const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'check-changelog.mjs');
+const ci = readFileSync(join(dirname(SCRIPT), '..', '.github', 'workflows', 'ci.yml'), 'utf-8');
+const STEP_NAME = '- name: changelog — src/ changes carry a CHANGELOG entry';
+const ciStep = (() => {
+  const nameAt = ci.indexOf(STEP_NAME);
+  const runAt = ci.indexOf('run: |', nameAt);
+  const lines = nameAt >= 0 && runAt > nameAt ? ci.slice(runAt).split('\n').slice(1) : [];
+  const body = [];
+  for (const l of lines) { if (!/^ {10}/.test(l)) break; body.push(l.slice(10)); }
+  return body.join('\n');
+})();
+
+header('ci.yml step, in bash on a scratch merge commit');
+{
+  const CALL = 'BASE_SHA="$base" HEAD_SHA="$MERGE_SHA" node scripts/check-changelog.mjs';
+  check('the step judges the merge commit against its first parent, and not the event base',
+    ciStep.includes('parents="$(git cat-file -p "$MERGE_SHA" |') && ciStep.includes('read -r base head more <<< "$parents"')
+      && ciStep.includes('git fetch --no-tags --depth=1 origin "$base"') && ciStep.split(CALL).length === 2
+      // The step's own lines: up to the next step, or the comment above it.
+      && !ci.slice(ci.indexOf(STEP_NAME)).split(/\n {6}[-#]/)[0].includes('pull_request.base.sha'));
+  // master at the event: 6.0.22, nothing waiting.
+  const { dir: origin, base: unversioned } = await repo();
+  const work = [];
+  try {
+    await writeFile(join(origin, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.22' }) + '\n');
+    git(origin, ['add', '-A']); git(origin, ['commit', '-q', '-m', 'base with version']);
+    const eventBase = git(origin, ['rev-parse', 'HEAD']);
+    let prs = 0;
+    // A pull request as Actions sees it: a head cut from `from` with `change` committed, and GitHub's
+    // test merge of that head into master's tip (first parent master, second the head) under a ref.
+    const pull = async (branch, change, from = 'master') => {
+      const n = ++prs;
+      git(origin, ['checkout', '-qf', '-b', branch, from]);
+      await change();
+      git(origin, ['add', '-A']); git(origin, ['commit', '-q', '-m', `head ${n}`]);
+      const head = git(origin, ['rev-parse', 'HEAD']);
+      git(origin, ['checkout', '-qf', '--detach', 'master']);
+      git(origin, ['merge', '-q', '--no-ff', '-m', `Merge ${head} into master`, head]);
+      const merge = git(origin, ['rev-parse', 'HEAD']);
+      git(origin, ['update-ref', `refs/pull/${n}/merge`, merge]);
+      git(origin, ['checkout', '-qf', 'master']);
+      return { ref: `refs/pull/${n}/merge`, merge };
+    };
+    // The checkout Actions makes (the one commit, at depth 1, detached), then the step under
+    // `bash -e` with ci.yml's env. The step's node call runs this tree's script.
+    const runStep = async (ref) => {
+      const dir = await mkdtemp(join(tmpdir(), 'dario-changelog-gate-ci-'));
+      work.push(dir);
+      git(dir, ['init', '-q']);
+      git(dir, ['remote', 'add', 'origin', `file://${origin}`]);
+      git(dir, ['fetch', '-q', '--no-tags', '--depth=1', 'origin', ref]);
+      git(dir, ['checkout', '-q', '--detach', 'FETCH_HEAD']);
+      const script = ciStep.replace('node scripts/check-changelog.mjs', `node ${JSON.stringify(SCRIPT)}`);
+      const env = { ...process.env, MERGE_SHA: git(dir, ['rev-parse', 'HEAD']), PR_LABELS: '' };
+      const r = spawnSync('bash', ['-e', '-c', script], { cwd: dir, encoding: 'utf-8', env });
+      return { status: r.status, all: r.stdout + r.stderr };
+    };
+    const srcChange = (file, note) => async () => {
+      await writeFile(join(origin, 'src', file), 'export const changed = 2;\n');
+      if (!note) return;
+      await mkdir(join(origin, 'changelog.d'), { recursive: true });
+      await writeFile(join(origin, 'changelog.d', note), '- **Mine.** The src change.\n');
+    };
+
+    // 6.0.23 merges to master after the event's snapshot, then GitHub makes the test merge of a
+    // PR cut from the event base: a src change with its note in changelog.d/.
+    await writeFile(join(origin, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.23' }) + '\n');
+    await writeFile(join(origin, 'CHANGELOG.md'), BASE_LOG.replace('## [Unreleased]\n', '## [Unreleased]\n\n## [6.0.23] - 2026-09-06\n\n- **Theirs.** Released since.\n'));
+    git(origin, ['add', '-A']); git(origin, ['commit', '-q', '-m', 'release 6.0.23']);
+    const noted = await pull('fix/noted', srcChange('noted.ts', 'fix-noted.md'), eventBase);
+    const prev = process.cwd(); process.chdir(origin);
+    const origLog = console.log, origErr = console.error; console.log = () => {}; console.error = () => {};
+    let fromEventBase;
+    try { fromEventBase = main({ BASE_SHA: eventBase, HEAD_SHA: noted.merge, PR_LABELS: '' }); }
+    finally { console.log = origLog; console.error = origErr; process.chdir(prev); }
+    check('judged from the event base, the PR is blamed for the release merged since (the case) → exit 1', fromEventBase === 1);
+    const notedRun = await runStep(noted.ref);
+    check('the step passes that PR: it judges from the merge commit\'s first parent',
+      notedRun.status === 0 && /1 new release-note bullet\(s\) found .*: ok\./.test(notedRun.all) && !/this PR releases/.test(notedRun.all));
+
+    const bare = await runStep((await pull('fix/bare', srcChange('bare.ts', null), eventBase)).ref);
+    check('the step still fails a src change with no note', bare.status === 1 && !/this PR releases/.test(bare.all));
+    const bump = await runStep((await pull('fix/bump', async () => {
+      await writeFile(join(origin, 'package.json'), JSON.stringify({ name: 'x', version: '6.0.24' }) + '\n');
+      await srcChange('bump.ts', 'fix-bump.md')();
+    })).ref);
+    check('the step still fails a PR whose own bump leaves a note waiting', bump.status === 1 && /this PR releases 6\.0\.24 without all of its notes/.test(bump.all));
+    const notMerge = await runStep('refs/heads/master');
+    check('a commit that is not a test merge is no decision, and fails',
+      notMerge.status === 1 && /no decision: the event's commit is not a pull request merged into its base/.test(notMerge.all));
+  } finally {
+    for (const dir of [origin, ...work]) await rm(dir, { recursive: true, force: true });
+  }
+  void unversioned;
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
-void fileURLToPath;

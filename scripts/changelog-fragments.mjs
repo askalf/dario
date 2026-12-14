@@ -23,14 +23,22 @@
 // The fold. Every path that turns `## [Unreleased]` into a release heading
 // first moves the waiting entries to the top of `## [Unreleased]`, in file
 // name order, and deletes their files in the same commit:
-// fold-unreleased.mjs, rebake-release-prep.mjs, label-sync.mjs and
-// auto-draft-drift-fix.mjs. Each plans the fold (planFragmentFold: read and
+// fold-unreleased.mjs, release-train.mjs, rebake-release-prep.mjs,
+// label-sync.mjs and auto-draft-drift-fix.mjs. Each plans the fold (planFragmentFold: read and
 // check every entry, compute the new changelog) before it writes anything,
 // so one bad entry leaves the release files as they were, then applies it
 // (applyFragmentFold: write the changelog, then delete the files).
 // check-changelog.mjs fails a version bump that leaves one behind, and
 // extract-release-notes.mjs lists any still in the tree a release is built
 // from under "Also in this build", as it does for `## [Unreleased]`.
+//
+// A minor release. An entry named `<name>.minor.md` (MINOR_SUFFIX) asks for
+// one: release-train.mjs, rebake-release-prep.mjs, label-sync.mjs and
+// auto-draft-drift-fix.mjs bump the minor number when such an entry is among
+// those they fold (releaseLevel), and otherwise the patch number (the train
+// also cuts a minor when it is run with --level minor).
+// fold-unreleased.mjs folds it into the release in flight and leaves that
+// release's version as it is.
 //
 // Staying in the checkout. changelog.d/ is read only when it is a real
 // directory (lstat, so a symlink is refused, never followed), and each file
@@ -64,6 +72,16 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
 const UNRELEASED = /^## \[Unreleased\][ \t]*$/;
 /** A release heading as this repo writes them: `## [6.0.23] - 2026-09-05`. */
 export const RELEASE_HEADING = /^## \[\d+\.\d+\.\d+\](?:\s+-\s+\d{4}-\d{2}-\d{2})?$/;
+/** The end of the name of an entry that asks for a minor release: `changelog.d/<name>.minor.md`. */
+export const MINOR_SUFFIX = '.minor.md';
+
+/**
+ * The level of the release that ships these entries: `minor` when one of them is named with
+ * MINOR_SUFFIX, else `patch`. `paths` are entry names or paths, as a fold plan's `deletions`.
+ */
+export function releaseLevel(paths) {
+  return paths.some((p) => String(p).endsWith(MINOR_SUFFIX)) ? 'minor' : 'patch';
+}
 
 /** Why `path` (repo-relative) cannot be an entry, or null when it can. */
 export function fragmentPathProblem(path) {

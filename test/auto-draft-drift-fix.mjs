@@ -10,7 +10,8 @@ import {
   isOlderThan,
   appendUnreleased,
   bumpPatch,
-  bumpPackageJsonPatch,
+  bumpMinor,
+  bumpPackageJsonVersion,
   promoteUnreleased,
   syncLockfileVersion,
   buildPrBody,
@@ -211,7 +212,18 @@ header('bumpPatch — rejects malformed versions');
   check('empty rejected', threw === true);
 }
 
-header('bumpPackageJsonPatch');
+header('bumpMinor: the middle number, the last set to 0');
+{
+  check('3.31.11 to 3.32.0', bumpMinor('3.31.11') === '3.32.0');
+  check('6.9.0 to 6.10.0, by number', bumpMinor('6.9.0') === '6.10.0');
+  let threw;
+  try { bumpMinor('1.2'); threw = false; } catch { threw = true; }
+  check('two segments rejected', threw === true);
+  try { bumpMinor('1.2.3-rc'); threw = false; } catch { threw = true; }
+  check('pre-release suffix rejected', threw === true);
+}
+
+header('bumpPackageJsonVersion');
 {
   const src = JSON.stringify({
     name: '@askalf/dario',
@@ -219,20 +231,27 @@ header('bumpPackageJsonPatch');
     description: 'test',
     scripts: { build: 'tsc' },
   }, null, 2) + '\n';
-  const { content, before, after } = bumpPackageJsonPatch(src);
+  const { content, before, after } = bumpPackageJsonVersion(src, 'patch');
   check('before captured',  before === '3.31.11');
   check('after bumped',     after  === '3.31.12');
   check('content has new version', content.includes('"version": "3.31.12"'));
   check('content has old version NO MORE', !content.includes('"version": "3.31.11"'));
   check('other fields preserved', content.includes('"name": "@askalf/dario"') && content.includes('"scripts"'));
   check('content ends with newline', content.endsWith('\n'));
+  const minor = bumpPackageJsonVersion(src, 'minor');
+  check('minor: before captured, after x.(y+1).0, written', minor.before === '3.31.11' && minor.after === '3.32.0' && minor.content.includes('"version": "3.32.0"'));
+  let threw;
+  try { bumpPackageJsonVersion(src, 'major'); threw = false; } catch { threw = true; }
+  check('any other level throws', threw === true);
+  try { bumpPackageJsonVersion(src); threw = false; } catch { threw = true; }
+  check('no level throws: a drafter always says which', threw === true);
 }
 
-header('bumpPackageJsonPatch — rejects missing version');
+header('bumpPackageJsonVersion: rejects missing version');
 {
   const src = JSON.stringify({ name: 'x' });
   let threw;
-  try { bumpPackageJsonPatch(src); threw = false; } catch { threw = true; }
+  try { bumpPackageJsonVersion(src, 'patch'); threw = false; } catch { threw = true; }
   check('missing version throws', threw === true);
 }
 
@@ -351,7 +370,7 @@ header('syncLockfileVersion — agrees with a package.json patch bump');
   // The invariant preflight.mjs asserts: after a bot bumps package.json, the
   // lockfile's two slots must equal the new version.
   const pkg = JSON.stringify({ name: '@askalf/dario', version: '5.5.70' }, null, 2) + '\n';
-  const { content, after } = bumpPackageJsonPatch(pkg);
+  const { content, after } = bumpPackageJsonVersion(pkg, 'patch');
   const lock = JSON.stringify({ version: '5.5.70', packages: { '': { version: '5.5.70' } } }, null, 2) + '\n';
   const synced = JSON.parse(syncLockfileVersion(lock, after));
   const pkgVersion = JSON.parse(content).version;
@@ -403,10 +422,12 @@ header('auto-draft-drift-fix.mjs end to end: the body matches whether the versio
   // The three label fields bumpTemplateLabels anchors on, at the current ceiling: the shape the
   // drafter sees when the bundled template is one Claude Code version behind.
   const templateAt = (v, extra = { _capturedVersion: '2.1.100' }) => JSON.stringify({ _version: v, _supportedMaxTested: v, _captured: '2026-10-01T00:00:00Z', ...extra, header_values: { 'user-agent': `claude-cli/${v} (external, sdk-cli)` } }, null, 2) + '\n';
-  const draft = (list, changelog, template = templateAt(maxTested)) => {
+  const draft = (list, changelog, template = templateAt(maxTested), entries = {}) => {
     const dir = mkdtempSync(join(tmpdir(), 'drift-draft-'));
     try {
       for (const f of files) { mkdirSync(dirname(join(dir, f)), { recursive: true }); copyFileSync(join(repo, f), join(dir, f)); }
+      if (Object.keys(entries).length) mkdirSync(join(dir, 'changelog.d'));
+      for (const [name, text] of Object.entries(entries)) writeFileSync(join(dir, 'changelog.d', name), text);
       if (list === null) rmSync(join(dir, LIST));
       else if (list !== undefined) writeFileSync(join(dir, LIST), list);
       if (changelog === null) rmSync(join(dir, 'CHANGELOG.md'));
@@ -414,7 +435,7 @@ header('auto-draft-drift-fix.mjs end to end: the body matches whether the versio
       writeFileSync(join(dir, 'report.json'), JSON.stringify({ drift: true, ccVersion: next, pinned: { maxTested }, items: [{ category: 'compat.range', severity: 'medium', message: 'above the range' }] }));
       const r = spawnSync(process.execPath, [join(dir, 'scripts/auto-draft-drift-fix.mjs'), join(dir, 'report.json')], { encoding: 'utf8' });
       const read = (f) => { try { return readFileSync(join(dir, f), 'utf8'); } catch { return null; } };
-      return { out: JSON.parse(r.stdout), list: list === null ? null : readFileSync(join(dir, LIST), 'utf8'), template: read(TEMPLATE), changelog: read('CHANGELOG.md') };
+      return { out: JSON.parse(r.stdout), list: list === null ? null : readFileSync(join(dir, LIST), 'utf8'), template: read(TEMPLATE), changelog: read('CHANGELOG.md'), version: JSON.parse(read('package.json')).version };
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -450,6 +471,16 @@ header('auto-draft-drift-fix.mjs end to end: the body matches whether the versio
     && noAgent.out.prBody.includes('has no `user-agent` value to move') && !noAgent.out.prBody.includes('`user-agent` value and')
     && /captured on Claude Code 2\.1\.100,/.test(noAgent.changelog.split('\n').find((l) => l.includes(`labelled Claude Code ${next}.`)) ?? '')
     && !(noAgent.changelog.split('\n').find((l) => l.includes(`labelled Claude Code ${next}.`)) ?? 'user-agent').includes('user-agent'));
+  // The version: the patch number, or the minor one when an entry the draft folds is named *.minor.md.
+  const at = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).version;
+  const [ma, mi, pa] = at.split('.').map(Number);
+  const fixOnly = draft(undefined, undefined, undefined, { 'fix-a.md': '- **A fix.**\n' });
+  check('an entry waiting: the patch number moves and the entry is folded and staged for deletion',
+    fixOnly.out.fixed === true && fixOnly.version === `${ma}.${mi}.${pa + 1}` && fixOnly.changelog.includes('- **A fix.**') && fixOnly.out.changedFiles.includes('changelog.d/fix-a.md'));
+  const feature = draft(undefined, undefined, undefined, { 'fix-a.md': '- **A fix.**\n', 'feat-b.minor.md': '- **A feature.**\n' });
+  check('an entry named *.minor.md waiting: the minor number moves, and the release heading names that version',
+    feature.out.fixed === true && feature.version === `${ma}.${mi + 1}.0` && feature.changelog.includes(`## [${ma}.${mi + 1}.0] - `) && feature.out.changedFiles.includes('changelog.d/feat-b.minor.md'));
+  check('no entry waiting: the patch number moves', ok.version === `${ma}.${mi}.${pa + 1}`);
   const noTemplate = draft(undefined, undefined, null);
   check('no template file: fixed, nothing staged for it, the body and the reason say there is none', noTemplate.out.fixed === true && !noTemplate.out.changedFiles.includes(TEMPLATE) && noTemplate.template === null && noTemplate.out.prBody.includes(`label was left alone: there is no ${TEMPLATE}.`) && noTemplate.out.reason.includes(`template label left alone: there is no ${TEMPLATE}`));
   const odd = '{"_version":"' + maxTested + '","_capturedVersion":"2.1.100","header_values":{}}\n';

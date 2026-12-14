@@ -27,7 +27,9 @@
 //
 // Runs on pull_request only (a push to master has no diff base to judge).
 // Inputs via env so it is trivially runnable by hand:
-//   BASE_SHA  the PR base branch tip (fetched by the workflow)
+//   BASE_SHA  what the PR merges into; in CI the merge commit's first parent
+//             (fetched by the workflow), not pull_request.base.sha, which
+//             can be older than a release merged since
 //   HEAD_SHA  what to judge — in CI the pull_request MERGE commit Actions
 //             checked out (github.sha), so the diff is "base with this PR
 //             applied", never a stale head against a moved base
