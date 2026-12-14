@@ -30,7 +30,7 @@ import { durableWriteFile } from './durable-write.js';
 import { withAccountLock } from './account-lock.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
-import { codexGrantKey, extractChatGPTAccountId, extractChatGPTSubject } from './codex-identity.js';
+import { codexGrantKey, codexHasGrantTime, compareCodexIdentity, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -316,25 +316,7 @@ export class CodexReauthUnconfirmedError extends Error {
   }
 }
 
-/**
- * How a new sign-in's id token compares with the one a seat stores, on the
- * ChatGPT account (`chatgpt_account_id`, a workspace) and the user (`sub`).
- * 'mismatch': a value both tokens carry differs. 'unconfirmed': the stored
- * token carries a value the new one lacks. 'same': each value the stored token
- * carries, the new one carries too, equal. 'uncompared': the stored token
- * carries neither (a seat stored without one), so nothing is known to compare.
- */
-export type CodexIdentityComparison = 'same' | 'mismatch' | 'unconfirmed' | 'uncompared';
-
-export function compareCodexIdentity(storedIdToken: string | undefined, newIdToken: string | undefined): CodexIdentityComparison {
-  const pairs = [
-    [extractChatGPTAccountId(storedIdToken), extractChatGPTAccountId(newIdToken)],
-    [extractChatGPTSubject(storedIdToken), extractChatGPTSubject(newIdToken)],
-  ];
-  if (pairs.some(([before, after]) => before !== null && after !== null && before !== after)) return 'mismatch';
-  if (pairs.some(([before, after]) => before !== null && after === null)) return 'unconfirmed';
-  return pairs.some(([before]) => before !== null) ? 'same' : 'uncompared';
-}
+export { compareCodexIdentity, type CodexIdentityComparison } from './codex-identity.js';
 
 /**
  * Exchange the code and store the login under `alias`. With `reauth` the alias
@@ -404,6 +386,15 @@ export function codexAccountNeedsRefresh(creds: CodexAccountCredentials): boolea
 }
 
 export async function refreshCodexAccount(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
+  return (await refreshCodexAccountWithCommit(creds)).credentials;
+}
+
+interface CodexRefreshCommit {
+  credentials: CodexAccountCredentials;
+  committedFrom?: CodexAccountCredentials;
+}
+
+async function refreshCodexAccountWithCommit(creds: CodexAccountCredentials): Promise<CodexRefreshCommit> {
   const path = safeAliasPath(creds.alias);
   if (!path) throw new Error(`invalid codex account alias: ${creds.alias}`);
   // Taken and let go before the request: a lock that stays held then stops the refresh before a
@@ -442,16 +433,21 @@ class CodexSeatRemovedError extends Error {
  * token the backend refused, which may have looked good for longer than the
  * new one.
  */
-async function commitCodexRefresh(before: CodexAccountCredentials, updated: CodexAccountCredentials): Promise<CodexAccountCredentials> {
+async function commitCodexRefresh(before: CodexAccountCredentials, updated: CodexAccountCredentials): Promise<CodexRefreshCommit> {
   const path = safeAliasPath(before.alias);
   if (!path) throw new Error(`invalid codex account alias: ${before.alias}`);
   return lockedCodexWrite(before.alias, path, async () => {
     const current = await loadCodexAccount(before.alias);
     if (!current) throw new CodexSeatRemovedError(before.alias);
     const changed = current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken;
-    if (changed && (current.grantedAt !== before.grantedAt || credentialsAreNewer(current, updated))) return current;
+    if (!sameCodexLogin(before, current) || (changed && credentialsAreNewer(current, updated))) {
+      return { credentials: current };
+    }
+    if (['mismatch', 'unconfirmed'].includes(compareCodexIdentity(before.idToken, updated.idToken))) {
+      throw new Error(`codex account ${before.alias}: refresh returned another identity`);
+    }
     await writeCodexFile(path, updated);
-    return updated;
+    return { credentials: updated, committedFrom: current };
   });
 }
 
@@ -647,7 +643,7 @@ export function noteCodexSeatServed(alias: string, sent: { expiresAt: number; gr
  * on disk, holding the seat file's lock, so processes sharing a directory
  * weigh their results against each other's as one process does.
  */
-const inflightRefresh = new Map<string, Promise<CodexAccountCredentials>>();
+const inflightRefresh = new Map<string, Promise<CodexRefreshCommit>>();
 
 /**
  * Return credentials guaranteed fresh enough to send upstream, refreshing (once,
@@ -665,7 +661,7 @@ export async function getFreshCodexAccount(creds: CodexAccountCredentials): Prom
   // the seat in again from another process, or another process refreshed it.
   const stale = refreshFailures.get(creds.alias);
   if (stale && storedSince(creds, stale)) noteRefreshRecovered(creds.alias, 'newer credentials are stored for it');
-  if (codexAccountNeedsRefresh(creds)) return refreshNow(creds);
+  if (codexAccountNeedsRefresh(creds)) return (await refreshNow(creds)).credentials;
   // A token that is not near its expiry is no sign that a remembered failure is
   // over: the backend may have rejected this very token. The failure stays, so
   // the forced refresh after the backend's next 401 waits out
@@ -682,18 +678,38 @@ export async function getFreshCodexAccount(creds: CodexAccountCredentials): Prom
  * a dead refresh token must not become a token-endpoint storm, one per request.
  */
 export async function forceRefreshCodexAccount(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
-  return refreshNow(creds);
+  return (await refreshNow(creds)).credentials;
+}
+
+export async function loadCodexRouteLogin(
+  expected: CodexAccountCredentials,
+  force = false,
+): Promise<CodexAccountCredentials | null> {
+  const current = await loadCodexAccount(expected.alias);
+  if (!current || !sameCodexLogin(expected, current)) return null;
+  const state = codexSeatStatus(current.alias, Date.now(), current);
+  if ((!force || current.accessToken !== expected.accessToken) && !codexAccountNeedsRefresh(current)) {
+    if (!state.lastRefreshError) return current;
+    throw new CodexCredentialsUnavailableError(current.alias, state.lastRefreshError);
+  }
+  const { credentials: fresh, committedFrom } = await refreshNow(current);
+  const legacy = !codexHasGrantTime(current) && extractChatGPTSubject(current.idToken) === null;
+  if (legacy ? !committedFrom || !sameCodexLogin(current, committedFrom) : !sameCodexLogin(current, fresh)) return null;
+  const stored = await loadCodexAccount(expected.alias);
+  if (!stored || !sameCodexLogin(fresh, stored) || codexAccountNeedsRefresh(stored)) return null;
+  if (legacy && (stored.accessToken !== fresh.accessToken || stored.refreshToken !== fresh.refreshToken)) return null;
+  return stored;
 }
 
 /** The refresh itself: one in flight per alias, and a remembered failure short-circuits. */
-async function refreshNow(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
+async function refreshNow(creds: CodexAccountCredentials): Promise<CodexRefreshCommit> {
   const existing = inflightRefresh.get(creds.alias);
   if (existing) return existing;
   const remembered = refreshFailures.get(creds.alias);
   if (remembered && Date.now() < remembered.retryAt) {
     throw new CodexCredentialsUnavailableError(creds.alias, remembered);
   }
-  const p = refreshCodexAccount(creds)
+  const p = refreshCodexAccountWithCommit(creds)
     .then((fresh) => {
       noteRefreshRecovered(creds.alias, 'a refresh succeeded');
       return fresh;
@@ -1143,21 +1159,6 @@ export async function claimCodexSeat(
     },
   };
   return claim;
-}
-
-/**
- * The seat whose cool-down ends first, cooling or not; null with no account.
- *
- * For routing metadata only: which account's models a request may be for.
- * The seat returned may still be cooling, so it is not a seat that can take
- * a request; a caller that dispatches on it must first check the provider
- * (canAttempt) and defer or answer 429 when it is cooling.
- */
-export async function soonestCodexSeat(): Promise<CodexAccountCredentials | null> {
-  const all = await loadAllCodexAccounts();
-  if (all.length === 0) return null;
-  return [...all].sort((a, b) =>
-    codexCooldowns.remainingMs(a.alias) - codexCooldowns.remainingMs(b.alias) || a.alias.localeCompare(b.alias))[0];
 }
 
 /**

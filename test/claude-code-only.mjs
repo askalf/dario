@@ -427,15 +427,15 @@ header('--claude-code-only: held to the provider dispatch picks, not the name');
     const ct = await post(ALIAS_PORT, '/v1/messages/count_tokens', { ...COUNT, model });
     check(`count_tokens aliased to ${p}:claude-example → 403`, refused(ct), show(ct));
   }
-  check('none of the aliased ones went upstream, to Anthropic or to the ChatGPT seat', anthropic.calls === before && codex.responses === codexBefore,
+  // No prefix and no alias: the ChatGPT seat lists this claude-* name, so the
+  // routing decision picks it.
+  const listed = await post(ON_PORT, '/v1/messages', { ...PROBE, model: 'claude-codex-listed' });
+  check('quota probe naming a claude-* model the ChatGPT seat lists → 403', refused(listed), show(listed));
+  const listedCt = await post(ON_PORT, '/v1/messages/count_tokens', { ...COUNT, model: 'claude-codex-listed' });
+  check('count_tokens naming it → 403', refused(listedCt), show(listedCt));
+  check('...saying the exemption is for Anthropic only', (listedCt.json?.error?.message ?? '').includes('sends to Anthropic as written'), listedCt.text.slice(0, 300));
+  check('none went upstream, to Anthropic or to the ChatGPT seat', anthropic.calls === before && codex.responses === codexBefore,
     `anthropic ${before} → ${anthropic.calls}, codex ${codexBefore} → ${codex.responses}`);
-  // No prefix and no alias. The ChatGPT seat lists this claude-* name, and a bare
-  // claude-* name is not routed on a seat's list: it goes to Anthropic as
-  // written, so the exemption holds and the seat is never asked.
-  await served('quota probe naming a claude-* model the ChatGPT seat lists', ON_PORT, '/v1/messages', { ...PROBE, model: 'claude-codex-listed' });
-  check('...goes up as written with max_tokens 1', anthropic.last?.body?.model === 'claude-codex-listed' && anthropic.last?.body?.max_tokens === 1, JSON.stringify(anthropic.last?.body));
-  await served('count_tokens naming it', ON_PORT, '/v1/messages/count_tokens', { ...COUNT, model: 'claude-codex-listed' });
-  check('...and the ChatGPT seat was asked for neither', codex.responses === codexBefore, `codex ${codexBefore} → ${codex.responses}`);
   await served('control: quota probe aliased to claude:claude-sonnet-5', ALIAS_PORT, '/v1/messages', { ...PROBE, model: 'claude-via-claude' });
   check('...goes up as claude-sonnet-5 with max_tokens 1', anthropic.last?.body?.model === 'claude-sonnet-5' && anthropic.last?.body?.max_tokens === 1, JSON.stringify(anthropic.last?.body));
   await served('control: count_tokens aliased to claude:claude-sonnet-5', ALIAS_PORT, '/v1/messages/count_tokens', { ...COUNT, model: 'claude-via-claude' });

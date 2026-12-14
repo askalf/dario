@@ -44,8 +44,9 @@ const stub = createServer(async (req, res) => {
     const alias = req.headers.authorization?.includes('bravo') ? 'bravo' : 'alpha';
     const models = catalogs[alias].map((slug) => ({ slug }));
     catalogReads.push(alias);
-    await onCatalog?.(alias);
-    res.end(JSON.stringify({ models }));
+    const result = await onCatalog?.(alias);
+    if (result === 500) { res.writeHead(500).end(); return; }
+    res.end(JSON.stringify(result === 'malformed' ? {} : { models }));
     return;
   }
   if (!req.url.startsWith('/responses')) { res.writeHead(404).end(); return; }
@@ -86,6 +87,7 @@ const mainOnly = createKey(keys, 'main-only', { models: ['gpt-main'] }).secret;
 const requestedOnly = createKey(keys, 'requested-only', { models: ['gpt-main', 'gpt-review:high'] }).secret;
 const explicitMetered = createKey(keys, 'explicit-metered', { models: ['openai:gpt-review'] }).secret;
 const literalOnly = createKey(keys, 'literal-only', { models: ['gpt-main:high'] }).secret;
+const unrestricted = createKey(keys, 'unrestricted', {}).secret;
 const both = createKey(keys, 'both', { models: ['gpt-main', 'gpt-review', 'gpt-review:high'] }).secret;
 writeKeysFile(join(home, '.dario', 'keys.json'), keys);
 const port = await freePort();
@@ -171,22 +173,66 @@ try {
   catalogs.bravo = ['gpt-main'];
   accounts.noteCodexDecline('alpha', 60_000);
   catalogReads.length = 0;
-  check('a cooling undiscovered seat leaves GPT ownership uncertain', await request(both, null, 'unknown cooldown', 'gpt-review'), 503);
-  check('the uncertain request spends neither inference nor metadata on the cooling seat',
-    [seen.length, metered, catalogReads.includes('alpha')], [0, 0, false]);
+  check('a cooling seat is read before deciding ownership', await request(both, null, 'cold cooldown', 'gpt-review'), 200);
+  check('the verified negative goes to metered without a model call to the cooling seat',
+    [seen.length, metered, catalogReads.includes('alpha')], [0, 1, true]);
+  catalogReads.length = 0;
   check('an explicitly requested metered route still accepts the request', await request(
-    explicitMetered, null, 'explicit meter with unknown catalogs', 'openai:gpt-review',
+    explicitMetered, null, 'explicit meter with cool seat', 'openai:gpt-review',
   ), 200);
-  check('explicit meter skips catalog probes', [metered, catalogReads.includes('alpha')], [1, false]);
+  check('explicit meter skips catalog reads', [metered, catalogReads], [2, []]);
   metered = 0;
   process.env.DARIO_CODEX_ACCOUNT = 'alpha';
   catalogs.bravo = ['gpt-review'];
   backend.clearCodexModelCache();
+  onCatalog = (alias) => alias === 'alpha' ? 500 : undefined;
   check('an unavailable pin catalog returns 503 before any model call', await request(both, null, 'pin unknown', 'gpt-review'), 503);
   check('pin uncertainty calls no provider', [seen.length, metered], [0, 0]);
   delete process.env.DARIO_CODEX_ACCOUNT;
   accounts.clearCodexDecline('alpha');
   catalogs.bravo = ['gpt-main'];
+
+  onCatalog = undefined;
+  backend.clearCodexModelCache();
+  catalogs.alpha = ['gpt-main'];
+  process.env.DARIO_CODEX_ACCOUNT = 'alpha';
+  accounts.noteCodexDecline('alpha', 60_000);
+  check('a cooling pin can forward directly if its own list fits', await request(both, null, 'live cooling pin'), 200);
+  check('the pinned seat received the request', seen.pop()?.auth, 'Bearer stub-alpha-1');
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  await rm(join(dir, 'bravo.json'));
+  accounts.noteCodexDecline('alpha', 60_000);
+  check('a cooling sole seat can forward when no provider fallback is armed',
+    await request(both, null, 'live cooling sole seat'), 200);
+  check('the sole seat received the request', seen.pop()?.auth, 'Bearer stub-alpha-1');
+  await save('bravo');
+
+  backend.clearCodexModelCache();
+  onCatalog = (alias) => alias === 'alpha' ? 'malformed' : undefined;
+  check('a malformed cold catalog is not evidence of a verified negative', await request(both, null, 'malformed catalog', 'gpt-review'), 503);
+  check('malformed catalog does not allow metered dispatch', metered, 0);
+
+  onCatalog = undefined;
+  backend.clearCodexModelCache();
+  catalogs.alpha = ['gpt-review'];
+  await backend.getCodexModelSlugs(seat('alpha'));
+  await backend.getCodexModelSlugs(seat('bravo'));
+  const now = Date.now;
+  Date.now = () => now() + 11 * 60_000;
+  onCatalog = (alias) => alias === 'alpha' ? 500 : undefined;
+  accounts.noteCodexDecline('alpha', 60_000);
+  try {
+    check('a same-login stale positive retains subscription ownership while cooling',
+      await request(both, null, 'stale positive while cooling', 'gpt-review'), 429);
+    check('a same-login stale negative lets unrelated metered traffic through',
+      await request(unrestricted, null, 'stale negative after catalog outage', 'gpt-4o'), 200);
+    check('only the unrelated request reached the meter', [seen.length, metered], [0, 1]);
+  } finally {
+    Date.now = now;
+    accounts.clearCodexDecline('alpha');
+    metered = 0;
+    catalogs.alpha = ['gpt-main'];
+  }
 
   backend.clearCodexModelCache();
   onCatalog = async (alias) => {
@@ -223,6 +269,15 @@ try {
     check(`${shape}: a replacement login during authentication returns local 503`,
       await request(both, null, `auth changes the login ${shape}`, 'gpt-main', null, native), 503);
     check(`${shape}: only the original login received model input`, seen.map(({ auth }) => auth), ['Bearer stub-alpha-1']);
+    await writeFile(join(dir, 'alpha.json'), JSON.stringify({ ...seat('alpha'), grantedAt: undefined }));
+    accounts._resetCodexRefreshFailuresForTest();
+    backend.clearCodexModelCache();
+    seen.length = 0;
+    onRefresh = undefined;
+    check(`${shape}: a successful locked refresh of an unchanged legacy token pair can retry`,
+      await request(both, null, `same legacy login refresh ${shape}`, 'gpt-main', null, native), 200);
+    check(`${shape}: the retry only used the credentials committed for the same seat`,
+      seen.map(({ auth }) => auth), ['Bearer stub-alpha-1', 'Bearer stub-alpha-refreshed']);
     rejectAlphaAuth = false;
   }
   accounts._resetCodexPoolForTest();
@@ -234,6 +289,26 @@ try {
   seen.length = 0;
   check('a refusal does not widen eligibility from a literal to a base slug', await request(literalOnly, null, 'no wider retry', literal), 429);
   check('the base-only peer did not receive the declined request', seen.map(({ auth }) => auth), ['Bearer stub-alpha-1']);
+  for (const warm of [true, false]) {
+    await backend._codexBackgroundListReadsSettled();
+    accounts._resetCodexPoolForTest();
+    backend.clearCodexModelCache();
+    await backend.getCodexModelSlugs(seat('alpha'));
+    if (warm) await backend.getCodexModelSlugs(seat('bravo'));
+    let releasePeer;
+    const pendingPeer = new Promise((resolve) => { releasePeer = resolve; });
+    onCatalog = async (alias) => { if (alias === 'bravo' && !warm) await pendingPeer; };
+    onAlphaDecline = async () => {
+      releasePeer();
+      await backend._codexBackgroundListReadsSettled();
+    };
+    seen.length = 0;
+    const temperature = warm ? 'warm' : 'cold';
+    check(`a ${temperature} peer can serve the base model after a quota refusal`,
+      await request(unrestricted, null, `${temperature} base on decline`, literal, null), 200);
+    check(`the ${temperature} peer gets its own model name and effort`,
+      seen.map(({ model, effort }) => [model, effort]), [[literal, undefined], ['gpt-main', 'high']]);
+  }
   check('all requests stayed offline', outbound, []);
 } finally {
   stub.close();

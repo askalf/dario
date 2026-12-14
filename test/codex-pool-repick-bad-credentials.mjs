@@ -213,7 +213,7 @@ header('cold peer catalogs are read once and their model stays in the subscripti
   backend.clearCodexModelCache();
   state.reads.length = 0;
   state.seen.length = 0;
-  const results = await Promise.all([ask('cold one', BRAVO_ONLY), ask('cold two', BRAVO_ONLY)]);
+  const results = await Promise.all([askChat(BRAVO_ONLY), askChat(BRAVO_ONLY)]);
   check('both cold requests are served by the listing seat', results.every(({ status }) => status === 200)
     && state.seen.length === 2 && state.seen.every(({ alias }) => alias === 'bravo'), JSON.stringify(state.seen));
   check('concurrent discovery reads each list once', [...state.reads].sort().join(',') === SEATS.join(','), state.reads);
@@ -284,6 +284,32 @@ header('comparison targets discover the fitting subscription seat without bindin
   check('a compare target available only on bravo is served by bravo', compare.side?.status === 200
     && state.seen.at(-1)?.alias === 'bravo', JSON.stringify(compare));
   check('compare left no binding or seat held', loadsBinding('compare without a binding') === null && idleEverywhere(), loads());
+}
+
+header('two unpinned seats refresh their stale catalogs before billing')
+{
+  await backend._codexBackgroundListReadsSettled();
+  accounts._resetCodexPoolForTest();
+  accounts._resetCodexRefreshFailuresForTest();
+  backend.clearCodexModelCache();
+  await writeSeat('alpha');
+  await writeSeat('bravo');
+  await backend.getCodexModelSlugs(seat('alpha', SIX_HOURS));
+  await backend.getCodexModelSlugs(seat('bravo', SIX_HOURS));
+  const name = 'gpt-stale-peer';
+  CATALOGS.bravo.push(name);
+  const now = Date.now;
+  Date.now = () => now() + 11 * 60_000;
+  const before = state.apiKeyBackendHits;
+  try {
+    const result = await askChat(name);
+    check('a newly listed peer model goes to its subscription, not the meter',
+      result.status === 200 && state.seen.at(-1)?.alias === 'bravo' && state.apiKeyBackendHits === before, result.status);
+  } finally {
+    Date.now = now;
+    CATALOGS.bravo.pop();
+    backend.clearCodexModelCache();
+  }
 }
 
 header('an exact warm route does not wait for an unrelated catalog read');
@@ -389,8 +415,8 @@ header('cold credentials failures preserve explicit provider precedence');
   check('explicit ChatGPT gets a credentials error without an available catalog',
     failed.status === 503 && failed.body.includes('alpha') && state.seen.length === 0 && state.apiKeyBackendHits === meteredBefore);
   const ordinary = await askChat(BASE);
-  check('an ordinary GPT model with unavailable catalogs stops locally', ordinary.status === 503 && state.apiKeyBackendHits === meteredBefore);
-  check('an explicit metered model still routes there', (await askChat(`openai:${BASE}`)).status === 500 && state.apiKeyBackendHits === meteredBefore + 1);
+  check('cold seats whose credentials cannot load do not block the configured API route', ordinary.status === 500 && state.apiKeyBackendHits === meteredBefore + 1);
+  check('an explicit metered model still routes there', (await askChat(`openai:${BASE}`)).status === 500 && state.apiKeyBackendHits === meteredBefore + 2);
   check('no seat was bound or held', loadsBinding('check subscription ownership') === null && idleEverywhere(), loads());
   check('all discovery and forwarding stayed offline', outbound.length === 0, outbound.join(', '));
 }
