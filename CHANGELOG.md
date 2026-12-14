@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.29.8] - 2026-12-14
+
+- **The image smoke and the fuzzing are scoped against the master a PR merges into.** Two more CI steps read the base commit recorded on the pull request, which can be older than master: the one that decides whether a PR owes the Docker image smoke, and the one that decides whether it is fuzzed. A diff from that commit lists what master changed since, and misses a file master changed since that the PR puts back as it was, so such a PR skipped the smoke or the fuzzing. Both now diff GitHub's test merge against its first parent, as the changelog check does since #2073.
+
 ## [6.29.7] - 2026-12-14
 
 - **Only a release PR changes the version now, ours included.** CI's release-authority check failed a version bump only in an outside contributor's fork PR. It now fails any PR that changes the version in `package.json` or `package-lock.json`, or adds a release heading to `CHANGELOG.md`, unless its head is a release branch in this repository: the daily release PR's, a drift bot's, or one made by hand on a branch named `release-*`. The version bump advice comment no longer asks our own PRs for a bump: it tells a PR that changes shipping code that the daily release PR ships it, and a PR that bumps to take the bump out.
