@@ -151,7 +151,10 @@ header('ci.yml step, in bash on a scratch merge commit');
   check('the step judges the merge commit against its first parent, and not the event base',
     ciStep.includes('parents="$(git cat-file -p "$MERGE_SHA" |') && ciStep.includes('read -r base head more <<< "$parents"')
       && ciStep.includes('git fetch --no-tags --depth=1 origin "$base"') && ciStep.split(CALL).length === 2
-      && !ci.slice(ci.indexOf('- name: release authority')).split('\n      - ')[0].includes('pull_request.base.sha'), ciStep);
+      && !ci.slice(ci.indexOf('- name: release authority')).split('\n      - ')[0].includes('pull_request.base.sha')
+      // runStep below hands the script the merge commit itself, so the workflow's binding is
+      // checked here: a step that lost it, or named the PR's head, would fail every pull request.
+      && ci.slice(ci.indexOf('- name: release authority')).split('\n      - ')[0].includes('MERGE_SHA: ${{ github.sha }}'), ciStep);
   const root = await mkdtemp(join(tmpdir(), 'dario-release-authority-ci-'));
   const g = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=master', '-c', 'commit.gpgsign=false', ...a], { cwd, encoding: 'utf-8' });
   const sha = (cwd, rev) => g(cwd, 'rev-parse', rev).stdout.trim();
