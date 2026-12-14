@@ -61,6 +61,8 @@ export interface DarioConfig {
   hybridTools?: boolean;
   mergeTools?: boolean;
   noAutoDetect?: boolean;
+  /** Refuse model requests without a Claude Code billing line (claude-code-only.ts, dario#2039). */
+  claudeCodeOnly?: boolean;
 
   // Fingerprint / TLS
   strictTls?: boolean;
@@ -212,6 +214,7 @@ export function defaultConfig(): DarioConfig {
     hybridTools: false,
     mergeTools: false,
     noAutoDetect: false,
+    claudeCodeOnly: false,
     strictTls: false,
     strictTemplate: false,
     noLiveCapture: false,
@@ -428,7 +431,7 @@ function sanitize(parsed: Record<string, unknown>): DarioConfig {
 
   for (const k of ['passthrough', 'preserveTools', 'hybridTools', 'mergeTools',
                    'noAutoDetect', 'strictTls', 'strictTemplate', 'noLiveCapture',
-                   'drainOnClose', 'stealth', 'preserveOrchestrationTags'] as const) {
+                   'drainOnClose', 'stealth', 'preserveOrchestrationTags', 'claudeCodeOnly'] as const) {
     const v = pickBool(k);
     // Each `k` is a literal boolean-typed field on DarioConfig (verified
     // by the `as const` tuple type above), so the assignment is sound

@@ -24,29 +24,8 @@ export function isOlderThan(a, b) {
   return false;
 }
 
-/**
- * Patch the `maxTested` property inside a TypeScript source string.
- * Matches `maxTested: 'X.Y.Z'` or `maxTested: "X.Y.Z"` (either quote
- * style) and replaces with the new version. Returns:
- *
- *   { patched: string | null, before: string | null, after: string }
- *
- * `patched === null` when:
- *   - No `maxTested` property exists in the source (surrounding shape drifted)
- *   - The current value is NOT older than the requested new value
- *     (guard against moving backward or redundant writes)
- */
-export function patchMaxTested(source, _oldVersionFromReport, newVersion) {
-  const re = /(\bmaxTested\s*:\s*['"])([^'"]+)(['"])/;
-  const m = re.exec(source);
-  if (!m) return { patched: null, before: null, after: newVersion };
-  const before = m[2];
-  if (!isOlderThan(before, newVersion)) {
-    return { patched: null, before, after: newVersion };
-  }
-  const patched = source.replace(re, `$1${newVersion}$3`);
-  return { patched, before, after: newVersion };
-}
+// patchMaxTested lives in _max-tested-source.mjs, beside the reader the gates use, so a bump
+// lands where they read it.
 
 /**
  * The release note for a maxTested bump. One wording, whichever PR carries
@@ -105,17 +84,33 @@ export function bumpPatch(version) {
 }
 
 /**
- * Parse a package.json string, bump its `version` field's patch
- * component, return the updated JSON string. Preserves the original
- * object shape and two-space indentation (dario's package.json
- * convention). Throws if `version` isn't present or isn't parseable.
+ * Bump an x.y.z version's middle number by 1 and set the last to 0:
+ * `6.29.5` to `6.30.0`. Pure. Rejects anything that is not three numbers.
  */
-export function bumpPackageJsonPatch(pkgJsonString) {
+export function bumpMinor(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(version));
+  if (!m) throw new Error(`not an x.y.z version: ${version}`);
+  return `${m[1]}.${Number(m[2]) + 1}.0`;
+}
+
+/**
+ * Parse a package.json string, bump its `version` field at `level`
+ * (`patch`: bumpPatch; `minor`: bumpMinor), return the updated JSON
+ * string with the versions before and after. Preserves the original
+ * object shape and two-space indentation (dario's package.json
+ * convention). Throws if `version` isn't present or isn't parseable, or
+ * on any other level. The drafters pass releaseLevel
+ * (changelog-fragments.mjs) of the entries they fold.
+ */
+export function bumpPackageJsonVersion(pkgJsonString, level) {
   const pkg = JSON.parse(pkgJsonString);
   if (typeof pkg.version !== 'string') {
     throw new Error('package.json has no version field');
   }
-  const newVersion = bumpPatch(pkg.version);
+  let newVersion;
+  if (level === 'patch') newVersion = bumpPatch(pkg.version);
+  else if (level === 'minor') newVersion = bumpMinor(pkg.version);
+  else throw new Error(`level must be patch or minor, got: ${level}`);
   pkg.version = newVersion;
   // Preserve trailing newline — dario's package.json has one.
   return {

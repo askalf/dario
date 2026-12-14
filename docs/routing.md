@@ -29,19 +29,44 @@ with `dario proxy --no-claude-auth`.
 
 On a direct MiniMax endpoint, model `minimax` on `/v1/chat/completions` selects
 `MiniMax-M3.1-Flash`; on a custom gateway, `minimax` is that gateway's own model id and the request goes to the gateway with the name unchanged.
-Direct endpoints advertise `MiniMax-M3.1-Flash` followed by `MiniMax-M3` in
-`/v1/models`; either full ID routes directly. Use `minimax:<model>` for an
+Direct endpoints list `MiniMax-M3.1-Flash`, `MiniMax-M4`, and `MiniMax-M3`
+in that order in `/v1/models`. All three full IDs route directly. Use `minimax:<model>` for an
 explicit legacy or custom ID, or `--model=minimax:MiniMax-M3.1-Flash` for a server-wide Flash
 override. Custom gateways retain their own IDs and are not assigned a direct
 MiniMax catalog. This API-key route supports Chat Completions, not Messages.
 
-Request fields and streamed responses pass through unchanged. Flash defaults
-to adaptive thinking and `reasoning_effort: "max"` upstream; it accepts `low`,
-`medium`, `high`, `xhigh`, and `max`. Do not send `thinking.type: "disabled"`,
-`reasoning_effort: "none"`, `service_tier`, or `reasoning_split: false` to Flash.
-M3 also accepts disabled thinking. The proxy does not rewrite explicit settings
+Request fields and streamed responses pass through unchanged. M4 and Flash use
+adaptive thinking and default to `reasoning_effort: "max"`. Both accept `low`,
+`medium`, `high`, `xhigh`, and `max`. Both return HTTP 400 for
+`thinking.type: "disabled"` or `reasoning_effort: "none"`. For Flash, also omit
+`service_tier` and `reasoning_split: false`. M3 accepts disabled thinking. The proxy does not rewrite explicit settings
 or remove image/video content parts, tool calls, or reasoning history.
 See the [MiniMax API reference](https://platform.minimax.io/docs/api-reference/text-openai-api).
+
+## Adding a provider
+
+An OpenAI-compatible provider is one entry in `BACKEND_PRESETS` (`src/backend-presets.ts`). Four things are read from the entry: the `<name>:` prefix, the base URL `dario backend add <name>` saves, the `/v1/models` catalog and the line in `dario backend add`'s usage. Two stay outside it. A preset with no `baseUrl`, and any name the table does not list, saves OpenAI's URL from `FALLBACK_BASE_URL` in the same file, not from the `openai` entry. And `dario backend list` with nothing configured prints its own examples, OpenRouter and Groq among them.
+
+| Field | Gives |
+|---|---|
+| `name` | `dario backend add <name>` and the `<name>:<model>` prefix. The prefix sends a request to the saved compatible backend; it does not pick the host |
+| `prefixAliases` | more prefixes with the same route |
+| `baseUrl` | the URL `dario backend add <name>` saves without `--base-url`. Leave it out and the name saves OpenAI's URL, as any unlisted name does |
+| `regions` | more `backend add` names for another endpoint of the same provider (`minimax-cn`). A region name is not a prefix |
+| `catalog` | models a direct endpoint serves: listed in `/v1/models` under `owner`, routed bare when they match `bareModel`, and with `shorthand` the bare model `<name>` picks the first. It applies only on `baseUrl`, a region's URL or one in `alsoDirect`, so a custom gateway keeps its own model ids |
+| `example` | the line `dario backend add` prints in its usage |
+
+An entry for a provider whose model ids are its own and that publishes no fixed catalog needs a name, a base URL and a usage line:
+
+```ts
+{
+  name: 'example',
+  baseUrl: 'https://api.example.com/v1',
+  example: 'dario backend add example --key=<api-key>',
+},
+```
+
+`test/backend-presets.mjs` checks every entry: names, aliases and regions unique, lower case and not a built-in prefix (`claude`, `anthropic`, `codex`, `chatgpt`); URLs `https` with no trailing slash; a catalog non-empty, with a `bareModel` that every listed model matches and that carries no `g` or `y` flag (one regex serves every request, so it must keep no `lastIndex`), and reached from the entry's own URLs. Add the new prefix to its routing pins, and its usage line to the usage pin, then a doc section like the MiniMax one above. Accounts that sign in instead of taking a key (Codex, [Grok](grok.md), [Antigravity](antigravity.md)) are routes of their own, not presets.
 
 ---
 

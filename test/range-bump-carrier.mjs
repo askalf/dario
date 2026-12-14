@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SUPPORTED_CC_RANGE } from '../dist/live-fingerprint.js';
 import {
   isPlainVersion, maxTestedOf, carriesRange, pickCarrier, runFor, awaitRun, runTitleFor, RANGE_FILE, TEMPLATE_WATCH,
   pickBinary, wireVersionOf, openWireIssueCount, mayCarry, WIRE_DRIFT_LABEL, WIRE_DRIFT_TITLE_PREFIX,
@@ -31,11 +32,16 @@ const source = (v) => `export const SUPPORTED_CC_RANGE = {\n  min: '1.0.0',\n  m
 header('maxTested as a branch claims it');
 {
   check('read from the source text', maxTestedOf(source('2.1.323')) === '2.1.323');
-  check('either quote style', maxTestedOf('maxTested: "2.1.9"') === '2.1.9');
+  check('either quote style', maxTestedOf('export const SUPPORTED_CC_RANGE = { min: "1.0.0", maxTested: "2.1.9" } as const;') === '2.1.9');
   check('no maxTested line: null', maxTestedOf('export const X = 1;') === null);
-  check('a value that is not x.y.z: null', maxTestedOf("maxTested: '2.1.323-beta.1'") === null && maxTestedOf("maxTested: 'latest'") === null);
+  check('a value that is not x.y.z: null', maxTestedOf(source('2.1.323-beta.1')) === null && maxTestedOf(source('latest')) === null);
   check('not a string: null', maxTestedOf(null) === null && maxTestedOf(undefined) === null);
   check('the file it is read from is the one that defines it', readFileSync(join(REPO, RANGE_FILE), 'utf8').includes('SUPPORTED_CC_RANGE') && maxTestedOf(readFileSync(join(REPO, RANGE_FILE), 'utf8')) !== null);
+  // The gates read the claim from the text, before any build. Here, after one, the text's claim
+  // has to be the value the module exports: a source the read takes one way and the compiler
+  // another fails this required suite.
+  check('the text reads as the built module exports', maxTestedOf(readFileSync(join(REPO, RANGE_FILE), 'utf8')) === SUPPORTED_CC_RANGE.maxTested,
+    `${maxTestedOf(readFileSync(join(REPO, RANGE_FILE), 'utf8'))} vs ${SUPPORTED_CC_RANGE.maxTested}`);
 
   check('the version itself is carried', carriesRange(source('2.1.323'), '2.1.323'));
   check('a newer claim carries it too', carriesRange(source('2.1.324'), '2.1.323') && carriesRange(source('2.2.0'), '2.1.323'));
@@ -46,6 +52,54 @@ header('maxTested as a branch claims it');
   check('isPlainVersion', isPlainVersion('2.1.323') && !isPlainVersion('v2.1.323') && !isPlainVersion('2.1.323 ') && !isPlainVersion(2));
   check('a trailing newline, or a second line, is not a plain version', !isPlainVersion('2.1.323\n') && !isPlainVersion('2.1.323\r\n') && !isPlainVersion('2.1.323\n2.1.324') && !isPlainVersion('\n2.1.323'));
   check('and such a value carries nothing and picks nothing', !carriesRange(source('2.1.323'), '2.1.323\n') && pickBinary(['/usr/bin/claude'], () => '2.1.323\n', '2.1.323\n') === null);
+}
+
+header('maxTested is read only from the one declaration');
+{
+  const decl = (body, tail = ' as const;') => `export const SUPPORTED_CC_RANGE = {\n${body}\n}${tail}\n`;
+  const plain = decl("  min: '1.0.0',\n  maxTested: '2.1.346',");
+  check('the declaration, `as const` and a trailing comma', maxTestedOf(plain) === '2.1.346');
+  check('no trailing comma, no `as const`', maxTestedOf(decl("  min: '1.0.0',\n  maxTested: '2.1.346'", ';')) === '2.1.346');
+  check('on one line, and in a CRLF file',
+    maxTestedOf("export const SUPPORTED_CC_RANGE = { min: '1.0.0', maxTested: '2.1.346' } as const;") === '2.1.346' && maxTestedOf(plain.replace(/\n/g, '\r\n')) === '2.1.346');
+  // #2057's review: the first `maxTested: '...'` in the text was an old value left in a comment.
+  check('an old claim in a line comment above is not read', maxTestedOf(`// maxTested: '2.1.341'\n${plain}`) === '2.1.346');
+  check('nor in a block comment above', maxTestedOf(`/* maxTested: '2.1.341' */\n${plain}`) === '2.1.346');
+  check('the doc comment over the real declaration is not read', maxTestedOf(`/**\n * - \`maxTested\`: the newest\n * maxTested: '9.9.9'\n */\n${plain}`) === '2.1.346');
+  check('nor another object that has the key, nor a read of the name',
+    maxTestedOf(`const other = { maxTested: '9.9.9' };\n${plain}const range = { min: SUPPORTED_CC_RANGE.min, maxTested: SUPPORTED_CC_RANGE.maxTested };\n`) === '2.1.346');
+  // The read is no parser: it counts the declaring words in the raw text and knows one way to
+  // write the statement. What does not fit is null, and every caller fails on null.
+  check('the declaring words twice: null, whether the second is code, a comment or a string',
+    maxTestedOf(`${plain}${plain}`) === null
+      && maxTestedOf(`// export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };\n${plain}`) === null
+      && maxTestedOf(`/* export const SUPPORTED_CC_RANGE moved */\n${plain}`) === null
+      && maxTestedOf(`${plain}const example = "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.341' };";\n`) === null);
+  check('a comment inside the braces: null',
+    maxTestedOf(decl("  min: '1.0.0',\n  // maxTested: '2.1.341',\n  maxTested: '2.1.346',")) === null
+      && maxTestedOf(decl("  min: '1.0.0', /* maxTested: '2.1.341', */ maxTested: '2.1.346',")) === null);
+  check('a key written twice: null', maxTestedOf(decl("  maxTested: '2.1.341',\n  maxTested: '2.1.346',")) === null);
+  check('a quoted key, a shorthand entry, a computed key or a spread: null',
+    [decl("  min: '1.0.0',\n  'maxTested': '2.1.346',"), `const maxTested = '2.1.346';\n${decl("  min: '1.0.0',\n  maxTested,")}`,
+      decl("  maxTested: '2.1.341',\n  ['max' + 'Tested']: '2.1.346',"), decl("  ...OTHER,\n  maxTested: '2.1.341',")].every((s) => maxTestedOf(s) === null));
+  check('a value that is not a quoted string with no escape in it: null',
+    [decl("  min: '1.0.0',\n  maxTested: `2.1.346`,"), decl("  min: '1.0.0',\n  maxTested: VERSION,"), decl("  min: '1.0.0',\n  maxTested: '2.1.\\x33',"),
+      decl("  min: '1.0.0',\n  maxTested: '2.1.' + '346',")].every((s) => maxTestedOf(s) === null));
+  check('a nested object, an empty entry, or no maxTested entry: null',
+    [decl("  min: '1.0.0',\n  extra: { a: 'b' },\n  maxTested: '2.1.346',"), decl("  min: '1.0.0',,\n  maxTested: '2.1.346',"), decl("  min: '1.0.0',")].every((s) => maxTestedOf(s) === null));
+  check('a declaration that is not exported, or one under another name: null',
+    maxTestedOf("const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' };") === null && maxTestedOf("export const SUPPORTED_CC_RANGE_2 = { maxTested: '2.1.346' };") === null);
+  // #2061's reviews: an initializer that went on past the literal exported another object.
+  const newer = "const newer = { min: '1.0.0', maxTested: '2.1.400' };\n";
+  check('the object literal must be the whole initializer: anything that goes on after its } is null',
+    [`${newer}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }.maxTested ? newer : newer;\n`,
+      `${newer}export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } && newer;\n`,
+      "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }, other = 1;\n",
+      "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } as const as unknown as { maxTested: string };\n",
+      "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' } satisfies object;\n"].every((s) => maxTestedOf(s) === null));
+  check('another way to write the statement is null too: a type annotation, no semicolon, a wrapping call',
+    ["export const SUPPORTED_CC_RANGE: Range = { min: '1.0.0', maxTested: '2.1.346' };\n", "export const SUPPORTED_CC_RANGE = { maxTested: '2.1.346' }\n",
+      "export const SUPPORTED_CC_RANGE = Object.freeze({ maxTested: '2.1.346' });\n"].every((s) => maxTestedOf(s) === null));
 }
 
 header('the rebake PR that carries the bump');
@@ -306,7 +360,7 @@ header('the workflows hold the design together');
   check('the flag is passed to the release prep', step.includes('new_version=$(node scripts/rebake-release-prep.mjs "${carry[@]}")'));
   const known = ['upstream=$(node -p', 'wire_exit=$?', 'cc_version=$(node -p "require(\'./src/cc-template-data.json\')._version")'];
   check('the upstream check, the wire-drift check and the baked version are all known by then', known.every((k) => step.indexOf(k) > 0 && step.indexOf(k) < decide), known.map((k) => step.indexOf(k)).join(','));
-  check('the files the bump changes are staged', /git add src\/cc-template-data\.json package\.json package-lock\.json CHANGELOG\.md src\/live-fingerprint\.ts test\/compat-pinned\.json\n/.test(rebake ?? ''));
+  check('the files the bump changes are staged, with the changelog.d entries it folded', /git add src\/cc-template-data\.json package\.json package-lock\.json CHANGELOG\.md src\/live-fingerprint\.ts test\/compat-pinned\.json changelog\.d\n/.test(rebake ?? ''));
   check('the step is told whether a CC version PR is open', (rebake ?? '').includes('RANGE_PR_OPEN: ${{ steps.range_pr.outputs.open }}'));
 
   const label = stepOf(template, 'Label-sync + open PR');

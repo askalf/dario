@@ -46,10 +46,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   isOlderThan,
-  patchMaxTested,
   syncLockfileVersion,
   appendUnreleased,
-  bumpPackageJsonPatch,
+  bumpPackageJsonVersion,
   promoteUnreleased,
   buildPrBody,
   addPinnedVersion,
@@ -57,7 +56,9 @@ import {
   labelNote,
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
+import { patchMaxTested } from './_max-tested-source.mjs';
 import { compareRelease } from './_cc-release.mjs';
+import { planFragmentFold, applyFragmentFold, releaseLevel } from './changelog-fragments.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -155,6 +156,23 @@ if (!patched) {
   process.exit(0);
 }
 
+// Entries waiting in changelog.d/ ship in this release. Read and check them,
+// and compute the changelog with them folded under `## [Unreleased]`, before
+// any file is written: one the fold refuses stops the draft with the tree as
+// it was (a release that drops a note is worse than none).
+const changelogPath = join(repoRoot, 'CHANGELOG.md');
+let fold;
+try {
+  fold = planFragmentFold(changelogPath, { missingOk: true });
+} catch (err) {
+  emit({
+    fixed: false,
+    changedFiles: [],
+    reason: `could not fold changelog.d into CHANGELOG.md: ${(err instanceof Error ? err.message : String(err))}`,
+  });
+  process.exit(1);
+}
+
 writeFileSync(absPath, patched, 'utf-8');
 
 // Carry the bundled template's version label along. The label (`_version`,
@@ -193,7 +211,8 @@ try {
   labelSkipped = err && err.code === 'ENOENT' ? `there is no ${templateRel}` : (err instanceof Error ? err.message : String(err));
 }
 
-// Bump package.json's patch version. The downstream `cc-drift-auto-
+// Bump package.json's version: the patch number, or the minor one when an
+// entry the fold ships is named `*.minor.md` (releaseLevel). The downstream `cc-drift-auto-
 // release.yml` workflow fires on merge of this PR, reads the bumped
 // version from master, and tags + cuts the GitHub release from it —
 // which triggers the existing publish workflow on release:published.
@@ -203,7 +222,7 @@ const pkgPath = join(repoRoot, 'package.json');
 let packageBumpResult = null;
 try {
   const pkgSource = readFileSync(pkgPath, 'utf-8');
-  packageBumpResult = bumpPackageJsonPatch(pkgSource);
+  packageBumpResult = bumpPackageJsonVersion(pkgSource, releaseLevel(fold.deletions));
   writeFileSync(pkgPath, packageBumpResult.content, 'utf-8');
 } catch (err) {
   emit({
@@ -238,13 +257,9 @@ try {
 //      the top-of-file HTML comment since v3.31.10).
 //   2. Append the drift-fix bullet under the NEW version heading, so
 //      a reader of the released changelog sees the one-line summary.
-const changelogPath = join(repoRoot, 'CHANGELOG.md');
-let changelog;
-try {
-  changelog = readFileSync(changelogPath, 'utf-8');
-} catch {
-  changelog = '';
-}
+// The changelog planned above, with the waiting entries folded (empty when
+// CHANGELOG.md is missing).
+const changelog = fold.text;
 
 const today = new Date().toISOString().slice(0, 10);
 const promoted = promoteUnreleased(changelog, newDarioVersion, today);
@@ -260,11 +275,10 @@ const changelogUpdated = appendUnreleased(
 );
 // An unreadable CHANGELOG.md, or one without a `## [Unreleased]` heading, gets no entry; the PR body
 // and changedFiles follow whether the entry was written.
-let changelogWritten = false;
-if (changelogUpdated !== changelog) {
-  writeFileSync(changelogPath, changelogUpdated, 'utf-8');
-  changelogWritten = true;
-}
+// applyFragmentFold writes the changelog and deletes the entry files, which
+// changedFiles lists so the workflow stages the deletions.
+const changelogWritten = changelogUpdated !== fold.before;
+const foldedFragments = applyFragmentFold(fold, changelogUpdated);
 
 // Add the new version to test/compat-pinned.json: the range case reads maxTested itself, so it
 // still passes with the bump reverted, and only a case naming the version catches that. A file that
@@ -296,14 +310,14 @@ emit({
   prTitle,
   prBody,
   newDarioVersion,
-  changedFiles: [targetFile, labelBefore !== null ? templateRel : '', 'package.json', 'package-lock.json', changelogWritten ? 'CHANGELOG.md' : '', pinnedListChanged ? pinnedListRel : ''].filter(Boolean),
+  changedFiles: [targetFile, labelBefore !== null ? templateRel : '', 'package.json', 'package-lock.json', changelogWritten ? 'CHANGELOG.md' : '', ...foldedFragments, pinnedListChanged ? pinnedListRel : ''].filter(Boolean),
   reason: `auto-patched maxTested ${before} to ${after}, bumped dario ${packageBumpResult.before} to ${newDarioVersion}`
     + (labelBefore !== null ? `, template label ${labelBefore} to ${ccVersion}` : `; template label left alone: ${labelSkipped}`),
 });
 process.exit(0);
 
 // ──────────────────────────────────────────────────────────────────
-// isOlderThan / patchMaxTested / appendUnreleased / buildPrBody /
-// addPinnedVersion live in
-// _drift-patch-helpers.mjs so the test can import them without
-// running this file's top-level "read argv + patch files" chain.
+// isOlderThan / appendUnreleased / buildPrBody / addPinnedVersion live in
+// _drift-patch-helpers.mjs, and patchMaxTested in _max-tested-source.mjs,
+// so the test can import them without running this file's top-level
+// "read argv + patch files" chain.

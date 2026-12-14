@@ -27,9 +27,10 @@ import {
 } from './codex-oauth.js';
 import { credentialsAreNewer, grantedAfter } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
+import { withAccountLock } from './account-lock.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
-import { codexAccountKey, codexGrantKey } from './codex-identity.js';
+import { codexAccountKey, codexGrantKey, extractChatGPTAccountId, extractChatGPTSubject } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -67,7 +68,8 @@ export async function listCodexAccountAliases(): Promise<string[]> {
   try {
     await ensureDir();
     const entries = await readdir(CODEX_ACCOUNTS_DIR);
-    return entries.filter(f => f.endsWith('.json')).map(f => f.replace('.json', ''));
+    // Only the trailing `.json`: an alias may itself hold `.json` (`work.json-prod`).
+    return entries.filter(f => f.endsWith('.json')).map(f => f.slice(0, -'.json'.length));
   } catch {
     return [];
   }
@@ -141,6 +143,25 @@ function serializeCodexWrite<T>(alias: string, fn: () => Promise<T>): Promise<T>
   return next;
 }
 
+// How long a write waits for another process to let go of the seat file's lock. A holder keeps
+// it for one read and one write, so a lock still held after this was left by a process that
+// stopped while it held it (account-lock.ts: the operator deletes it).
+const CODEX_LOCK_WAIT_MS = 35_000;
+
+/**
+ * Run `fn` in the alias's write chain, holding the seat file's lock
+ * (account-lock.ts), for every write that depends on what the file holds and
+ * every removal, so a check and the write or removal after it cannot
+ * interleave with another dario process's (a `dario codex remove`, a sign-in
+ * again, a refresh). Always the chain first, then the lock.
+ */
+function lockedCodexWrite<T>(alias: string, path: string, fn: () => Promise<T>): Promise<T> {
+  return serializeCodexWrite(alias, async () => {
+    await ensureDir();
+    return withAccountLock(path, CODEX_LOCK_WAIT_MS, fn);
+  });
+}
+
 async function writeCodexFile(path: string, creds: CodexAccountCredentials): Promise<void> {
   await ensureDir();
   await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
@@ -169,7 +190,7 @@ export function localCodexAccountRemovals(): ReadonlyMap<string, number> {
 export async function removeCodexAccount(alias: string): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  return serializeCodexWrite(alias, async () => {
+  return lockedCodexWrite(alias, path, async () => {
     try {
       await unlink(path);
       localCodexRemovals.set(alias, Date.now());
@@ -194,7 +215,7 @@ export async function saveSharedCodexAccount(
 ): Promise<{ saved: boolean; replaced?: CodexAccountCredentials }> {
   const path = safeAliasPath(creds.alias);
   if (!path) return { saved: false };
-  return serializeCodexWrite(creds.alias, async () => {
+  return lockedCodexWrite(creds.alias, path, async () => {
     const removedHere = localCodexRemovals.get(creds.alias);
     if (removedHere !== undefined && removedHere >= opts.fetchedAt) return { saved: false };
     const current = await loadCodexAccount(creds.alias);
@@ -216,7 +237,7 @@ export async function saveSharedCodexAccount(
 export async function removeSharedCodexAccount(alias: string, removedAt: number): Promise<boolean> {
   const path = safeAliasPath(alias);
   if (!path) return false;
-  return serializeCodexWrite(alias, async () => {
+  return lockedCodexWrite(alias, path, async () => {
     const current = await loadCodexAccount(alias);
     if (!current || grantedAfter(current, removedAt)) return false;
     try {
@@ -254,12 +275,88 @@ export async function startAddCodexAccount(
   return { authorizeUrl, codeVerifier, state };
 }
 
+/**
+ * A sign-in again (`reauth`) for a seat that is no longer stored, or that is
+ * listed under another spelling (`listedAs`): nothing is written, so the alias
+ * stays free and the stored seat is left as it was.
+ */
+export class CodexReauthSeatMissingError extends Error {
+  readonly alias: string;
+  constructor(alias: string, listedAs?: string) {
+    super(listedAs
+      ? `Codex account "${alias}" is listed as "${listedAs}": sign it in again under that name`
+      : `there is no Codex account "${alias}" to sign in again (it may have been removed while the sign-in ran)`);
+    this.name = 'CodexReauthSeatMissingError';
+    this.alias = alias;
+  }
+}
+
+/** A sign-in again (`reauth`) for another ChatGPT account or user than the seat holds: nothing is written. */
+export class CodexReauthAccountMismatchError extends Error {
+  readonly alias: string;
+  constructor(alias: string) {
+    super(`the sign-in is for another ChatGPT account than Codex account "${alias}" holds, so its credentials were left as they were`);
+    this.name = 'CodexReauthAccountMismatchError';
+    this.alias = alias;
+  }
+}
+
+/**
+ * A sign-in again (`reauth`) that does not name what the stored sign-in names
+ * (an answer without an id token, or a token without the claim): nothing is
+ * written, since writing would drop what the seat is known by and with it the
+ * check on every later sign-in.
+ */
+export class CodexReauthUnconfirmedError extends Error {
+  readonly alias: string;
+  constructor(alias: string) {
+    super(`the sign-in did not say which ChatGPT account and user it is for, so it could not be confirmed as the one Codex account "${alias}" holds, and its credentials were left as they were`);
+    this.name = 'CodexReauthUnconfirmedError';
+    this.alias = alias;
+  }
+}
+
+/**
+ * How a new sign-in's id token compares with the one a seat stores, on the
+ * ChatGPT account (`chatgpt_account_id`, a workspace) and the user (`sub`).
+ * 'mismatch': a value both tokens carry differs. 'unconfirmed': the stored
+ * token carries a value the new one lacks. 'same': each value the stored token
+ * carries, the new one carries too, equal. 'uncompared': the stored token
+ * carries neither (a seat stored without one), so nothing is known to compare.
+ */
+export type CodexIdentityComparison = 'same' | 'mismatch' | 'unconfirmed' | 'uncompared';
+
+export function compareCodexIdentity(storedIdToken: string | undefined, newIdToken: string | undefined): CodexIdentityComparison {
+  const pairs = [
+    [extractChatGPTAccountId(storedIdToken), extractChatGPTAccountId(newIdToken)],
+    [extractChatGPTSubject(storedIdToken), extractChatGPTSubject(newIdToken)],
+  ];
+  if (pairs.some(([before, after]) => before !== null && after !== null && before !== after)) return 'mismatch';
+  if (pairs.some(([before, after]) => before !== null && after === null)) return 'unconfirmed';
+  return pairs.some(([before]) => before !== null) ? 'same' : 'uncompared';
+}
+
+/**
+ * Exchange the code and store the login under `alias`. With `reauth` the alias
+ * must already hold a seat (dario#2019): the new login replaces its credentials
+ * only once the exchange has succeeded, only while the seat is still stored, and
+ * only when its id token names the same ChatGPT account and user as the stored
+ * one does (compareCodexIdentity), checked against the file inside the alias's
+ * write chain. Otherwise it throws and the stored seat is left as it was.
+ * The alias must be the seat's name as it is listed: where the file system
+ * folds case `work` opens the seat listed as `Work`, and writing it as `work`
+ * can rename its file, so that is refused as CodexReauthSeatMissingError.
+ * The new login is a new grant either way, so its readings and model list start
+ * fresh, as they do after a remove and add.
+ */
 export async function completeAddCodexAccount(
   alias: string,
   code: string,
   codeVerifier: string,
+  opts: { reauth?: boolean } = {},
 ): Promise<CodexAccountCredentials> {
-  if (!safeAliasPath(alias)) {
+  const path = safeAliasPath(alias);
+  if (!path) {
     throw new Error(`invalid account alias "${alias}"`);
   }
   const tokens: CodexTokens = await exchangeCodexAuthorizationCode(code, codeVerifier);
@@ -271,10 +368,28 @@ export async function completeAddCodexAccount(
     idToken: tokens.idToken,
     grantedAt: Date.now(),
   };
-  await saveCodexAccount(creds);
+  let saved = creds;
+  if (opts.reauth) {
+    // Holding the seat file's lock: a removal in another process cannot land between the check and the write.
+    saved = await lockedCodexWrite(alias, path, async () => {
+      const current = await loadCodexAccount(alias);
+      if (!current) throw new CodexReauthSeatMissingError(alias);
+      const listed = await listCodexAccountAliases();
+      if (!listed.includes(alias)) {
+        throw new CodexReauthSeatMissingError(alias, listed.find((a) => a.toLowerCase() === alias.toLowerCase()));
+      }
+      const identity = compareCodexIdentity(current.idToken, creds.idToken);
+      if (identity === 'mismatch') throw new CodexReauthAccountMismatchError(alias);
+      if (identity === 'unconfirmed') throw new CodexReauthUnconfirmedError(alias);
+      await writeCodexFile(path, creds);
+      return creds;
+    });
+  } else {
+    await saveCodexAccount(creds);
+  }
   // Freshly minted credentials — whatever the old ones failed with is history.
-  refreshFailures.delete(alias);
-  return creds;
+  refreshFailures.delete(saved.alias);
+  return saved;
 }
 
 /**
@@ -289,6 +404,11 @@ export function codexAccountNeedsRefresh(creds: CodexAccountCredentials): boolea
 }
 
 export async function refreshCodexAccount(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
+  const path = safeAliasPath(creds.alias);
+  if (!path) throw new Error(`invalid codex account alias: ${creds.alias}`);
+  // Taken and let go before the request: a lock that stays held then stops the refresh before a
+  // token is rotated, not after, when the new pair could not be stored.
+  await lockedCodexWrite(creds.alias, path, async () => undefined);
   const tokens = await refreshCodexAccessToken(creds.refreshToken);
   const updated: CodexAccountCredentials = {
     ...creds,
@@ -313,17 +433,19 @@ class CodexSeatRemovedError extends Error {
 /**
  * Save what a refresh returned and answer with the credentials that survive.
  * The token request takes seconds, and in that time the shared registry can
- * write a newer login or remove the seat, or a peer's later refresh can land.
- * So the result is weighed against the file inside this process's write chain
- * for the alias: a file that changed to another login, or to a later expiry of this one, stands,
- * and a file that has gone is not brought back. A file that did not change takes
- * the result whatever its expiry: a forced refresh replaces a token the backend
- * refused, which may have looked good for longer than the new one.
+ * write a newer login or remove the seat, a peer's later refresh can land, or
+ * another process can sign the seat in again or remove it. So the result is
+ * weighed against the file inside the alias's write chain, holding its lock:
+ * a file that changed to another login, or to a later expiry of this one,
+ * stands, and a file that has gone is not brought back. A file that did not
+ * change takes the result whatever its expiry: a forced refresh replaces a
+ * token the backend refused, which may have looked good for longer than the
+ * new one.
  */
 async function commitCodexRefresh(before: CodexAccountCredentials, updated: CodexAccountCredentials): Promise<CodexAccountCredentials> {
   const path = safeAliasPath(before.alias);
   if (!path) throw new Error(`invalid codex account alias: ${before.alias}`);
-  return serializeCodexWrite(before.alias, async () => {
+  return lockedCodexWrite(before.alias, path, async () => {
     const current = await loadCodexAccount(before.alias);
     if (!current) throw new CodexSeatRemovedError(before.alias);
     const changed = current.refreshToken !== before.refreshToken || current.accessToken !== before.accessToken;
@@ -366,6 +488,9 @@ export interface CodexRefreshFailure {
 interface CodexRefreshFailureEntry extends CodexRefreshFailure {
   /** No further refresh attempt before this instant (ms epoch). */
   retryAt: number;
+  /** `expiresAt` and `grantedAt` of the credentials the refresh failed on, which tell them from credentials stored since. */
+  expiresAt: number;
+  grantedAt?: number;
   /** One log line per outage, not one per retry — see the log below. */
   logged: boolean;
 }
@@ -381,35 +506,42 @@ interface CodexRefreshFailureEntry extends CodexRefreshFailure {
 const REFRESH_FAILURE_TTL_MS = 60 * 1000;
 const refreshFailures = new Map<string, CodexRefreshFailureEntry>();
 
-/** Last remembered refresh failure for an alias, or null. Read-only view for
- *  the admin surface (`GET /codex`) — never triggers an upstream call.
+/** The last refresh failure of an alias that nothing has yet shown to be over,
+ *  or null. Read-only view for the admin surface (`GET /codex`): it never
+ *  triggers an upstream call.
  *
- *  Remembered means the proxy would still refuse to retry: the same
- *  `now < retryAt` test `refreshNow` applies. Past that instant the next
- *  request will try the token endpoint again, so the failure is no longer what
- *  the proxy will do with the seat and must not be reported as such (review on
- *  dario#1343: the old read returned the entry until something overwrote it,
- *  which could tell an operator to re-add a seat that was about to recover).
- *  The expired entry is dropped here so every reader agrees. */
-export function getCodexRefreshFailure(alias: string, now: number = Date.now()): CodexRefreshFailure | null {
+ *  The failure stays until one of three things shows the seat works again: a
+ *  refresh that succeeds, newer credentials stored under the alias, or the
+ *  backend accepting a request sent with those credentials or newer ones. The
+ *  end of the retry wait is not one of them: it only allows the next refresh.
+ *  `refreshRetryInMs` on the seat's state says whether the proxy is still
+ *  waiting. */
+export function getCodexRefreshFailure(alias: string): CodexRefreshFailure | null {
   const hit = refreshFailures.get(alias);
-  if (!hit) return null;
-  if (now >= hit.retryAt) {
-    refreshFailures.delete(alias);
-    return null;
-  }
-  return { at: hit.at, status: hit.status, message: hit.message };
+  return hit ? { at: hit.at, status: hit.status, message: hit.message } : null;
+}
+
+/**
+ * True when `creds` are newer than the ones a remembered failure is about: a
+ * later sign-in, or a refresh another process made. credentialsAreNewer's
+ * order, grant first: an older login's token can expire after a newer login's,
+ * and a snapshot of it must not end the newer login's failure.
+ */
+function storedSince(creds: Pick<CodexAccountCredentials, 'expiresAt' | 'grantedAt'>, failed: CodexRefreshFailureEntry): boolean {
+  return credentialsAreNewer(creds, failed);
 }
 
 export type CodexSeatStatus = 'ok' | 'cooling' | 'refresh-failed';
 
 export interface CodexSeatState {
-  /** What the proxy will do with this seat right now. */
+  /** What the proxy knows of this seat right now. */
   status: CodexSeatStatus;
   /** ms until a declined seat is offered again; 0 when it is not cooling. */
   cooldownRemainingMs: number;
-  /** The last token-endpoint rejection still remembered (about a minute), or null. */
+  /** The last token-endpoint rejection that nothing has yet shown to be over, or null. */
   lastRefreshError: CodexRefreshFailure | null;
+  /** ms the proxy still waits before it asks the token endpoint again for a seat whose refresh failed; 0 when the seat's next request will ask, and when no failure is remembered. */
+  refreshRetryInMs: number;
 }
 
 /**
@@ -421,12 +553,19 @@ export interface CodexSeatState {
  * declined it (selection is skipping it). Read from memory only — no request,
  * no refresh, no credential in the answer. An alias the proxy has never touched
  * reads `ok`, which is the truth: nothing is known against it.
+ *
+ * `stored` is the seat as it is on disk now, when the caller has it. A failure
+ * remembered against older credentials is over then, and is forgotten here, so
+ * a seat signed in again by another process reads `ok` before its next request.
  */
-export function codexSeatStatus(alias: string, now: number = Date.now()): CodexSeatState {
-  const lastRefreshError = getCodexRefreshFailure(alias, now);
+export function codexSeatStatus(alias: string, now: number = Date.now(), stored?: Pick<CodexAccountCredentials, 'expiresAt' | 'grantedAt'>): CodexSeatState {
+  const remembered = refreshFailures.get(alias);
+  if (remembered && stored && storedSince(stored, remembered)) noteRefreshRecovered(alias, 'newer credentials are stored for it');
+  const failed = refreshFailures.get(alias);
+  const lastRefreshError = getCodexRefreshFailure(alias);
   const cooldownRemainingMs = codexCooldownRemainingMs(alias);
   const status: CodexSeatStatus = lastRefreshError ? 'refresh-failed' : cooldownRemainingMs > 0 ? 'cooling' : 'ok';
-  return { status, cooldownRemainingMs, lastRefreshError };
+  return { status, cooldownRemainingMs, lastRefreshError, refreshRetryInMs: failed ? Math.max(0, failed.retryAt - now) : 0 };
 }
 
 /** Test seam — forget every remembered failure. */
@@ -434,7 +573,8 @@ export function _resetCodexRefreshFailuresForTest(): void {
   refreshFailures.clear();
 }
 
-function noteRefreshFailure(alias: string, err: unknown): CodexRefreshFailureEntry {
+function noteRefreshFailure(creds: CodexAccountCredentials, err: unknown): CodexRefreshFailureEntry {
+  const alias = creds.alias;
   const status = err instanceof CodexRefreshError ? err.status : 0;
   const raw = err instanceof CodexRefreshError
     ? err.bodySnippet
@@ -445,6 +585,8 @@ function noteRefreshFailure(alias: string, err: unknown): CodexRefreshFailureEnt
     status,
     message: raw.slice(0, 120),
     retryAt: Date.now() + REFRESH_FAILURE_TTL_MS,
+    expiresAt: creds.expiresAt,
+    grantedAt: creds.grantedAt,
     logged: previous?.logged ?? false,
   };
   if (!entry.logged) {
@@ -453,7 +595,7 @@ function noteRefreshFailure(alias: string, err: unknown): CodexRefreshFailureEnt
     // themselves are never logged.
     console.error(
       `[dario] codex account ${alias}: token refresh failed (${status || 'no response'}): ${entry.message} — ` +
-      `not retrying for ${Math.round(REFRESH_FAILURE_TTL_MS / 1000)}s. Re-add with \`dario codex add ${alias}\` if this persists.`,
+      `not retrying for ${Math.round(REFRESH_FAILURE_TTL_MS / 1000)}s. Sign in again with \`dario codex add ${alias} --force-reauth\` if this persists.`,
     );
     entry.logged = true;
   }
@@ -461,10 +603,30 @@ function noteRefreshFailure(alias: string, err: unknown): CodexRefreshFailureEnt
   return entry;
 }
 
-function noteRefreshRecovered(alias: string): void {
+/** Forget the failure remembered for `alias`. `how` is what showed that it is over, for the log. */
+function noteRefreshRecovered(alias: string, how: string): void {
   const previous = refreshFailures.get(alias);
   refreshFailures.delete(alias);
-  if (previous?.logged) console.log(`[dario] codex account ${alias}: token refresh recovered`);
+  if (previous?.logged) console.log(`[dario] codex account ${alias}: token refresh recovered (${how})`);
+}
+
+/**
+ * The backend accepted a request from `alias` sent with credentials of
+ * `sent.expiresAt` / `sent.grantedAt` at `sent.at` (ms epoch). A remembered
+ * failure is over when those credentials are newer than the ones it failed on,
+ * or are those very credentials sent strictly after the failure: the backend
+ * takes them.
+ */
+export function noteCodexSeatServed(alias: string, sent: { expiresAt: number; grantedAt?: number; at: number }): void {
+  const remembered = refreshFailures.get(alias);
+  if (!remembered) return;
+  // Newer credentials than the failed ones end it whenever they were sent. The
+  // failed credentials themselves only when sent after the failure: a send in
+  // the same millisecond may have gone out before it. An older login, still in
+  // flight from before a new sign-in, says nothing about the new one.
+  if (credentialsAreNewer(sent, remembered) || (sent.at > remembered.at && !credentialsAreNewer(remembered, sent))) {
+    noteRefreshRecovered(alias, 'the backend accepted a request');
+  }
 }
 
 /**
@@ -481,9 +643,9 @@ function noteRefreshRecovered(alias: string): void {
  * on an expiring token shouldn't fire N identical refresh calls. One in-memory
  * promise per alias collapses them. If a second dario process refreshes the same
  * account at the same time, both simply succeed, and the other process's token
- * stays valid until its own expiry. Within one process commitCodexRefresh keeps
- * the later expiry on disk. Two processes sharing a directory have no write chain
- * in common, so there the last writer wins, which costs nothing for that reason.
+ * stays valid until its own expiry. commitCodexRefresh keeps the later expiry
+ * on disk, holding the seat file's lock, so processes sharing a directory
+ * weigh their results against each other's as one process does.
  */
 const inflightRefresh = new Map<string, Promise<CodexAccountCredentials>>();
 
@@ -499,13 +661,16 @@ const inflightRefresh = new Map<string, Promise<CodexAccountCredentials>>();
  * a misleading "run `dario login`" answer to the client.
  */
 export async function getFreshCodexAccount(creds: CodexAccountCredentials): Promise<CodexAccountCredentials> {
-  if (!codexAccountNeedsRefresh(creds)) {
-    // Credentials on disk are fresh again — an operator re-added the account,
-    // or another process refreshed it. Nothing to cool down anymore.
-    noteRefreshRecovered(creds.alias);
-    return creds;
-  }
-  return refreshNow(creds);
+  // Newer credentials than the ones the refresh failed on: an operator signed
+  // the seat in again from another process, or another process refreshed it.
+  const stale = refreshFailures.get(creds.alias);
+  if (stale && storedSince(creds, stale)) noteRefreshRecovered(creds.alias, 'newer credentials are stored for it');
+  if (codexAccountNeedsRefresh(creds)) return refreshNow(creds);
+  // A token that is not near its expiry is no sign that a remembered failure is
+  // over: the backend may have rejected this very token. The failure stays, so
+  // the forced refresh after the backend's next 401 waits out
+  // REFRESH_FAILURE_TTL_MS like any other instead of asking on every request.
+  return creds;
 }
 
 /**
@@ -530,7 +695,7 @@ async function refreshNow(creds: CodexAccountCredentials): Promise<CodexAccountC
   }
   const p = refreshCodexAccount(creds)
     .then((fresh) => {
-      noteRefreshRecovered(creds.alias);
+      noteRefreshRecovered(creds.alias, 'a refresh succeeded');
       return fresh;
     })
     .catch((err: unknown) => {
@@ -539,7 +704,7 @@ async function refreshNow(creds: CodexAccountCredentials): Promise<CodexAccountC
       if (err instanceof CodexSeatRemovedError) {
         throw new CodexCredentialsUnavailableError(creds.alias, { at: Date.now(), status: 0, message: err.message });
       }
-      throw new CodexCredentialsUnavailableError(creds.alias, noteRefreshFailure(creds.alias, err));
+      throw new CodexCredentialsUnavailableError(creds.alias, noteRefreshFailure(creds, err));
     })
     .finally(() => {
       inflightRefresh.delete(creds.alias);
@@ -850,7 +1015,7 @@ export async function pickCodexAccount(
     }
   }
 
-  const free = orderCodexSeats(byAlias).find((c) => !codexCooldowns.isCooled(c.alias));
+  const free = newConversationCodexSeat(byAlias);
   if (!free) return null;
   let binding: symbol | null = null;
   if (key) {
@@ -859,6 +1024,31 @@ export async function pickCodexAccount(
     codexUnsharedBindings.set(key, binding);
   }
   return { account: free, fromOrder: true, fromBinding: false, binding };
+}
+
+/** Step 3 of selectCodexAccount: the first seat in orderCodexSeats' order that is not cooling. */
+function newConversationCodexSeat<T extends { alias: string; idToken?: string; grantedAt?: number }>(seats: readonly T[], now: number = Date.now()): T | null {
+  return orderCodexSeats(seats, now).find((c) => !codexCooldowns.isCooled(c.alias)) ?? null;
+}
+
+/**
+ * The seat a new conversation with no pin would be given now, without giving
+ * it: selectCodexAccount's steps 1 and 3 (the DARIO_CODEX_ACCOUNT pin when it
+ * names one of `seats`, else the first seat in the strategy's order that is
+ * not cooling), with no binding made and no hold placed. Null when every seat
+ * is cooling or `seats` is empty. It picks from the seats the caller already
+ * loaded, so a listing and its lead come from one read of the store. A named
+ * key's pin and a conversation's binding belong to a request, so they are not
+ * here; nor is the load sharing a request's claim may apply under the
+ * headroom strategies. For GET /usage.
+ */
+export function previewCodexSeat<T extends { alias: string; idToken?: string; grantedAt?: number }>(
+  seats: readonly T[],
+  now: number = Date.now(),
+): string | null {
+  const pinned = process.env.DARIO_CODEX_ACCOUNT;
+  if (pinned && seats.some((c) => c.alias === pinned)) return pinned;
+  return newConversationCodexSeat(seats, now)?.alias ?? null;
 }
 
 /** A seat held for one request that is about to forward. */

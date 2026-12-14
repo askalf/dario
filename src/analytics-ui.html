@@ -660,7 +660,7 @@ function renderSeats(){
   });
   (cx&&cx.accounts?cx.accounts:[]).forEach(function(s){
     var u=s.usage||{}; var card=el('div','seat'); var top=el('div','top'); top.appendChild(el('span','alias',s.alias)); top.appendChild(el('span','chip ghost','ChatGPT')); var stCls=s.status==='ok'?'good':s.status==='cooling'?'warn':'bad'; top.appendChild(el('span','chip '+stCls,s.status+(u.limitReached?' · limit reached':''))); card.appendChild(top);
-    var hd=el('div','head'); hd.appendChild(el('b',null,u.headroom!=null?pct(u.headroom):'n/a')); hd.appendChild(el('span',null,'headroom\ntoken '+(s.needsRefresh?'needs refresh':'ok, '+dur(s.expiresInMs)))); hd.lastChild.style.whiteSpace='pre-line'; card.appendChild(hd);
+    var hd=el('div','head'); hd.appendChild(el('b',null,u.headroom!=null?pct(u.headroom):'n/a')); hd.appendChild(el('span',null,'headroom\ntoken '+(s.status==='refresh-failed'?'refused, sign in again':s.needsRefresh?'needs refresh':'ok, '+dur(s.expiresInMs)))); hd.lastChild.style.whiteSpace='pre-line'; card.appendChild(hd);
     (u.windows||[]).forEach(function(w){ var wrap=el('div','u'); var r=el('div','r'); var label=w.windowMinutes>=10080?'weekly window':w.windowMinutes>=1440?Math.round(w.windowMinutes/1440)+'d window':Math.round(w.windowMinutes/60)+'h window'; r.appendChild(el('span',null,label+' · resets in '+dur(Date.parse(w.resetAt)-Date.now()))); r.appendChild(el('b',null,Math.round(w.usedPercent)+'% used')); wrap.appendChild(r); wrap.appendChild(meter((w.usedPercent||0)/100)); card.appendChild(wrap); });
     var foot=el('div','foot'); foot.appendChild(el('span',null,int(s.requestCount)+' req')); foot.appendChild(el('span',null,(s.models||[]).map(MODEL_SHORT).join(', '))); card.appendChild(foot);
     box.appendChild(card);
