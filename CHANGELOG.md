@@ -14,6 +14,12 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.29.7] - 2026-12-14
+
+- **Only a release PR changes the version now, ours included.** CI's release-authority check failed a version bump only in an outside contributor's fork PR. It now fails any PR that changes the version in `package.json` or `package-lock.json`, or adds a release heading to `CHANGELOG.md`, unless its head is a release branch in this repository: the daily release PR's, a drift bot's, or one made by hand on a branch named `release-*`. The version bump advice comment no longer asks our own PRs for a bump: it tells a PR that changes shipping code that the daily release PR ships it, and a PR that bumps to take the bump out.
+- **A changelog entry can ask for a minor release.** End the name of its file in `changelog.d/` with `.minor.md` (`changelog.d/feat-pool-weights.minor.md`) and the release that ships it moves the minor version (`X.(Y+1).0`) rather than the patch. The daily release PR reads it, and so does a drift bot's release PR drafted while the entry waits. A drift bot's release PR that was already open when the entry merged folds it in and keeps its own version.
+- **A PR behind a release is no longer failed for that release.** CI's changelog check compared a PR against the base commit recorded on the pull request, which can be older than master. After 6.29.6 merged, #2026 failed with "this PR releases 6.29.6 without all of its notes" for a version it never touched. The check now compares GitHub's test merge with the master it merges into, as the release-authority check does since #2072.
+
 ## [6.29.6] - 2026-12-13
 
 - **The bundled base system prompt is the one captured from Claude Code 2.1.346.** It is 6144 characters; the bundle held a 6327-character one.
