@@ -467,8 +467,11 @@ header('ci.yml step, in bash on a scratch merge commit');
   check('the step judges the merge commit against its first parent, and not the event base',
     ciStep.includes('parents="$(git cat-file -p "$MERGE_SHA" |') && ciStep.includes('read -r base head more <<< "$parents"')
       && ciStep.includes('git fetch --no-tags --depth=1 origin "$base"') && ciStep.split(CALL).length === 2
-      // The step's own lines: up to the next step, or the comment above it.
-      && !ci.slice(ci.indexOf(STEP_NAME)).split(/\n {6}[-#]/)[0].includes('pull_request.base.sha'));
+      // The step's own lines: up to the next step, or the comment above it. runStep below hands
+      // the script the merge commit itself, so the workflow's binding is checked here: a step
+      // that lost it, or named the PR's head, would fail every pull request (review on #2073).
+      && !ci.slice(ci.indexOf(STEP_NAME)).split(/\n {6}[-#]/)[0].includes('pull_request.base.sha')
+      && ci.slice(ci.indexOf(STEP_NAME)).split(/\n {6}[-#]/)[0].includes('MERGE_SHA: ${{ github.sha }}'));
   // master at the event: 6.0.22, nothing waiting.
   const { dir: origin, base: unversioned } = await repo();
   const work = [];
