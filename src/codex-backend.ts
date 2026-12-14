@@ -1751,7 +1751,7 @@ async function forwardResponsesToCodexUntracked(
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
     const refuseOtherLogin = codexIssuerGuard(ownership?.checkIssuer, (reason) => {
       if (!clientGone) {
-        res.writeHead(400, { 'Content-Type': 'application/json', ...securityHeaders });
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders });
         res.end(JSON.stringify(codexPreviousResponseError(reason)));
       }
       report(clientGone ? 499 : 400, null);
@@ -1803,12 +1803,13 @@ async function forwardResponsesToCodexUntracked(
     const decoder = new TextDecoder();
     const parser = createResponsesSSEParser();
     let terminal = false;
+    const noteResponse = body.store === false ? undefined : ownership?.noteResponse;
     const observe = (events: ReturnType<typeof parser.push>): void => {
       for (const event of events) {
         const isTerminal = isTerminalResponsesEvent(event.type);
         const id = event.response?.id;
         if ((isTerminal || event.type === 'response.created' || event.type === 'response.in_progress')
-          && typeof id === 'string' && id.length > 0) ownership?.noteResponse(id, activeCreds);
+          && typeof id === 'string' && id.length > 0) noteResponse?.(id, activeCreds);
         if (!isTerminal) continue;
         terminal = true;
         usage = splitResponsesUsage(event.response?.usage) ?? usage;
@@ -2084,7 +2085,7 @@ async function forwardToCodexUntracked(
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: String(scrubbed.prompt_cache_key ?? ''), model: String(scrubbed.model ?? model) };
     const refuseOtherLogin = codexIssuerGuard(checkIssuer, (reason) => {
       if (!clientGone) {
-        res.writeHead(400, { 'Content-Type': 'application/json', ...securityHeaders });
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders });
         const error = codexPreviousResponseError(reason);
         res.end(JSON.stringify(isAnthropic ? { type: 'error', ...error } : error));
       }

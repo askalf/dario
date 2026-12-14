@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm, unlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
@@ -98,6 +98,7 @@ process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
 process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${CODEX_PORT}/token`;
+const requestLog = join(tmpHome, 'requests.jsonl');
 
 const SIX_HOURS = Date.now() + 6 * 3_600_000;
 await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
@@ -107,7 +108,7 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
 }));
 const codexDir = join(tmpHome, '.dario', 'codex-accounts');
 await mkdir(codexDir, { recursive: true });
-const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+const idTokenFor = (accountId, sub = 'user-first') => `x.${Buffer.from(JSON.stringify({ sub, 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
 const GRANTED_AT = Date.now() - 86_400_000;
 const seat = (alias) => ({ alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: SIX_HOURS, idToken: idTokenFor(`acct-${alias}`), grantedAt: GRANTED_AT });
 const legacySeat = (alias) => ({ alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: SIX_HOURS });
@@ -143,7 +144,7 @@ const anthropicFetch = async (url, init) => {
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false,
   passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
-  poolFallbackModel: `${SLUG},claude-sonnet-5`,
+  poolFallbackModel: `${SLUG},claude-sonnet-5`, logFile: requestLog,
   modelAliases: { 'stored-alias': 'codex:' + SLUG, 'api-alias': 'openai:claude-sonnet-5', 'bare-alias': 'minimax' },
 });
 // a second proxy whose server-wide default sends every unprefixed request to the API-key backend
@@ -159,19 +160,19 @@ for (const port of [PROXY_PORT, OPENAI_DEFAULT_PORT]) {
 }
 
 const servedBy = () => state.seen.at(-1)?.alias ?? null;
-const ask = async ({ text = `probe ${Math.random()}`, previous, model = SLUG, effort, key, headers, port = PROXY_PORT } = {}) => {
+const ask = async ({ text = `probe ${Math.random()}`, previous, model = SLUG, effort, store, key, headers, port = PROXY_PORT } = {}) => {
   const r = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(key ? { 'x-api-key': key } : {}), ...headers },
     body: JSON.stringify({
-      model, stream: true,
+      model, stream: true, store,
       ...(previous ? { previous_response_id: previous } : {}),
       ...(effort ? { reasoning: { effort } } : {}),
       input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
     }),
   });
   const body = await r.text().catch(() => '');
-  return { status: r.status, body, id: /"id":"(resp_[a-z]+_\d+)"/.exec(body)?.[1] ?? null };
+  return { status: r.status, headers: r.headers, body, id: /"id":"(resp_[a-z]+_\d+)"/.exec(body)?.[1] ?? null };
 };
 
 header('a follow-up whose issuer declines gets that decline, not a peer or Claude');
@@ -217,17 +218,20 @@ header('a follow-up naming a response this proxy does not know is refused');
   check('no account and no Claude was asked', state.seen.length === 0 && claude.messages === before);
 }
 
-header('a follow-up whose issuer alias now holds a different login is refused');
+header('a follow-up stays with the same account and user across a renewal or re-sign-in');
 {
   const replacements = [
-    ['a new login on this instance', { grantedAt: Date.now() }],
-    ['a login synced from another instance', { idToken: idTokenFor('acct-elsewhere'), grantedAt: Date.now() - 1_000 }],
+    ['another login in the same workspace', (issuer) => idTokenFor(`acct-${issuer}`, 'other-user')],
+    ['a login synced from another workspace', () => idTokenFor('acct-elsewhere')],
+    ['a login missing the user claim', (issuer) => idTokenFor(`acct-${issuer}`, null)],
+    ['a login missing the account claim', () => idTokenFor(undefined)],
   ];
-  for (const [label, login] of replacements) {
-    state.seen.length = 0;
+  for (const [label, idToken] of replacements) {
     const opened = await ask({ text: `a thread before ${label}` });
     const issuer = servedBy();
-    await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({ ...seat(issuer), ...login }));
+    await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({
+      ...seat(issuer), idToken: idToken(issuer),
+    }));
     state.seen.length = 0;
     const claudeBefore = claude.messages;
     const followUp = await ask({ text: 'same alias, same account?', previous: opened.id });
@@ -236,14 +240,20 @@ header('a follow-up whose issuer alias now holds a different login is refused');
     check(`${label}: nothing upstream was asked`, state.seen.length === 0 && claude.messages === claudeBefore);
     await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify(seat(issuer)));
   }
-  state.seen.length = 0;
-  const opened = await ask({ text: 'a thread across a token refresh' });
-  const issuer = servedBy();
-  await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({ ...seat(issuer), refreshToken: 'codex-rt-rotated' }));
-  state.seen.length = 0;
-  const followUp = await ask({ text: 'after the refresh', previous: opened.id });
-  check('a refreshed token on the same login still reaches the issuer', followUp.status === 200 && servedBy() === issuer, `${followUp.status} ${servedBy()}`);
-  await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify(seat(issuer)));
+  for (const reauth of [false, true]) {
+    const opened = await ask({ text: 'a thread across a token refresh or re-sign-in' });
+    const issuer = servedBy();
+    await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({
+      ...seat(issuer), refreshToken: 'codex-rt-rotated',
+      ...(reauth ? { grantedAt: Date.now(), accessToken: 'codex-at-reauth' } : {}),
+    }));
+    state.seen.length = 0;
+    const followUp = await ask({ text: 'after renewing the login', previous: opened.id });
+    check(reauth ? 'a re-sign-in for the same account and user keeps the thread' : 'a refreshed token keeps the thread',
+      followUp.status === 200 && state.seen.length === 1 && servedBy() === (reauth ? 'reauth' : issuer),
+      `${followUp.status} ${servedBy()}`);
+    await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify(seat(issuer)));
+  }
   accounts._resetCodexPoolForTest();
 }
 
@@ -280,7 +290,8 @@ header('an unknown follow-up goes to the exact pinned seat or is refused');
   state.seen.length = 0;
   const ambiguous = await ask({ model: withSuffix, previous: 'resp_pinned_ambiguous' });
   check('disagreeing peer catalogs with no pinned match are refused locally',
-    ambiguous.status === 400 && state.seen.length === 0 && ambiguous.body.includes('previous_response_not_found'));
+    ambiguous.status === 400 && state.seen.length === 0 && ambiguous.body.includes('previous_response_not_found')
+      && JSON.parse(ambiguous.body).error.message.includes('Resend the full input without previous_response_id'));
   CATALOG_SLUG.delta = withSuffix;
   clearCodexModelCache();
   await getCodexModelSlugs(seat('alpha'));
@@ -314,7 +325,9 @@ header('a known follow-up that names another provider goes to that provider');
   check('the opening turn is served', opened.status === 200 && opened.id !== null, `${opened.status} ${opened.id}`);
   state.seen.length = 0;
   const claudeNamed = await ask({ text: 'now on Claude', previous: opened.id, model: 'claude:claude-sonnet-5' });
-  check('a claude: prefix is answered on the Claude route', claudeNamed.body.includes('Claude pool') && !claudeNamed.body.includes('was issued by'),
+  const claudeError = JSON.parse(claudeNamed.body).error;
+  check('a claude: prefix returns the route’s unsupported-field error',
+    claudeNamed.status === 400 && claudeError.param === 'previous_response_id' && claudeError.code === null && claudeError.message.includes('Claude pool'),
     `${claudeNamed.status} ${claudeNamed.body.slice(0, 200)}`);
   for (const model of ['openai:claude-sonnet-5', 'api-alias']) {
     const openaiNamed = await ask({ previous: opened.id, model });
@@ -334,23 +347,59 @@ header('a known follow-up that names another provider goes to that provider');
   accounts._resetCodexPoolForTest();
 }
 
-header('a follow-up whose issuer has no verifiable login is refused, even when the replacement looks the same');
+header('legacy seats continue a stored response when the selected seat and login are safe');
 {
   for (const alias of SEATS) await writeFile(join(codexDir, `${alias}.json`), JSON.stringify(legacySeat(alias)));
   accounts._resetCodexPoolForTest();
-  state.seen.length = 0;
   const opened = await ask({ text: 'a thread on a seat stored before login records' });
   const issuer = servedBy();
   check('the opening turn is served', opened.status === 200 && opened.id !== null, `${opened.status} ${opened.id}`);
-  await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({ ...legacySeat(issuer), accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped' }));
+  state.seen.length = 0;
+  const unpinned = await ask({ previous: opened.id });
+  check('multiple seats with no pin cannot continue an unverifiable response',
+    unpinned.status === 400 && state.seen.length === 0, unpinned.body);
+  process.env.DARIO_CODEX_ACCOUNT = issuer;
+  const pinned = await ask({ previous: opened.id });
+  check('an unchanged legacy seat can continue its own response when pinned',
+    pinned.status === 200 && state.seen.length === 1 && servedBy() === issuer, pinned.body);
+  state.seen.length = 0;
+  process.env.DARIO_CODEX_ACCOUNT = SEATS.find((alias) => alias !== issuer);
+  const otherPin = await ask({ previous: opened.id });
+  check('a different pin does not receive a recorded legacy response', otherPin.status === 400 && state.seen.length === 0, otherPin.body);
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  for (const alias of SEATS.filter((alias) => alias !== issuer)) await unlink(join(codexDir, `${alias}.json`));
+  const onlyLegacy = await ask({ previous: opened.id });
+  check('an unchanged legacy seat can continue its own response when it is the only seat',
+    onlyLegacy.status === 200 && state.seen.length === 1 && servedBy() === issuer, onlyLegacy.body);
+  await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify({
+    ...legacySeat(issuer), accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped',
+  }));
   state.seen.length = 0;
   const claudeBefore = claude.messages;
-  const followUp = await ask({ text: 'another record without a login', previous: opened.id });
-  check('refused with previous_response_not_found', followUp.status === 400 && followUp.body.includes('previous_response_not_found'),
-    `${followUp.status} ${followUp.body.slice(0, 200)}`);
-  check('the replacement record was never asked', state.seen.length === 0 && claude.messages === claudeBefore, state.seen.map((s) => s.alias).join(','));
+  const followUp = await ask({ previous: opened.id });
+  check('a changed credential pair without identity is refused even on the sole seat',
+    followUp.status === 400 && followUp.body.includes('previous_response_not_found')
+      && state.seen.length === 0 && claude.messages === claudeBefore, followUp.body);
+  const { grantedAt, ...seatWithoutGrant } = seat(issuer);
+  await writeFile(join(codexDir, `${issuer}.json`), JSON.stringify(seatWithoutGrant));
+  clearCodexModelCache();
+  const recorded = await ask();
+  state.seen.length = 0;
+  const datedFollowUp = await ask({ previous: recorded.id });
+  check('a legacy seat with both identity claims does not need a grant timestamp',
+    datedFollowUp.status === 200 && state.seen.length === 1 && servedBy() === issuer, datedFollowUp.body);
   for (const alias of SEATS) await writeFile(join(codexDir, `${alias}.json`), JSON.stringify(seat(alias)));
   accounts._resetCodexPoolForTest();
+  clearCodexModelCache();
+}
+
+header('stateless response IDs are not retained');
+{
+  const opened = await ask({ store: false });
+  state.seen.length = 0;
+  const followUp = await ask({ previous: opened.id });
+  check('store: false does not establish issuer affinity for a later request',
+    opened.status === 200 && opened.id !== null && followUp.status === 400 && state.seen.length === 0, followUp.body);
 }
 
 header('under a server-wide openai: default, an unprefixed follow-up still goes to the account that issued it');
@@ -397,6 +446,21 @@ header('a known follow-up keeps the native model and effort when catalog discove
   }
   state.unavailableModels.clear();
   clearCodexModelCache();
+  await getCodexModelSlugs(await accounts.loadCodexAccount(issuer));
+  const now = Date.now;
+  state.unavailableModels.add(issuer);
+  Date.now = () => now() + 11 * 60 * 1000;
+  try {
+    state.seen.length = 0;
+    const stale = await ask({ previous: opened.id, model: SLUG + ':high', effort: 'low' });
+    check('the retained but stale base slug cannot rewrite the native model after refresh fails',
+      stale.status === 200 && state.seen.length === 1 && state.seen[0].model === SLUG + ':high'
+        && state.seen[0].effort === 'low', JSON.stringify(state.seen));
+  } finally {
+    Date.now = now;
+    state.unavailableModels.clear();
+    clearCodexModelCache();
+  }
 }
 
 header('only the authenticated key that opened a response can continue it');
@@ -407,6 +471,20 @@ header('only the authenticated key that opened a response can continue it');
   process.env.DARIO_CODEX_ACCOUNT = issuer;
   const refusal = await ask({ previous: opened.id, key: otherKey, headers: { 'x-dario-consumer': 'first' } });
   const root = await ask({ previous: opened.id });
+  const deniedLog = (await readFile(requestLog, 'utf8')).trim().split('\n').map(JSON.parse).at(-2);
+  check('the local refusal has CORS and does not write the response ID into the request log',
+    refusal.headers.get('access-control-allow-origin') === `http://localhost:${PROXY_PORT}`
+      && deniedLog.reject === 'previous_response_not_found' && deniedLog.consumer === 'other'
+      && !JSON.stringify(deniedLog).includes(opened.id), JSON.stringify(deniedLog));
+  for (const model of ['claude:claude-sonnet-5', 'openai:claude-sonnet-5', 'api-alias']) {
+    const [known, unknown] = await Promise.all([
+      ask({ model, previous: opened.id, key: otherKey }),
+      ask({ model, previous: 'resp_unknown_prefixed', key: otherKey }),
+    ]);
+    const error = JSON.parse(known.body).error;
+    check(`${model} handles known and unknown IDs alike on the explicit route`,
+      known.status === 400 && known.body === unknown.body && error.param === 'previous_response_id' && error.code === null, known.body);
+  }
   check('neither the other key nor anonymous access can replay the response',
     [refusal, root].every((result) => result.status === 400 && result.body.includes('previous_response_not_found')
       && !result.body.includes(issuer)) && state.seen.length === 0);

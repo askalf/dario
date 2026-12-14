@@ -68,8 +68,7 @@ import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexA
   previewCodexSeat,
   setCodexRouting,
 } from './codex-accounts.js';
-import { codexVerifiedLogin } from './codex-identity.js';
-import { checkCodexIssuer, CodexResponseIssuers, codexPreviousResponseError } from './codex-response-issuer.js';
+import { checkCodexIssuer, CodexResponseIssuers, codexPreviousResponseError, matchesCodexResponseIssuer } from './codex-response-issuer.js';
 import { codexUsageView, codexUsageFor, resolveCodexUsagePollMs } from './codex-usage.js';
 import { buildUsageReport } from './usage-report.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
@@ -5231,10 +5230,24 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         ? parsedBody.previous_response_id
         : null;
       const responsePrincipal = requestAuth.key?.hash ?? null;
-      const rememberedIssuer = previousResponseId === null ? undefined : responseIssuers.get(previousResponseId);
+      const followUpClientModel = previousResponseId !== null && typeof parsedBody?.model === 'string'
+        ? parsedBody.model.trim() : null;
+      const followUpAlias = followUpClientModel === null ? null : applyModelAlias(followUpClientModel, modelAliases);
+      const followUpTarget = followUpAlias ?? followUpClientModel;
+      const followUpPrefix = followUpTarget === null ? null : parseProviderPrefix(followUpTarget);
+      const followUpNamesAnotherProvider = (followUpPrefix !== null && followUpPrefix.provider !== 'codex')
+        || [followUpClientModel, followUpTarget].some((model) => model !== null
+          && (parseGrokModel(model)?.prefixed || parseAntigravityModel(model) !== null));
+      const rememberedIssuer = previousResponseId === null || followUpNamesAnotherProvider
+        ? undefined : responseIssuers.get(previousResponseId);
       const refusePreviousResponse = (message: string): void => {
         requestCount++;
-        res.writeHead(400, JSON_HEADERS);
+        writeLogLine(logFileStream, {
+          ts: new Date().toISOString(), req: requestCount,
+          method: req.method ?? '', path: urlPath, status: 400, reject: 'previous_response_not_found',
+          ...(requestAuth.key ? { consumer: requestAuth.key.name } : {}),
+        });
+        res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
         res.end(JSON.stringify(codexPreviousResponseError(message)));
       };
       if (rememberedIssuer === null || (rememberedIssuer && rememberedIssuer.principal !== responsePrincipal)) {
@@ -5602,10 +5615,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // an alias target carrying a prefix (`my-fast` → `openai:gpt-4o`)
           // retargets the backend through the existing machinery below.
           const translatedModel = typeof parsed.model === 'string' ? parsed.model : '';
-          const clientModel = previousResponseId !== null && typeof responsesBodyRaw?.model === 'string'
-            ? responsesBodyRaw.model.trim()
-            : translatedModel;
-          const aliasTarget = applyModelAlias(clientModel, modelAliases);
+          const clientModel = followUpClientModel ?? translatedModel;
+          const aliasTarget = followUpClientModel === null ? applyModelAlias(clientModel, modelAliases) : followUpAlias;
           const rawModel = aliasTarget ?? clientModel;
           if (rawModel !== translatedModel) {
             parsed.model = rawModel;
@@ -5824,16 +5835,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           let codexBinding: symbol | null = null;
           const acceptsCodex = forcedProvider === null || forcedProvider === 'codex';
           const issuer = acceptsCodex ? rememberedIssuer : undefined;
-          const lookupMessage = issuer
+          const lookupMessage = issuer?.identity.verified
             ? 'The ChatGPT login that issued this previous_response_id is unavailable. Send the full input instead.'
             : 'The ChatGPT login for this previous_response_id is unknown. Send the full input or configure DARIO_CODEX_ACCOUNT to name the issuing seat.';
           let codexScope: CodexAccountCredentials | null = null;
           let codexRouteModels: readonly string[] = [];
           const scopedFollowUp = acceptsCodex && previousResponseId !== null;
           let stored: CodexAccountCredentials | null = null;
-          if (issuer) {
+          if (issuer?.identity.verified) {
             stored = await loadCodexAccount(issuer.alias);
-            if (!stored || stored.alias !== issuer.alias || issuer.login === null || codexVerifiedLogin(stored) !== issuer.login) {
+            if (!stored || !matchesCodexResponseIssuer(issuer, stored)) {
               refusePreviousResponse(lookupMessage);
               return;
             }
@@ -5843,10 +5854,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             const configured = await Promise.all(aliases.map(loadCodexAccount));
             codexRouteModels = configured.flatMap((seat) => seat ? peekCodexModelSlugs(seat.alias, codexGrantKey(seat)) ?? [] : []);
             const pin = process.env.DARIO_CODEX_ACCOUNT || (aliases.length === 1 ? aliases[0] : null);
-            if (pin) {
-              const scoped = await loadCodexAccount(pin);
-              if (scoped?.alias === pin) stored = codexScope = scoped;
-            }
+            const scoped = pin && (!issuer || issuer.alias === pin) ? await loadCodexAccount(pin) : null;
+            if (scoped && scoped.alias === pin && (!issuer || matchesCodexResponseIssuer(issuer, scoped))) stored = codexScope = scoped;
             if (!stored && codexRouteModels.length === 0 && forcedProvider !== 'codex') {
               stored = (await pickCodexAccount())?.account ?? await soonestCodexSeat();
             }
@@ -5891,9 +5900,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // Placed HERE rather than beside its siblings because `codexModels` is
           // THIS request's account's list, resolved just above; the suffix cannot
           // be told apart from a real id without it.
-          if (rawModel && codexModels.length > 0 && !isCodexModel(rawModel, codexModels)) {
+          const ownModelEvidence = scopedFollowUp && codexCreds
+            ? peekCodexModelSlugs(codexCreds.alias, codexGrantKey(codexCreds))
+            : codexModels;
+          if (rawModel && ownModelEvidence?.length && !isCodexModel(rawModel, ownModelEvidence)) {
             const eff = parseEffortSuffix(rawModel);
-            if (eff.effort && isCodexModel(eff.model, codexModels)) {
+            if (eff.effort && isCodexModel(eff.model, ownModelEvidence)) {
               if (verbose) console.log(`[dario] effort suffix: ${rawModel} → model ${eff.model} (codex, effort: ${eff.effort})`);
               requestEffort = eff.effort;
               rawModel = eff.model;
@@ -5912,8 +5924,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const requestPoolFallbackModels = selectPoolFallbackModels(poolFallbackSpec, rawModel);
           const requestPoolFallbackModel = requestPoolFallbackModels[0] ?? null;
           const routingModels = [...codexModels, ...codexRouteModels];
-          const suffix = scopedFollowUp && !issuer ? parseEffortSuffix(rawModel) : null;
-          const peerBase = suffix?.effort && !isCodexModel(rawModel, codexModels)
+          const suffix = scopedFollowUp && !issuer?.identity.verified ? parseEffortSuffix(rawModel) : null;
+          const peerBase = suffix?.effort && !isCodexModel(rawModel, ownModelEvidence ?? [])
             && isCodexModel(suffix.model, codexRouteModels) ? suffix : null;
           const routingModel = peerBase && !isCodexModel(rawModel, routingModels) ? peerBase.model : rawModel;
           const decision = routeProvider({
@@ -5933,8 +5945,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               return;
             }
             if (peerBase && codexCreds) {
-              if (!peekCodexModelSlugs(codexCreds.alias, codexGrantKey(codexCreds))?.length || isCodexModel(rawModel, codexRouteModels)) {
-                refusePreviousResponse('The pinned ChatGPT seat has no unambiguous model match for this previous_response_id. Send the exact model and specify reasoning effort separately.');
+              if (!ownModelEvidence?.length || isCodexModel(rawModel, codexRouteModels)) {
+                refusePreviousResponse('The pinned ChatGPT seat has no unambiguous model match for this previous_response_id. Resend the full input without previous_response_id.');
                 return;
               }
               rawModel = peerBase.model;

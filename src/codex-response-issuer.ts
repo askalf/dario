@@ -1,10 +1,31 @@
+import { createHash } from 'node:crypto';
 import { loadCodexAccount, type CodexAccountCredentials } from './codex-accounts.js';
-import { codexVerifiedLogin } from './codex-identity.js';
+import { codexResponseIdentity } from './codex-identity.js';
 
-interface ResponseIssuer {
+interface IssuingLogin {
   alias: string;
-  login: string | null;
+  identity: ReturnType<typeof codexResponseIdentity>;
+  legacyCredentials: string | null;
+}
+
+interface ResponseIssuer extends IssuingLogin {
   principal: string | null;
+}
+
+function legacyCredentialsKey(credentials: CodexAccountCredentials): string {
+  const { idToken, grantedAt, accessToken, refreshToken } = credentials;
+  return createHash('sha256').update(JSON.stringify([idToken, grantedAt, accessToken, refreshToken])).digest('hex');
+}
+
+function issuingLogin(credentials: CodexAccountCredentials): IssuingLogin {
+  const identity = codexResponseIdentity(credentials.idToken);
+  return { alias: credentials.alias, identity, legacyCredentials: identity.verified ? null : legacyCredentialsKey(credentials) };
+}
+
+export function matchesCodexResponseIssuer(issuer: IssuingLogin, credentials: CodexAccountCredentials): boolean {
+  return credentials.alias === issuer.alias
+    && codexResponseIdentity(credentials.idToken).key === issuer.identity.key
+    && (issuer.legacyCredentials === null || legacyCredentialsKey(credentials) === issuer.legacyCredentials);
 }
 
 export class CodexResponseIssuers {
@@ -15,16 +36,14 @@ export class CodexResponseIssuers {
   }
 
   note(id: string, credentials: CodexAccountCredentials, principal: string | null): void {
-    const { alias } = credentials;
-    const login = codexVerifiedLogin(credentials);
     const existing = this.entries.get(id);
     if (existing !== undefined) {
-      if (existing && (existing.alias !== alias || existing.login !== login || existing.principal !== principal)) {
+      if (existing && (existing.principal !== principal || !matchesCodexResponseIssuer(existing, credentials))) {
         this.entries.set(id, null);
       }
       return;
     }
-    this.entries.set(id, { alias, login, principal });
+    this.entries.set(id, { ...issuingLogin(credentials), principal });
     if (this.entries.size > 2000) {
       const oldest = this.entries.keys().next().value;
       if (oldest !== undefined) this.entries.delete(oldest);
@@ -35,17 +54,11 @@ export class CodexResponseIssuers {
 export type CodexIssuerCheck = (creds: CodexAccountCredentials) => Promise<string | null>;
 
 export function checkCodexIssuer(scope: CodexAccountCredentials, refusal: string): CodexIssuerCheck {
-  const login = codexVerifiedLogin(scope);
-  const matches = (candidate: CodexAccountCredentials): boolean => {
-    if (candidate.alias !== scope.alias) return false;
-    if (login !== null) return codexVerifiedLogin(candidate) === login;
-    return candidate.idToken === scope.idToken && candidate.grantedAt === scope.grantedAt
-      && candidate.accessToken === scope.accessToken && candidate.refreshToken === scope.refreshToken;
-  };
+  const expected = issuingLogin(scope);
   return async (creds) => {
-    if (!matches(creds)) return refusal;
+    if (!matchesCodexResponseIssuer(expected, creds)) return refusal;
     const current = await loadCodexAccount(scope.alias);
-    return current && matches(current) ? null : refusal;
+    return current && matchesCodexResponseIssuer(expected, current) ? null : refusal;
   };
 }
 

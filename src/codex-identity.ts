@@ -54,12 +54,10 @@ export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'id
   return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
 }
 
-export function codexVerifiedLogin(creds: CodexAccountCredentials): string | null {
-  const account = extractChatGPTAccountId(creds.idToken);
-  const grant = creds.grantedAt;
-  return account && typeof grant === 'number' && Number.isSafeInteger(grant) && grant > 0
-    ? codexGrantKey(creds)
-    : null;
+export function codexResponseIdentity(idToken: string | undefined): { key: string; verified: boolean } {
+  const account = extractChatGPTAccountId(idToken);
+  const subject = extractChatGPTSubject(idToken);
+  return { key: JSON.stringify([account, subject]), verified: account !== null && subject !== null };
 }
 
 /**
