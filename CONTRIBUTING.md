@@ -1,6 +1,6 @@
 # Contributing to dario
 
-PRs welcome. The codebase is ~50k lines across 101 TypeScript files and stays dependency-free at runtime.
+PRs welcome. The codebase is ~52k lines across 103 TypeScript files and stays dependency-free at runtime.
 
 ## Setup
 
@@ -80,8 +80,8 @@ New features default to `@experimental` for at least one minor before being prom
 
 Every version bump on `master` publishes to npm and GHCR and is cut as a regular GitHub release, so GitHub's Latest badge and `releases/latest` name the version npm serves:
 
-- **A bot bump** (a `bot/*` branch: `maxTested` to a new Claude Code version, a template label refresh, a template rebake) ships on its own, usually within the hour. Entries waiting under `## [Unreleased]` are promoted into it and listed in its notes. Earlier bot releases were marked pre-release, which left the badge on an older version than the one npm carried; they are not marked any more.
-- **A feature or fix** lands under `## [Unreleased]` without a version bump. A separate release PR (`release: vX.Y.Z`, three files: `package.json`, `package-lock.json` and the CHANGELOG heading) ships what has accumulated, as a rule twice a week and sooner for a fix people are waiting on. One release carries several PRs, and its notes read as one story instead of one line per merge.
+- **A bot bump** (a `bot/*` branch: `maxTested` to a new Claude Code version, a template label refresh, a template rebake) ships on its own, usually within the hour. Entries waiting in `changelog.d/` and under `## [Unreleased]` are folded into it and listed in its notes. Earlier bot releases were marked pre-release, which left the badge on an older version than the one npm carried; they are not marked any more.
+- **A feature or fix** lands with its entry in `changelog.d/<branch>.md` (`changelog.d/README.md`) and without a version bump; it leaves `CHANGELOG.md` alone, so no release puts it in conflict. A separate release PR (`release: vX.Y.Z`: `package.json`, `package-lock.json`, the CHANGELOG heading with the waiting entries folded under it, and their files deleted) ships what has accumulated. `.github/workflows/release-train.yml` opens it once a day, at 14:33 UTC, when a bullet is waiting, and a maintainer can run that workflow sooner for a fix people are waiting on, or with `level: minor` for a minor version ([RELEASING.md](RELEASING.md)). A feature that should ship in a minor version names its entry `changelog.d/<branch>.minor.md`, and the release that ships it is a minor one, except a drift bot's release PR that was already open when the entry merged: it folds the entry in and keeps its own version ([changelog.d/README.md](changelog.d/README.md)). One release carries several PRs, and its notes read as one story instead of one line per merge.
 
 ## Semver commitments
 

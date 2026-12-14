@@ -47,6 +47,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, openSync, closeSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,7 +56,20 @@ import { carriedBundleTools, errorDetail, formatUpstreamCheck, missingFromSent, 
 import { startTracked } from './_tracked-process.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
-const PORT = Number(process.env.REBAKE_CHECK_PORT || 3459);
+// The proxy's port. REBAKE_CHECK_PORT names one; without it the system gives
+// one that is free now. The port was 3459 by default until another service on
+// the runner's host published that port: every run that had a bundle to check
+// then ended with "port 3459 is already in use" and no verdict, so no rebake PR
+// was opened.
+const freePort = () => new Promise((resolve, reject) => {
+  const probe = createServer();
+  probe.once('error', reject);
+  probe.listen(0, '127.0.0.1', () => {
+    const { port } = probe.address();
+    probe.close(() => resolve(port));
+  });
+});
+const PORT = Number(process.env.REBAKE_CHECK_PORT) || await freePort();
 const BASE = `http://127.0.0.1:${PORT}`;
 // How many times, a second apart, /health is asked before the proxy counts as not up.
 const HEALTH_TRIES = Number(process.env.REBAKE_CHECK_HEALTH_TRIES || 30);
@@ -88,17 +102,17 @@ process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
 // variable when it is loaded: hence the assignment before the dynamic imports.
 process.env.DARIO_LIVE_TEMPLATE_CACHE = join(tmp, 'no-live-cache.json');
 const { TEMPLATE_BASE_MODEL, VARIANT_FAMILIES } = await import('../dist/live-fingerprint.js');
-const { buildCCRequest, withoutPasteOnlyExemption } = await import('../dist/cc-template.js');
+const { buildCCRequest, outboundSystemPrompt } = await import('../dist/cc-template.js');
 const { billingBucketFromClaim } = await import('../dist/analytics.js');
 
 const srcBundle = readFileSync(join(repoRoot, 'src/cc-template-data.json'), 'utf-8');
 const bundle = JSON.parse(srcBundle);
 // One probe per model, each with the prompt the bundle holds for it, as the
 // request builder sends it: without the paste-only sentence of its
-// <pasted_content> rule.
+// <pasted_content> rule, and with the credential rule in its memory section.
 const PROBES = probeModels(TEMPLATE_BASE_MODEL, VARIANT_FAMILIES)
   .map((probe) => ({ model: probe.model, prompt: probePrompt(bundle, probe) }))
-  .map((probe) => ({ ...probe, prompt: typeof probe.prompt === 'string' ? withoutPasteOnlyExemption(probe.prompt) : probe.prompt }));
+  .map((probe) => ({ ...probe, prompt: typeof probe.prompt === 'string' ? outboundSystemPrompt(probe.prompt) : probe.prompt }));
 let tools = { carried: 0, total: (bundle.tools ?? []).length, left: [] };
 const finish = (outcome, results = [], detail = '') => {
   rmSync(tmp, { recursive: true, force: true });

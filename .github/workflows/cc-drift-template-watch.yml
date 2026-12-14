@@ -90,7 +90,7 @@ jobs:
     runs-on: [self-hosted, dario-build]
     timeout-minutes: 15
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@75d186ca35bbfc8af26e4e5d953c691af28b4b56 # main 2026-12-09, askalf/ci#297
+      - uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -602,8 +602,9 @@ jobs:
           echo "new_version=$new_version" >> "$GITHUB_OUTPUT"
 
           # The last two are changed only by --carry-range; adding an unchanged
-          # file stages nothing.
-          git add src/cc-template-data.json package.json package-lock.json CHANGELOG.md src/live-fingerprint.ts test/compat-pinned.json
+          # file stages nothing. changelog.d loses the entries the release
+          # folded into CHANGELOG.md (scripts/changelog-fragments.mjs).
+          git add src/cc-template-data.json package.json package-lock.json CHANGELOG.md src/live-fingerprint.ts test/compat-pinned.json changelog.d
           git commit -m "auto-rebake: template drift detected $(date -u +%Y-%m-%dT%H:%MZ) (v$new_version)"
           git push origin "$branch"
           head_sha=$(git rev-parse HEAD)
@@ -779,9 +780,10 @@ jobs:
           git config user.email "actions@github.com"
           git config user.name "cc-drift-template-watch[bot]"
           git checkout -b "$branch"
-          # Stage ONLY the four files label-sync touches — never `git add -A`
-          # (would sweep in drift-output.txt / label-target.txt CI artifacts).
-          git add src/cc-template-data.json package.json package-lock.json CHANGELOG.md
+          # Stage ONLY the four files label-sync touches, and the changelog.d
+          # entries its release folded, never `git add -A` (would sweep in
+          # drift-output.txt / label-target.txt CI artifacts).
+          git add src/cc-template-data.json package.json package-lock.json CHANGELOG.md changelog.d
           git commit -m "chore(template): label refresh _version -> v$target (clears sdk-drift) (v$new_version)"
 
           # Did the label commit move the user-agent token? A bundle with no
