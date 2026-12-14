@@ -9,11 +9,12 @@
 // template-deferred-tools.mjs failed two checks in the suite and passed alone.
 // CI has no `claude`, so nothing there said so.
 //
-// The check reads each startProxy(...) call in test/*.mjs. The option has to
-// be in the call's own argument, or in an object declared in the same file
-// that the argument spreads. startup-no-live-capture.mjs runs a capture on
-// purpose, against a fake binary in a throwaway home, and names the option
-// with a computed value.
+// The check reads each startProxy(...) call in test/*.mjs. `noLiveCapture: true`
+// has to be in the call's own argument, or in an object declared in the same
+// file that the argument spreads, and in code: a commented-out option or
+// `noLiveCapture: false` leaves the capture on and is reported.
+// startup-no-live-capture.mjs runs a capture on purpose, against a fake binary
+// in a throwaway home, so it is the one file allowed a call without it.
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -45,7 +46,11 @@ const declared = (src, name) => {
   return m ? balanced(src, m.index + m[0].length - 1) : null;
 };
 
-const names = (text) => /\bnoLiveCapture\b/.test(text);
+// Code only: block comments and line comments are dropped first, so an option
+// that is commented out does not count. A `//` inside a string (a URL) has no
+// space before it and stays.
+const code = (text) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+const names = (text) => /\bnoLiveCapture:\s*true\b/.test(code(text));
 
 // The startProxy(...) calls in a file that leave the capture on, as line numbers.
 function captureLeftOn(src) {
@@ -81,6 +86,15 @@ console.log('===================================================================
     captureLeftOn(`await startProxy({ ...imported, port });`).length === 1);
   check('the name in a comment beside the call does not count for the call',
     captureLeftOn(`// noLiveCapture is not set here\nawait startProxy({ port });`).length === 1);
+  check('the option commented out inside the call is reported',
+    captureLeftOn(`await startProxy({ port, // noLiveCapture: true,\n  host });`).length === 1
+    && captureLeftOn(`await startProxy({ port, /* noLiveCapture: true, */ host });`).length === 1);
+  check('the option set to false is reported', captureLeftOn(`await startProxy({ port, noLiveCapture: false });`).length === 1);
+  check('a spread object with the option commented out or false is reported',
+    captureLeftOn(`const common = { host: 'h', // noLiveCapture: true\n};\nawait startProxy({ ...common, port });`).length === 1
+    && captureLeftOn(`const common = { host: 'h', noLiveCapture: false };\nawait startProxy({ ...common, port });`).length === 1);
+  check('a URL in the argument does not hide an option after it',
+    captureLeftOn(`await startProxy({ upstream: 'http://127.0.0.1:1', noLiveCapture: true });`).length === 0);
   check('a mention in a comment is not a call', captureLeftOn(`// drives a real startProxy() with nothing set`).length === 0);
   check('a definition is not a call', captureLeftOn(`export async function startProxy(opts) { return opts; }`).length === 0);
   check('each call is judged on its own',
@@ -93,16 +107,21 @@ console.log('===================================================================
 {
   const self = fileURLToPath(import.meta.url);
   const files = readdirSync(here).filter((f) => f.endsWith('.mjs') && join(here, f) !== self).sort();
+  // The one file that starts a proxy with the capture on, on purpose.
+  const ON_PURPOSE = 'startup-no-live-capture.mjs';
   let calls = 0;
   const offenders = [];
+  let onPurpose = 0;
   for (const f of files) {
     const src = readFileSync(join(here, f), 'utf8');
     if (!/\bstartProxy\(/.test(src)) continue;
     calls++;
+    if (f === ON_PURPOSE) { onPurpose = captureLeftOn(src).length; continue; }
     for (const line of captureLeftOn(src)) offenders.push(`test/${f}:${line}`);
   }
   check('the scan found the proxy tests', calls > 50, `${calls} files call startProxy(`);
-  check('no test starts a proxy with live capture left on', offenders.length === 0,
+  check(`${ON_PURPOSE} still needs its exemption`, onPurpose > 0, `${onPurpose} call(s) there leave the capture on`);
+  check('no other test starts a proxy with live capture left on', offenders.length === 0,
     `add noLiveCapture: true to: ${offenders.join(', ')}`);
 }
 
