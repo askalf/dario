@@ -115,7 +115,7 @@ header('4. live request through the real proxy (the layer that caught the bug)')
   };
 
   await startProxy({
-    port: PORT, host: '127.0.0.1',
+    port: PORT, host: '127.0.0.1', noLiveCapture: true,
     upstreamApiKey: 'sk-ant-test-not-a-real-key',
     noClaudeAuth: true,
     fetchImpl: fakeFetch,
