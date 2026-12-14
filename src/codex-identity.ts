@@ -29,6 +29,24 @@ export function extractChatGPTAccountId(idToken: string | undefined): string | n
 }
 
 /**
+ * The user an id token names: its `sub` claim, the OpenID subject, which stays
+ * the same for one user across sign-ins and differs between two members of one
+ * workspace (who share `chatgpt_account_id`). Payload only, as above. Null when
+ * the token is absent, malformed or has no subject.
+ */
+export function extractChatGPTSubject(idToken: string | undefined): string | null {
+  if (typeof idToken !== 'string' || !idToken) return null;
+  const parts = idToken.split('.');
+  if (parts.length < 2) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8')) as Record<string, unknown>;
+    return typeof payload.sub === 'string' && payload.sub.length > 0 ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Which login a seat's readings belong to: its ChatGPT account and when it was granted. A seat removed
  * and added again under the same alias, even for the same account, is another grant.
  */

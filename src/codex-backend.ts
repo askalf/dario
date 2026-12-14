@@ -462,7 +462,7 @@ const CODEX_ORIGINATOR = 'codex_cli_rs';
 // hides a model the plan already includes. Keep this at a released Codex CLI
 // version, and move it when a model the plan includes is missing from the
 // list (dario#1842).
-export const CODEX_CLIENT_VERSION = process.env.DARIO_CODEX_CLIENT_VERSION || '0.167.0';
+export const CODEX_CLIENT_VERSION = process.env.DARIO_CODEX_CLIENT_VERSION || '0.177.1';
 
 /**
  * Which models a subscription may use is decided by the backend, not by us, and
@@ -563,6 +563,8 @@ export interface CodexForwardOutcome {
   alias: string;
   /** What the request shared with the previous one on its cache key (src/cache-trace.ts). Absent when no key went out. */
   cache?: CodexCacheTrace;
+  /** The login the last attempt went out with, and when it was sent; the login a 2xx accepted. Absent when nothing went out. */
+  sentWith?: { expiresAt: number; grantedAt?: number; at: number };
 }
 
 /** The cache trace of one request, with the key it went out under (`traceKey()`: a caller's own key only as a digest). */
@@ -1280,6 +1282,10 @@ export function createResponsesTranslator(model: string) {
   let nextToolIndex = 0;
   let roleSent = false;
   let failed = false;
+  // The response stopped at the output limit: 'length' to the client, never a
+  // complete-looking 'stop' (the API leg keeps the client's limit).
+  let cutAtLimit = false;
+  const finishReason = (): string => (cutAtLimit ? 'length' : toolCalls.size > 0 ? 'tool_calls' : 'stop');
 
   const frame = (delta: Record<string, unknown>, finish: string | null): string =>
     `data: ${JSON.stringify({
@@ -1389,7 +1395,8 @@ export function createResponsesTranslator(model: string) {
 
       if (isTerminalResponsesEvent(type)) {
         if (type === 'response.failed' || isFailedResponse(e.response)) failed = true;
-        const r = e.response as { usage?: ResponsesUsage } | undefined;
+        const r = e.response as { usage?: ResponsesUsage; incomplete_details?: { reason?: unknown } | null } | undefined;
+        if (r?.incomplete_details?.reason === 'max_output_tokens') cutAtLimit = true;
         const u = r?.usage;
         if (u) {
           rawUsage = u;
@@ -1412,7 +1419,7 @@ export function createResponsesTranslator(model: string) {
             })}\n\ndata: [DONE]\n\n`,
           );
         }
-        return opened(`${frame({}, toolCalls.size > 0 ? 'tool_calls' : 'stop')}data: [DONE]\n\n`);
+        return opened(`${frame({}, finishReason())}data: [DONE]\n\n`);
       }
 
       return null;
@@ -1451,7 +1458,7 @@ export function createResponsesTranslator(model: string) {
         object: 'chat.completion',
         created,
         model,
-        choices: [{ index: 0, message, finish_reason: calls.length > 0 ? 'tool_calls' : 'stop' }],
+        choices: [{ index: 0, message, finish_reason: finishReason() }],
         usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       };
     },
@@ -1532,7 +1539,36 @@ export function sessionHeaderValue(key: string): string {
  * too, and the raw `/v1/responses` path sends it for the Codex CLI, whose
  * own headers dario does not forward.
  */
+/**
+ * The API base of a stand-in seat for an API-key backend (DARIO_CODEX_API_FALLBACK),
+ * kept beside the object rather than in a field: a stored seat record, whatever
+ * fields it carries, is always sent to the subscription backend.
+ */
+const apiKeySeatBases = new WeakMap<CodexAccountCredentials, string>();
+
+/** Marks `creds` as a stand-in for the API-key backend at `apiBase`; returns it. */
+export function markApiKeySeat(creds: CodexAccountCredentials, apiBase: string): CodexAccountCredentials {
+  apiKeySeatBases.set(creds, apiBase);
+  return creds;
+}
+
+/** The API base of a stand-in seat, undefined for a subscription seat. */
+export function apiKeySeatBase(creds: CodexAccountCredentials): string | undefined {
+  return apiKeySeatBases.get(creds);
+}
+
+/** Where a Responses request for this seat goes: the subscription backend, or an API-key backend's base. */
+export function codexResponsesUrl(creds: CodexAccountCredentials): string {
+  return `${(apiKeySeatBase(creds) ?? CODEX_BACKEND_BASE_URL).replace(/\/+$/, '')}/responses`;
+}
+
 export function buildCodexHeaders(creds: CodexAccountCredentials, request: CodexRequestHeaderInput = {}): Record<string, string> {
+  // An API-key backend takes the bearer key alone: the ChatGPT account id,
+  // originator, beta flag and session routing headers belong to the
+  // subscription backend.
+  if (apiKeySeatBase(creds) !== undefined) {
+    return { 'Content-Type': 'application/json', 'Accept': 'text/event-stream', 'Authorization': `Bearer ${creds.accessToken}` };
+  }
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'Accept': 'text/event-stream',
@@ -1651,10 +1687,12 @@ async function forwardResponsesToCodexUntracked(
   // the rejected attempt was the seat's time too.
   let fetchStartedAt = 0;
   let upstreamHeadersAt = 0;
+  let sentWith: CodexForwardOutcome['sentWith'];
   // `who` is the login this attempt is sent with: a retry after a forced refresh may be another login (the
   // seat replaced meanwhile), and what its answer shows is that login's, not the first attempt's.
   const timedFetch = async (input: Parameters<typeof fetch>[0], init: RequestInit, who: CodexAccountCredentials): Promise<Response> => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
+    sentWith = { expiresAt: who.expiresAt, grantedAt: who.grantedAt, at: Date.now() };
     // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
     // meanwhile makes the answer's reading stale, and room it shows counts from this read's ticket.
     const grant = codexGrantKey(who);
@@ -1688,7 +1726,7 @@ async function forwardResponsesToCodexUntracked(
     try {
       onDone({ status, latencyMs: Date.now() - startedAt, upstreamTtfbMs: ttfbMs(), upstreamMs: upstreamMsNow(), inputTokens: usage?.input ?? 0, outputTokens: usage?.output ?? 0,
         cacheReadTokens: usage?.cacheRead ?? 0, cacheCreateTokens: usage?.cacheCreate ?? 0, reasoningTokens: usage?.reasoning ?? 0,
-        stream: true, model, alias: creds.alias, cache });
+        stream: true, model, alias: creds.alias, cache, sentWith });
     } catch { /* never break a served request */ }
   };
   if (body.stream !== true) {
@@ -1715,7 +1753,7 @@ async function forwardResponsesToCodexUntracked(
       cache = { key: traceKey(key, false), ...cacheTrace.peek(traced) };
     }
   } catch { /* the trace is a reading, not a step of the request */ }
-  const target = `${CODEX_BACKEND_BASE_URL.replace(/\/$/, '')}/responses`;
+  const target = codexResponsesUrl(creds);
   const abort = new AbortController();
   let clientGone = false;
   let finished = false;
@@ -1732,7 +1770,7 @@ async function forwardResponsesToCodexUntracked(
     // it sends in the body.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
     let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
-    if (isCodexAuthFailure(upstream.status)) {
+    if (isCodexAuthFailure(upstream.status) && apiKeySeatBase(activeCreds) === undefined) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const blockedBefore = protectRouteLogin ? await codexRouteAuthStop(creds) : null;
       const fresh = blockedBefore ? null : await refreshAfterCodexAuthFailure(activeCreds, verbose);
@@ -1910,10 +1948,12 @@ async function forwardToCodexUntracked(
   // the rejected attempt was the seat's time too.
   let fetchStartedAt = 0;
   let upstreamHeadersAt = 0;
+  let sentWith: CodexForwardOutcome['sentWith'];
   // `who` is the login this attempt is sent with: a retry after a forced refresh may be another login (the
   // seat replaced meanwhile), and what its answer shows is that login's, not the first attempt's.
   const timedFetch = async (input: Parameters<typeof fetch>[0], init: RequestInit, who: CodexAccountCredentials): Promise<Response> => {
     if (!fetchStartedAt) fetchStartedAt = Date.now();
+    sentWith = { expiresAt: who.expiresAt, grantedAt: who.grantedAt, at: Date.now() };
     // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
     // meanwhile makes the answer's reading stale, and room it shows counts from this read's ticket.
     const grant = codexGrantKey(who);
@@ -1949,7 +1989,7 @@ async function forwardToCodexUntracked(
         inputTokens: usage?.input ?? 0, outputTokens: usage?.output ?? 0,
         cacheReadTokens: usage?.cacheRead ?? 0, cacheCreateTokens: usage?.cacheCreate ?? 0,
         reasoningTokens: usage?.reasoning ?? 0,
-        stream, model, alias: creds.alias, cache,
+        stream, model, alias: creds.alias, cache, sentWith,
       });
     }
     catch { /* a reporting failure must never break a served request */ }
@@ -1986,6 +2026,27 @@ async function forwardToCodexUntracked(
     ...(upstreamBody as Record<string, unknown>),
     prompt_cache_key: codexPromptCacheKey(shape, parsed, upstreamBody as Record<string, unknown>),
   });
+  // The public Responses API takes the output limit the subscription backend
+  // rejects; on a per-token key it is what keeps the bill to what the client asked for.
+  // It is never above the client's own explicit limit: the translator's reasoning
+  // headroom (max_tokens + up to 50000 at high effort) is not sent to a paid key.
+  const outputLimit = (upstreamBody as Record<string, unknown>).max_output_tokens;
+  if (apiKeySeatBase(creds) !== undefined && outputLimit !== undefined) {
+    const clientLimit = isAnthropic ? parsed.max_tokens : (parsed.max_completion_tokens ?? parsed.max_tokens);
+    scrubbed.max_output_tokens = typeof outputLimit === 'number' && typeof clientLimit === 'number' && clientLimit > 0
+      ? Math.min(outputLimit, clientLimit)
+      : outputLimit;
+  }
+  // GPT-6.2 and later place top-level `instructions` after the input, beyond the
+  // cache breakpoints, so a per-token key bills them as uncached input on every
+  // turn (OpenAI's prompt caching guide). Sent as the first input item they are
+  // part of the cached prefix. The subscription backend gets the body unchanged.
+  // The cache trace still compares the system prompt itself, not where it went.
+  const promptInstructions = scrubbed.instructions;
+  if (apiKeySeatBase(creds) !== undefined && typeof scrubbed.instructions === 'string' && Array.isArray(scrubbed.input)) {
+    scrubbed.input = [{ type: 'message', role: 'developer', content: scrubbed.instructions }, ...scrubbed.input];
+    delete scrubbed.instructions;
+  }
   // What this request shares with the previous one on its key, for the
   // analytics row and the log line (src/cache-trace.ts). Hashes only, and a
   // failure here never costs the request. Compared here, remembered only once
@@ -1997,11 +2058,11 @@ async function forwardToCodexUntracked(
       // Kept as is only when dario derived it; a client's own key is digested
       // whatever it looks like.
       const derived = !(typeof ownCacheKey === 'string' && ownCacheKey.length > 0);
-      traced = { key, alias: creds.alias, prefix: prefixHash(scrubbed), items: input.map(itemHash), at: Date.now() };
+      traced = { key, alias: creds.alias, prefix: prefixHash({ ...scrubbed, instructions: promptInstructions }), items: input.map(itemHash), at: Date.now() };
       cache = { key: traceKey(key, derived), ...cacheTrace.peek(traced) };
     }
   } catch { /* the trace is a reading, not a step of the request */ }
-  const target = `${CODEX_BACKEND_BASE_URL.replace(/\/$/, '')}/responses`;
+  const target = codexResponsesUrl(creds);
 
   const abort = new AbortController();
   // Once the client is gone there is nobody left to write to, but the upstream
@@ -2051,7 +2112,7 @@ async function forwardToCodexUntracked(
     }, activeCreds);
     // An auth failure on a token the clock still trusts: refresh it once and
     // ask again, before any of the decline/report machinery below runs.
-    if (isCodexAuthFailure(upstream.status)) {
+    if (isCodexAuthFailure(upstream.status) && apiKeySeatBase(activeCreds) === undefined) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
       const blockedBefore = protectRouteLogin ? await codexRouteAuthStop(creds) : null;
       const fresh = blockedBefore ? null : await refreshAfterCodexAuthFailure(activeCreds, verbose);

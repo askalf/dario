@@ -18,7 +18,7 @@ import { chatToAntigravityRequest, hasInexactNumber, AntigravityRequestError } f
 import { forwardToAntigravity } from './antigravity-backend.js';
 import { CC_TOOL_DEFINITIONS_UNADVERTISABLE, CC_TEMPLATE_PROMPT_BYTES, resolveMaxTokens, buildCCRequest, applyCcPromptCaching, isGenuineCCClient, isDesktopGatewayRequest, parseEffortSuffix, reverseMapResponse, createStreamingReverseMapper, orderHeadersForOutbound, overlayTemplateHeaderValues, forwardClientCCIdentityHeaders, isMcpToolName, UnsupportedClientToolError, CLIENT_TOOL_MCP_PREFIX, CC_TEMPLATE, CC_CACHE_CONTROL, effectiveCacheControl, withForced1hBeta, type ToolMapping, type RequestContext, type EffortValue } from './cc-template.js';
 import { stampCch, hasCchSeed } from './cch.js';
-import { rebindBodyIdentity } from './body-identity.js';
+import { rebindBodyIdentity, buildMetadataUserId } from './body-identity.js';
 import { foldTiming, timingHeaders, timingLogFields, type RequestTiming } from './timing.js';
 import { describeTemplate, detectDrift, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
 import { AccountPool, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, weeklyWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, maskEmail } from './pool.js';
@@ -26,7 +26,7 @@ import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
 import { AccountSync, DEFAULT_ACCOUNT_SYNC_INTERVAL_MS } from './account-sync.js';
 import { CODEX_REGISTRY } from './codex-account-sync.js';
-import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokensFailClosed, formatUsageLogLine, SUBSCRIPTION_CLAIMS, consumerFromHeader, consumerFromBody, CONSUMER_HEADER, thinkingTokensFromUsage, type RequestRecord, type RequestContinuation, CODEX_CLAIM, CREDITS_CLAIM } from './analytics.js';
+import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokensFailClosed, formatUsageLogLine, SUBSCRIPTION_CLAIMS, consumerFromHeader, consumerFromBody, CONSUMER_HEADER, thinkingTokensFromUsage, type RequestRecord, type RequestContinuation, CODEX_CLAIM, CODEX_API_CLAIM, CREDITS_CLAIM } from './analytics.js';
 import { Ledger, resolveLedgerPath, ledgerDisabledByEnv } from './ledger.js';
 import { renderPrometheus } from './metrics.js';
 import { renderSpendDonuts, renderAnalyticsView, analyticsUiPage } from './donuts.js';
@@ -35,11 +35,13 @@ import { OverageGuard, buildHaltErrorBody, type HaltState } from './overage-guar
 import { notify as osNotify } from './notify.js';
 import { grantAge, grantThresholds, worstGrantLevel, describeGrantAge, type GrantLevel } from './refresh-grant.js';
 import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-pin.js';
-import { loadAllAccounts, loadAccount, saveAccount, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
+import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
-import { getOpenAIBackend, isOpenAIModel, forwardToOpenAI, isMiniMaxBackend, MINIMAX_MODELS, type BackendCredentials } from './openai-backend.js';
-import { forwardToCodex, forwardResponsesToCodex, getCodexModelSlugs, peekCodexModelSlugs, cachedCodexCatalog, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
+import { getOpenAIBackend, listBackends, isOpenAIModel, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
+import { PROVIDER_PREFIXES, SHORTHAND_PRESETS, type ProviderRoute } from './backend-presets.js';
+import { responsesBodyFitsApiFallback, codexApiFallbackBackend, codexApiFallbackSeat, codexApiFallbackCap, takeCodexApiFallbackSlot, codexApiFallbackUsedToday } from './codex-api-fallback.js';
+import { forwardToCodex, forwardResponsesToCodex, apiKeySeatBase, getCodexModelSlugs, peekCodexModelSlugs, cachedCodexCatalog, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import type { ModelAllows, FallbackPolicy } from './claude-model.js';
 import { formatCacheTraceLine } from './cache-trace.js';
 import { effortForCodex, requestNamesEffort, withResponsesEffort } from './effort.js';
@@ -61,13 +63,15 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
-  codexSeatStatus, codexCooldownRemainingMs,
+import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+  codexSeatStatus,
+  previewCodexSeat,
   setCodexRouting,
 } from './codex-accounts.js';
 import { CODEX_ROUTE_ATTEMPTS, codexWireModel, currentCodexDispatchCredentials, resolveCodexRoute, type CodexRoute } from './codex-routing.js';
 import { sameCodexRouteLogin } from './codex-identity.js';
-import { codexUsageView, resolveCodexUsagePollMs } from './codex-usage.js';
+import { codexUsageView, codexUsageFor, resolveCodexUsagePollMs } from './codex-usage.js';
+import { buildUsageReport } from './usage-report.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
 import { selectPoolFallbackModels } from './pool-fallback-tier.js';
@@ -82,6 +86,7 @@ import { upstreamDeadline, type UpstreamDeadline } from './upstream-deadline.js'
 import { redactSecrets } from './redact.js';
 import { parseRequestLogQuery, readRequestLog } from './request-log.js';
 import { parseTranscriptQuery, pruneTranscripts, readTranscripts, writeTranscript } from './transcripts.js';
+import { claudeCodeOnlyVerdict, claudeCodeOnlyFromEnv, CLAUDE_CODE_ONLY_REFUSED, type ClaudeCodeOnlyExemption } from './claude-code-only.js';
 import { BAKED_BASE_MODELS, withLongContextVariants, buildOpenAIModelsList, getModelCatalog, getCachedBases, resolveAliasAgainst, prewarmModelCatalog, retryModelCatalogNow, isSuspendedModel, type CatalogDeps } from './model-catalog.js';
 import { classifyUpstreamRejection, diagnosticSnippet, POOL_PARKED } from './upstream-rejection.js';
 import {
@@ -443,7 +448,7 @@ export function budgetModelsFor(
   },
 ): string[] {
   const out = new Set<string>();
-  const aliased = miniMaxShorthand(applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel, ctx.compatBackend ?? null);
+  const aliased = presetShorthand(applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel, ctx.compatBackend ?? null);
   const prefix = parseProviderPrefix(aliased);
   if (prefix) {
     out.add(prefix.provider === 'claude' ? resolveClaudeAlias(parseEffortSuffix(prefix.model).model) : prefix.model);
@@ -461,21 +466,9 @@ export function budgetModelsFor(
 
 // Provider prefix in the `model` field — `<provider>:<model>`. Forces
 // routing regardless of model-name regex. Only recognized prefixes are
-// parsed, so ollama-style `llama3:8b` (without a recognized prefix)
-// passes through untouched and reaches the configured openai-compat
-// backend as-is.
-const PROVIDER_PREFIXES: Record<string, 'openai' | 'claude' | 'codex'> = {
-  openai: 'openai',
-  openrouter: 'openai',
-  groq: 'openai',
-  minimax: 'openai',
-  compat: 'openai',
-  local: 'openai',
-  codex: 'codex',
-  chatgpt: 'codex',
-  claude: 'claude',
-  anthropic: 'claude',
-};
+// parsed (PROVIDER_PREFIXES, built from src/backend-presets.ts), so
+// ollama-style `llama3:8b` (without a recognized prefix) passes through
+// untouched and reaches the configured openai-compat backend as-is.
 
 /**
  * Rebuild an OpenAI-shape request body with the model swapped to the pool-
@@ -494,28 +487,34 @@ export function buildPoolFallbackBody(body: Buffer, fallbackModel: string): Buff
   }
 }
 
-/** Which kind of OpenAI-compatible backend is configured: a direct MiniMax endpoint, any other gateway, or none. */
-export type CompatBackendKind = 'minimax' | 'gateway' | null;
+/**
+ * Which kind of OpenAI-compatible backend is configured: the name of the preset whose direct
+ * endpoint it is (one with a catalog, such as `minimax`), `gateway` for any other endpoint, or
+ * null for none.
+ */
+export type CompatBackendKind = string | null;
 
 export function compatBackendKind(backend: BackendCredentials | null): CompatBackendKind {
   if (!backend) return null;
-  return isMiniMaxBackend(backend) ? 'minimax' : 'gateway';
+  return catalogPresetFor(backend)?.name ?? 'gateway';
 }
 
 /**
- * The bare `minimax` model. On a direct MiniMax endpoint it is the shorthand for
- * MiniMax-M3.1-Flash. On a custom gateway it is that gateway's own model id: the request goes
- * to the gateway with the name unchanged (dario#1649 review). With no compatible backend it is
- * left alone. `minimax:<model>` is explicit and always honored by the prefix parser.
+ * A bare preset name used as the model, for presets whose catalog has `shorthand` (`minimax`).
+ * On that preset's direct endpoint it selects the catalog's first model (MiniMax-M3.1-Flash). On
+ * any other endpoint it is that endpoint's own model id: the request goes to it with the name
+ * unchanged (dario#1649 review). With no compatible backend it is left alone. `<name>:<model>`
+ * is explicit and always honored by the prefix parser.
  */
-export function miniMaxShorthand(model: string, backend: CompatBackendKind): string {
-  if (model.toLowerCase() !== 'minimax') return model;
-  if (backend === 'minimax') return `minimax:${MINIMAX_MODELS[0]}`;
-  if (backend === 'gateway') return `openai:${model}`;
+export function presetShorthand(model: string, backend: CompatBackendKind): string {
+  const preset = SHORTHAND_PRESETS.get(model.toLowerCase());
+  if (!preset) return model;
+  if (backend === preset.name) return `${preset.name}:${preset.catalog.models[0]}`;
+  if (backend !== null) return `openai:${model}`;
   return model;
 }
 
-export function parseProviderPrefix(model: string): { provider: 'openai' | 'claude' | 'codex'; model: string } | null {
+export function parseProviderPrefix(model: string): { provider: ProviderRoute; model: string } | null {
   const idx = model.indexOf(':');
   if (idx <= 0) return null;
   const prefix = model.slice(0, idx).toLowerCase();
@@ -1538,6 +1537,18 @@ interface ProxyOptions {
    */
   honorClientThinking?: boolean;
   /**
+   * Claude Code clients only (dario#2039): the model endpoints refuse, with
+   * 403 and nothing sent upstream, a request that carries no Claude Code
+   * billing line. Against a tool that inherited ANTHROPIC_BASE_URL by
+   * accident, not access control (claude-code-only.ts). count_tokens and
+   * Claude Code's quota probe pass when bound for Anthropic as written, with
+   * no fallback, and so does a seat-pinned request. A named key can carry the
+   * same guard on its own.
+   *
+   * Env: DARIO_CLAUDE_CODE_ONLY=1.
+   */
+  claudeCodeOnly?: boolean;
+  /**
    * When set, the client body's `output_config.format` (Anthropic's native
    * structured-output JSON schema) is carried through to the upstream instead
    * of being dropped during the CC rebuild. dario rebuilds `output_config`
@@ -1993,6 +2004,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const upstreamFetch: typeof fetch = chaosCut && chaosState ? chaosCutFetch(opts.fetchImpl ?? fetch, chaosCut, chaosState) : (opts.fetchImpl ?? fetch);
   const codexFetch: typeof fetch = chaosCut && chaosState ? chaosCutFetch(fetch, chaosCut, chaosState) : fetch;
   const upstreamApiKey = (opts.upstreamApiKey ?? process.env.ANTHROPIC_UPSTREAM_API_KEY ?? '').trim();
+  const claudeCodeOnly = opts.claudeCodeOnly ?? claudeCodeOnlyFromEnv();
+  if (claudeCodeOnly) console.log('[dario] claude-code-only: requests without a Claude Code billing line are refused with 403 (count_tokens and the quota probe pass when bound for Anthropic)');
   // The credits rung's key (credits-rung.ts). Read once here; whether it is
   // ever used depends on the chain naming a `credits:<model>` entry.
   const creditsApiKey = (opts.creditsApiKey ?? process.env.DARIO_CREDITS_API_KEY ?? '').trim();
@@ -2167,6 +2180,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   let openaiBackend: BackendCredentials | null = await getOpenAIBackend();
   if (openaiBackend) {
     console.log(`  OpenAI-compat backend: ${openaiBackend.name} → ${openaiBackend.baseUrl}`);
+  }
+  // DARIO_CODEX_API_FALLBACK sends only to the backend saved under the name
+  // `openai`, never to whichever compatible backend happens to be listed first.
+  const codexApiBackend: BackendCredentials | null = codexApiFallbackCap() > 0 ? codexApiFallbackBackend(await listBackends()) : null;
+  if (codexApiFallbackCap() > 0) {
+    console.log(codexApiBackend
+      ? `  ChatGPT seats out → OpenAI API at ${codexApiBackend.baseUrl}, up to ${codexApiFallbackCap()} requests a UTC day`
+      : '  DARIO_CODEX_API_FALLBACK is set, but no backend is saved under the name `openai`: it is off');
   }
 
   // Codex/ChatGPT-subscription accounts — the "altman" engine (dario#1009).
@@ -2696,14 +2717,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // Parse --model once at startup. Supports `<provider>:<model>` to force
   // a backend for every request (e.g. `--model=openai:gpt-4o`). Back-compat:
   // bare names like `opus` resolve via MODEL_ALIASES.
-  const modelPrefix = opts.model ? parseProviderPrefix(miniMaxShorthand(opts.model, compatBackendKind(openaiBackend))) : null;
+  const modelPrefix = opts.model ? parseProviderPrefix(presetShorthand(opts.model, compatBackendKind(openaiBackend))) : null;
   const cliModelRaw = modelPrefix ? modelPrefix.model : opts.model;
   const cliProviderOverride: 'openai' | 'claude' | 'codex' | null = modelPrefix ? modelPrefix.provider : null;
   const modelOverride = cliModelRaw ? resolveClaudeAlias(cliModelRaw) : null;
   // --fast-model: the model that Haiku-tier (Claude Code sub-agent) requests
   // route to instead of the forced `--model`, so sub-agents stay cheap. Parsed
   // like --model (alias + optional provider prefix). Null = disabled.
-  const fastModelPrefix = opts.fastModel ? parseProviderPrefix(miniMaxShorthand(opts.fastModel, compatBackendKind(openaiBackend))) : null;
+  const fastModelPrefix = opts.fastModel ? parseProviderPrefix(presetShorthand(opts.fastModel, compatBackendKind(openaiBackend))) : null;
   const fastModelRaw = fastModelPrefix ? fastModelPrefix.model : opts.fastModel;
   const fastModelOverride = fastModelRaw ? resolveClaudeAlias(fastModelRaw) : null;
   const identity = loadClaudeIdentity();
@@ -3264,6 +3285,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     requestDepth: number;
     codexGuard: MidstreamGuard | null;
     continuationLeg: { continuation_depth: number; continuation_of?: number } | Record<string, never>;
+    /** Served by the OpenAI API key (DARIO_CODEX_API_FALLBACK): metered, and not a seat. */
+    paid?: boolean;
   }
 
   /**
@@ -3278,11 +3301,18 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
    * route cannot have one without the others.
    */
   const reportCodexOutcome = (o: CodexForwardOutcome, ctx: CodexReportContext): void => {
-    codexRequestCounts.set(o.alias, (codexRequestCounts.get(o.alias) ?? 0) + 1);
-    // A seat that actually SERVED is not rate-limited. Keyed on a 2xx, never on
-    // forwardToCodex returning true: that means "I wrote a response", which is
-    // equally true when it wrote the upstream 429.
-    if (o.status >= 200 && o.status < 300) clearCodexDecline(o.alias);
+    const claim = ctx.paid ? CODEX_API_CLAIM : CODEX_CLAIM;
+    if (!ctx.paid) {
+      codexRequestCounts.set(o.alias, (codexRequestCounts.get(o.alias) ?? 0) + 1);
+      // A seat that actually SERVED is not rate-limited. Keyed on a 2xx, never on
+      // forwardToCodex returning true: that means "I wrote a response", which is
+      // equally true when it wrote the upstream 429.
+      if (o.status >= 200 && o.status < 300) {
+        clearCodexDecline(o.alias);
+        // And the login it was sent with works: a refresh failure on that login, or an older one, is over.
+        if (o.sentWith) noteCodexSeatServed(o.alias, o.sentWith);
+      }
+    }
     analytics.record({
       timestamp: Date.now(),
       consumer: ctx.consumer,
@@ -3296,9 +3326,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // Claude's thinking is, so the ledger's thinking share covers both.
       thinkingTokens: o.reasoningTokens,
       // No Anthropic rate-limit headers on this path; the claim
-      // names the engine and is subscription billing, so the
-      // overage guard (#288) leaves it alone.
-      claim: CODEX_CLAIM, util5h: 0, util7d: 0, overageUtil: 0,
+      // names the engine: subscription billing, or the metered API key
+      // the operator armed. The overage guard (#288) leaves both alone.
+      claim, util5h: 0, util7d: 0, overageUtil: 0,
       latencyMs: o.latencyMs, status: o.status, isStream: o.stream, isOpenAI: ctx.isOpenAI,
       continuation: continuationOf(ctx.codexGuard, ctx.requestDepth),
       timing: { queueMs: ctx.queueMs, pacingMs: 0, upstreamTtfbMs: o.upstreamTtfbMs, upstreamMs: o.upstreamMs, totalMs: Math.max(0, Date.now() - ctx.arrivedAt) },
@@ -3309,7 +3339,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       method: ctx.method, path: ctx.urlPath, model: o.model || ctx.model || undefined,
       status: o.status, latency_ms: o.latencyMs, in_tokens: o.inputTokens, out_tokens: o.outputTokens,
       cache_read: o.cacheReadTokens, cache_create: o.cacheCreateTokens,
-      claim: CODEX_CLAIM, bucket: 'subscription', account: o.alias, consumer: ctx.consumer, stream: o.stream,
+      claim, bucket: ctx.paid ? 'api' : 'subscription', account: o.alias, consumer: ctx.consumer, stream: o.stream,
       ...(ctx.codexGuard?.outcome ? { continued: ctx.codexGuard.outcome, continued_by: ctx.codexGuard.continuedBy ?? undefined, continued_after: ctx.codexGuard.partialChars } : {}),
       ...ctx.continuationLeg,
       ...cacheLogFields(o.cache),
@@ -3898,7 +3928,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const policyModels: readonly string[] | null = requestAuth.ok && requestAuth.key?.models?.length
       ? requestAuth.key.models
       : requestAuth.ok ? parseKeyModelsHeader(req.headers[KEY_MODELS_HEADER]) : null;
-    const fallbackAllows: ModelAllows | undefined = policyModels
+    const keyFallbackAllows: ModelAllows | undefined = policyModels
       ? (model: string) => policyModels.length > 0 && keyAllowsModel({ models: [...policyModels] }, model)
       : undefined;
     // Each rung judged as the model it would send: a Claude pool target after the server's
@@ -3921,17 +3951,22 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       overrideReachesMemo = reaches;
       return reaches;
     };
-    const fallbackPolicy: FallbackPolicy | undefined = fallbackAllows
+    const keyFallbackPolicy: FallbackPolicy | undefined = keyFallbackAllows
       ? {
-          allows: fallbackAllows,
+          allows: keyFallbackAllows,
           // Dispatch strips the `[1m]` label everywhere but a passthrough /v1/messages request.
           claude: (m: string) => {
             const wire = (overrideReaches() ? selectModelOverride(m, modelOverride, fastModelOverride) : null) ?? m;
-            return fallbackAllows(!passthrough || isCountTokens ? stripContext1mTag(wire) : wire);
+            return keyFallbackAllows(!passthrough || isCountTokens ? stripContext1mTag(wire) : wire);
           },
-          credits: (m: string) => fallbackAllows(stripContext1mTag(m)),
+          credits: (m: string) => keyFallbackAllows(stripContext1mTag(m)),
         }
       : undefined;
+    // The key's policy, unless the Claude-Code-only guard let this request
+    // through on an exemption that holds only on Anthropic: then nothing is
+    // allowed (set where the guard decides).
+    let fallbackAllows: ModelAllows | undefined = keyFallbackAllows;
+    let fallbackPolicy: FallbackPolicy | undefined = keyFallbackPolicy;
     if (!requestAuth.ok) {
       // Silent auth rejects are hard to diagnose when a client's config does
       // not quite match what dario expects (dario#97), and a reject with no
@@ -4084,6 +4119,41 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       return;
     }
 
+    // Every seat's windows in one shape, Claude and Codex, with a weekly pace
+    // where the reading supports one (usage-report.ts, dario#2000). Key-gated
+    // like /accounts and /codex, and like them read from memory and the stored
+    // seats only: no upstream call, no token refresh, no credential in the
+    // answer.
+    if (urlPath === '/usage' && req.method === 'GET') {
+      const now = Date.now();
+      const codexStored = await loadAllCodexAccounts();
+      const codex = codexStored.map((a) => ({
+        alias: a.alias,
+        status: codexSeatStatus(a.alias, now, a).status,
+        usage: codexUsageFor(a.alias, codexGrantKey(a)),
+      }));
+      const report = buildUsageReport({
+        now,
+        claude: pool.all().map((a) => ({
+          alias: a.alias,
+          status: reportedAccountStatus(a, now),
+          rateLimit: a.rateLimit,
+          rateLimitTier: a.rateLimitTier,
+          seatTier: a.seatTier,
+        })),
+        codex,
+        // The seats routing would give a new conversation, read without giving
+        // them: pool.select() only reads, and previewCodexSeat is
+        // selectCodexAccount's order with no binding or hold, over the seats
+        // listed above.
+        claudeLead: pool.select()?.alias ?? null,
+        codexLead: previewCodexSeat(codexStored, now),
+      });
+      res.writeHead(200, JSON_HEADERS);
+      res.end(JSON.stringify(report));
+      return;
+    }
+
     // Analytics endpoint — rolling-window summary + burn-rate snapshot.
     // Always-on as of v4 (pre-v4 this was gated to pool mode).
     // The codex engine, for the admin surface. Key-gated like /accounts. Reads
@@ -4101,12 +4171,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         models: peekCodexModelSlugs(a.alias) ?? [],
         requestCount: codexRequestCounts.get(a.alias) ?? 0,
         // Why an account that LOOKS present is serving nothing (dario#1343):
-        // `status` is what the proxy will do with the seat, `cooldownRemainingMs`
-        // how long selection skips it after the backend declined it, and
-        // `lastRefreshError` the token-endpoint rejection remembered in-process
-        // for a minute (DEV-179a412f). Read from memory only — a status read
-        // never spends or exposes a credential, so there is no token in any of it.
-        ...codexSeatStatus(a.alias),
+        // `status` is what the proxy knows of the seat, `cooldownRemainingMs`
+        // how long selection skips it after the backend declined it,
+        // `lastRefreshError` the token-endpoint rejection that nothing has yet
+        // shown to be over, and `refreshRetryInMs` how long the proxy still
+        // waits before it asks that endpoint again (dario#2034). Read from
+        // memory and from the stored seat's dates only: a status read never
+        // spends or exposes a credential, so there is no token in any of it.
+        ...codexSeatStatus(a.alias, now, a),
         usage: codexUsageView(a.alias, now, codexGrantKey(a)),
       }));
       res.writeHead(200, JSON_HEADERS);
@@ -4317,8 +4389,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // User aliases are advertised after the real ids so pickers offer
       // them; already-advertised names aren't duplicated (an alias that
       // shadows a real id still applies at request time).
-      const minimaxNames = isMiniMaxBackend(openaiBackend) ? [...MINIMAX_MODELS] : [];
-      const advertised = withLongContextVariants(catalog.bases).concat(minimaxNames);
+      // A preset's direct endpoint lists the preset's catalog (src/backend-presets.ts).
+      const presetCatalog = catalogPresetFor(openaiBackend)?.catalog ?? null;
+      const presetNames = presetCatalog ? [...presetCatalog.models] : [];
+      const advertised = withLongContextVariants(catalog.bases).concat(presetNames);
       const aliasNames = Object.keys(modelAliases).filter((n) => !advertised.includes(n));
       // Codex/ChatGPT-subscription slugs the backend lists for the stored
       // account (dario#1010), so a client's model picker can discover the
@@ -4336,8 +4410,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // Codex slugs are served by the ChatGPT subscription, not Anthropic, so
       // they advertise `owned_by: "openai"` (dario#1137).
       const codexOwners = Object.fromEntries(codexNames.map((s) => [s, 'openai']));
-      const minimaxOwners = Object.fromEntries(minimaxNames.map((s) => [s, 'minimax']));
-      const body = JSON.stringify(buildOpenAIModelsList(advertised.concat(aliasNames, codexNames), { ...codexOwners, ...minimaxOwners }));
+      const presetOwners = Object.fromEntries(presetNames.map((s) => [s, presetCatalog!.owner]));
+      const body = JSON.stringify(buildOpenAIModelsList(advertised.concat(aliasNames, codexNames), { ...codexOwners, ...presetOwners }));
       res.writeHead(200, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
       res.end(body);
       return;
@@ -4625,7 +4699,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         shape: 'openai' | 'anthropic',
       ): void => {
         const message = `Codex account "${err.alias}" cannot refresh its token (${err.status || 'no response'} from the OpenAI token endpoint). `
-          + `This is the ChatGPT subscription, not the Claude one — re-add it with \`dario codex add ${err.alias}\`.`;
+          + `This is the ChatGPT subscription, not the Claude one — sign it in again with \`dario codex add ${err.alias} --force-reauth\`.`;
         console.log(`[dario] #${requestCount} codex account ${err.alias} credentials unavailable — 503`);
         res.writeHead(503, { ...JSON_HEADERS, 'x-dario-upstream-rejection': 'credential_rejected' });
         res.end(JSON.stringify(
@@ -5071,6 +5145,81 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       }
 
+      // Claude Code clients only (dario#2039), proxy-wide or on this request's
+      // named key: refused here, in the request's own wire shape, before
+      // routing, so nothing goes to any provider. Keyed on the body as it
+      // arrived; an OpenAI-shaped or Responses body never carries the line.
+      //
+      // count_tokens and Claude Code's quota probe pass without the line only
+      // when they will reach Anthropic as written, since a ChatGPT seat answers
+      // either one by generating. Here, the name: a claude-* model that goes up
+      // as a claude-* model after aliases, --model and --fast-model
+      // (budgetModelsFor). Then the provider itself: `anthropicOnly` holds the
+      // request to it at every dispatch decision below (the Grok and
+      // Antigravity blocks, the provider prefix, the routing decision), each
+      // refusing it where it would pick another provider; every fallback is
+      // off and no shadow comparison runs beside it. The probe also skips the
+      // template build below, which would raise its max_tokens 1 to dario's
+      // default.
+      let ccOnlyExemption: ClaudeCodeOnlyExemption | null = null;
+      // The refusal for a request held to Anthropic, or null for any other.
+      let anthropicOnly: string | null = null;
+      const refuseNotClaudeCode = (message: string, why: string): void => {
+        requestCount++;
+        console.log(`[dario] #${requestCount} refused: ${why}`);
+        writeLogLine(logFileStream, {
+          ts: new Date().toISOString(), req: requestCount,
+          method: req.method ?? '', path: urlPath, status: 403, reject: 'claude-code-only',
+          ...(requestAuth.key ? { consumer: requestAuth.key.name } : {}),
+        });
+        res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': CLAUDE_CODE_ONLY_REFUSED });
+        res.end(JSON.stringify(
+          isOpenAI
+            ? { error: { message, type: 'permission_error', param: null, code: CLAUDE_CODE_ONLY_REFUSED } }
+            : { type: 'error', error: { type: 'permission_error', message } },
+        ));
+      };
+      /** True when the request was held to Anthropic and `provider` is not it: refused, answered. */
+      const heldFrom = (provider: string): boolean => {
+        if (anthropicOnly === null) return false;
+        refuseNotClaudeCode(anthropicOnly, `${ccOnlyExemption} without a Claude Code billing line would go to ${provider}, not Anthropic (claude-code-only)`);
+        return true;
+      };
+      {
+        const guardKey = requestAuth.key?.claudeCodeOnly ? requestAuth.key.name : null;
+        const guardModel = typeof parsedBody?.model === 'string' ? parsedBody.model.trim() : '';
+        const anthropicBound = (claudeCodeOnly || guardKey !== null) && !isOpenAI && !isResponses
+          && (cliProviderOverride === null || cliProviderOverride === 'claude')
+          && /^claude-/i.test(guardModel)
+          && budgetModelsFor(guardModel, {
+            modelAliases, modelOverride, fastModelOverride, cliProviderOverride, cliModelRaw, isOpenAI,
+            compatBackend: compatBackendKind(openaiBackend),
+          }).every((m) => /^claude-/i.test(m));
+        const verdict = claudeCodeOnlyVerdict(parsedBody, {
+          proxyOn: claudeCodeOnly,
+          keyName: guardKey,
+          route: isCountTokens ? 'count_tokens' : urlPath === '/v1/messages' ? 'messages' : 'other',
+          anthropicBound,
+          seatPinned: pinnedAccount !== null,
+        });
+        if (verdict.kind === 'refuse') {
+          refuseNotClaudeCode(verdict.message, `not a Claude Code request (${guardKey !== null && !claudeCodeOnly ? `key "${guardKey}" is` : 'this proxy is'} claude-code-only)`);
+          return;
+        }
+        if (verdict.kind === 'exempt') {
+          ccOnlyExemption = verdict.exemption;
+          // A pin goes to its Claude seat or is refused, and never falls back;
+          // the other two are held to Anthropic and must not fall back either.
+          if (verdict.exemption !== 'seat_pin') {
+            anthropicOnly = verdict.elsewhere;
+            const none: ModelAllows = () => false;
+            fallbackAllows = none;
+            fallbackPolicy = { allows: none, claude: none, credits: none };
+          }
+          if (verbose) console.log(`[dario] claude-code-only: ${verdict.exemption} let through without the billing line`);
+        }
+      }
+
       // A named key's daily budget (dario#1318 follow-up): what the ledger has
       // counted for this key today against its caps, refused here in the
       // request's own wire shape before anything goes upstream. Checked at
@@ -5195,6 +5344,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       const grokTargets = grokNames.map(grokTargetOf);
       const grokTarget = grokTargets.find((t) => t?.prefixed) ?? grokTargets[0] ?? null;
       if (parsedBody !== null && grokTarget && (grokTarget.prefixed || (isOpenAI && cliProviderOverride === null && !modelOverride))) {
+        if (heldFrom('Grok')) return;
         // The 503s this block answers itself, in the shape a chat completions client reads.
         const grokUnavailable = (message: string, extraHeaders: Record<string, string> = {}, account?: string): void => {
           res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extraHeaders });
@@ -5303,6 +5453,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         .map((name) => parseAntigravityModel(name) ?? parseAntigravityModel(applyModelAlias(name, modelAliases) ?? name))
         .find((model) => model !== null) ?? null;
       if (parsedBody !== null && antigravityModel !== null) {
+        if (heldFrom('Antigravity')) return;
         requestCount++;
         const refuse = (status: number, message: string, type: string, code: string, extra: Record<string, string> = {}): void => {
           res.writeHead(status, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...extra });
@@ -5442,7 +5593,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             body = Buffer.from(JSON.stringify(parsed));
             if (verbose && aliasTarget !== null) console.log(`[dario] model alias: ${clientModel} → ${aliasTarget}`);
           }
-          const prefix = parseProviderPrefix(miniMaxShorthand(rawModel, compatBackendKind(openaiBackend)));
+          const prefix = parseProviderPrefix(presetShorthand(rawModel, compatBackendKind(openaiBackend)));
           codexRequestModel = prefix?.model ?? rawModel;
           if (prefix) {
             forcedProvider = prefix.provider;
@@ -5471,9 +5622,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // route below sees the CLI-chosen model.
             parsed.model = cliModelRaw;
             body = Buffer.from(JSON.stringify(parsed));
-          } else if (isOpenAI && forcedProvider === null && isMiniMaxBackend(openaiBackend) && /^MiniMax-M/i.test(rawModel)) {
-            // Direct MiniMax text IDs, including saved legacy IDs, use the
-            // compatible backend unchanged. Gateway IDs still need a prefix.
+          } else if (isOpenAI && forcedProvider === null && catalogPresetFor(openaiBackend)?.catalog.bareModel?.test(rawModel)) {
+            // On a preset's direct endpoint, its own model ids (MiniMax-M*, including
+            // saved legacy ids) use the compatible backend unchanged. Gateway ids still
+            // need a prefix.
             forcedProvider = 'openai';
           } else if (!isOpenAIModel(rawModel) && forcedProvider !== 'openai') {
             // dario#419 — bare Claude model name carrying an effort suffix with no
@@ -5489,6 +5641,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           }
         } catch { /* not JSON — fall through */ }
       }
+      // A provider the prefix or --model forced, after aliases: the one routing
+      // below will honour.
+      if (forcedProvider !== null && forcedProvider !== 'claude' && heldFrom(forcedProvider === 'codex' ? 'a ChatGPT seat' : 'the openai-compatible backend')) return;
 
       // Shadow compare (v6.0.0) — the full rationale is in compare.ts. Armed
       // per request by `x-dario-compare: <model>`, it runs the same prompt past
@@ -5522,7 +5677,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         keyDefaultEffort && thinkingToReasoningEffort(parsedBody?.thinking as AnthropicThinkingConfig | undefined) === undefined
           ? keyDefaultEffort : undefined;
 
-      const compareTarget = readCompareTarget(req.headers as unknown as Record<string, unknown>);
+      // Never beside a request held to Anthropic: the comparison is a ChatGPT
+      // generation of the same prompt.
+      const compareAsked = readCompareTarget(req.headers as unknown as Record<string, unknown>);
+      if (compareAsked && anthropicOnly !== null) {
+        console.log(`[dario] #${requestCount} compare vs ${compareAsked} skipped: ${ccOnlyExemption} passed claude-code-only on Anthropic alone`);
+      }
+      const compareTarget = anthropicOnly === null ? compareAsked : null;
       if (compareTarget) {
         const compareShape = isOpenAI ? ('openai' as const) : ('anthropic' as const);
         // Snapshot the body NOW. `body` is reassigned later by the codex→Claude
@@ -5656,6 +5817,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             poolFallbackModel: requestPoolFallbackModel,
             poolSize: pool.size,
           });
+          if (decision.provider !== 'claude' && heldFrom(decision.provider === 'codex' ? 'a ChatGPT seat' : 'the openai-compatible backend')) return;
           // A pin names a Claude POOL seat, so it is only meaningful for a request
           // this proxy would dispatch through that pool. Provider routing happens
           // here, BEFORE selectPoolAccount(), so a pinned request naming a Codex or
@@ -5724,12 +5886,31 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               console.log(`[dario] #${requestCount} the key's allowlist holds no model in the Claude half of the fallback chain, so this request does not fail over to the Claude pool`);
             }
             const canDefer = claudeTarget !== null && pool.size > 0 && !upstreamApiKey;
+            // DARIO_CODEX_API_FALLBACK: with no Claude target for this request, a
+            // GPT request every ChatGPT seat refuses goes on to the configured
+            // OpenAI API backend under the same model name, up to the day's cap.
+            // Not for a request the Claude half can pick up, nor for one that may belong to
+            // a stored Responses thread (an id the API issues is unknown to the seats, and
+            // the reverse), nor for a Responses body that names other server-side state or
+            // that the raw forwarder would refuse. The model it would go out as must be one the key allows.
+            const apiFallbackWire = isResponses && responsesBodyRaw ? rawModel : wireModelOf(body);
+            const apiFallbackShape = !(isResponses && responsesBodyRaw) || responsesBodyFitsApiFallback(responsesBodyRaw);
+            const apiFallbackAllowed = !fallbackAllows || (apiFallbackWire.length > 0 && fallbackAllows(apiFallbackWire));
+            const apiFallback = !canDefer && !upstreamApiKey && !storedThreadRequests.has(req) && apiFallbackShape && apiFallbackAllowed
+              ? codexApiFallbackSeat(codexApiBackend) : null;
+            if (codexApiBackend && !apiFallbackAllowed && !canDefer) {
+              console.log(`[dario] #${requestCount} the key's allowlist leaves out ${apiFallbackWire || 'this request\'s model'}, so it does not go on to the OpenAI API`);
+            }
+            const seatsMayDecline = canDefer || apiFallback !== null;
             // DEV-f66b131c: an account still inside its 429 cool-down is not
             // asked again. Skipping straight to the Claude half of the chain is
             // the whole saving — the doomed attempt was spending quota on BOTH
             // accounts to rediscover a limit the previous request already found.
-            const codexAvailable = !codexCooling && canAttempt('codex', attemptedProviders, providerCooldowns);
-            if (!codexAvailable && !canDefer) {
+            // With the paid API next, a seat askable again is tried first even
+            // while the provider-wide cool-down (set by the longest wait) runs.
+            const codexAvailable = !codexCooling && (canAttempt('codex', attemptedProviders, providerCooldowns)
+              || (apiFallback !== null && !attemptedProviders.has('codex') && codexCreds !== null && codexCooldownRemainingMs(codexCreds.alias) === 0));
+            if (!codexAvailable && !seatsMayDecline) {
               // Nothing else in the chain can pick this up, so an attempt could
               // only rediscover the limit. One verdict, no upstream request.
               writeAllProvidersRateLimited(['codex'], codexCooling);
@@ -5906,7 +6087,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     rawRes, withResponsesEffort({ ...responsesBodyRaw, model: lastWire.model }, effortForCodex(lastWire.effort ?? keyDefaultEffort)),
                     codexSeat, corsOrigin, SECURITY_HEADERS,
                     upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
-                    codexOnDecline, canDefer || codexPeer !== null,
+                    codexOnDecline, seatsMayDecline || codexPeer !== null,
                     { queueMs, arrivedAt },
                     true,
                   );
@@ -5914,7 +6095,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   served = await forwardToCodex(
                     req, res, wireBody, codexSeat, corsOrigin, SECURITY_HEADERS,
                     upstreamTimeoutMs, verbose, isOpenAI ? 'openai' : 'anthropic',
-                    codexFetch, canDefer || codexPeer !== null,
+                    codexFetch, seatsMayDecline || codexPeer !== null,
                     codexOnDone,
                     codexOnDecline,
                     // dario#1260 — the effort named by the model-name suffix stripped
@@ -5941,6 +6122,46 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             if (served) {
               // A provider that just served is not rate-limited.
               providerCooldowns.clear('codex');
+              return;
+            }
+            if (apiFallback) {
+              // A client that left while a seat declined has nobody to pay for.
+              if (res.destroyed || res.writableEnded) {
+                console.log(`[dario] #${codexReq} every codex seat declined and the client is gone; not sent to the OpenAI API`);
+                return;
+              }
+              if (!takeCodexApiFallbackSlot()) {
+                console.log(`[dario] #${codexReq} every codex seat declined and the API fallback's ${codexApiFallbackCap()} requests for today are spent`);
+                writeAllProvidersRateLimited(['codex']);
+                return;
+              }
+              console.log(`[dario] #${codexReq} every codex seat declined -> ${apiFallback.alias} (${apiKeySeatBase(apiFallback)}) as ${rawModel}, ${codexApiFallbackUsedToday()} of ${codexApiFallbackCap()} today`);
+              res.setHeader('x-dario-api-fallback', apiFallback.alias);
+              // Filed as metered, and with no continuation guard: a resume would be
+              // a second paid request through this same route.
+              const apiOnDone = (o: CodexForwardOutcome): void => reportCodexOutcome(o, {
+                consumer, codexReq, method: req.method ?? '', urlPath, model: rawModel, isOpenAI,
+                queueMs, arrivedAt, requestDepth, codexGuard: null, continuationLeg, paid: true,
+              });
+              // No decline here: the backend's own answer, a 429 included, is the client's.
+              if (isResponses && responsesBodyRaw) {
+                await forwardResponsesToCodex(
+                  rawRes, withResponsesEffort({ ...responsesBodyRaw, model: rawModel }, effortForCodex(requestEffort ?? keyDefaultEffort)),
+                  apiFallback, corsOrigin, SECURITY_HEADERS,
+                  upstreamTimeoutMs, verbose, codexFetch, apiOnDone,
+                  undefined, false,
+                  { queueMs, arrivedAt },
+                );
+              } else {
+                await forwardToCodex(
+                  req, res, body, apiFallback, corsOrigin, SECURITY_HEADERS,
+                  upstreamTimeoutMs, verbose, isOpenAI ? 'openai' : 'anthropic',
+                  codexFetch, false, apiOnDone, undefined,
+                  effortForCodex(requestEffort ?? codexKeyEffort),
+                  null,
+                  { queueMs, arrivedAt },
+                );
+              }
               return;
             }
             if (codexAvailable) attemptedProviders.add('codex');
@@ -6258,6 +6479,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // into finalBody. Only such a body names the selected account, so only
       // it is rebound when a failover switches accounts (see switchAccount).
       let bodyIdentityOwned = false;
+      // Claude Code's quota probe let through by the Claude-Code-only guard
+      // (claude-code-only.ts): it goes up as the client wrote it, like
+      // count_tokens, so its max_tokens 1 is what Anthropic sees. Only its
+      // metadata.user_id is dario's, for the seat that sends it, as the
+      // template would have written it. Passthrough already sends every body thin.
+      const thinProbe = ccOnlyExemption === 'quota_probe' && !passthrough;
       // Request context for hybrid-mode field injection (#33). Built once
       // per request from incoming headers so the reverse mapper can fill
       // client-declared fields like `sessionId` that CC's schema doesn't
@@ -6353,7 +6580,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // In passthrough mode, skip all Claude-specific injection — OAuth swap only.
           // count_tokens also forwards thin (see resolveProxyTarget) — the endpoint
           // counts the CLIENT's own prompt, so template injection would distort it.
-          if (!passthrough && !isCountTokens) {
+          if (!passthrough && !isCountTokens && !thinProbe) {
             // ── Template replay: replace the entire request with a CC template ──
             // Instead of transforming signals one by one, we build a new request
             // from CC's exact template and inject only the conversation content.
@@ -6576,6 +6803,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // the literal `[1m]` label 404s upstream here exactly as it
             // does on /v1/messages.
             r.model = stripContext1mTag(r.model);
+          } else if (thinProbe) {
+            if (typeof r.model === 'string') r.model = stripContext1mTag(r.model);
+            // The session is resolved here, as the template build does, so the
+            // body and the x-claude-code-session-id header agree; a failover
+            // rebinds both (switchAccount, bodyIdentityOwned).
+            const assigned = resolveOutboundSession(poolAccount, clientSessionKey);
+            preBodySessionId = assigned.sessionId;
+            SESSION_ID = assigned.sessionId;
+            const idSource = poolAccount ? poolAccount.identity : identity;
+            const meta = r.metadata && typeof r.metadata === 'object' && !Array.isArray(r.metadata)
+              ? r.metadata as Record<string, unknown>
+              : (r.metadata = {} as Record<string, unknown>);
+            meta.user_id = buildMetadataUserId({ deviceId: idSource.deviceId, accountUuid: idSource.accountUuid, sessionId: preBodySessionId });
+            bodyIdentityOwned = true;
           }
           // Effort capability clamp — when a prior request taught us this
           // model's supported effort set (autodetected catalogs expose
@@ -6618,7 +6859,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // cch) verbatim. Reversible kill-switch: DARIO_CCH=random.
           outboundTools = r.tools;
           let outboundText = JSON.stringify(r);
-          if (!passthrough && !isCountTokens && process.env.DARIO_CCH !== 'random') {
+          if (!passthrough && !isCountTokens && !thinProbe && process.env.DARIO_CCH !== 'random') {
             outboundText = stampCch(outboundText, cliVersion);
           }
           finalBody = Buffer.from(outboundText);
@@ -6652,8 +6893,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // A plain API request: the client's betas minus the OAuth flag go out
         // in creditsHeaders below; nothing of the template's set applies.
         beta = '';
-      } else if (passthrough || isCountTokens) {
-        // Passthrough (and thin count_tokens): only add oauth beta,
+      } else if (passthrough || isCountTokens || thinProbe) {
+        // Passthrough (and thin count_tokens, and the quota probe the
+        // Claude-Code-only guard let through): only add oauth beta,
         // forward client betas as-is — no template beta set.
         beta = 'oauth-2025-04-20';
         if (clientBeta) beta += ',' + clientBeta;
@@ -8169,17 +8411,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     flushingTokens = true;
     await Promise.all(pool.all().map(async (acc) => {
       try {
-        const disk = await loadAccount(acc.alias);
-        // Nothing on disk to merge scopes/identity from, or disk is already
-        // at least as fresh — skip (avoids clobbering a concurrent writer).
-        if (!disk) return;
-        if (disk.expiresAt >= acc.expiresAt) return;
-        await saveAccount({
-          ...disk,
-          accessToken: acc.accessToken,
-          refreshToken: acc.refreshToken,
-          expiresAt: acc.expiresAt,
-        });
+        // Skipped when there is nothing on disk to merge scopes/identity from, the
+        // disk is already at least as fresh, or it holds a later grant (a sign-in
+        // again): see flushSeatTokens, which also holds the file's lock.
+        await flushSeatTokens(acc);
       } catch { /* best-effort flush — never block shutdown on it */ }
     }));
   };

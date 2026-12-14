@@ -14,6 +14,11 @@
  * the moment it can still be acted on cheaply, i.e. while the PR is open. So
  * this is advisory: it decides, the workflow comments, nothing blocks.
  *
+ * Since the release train (release-train.yml) the bump such a PR needs is not
+ * its own: the daily release PR carries it, and CI fails any PR but a release
+ * PR that bumps (check-release-authority.mjs). The workflow tells a PR this
+ * answers `true` for that the daily release PR ships it.
+ *
  * THE RULE. A PR needs a bump when it touches a file that reaches users, and
  * its head version equals its base version. "Reaches users" is derived from
  * what actually ships:
@@ -68,6 +73,9 @@ const EXEMPT_PREFIXES = [
   'reviews/',
   'cloudflare/',
   'redis-lock/',
+  // Changelog entries waiting for a release: they reach users only as the
+  // release notes of a bump that ships something else.
+  'changelog.d/',
 ];
 
 const EXEMPT_FILES = new Set([

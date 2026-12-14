@@ -3,7 +3,7 @@
 # `compile_javascript_fuzzer`. See build.sh for the fuzz targets.
 # Base pinned by digest (Scorecard Pinned-Dependencies). OSS-Fuzz rolls this
 # image, so bump the digest periodically if the weekly fuzz build breaks.
-FROM gcr.io/oss-fuzz-base/base-builder-javascript@sha256:8fba2b2d6e557f18ba2c33caaf8d510bc6c18550f3165f176b9f9058b0c3b9b8
+FROM gcr.io/oss-fuzz-base/base-builder-javascript@sha256:b721cb72b6aff55281ccd10757aed26115ab920af214d232a7b1480e101b13fb
 COPY . $SRC/dario
 WORKDIR $SRC/dario
 COPY .clusterfuzzlite/build.sh $SRC/build.sh

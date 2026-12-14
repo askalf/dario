@@ -514,7 +514,7 @@ export function checkSharedClientIdentity(input: SharedClientIdentityInput): Che
   }];
 }
 
-const REGRANT_FIX = " — re-grant with `dario accounts add <alias>` (or `dario login --force-reauth` for the login seat); the new grant restarts the clock";
+const REGRANT_FIX = " — re-grant with `dario accounts add <alias> --force-reauth` (or `dario login --force-reauth` for the login seat); the new grant restarts the clock";
 
 export function checkIdentityDrift(input: IdentityDriftInput): Check[] {
   const { live, poolAccounts } = input;
@@ -563,9 +563,10 @@ export function checkIdentityDrift(input: IdentityDriftInput): Check[] {
     }];
   }
   // The remedy is deliberately NOT `accounts add <alias>`. That command
-  // exits 1 on an alias that already exists ("Remove it first"), and its
-  // default path runs a full OAuth browser flow rather than re-snapshotting
-  // — so naming it here walked every drifted user into a dead end. The two
+  // exits 1 on an alias that already exists, and its default path runs a
+  // full OAuth browser flow rather than re-snapshotting — so naming it here
+  // walked every drifted user into a dead end. `--force-reauth` does not
+  // help either: it signs the seat in again and keeps its identity. The two
   // alias kinds genuinely need different commands: the reserved login alias
   // is back-filled from whatever credentials are current, so removing it is
   // enough (it re-materializes on the next `dario login` / `dario proxy`),

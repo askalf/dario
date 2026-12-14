@@ -24,8 +24,8 @@ globalThis.fetch = async (url, init) => {
   }
   throw new Error(`Unexpected external request: ${url}`);
 };
-const { saveBackend, removeBackend, isMiniMaxBackend } = await import('../dist/openai-backend.js');
-const { startProxy, parseProviderPrefix, miniMaxShorthand } = await import('../dist/proxy.js');
+const { saveBackend, removeBackend, catalogPresetFor } = await import('../dist/openai-backend.js');
+const { startProxy, parseProviderPrefix, presetShorthand } = await import('../dist/proxy.js');
 const servers = [];
 const start = async (opts = {}) => {
   const port = await freePort();
@@ -60,10 +60,10 @@ const messages = [
 ];
 try {
   assert.equal(parseProviderPrefix('minimax'), null, 'bare minimax is not a provider prefix');
-  assert.equal(miniMaxShorthand('minimax', 'minimax'), 'minimax:MiniMax-M3.1-Flash', 'shorthand applies on a direct MiniMax endpoint');
-  assert.equal(miniMaxShorthand('minimax', 'gateway'), 'openai:minimax', 'on a custom gateway the id goes to the gateway unchanged');
-  assert.equal(miniMaxShorthand('minimax', null), 'minimax', 'with no compatible backend the id is left alone');
-  assert.equal(miniMaxShorthand('MiniMax-M3', 'minimax'), 'MiniMax-M3');
+  assert.equal(presetShorthand('minimax', 'minimax'), 'minimax:MiniMax-M3.1-Flash', 'shorthand applies on a direct MiniMax endpoint');
+  assert.equal(presetShorthand('minimax', 'gateway'), 'openai:minimax', 'on a custom gateway the id goes to the gateway unchanged');
+  assert.equal(presetShorthand('minimax', null), 'minimax', 'with no compatible backend the id is left alone');
+  assert.equal(presetShorthand('MiniMax-M3', 'minimax'), 'MiniMax-M3');
   assert.equal(parseProviderPrefix('minimax:'), null);
   for (const [name, endpoint] of [['minimax', 'https://api.minimax.io/v1'], ['minimax-cn', 'https://api.minimax.cn/v1']]) {
     execFileSync(process.execPath, ['dist/cli.js', 'backend', 'add', name, '--key=fixture-key'], { env: process.env });
@@ -72,12 +72,15 @@ try {
     assert.equal(saved.provider, 'openai');
     const base = await start({ modelAliases: { saved: 'minimax:MiniMax-M2.7' } });
     const catalog = await (await realFetch(`${base}/v1/models`)).json();
-    assert.deepEqual(catalog.data.filter(m => m.owned_by === 'minimax').map(m => m.id), ['MiniMax-M3.1-Flash', 'MiniMax-M3']);
+    assert.deepEqual(catalog.data.filter(m => m.owned_by === 'minimax').map(m => m.id), ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3']);
     assert(catalog.data.some(m => m.id === 'saved'), 'saved aliases remain visible');
     const defaultRequest = await ask(base, { model: 'minimax', messages });
     assert.equal(defaultRequest.url, `${endpoint}/chat/completions`);
     assert.equal(defaultRequest.headers.Authorization, 'Bearer fixture-key');
     assert.deepEqual(defaultRequest.body, { model: 'MiniMax-M3.1-Flash', messages }, 'default relies on upstream adaptive/max defaults');
+    const m4 = await ask(base, { model: 'MiniMax-M4', messages, reasoning_effort: 'xhigh' });
+    assert.equal(m4.url, `${endpoint}/chat/completions`);
+    assert.deepEqual(m4.body, { model: 'MiniMax-M4', messages, reasoning_effort: 'xhigh' });
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
       const body = { model: 'MiniMax-M3.1-Flash', messages, thinking: { type: 'adaptive' }, reasoning_effort: effort, stream: true,
         tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }] };
@@ -99,7 +102,7 @@ try {
   execFileSync(process.execPath, ['dist/cli.js', 'backend', 'add', 'minimax', '--key=fixture-key', '--base-url=https://gateway.example.invalid/v1'], { env: process.env });
   const custom = JSON.parse(await readFile(join(testHome, '.dario', 'backends', 'minimax.json'), 'utf8'));
   assert.equal(custom.baseUrl, 'https://gateway.example.invalid/v1');
-  assert.equal(isMiniMaxBackend(custom), false);
+  assert.equal(catalogPresetFor(custom), null);
   const bareBase = await start();
   const bare = await ask(bareBase, { model: 'minimax', messages });
   assert.equal(bare.url, 'https://gateway.example.invalid/v1/chat/completions', 'bare minimax on a custom gateway goes to the gateway');
