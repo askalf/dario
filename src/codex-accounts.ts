@@ -855,10 +855,8 @@ function codexSeatAboveFloor(seat: CodexAccountCredentials, now: number): boolea
 }
 
 /**
- * Rank eligible stand-ins in strategy order. A new conversation moves only
- * to a less busy seat. At the threshold, a bound conversation can borrow any
- * eligible peer and uses the routed seat if none qualifies. Either way the
- * routed seat and its stand-in must be above the headroom floor.
+ * Rank eligible stand-ins in strategy order. A temporary seat still has to
+ * be less busy after the new turn's pending assignment is counted.
  */
 function leastBusyCodexSeat(
   first: CodexAccountCredentials,
@@ -869,17 +867,25 @@ function leastBusyCodexSeat(
 ): CodexAccountCredentials {
   if (!codexSeatAboveFloor(first, now)) return first;
   let best = first;
-  let bestLoad = overflow ? Infinity : codexSeatLoad(first.alias, now);
+  let bestLoad = codexSeatLoad(first.alias, now);
   for (const seat of others) {
     if (seat.alias === first.alias || !codexSeatAboveFloor(seat, now)) continue;
-    const load = codexSeatLoad(seat.alias, now);
-    // A new conversation on an idle seat has no less busy peer to check.
+    const load = codexSeatLoad(seat.alias, now) + (overflow ? 1 : 0);
     if (load < bestLoad && standsIn(seat)) {
       best = seat;
       bestLoad = load;
     }
   }
   return best;
+}
+
+export function codexOverflowThreshold(value = process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT): number {
+  if (value === undefined) return 4;
+  const trimmed = value.trim();
+  const threshold = Number(trimmed);
+  if (/^\d+$/.test(trimmed) && Number.isSafeInteger(threshold)) return threshold;
+  console.error('[dario] invalid DARIO_CODEX_MAX_INFLIGHT_PER_SEAT (use a whole number of zero or more); using 4');
+  return 4;
 }
 
 /** conversation sticky key -> alias. Bounded; swept when it exceeds the cap. */
@@ -1081,7 +1087,7 @@ export interface CodexSeatClaim {
  * for a new conversation or the threshold for a conversation already bound.
  *
  * A caller whose seat came from a pin passes no `standsIn`. For a bound
- * stateless conversation, `allowOverflow` enables a temporary seat at the
+ * stateless conversation, `overflowThreshold` enables a temporary seat at the
  * local threshold. A request with a new conversation (`stickyKey`) passes
  * the `binding` its pick made, and is given another seat only while that
  * binding is its alone. The binding itself moves
@@ -1096,26 +1102,24 @@ export async function claimCodexSeat(
   opts?: {
     stickyKey?: string | null;
     binding?: symbol | null;
-    allowOverflow?: boolean;
+    overflowThreshold?: number;
     standsIn?: (seat: CodexAccountCredentials) => boolean;
   },
 ): Promise<CodexSeatClaim> {
   const key = opts?.stickyKey ?? null;
   const ownsBinding = (): boolean =>
     key === null || (opts?.binding != null && codexUnsharedBindings.get(key) === opts.binding);
-  const overflow = opts?.allowOverflow === true;
-  const configured = process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT?.trim();
-  const threshold = configured && /^\d+$/.test(configured) && Number.isSafeInteger(Number(configured))
-    ? Number(configured) : 4;
+  const threshold = opts?.overflowThreshold;
+  const overflow = threshold !== undefined;
   const routedAccount = overflow ? codexAccountKey(routed) : null;
   const standsIn = (seat: CodexAccountCredentials): boolean =>
     (routedAccount === null || routedAccount !== codexAccountKey(seat)) && (opts?.standsIn?.(seat) ?? false);
+  const canBorrow = (now: number): boolean => threshold !== undefined
+    && threshold > 0 && key !== null && codexSticky.get(key) === routed.alias
+    && codexSeatLoad(routed.alias, now) >= threshold;
   const canChoose = (now: number): boolean => {
     if (!opts?.standsIn || !codexStrategySharesLoad() || codexCooldowns.isCooled(routed.alias)) return false;
-    const load = codexSeatLoad(routed.alias, now);
-    return overflow
-      ? threshold > 0 && key !== null && codexSticky.get(key) === routed.alias && load >= threshold
-      : ownsBinding() && load > 0;
+    return overflow ? canBorrow(now) : ownsBinding() && codexSeatLoad(routed.alias, now) > 0;
   };
 
   let chosen = routed;
@@ -1137,7 +1141,8 @@ export async function claimCodexSeat(
       const now = Date.now();
       if (codexCooldowns.isCooled(claim.account.alias) || !codexSeatAboveFloor(loaded, now)) return false;
       if (overflow) {
-        return canChoose(now) && codexSeatAboveFloor(routed, now) && standsIn(loaded);
+        return canBorrow(now) && codexSeatAboveFloor(routed, now) && standsIn(loaded)
+          && codexSeatLoad(loaded.alias, now) < codexSeatLoad(routed.alias, now);
       }
       if (!ownsBinding()) return false;
       if (key) bindCodexSticky(key, claim.account.alias);

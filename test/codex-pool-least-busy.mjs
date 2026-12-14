@@ -25,7 +25,7 @@ for (const alias of ['alpha', 'bravo', 'charlie', 'drained']) {
 const accounts = await import('../dist/codex-accounts.js');
 const usage = await import('../dist/codex-usage.js');
 const {
-  selectCodexAccount, pickCodexAccount, claimCodexSeat, codexInFlightStart, codexInFlightEnd, codexSeatLoad,
+  selectCodexAccount, pickCodexAccount, claimCodexSeat, codexOverflowThreshold, codexInFlightStart, codexInFlightEnd, codexSeatLoad,
   rebindCodexSticky, codexStickyAliasFor, noteCodexDecline, _resetCodexPoolForTest,
 } = accounts;
 
@@ -367,7 +367,7 @@ header('a temporary seat is rechecked after asynchronous work');
   const stickyKey = 'overflow';
   const alpha = (await pickCodexAccount(undefined, { stickyKey })).account;
   for (let i = 0; i < 4; i++) codexInFlightStart('alpha');
-  const tryOverflow = () => claimCodexSeat(alpha, { stickyKey, allowOverflow: true, standsIn: any });
+  const tryOverflow = (overflowThreshold = 4) => claimCodexSeat(alpha, { stickyKey, overflowThreshold, standsIn: any });
 
   const pending = tryOverflow();
   codexInFlightEnd('alpha');
@@ -377,15 +377,23 @@ header('a temporary seat is rechecked after asynchronous work');
   stayed.release();
   codexInFlightStart('alpha');
 
+  for (const [threshold, label] of [[0, 'zero disables temporary placement'], [5, 'a threshold above the bound load keeps the seat']]) {
+    const held = await tryOverflow(threshold);
+    check(label, held.account.alias === 'alpha' && !held.temporary);
+    held.release();
+  }
   const claim = await tryOverflow();
-  check('the temporary claim chose bravo by strategy order on a load tie', claim.temporary && claim.account.alias === 'bravo');
-  for (let i = 0; i < 3; i++) codexInFlightStart('bravo');
-  check('the claim itself does not make bravo as busy as alpha', claim.settle() === true);
+  check('strategy order breaks ties between idle eligible peers', claim.temporary && claim.account.alias === 'bravo');
+  for (let i = 0; i < 2; i++) codexInFlightStart('bravo');
+  check('bravo has two forwards and one hold, and remains less busy than alpha',
+    codexSeatLoad('bravo') === 3 && codexSeatLoad('alpha') === 4 && claim.settle());
   check('confirming the temporary seat leaves the binding on alpha', codexStickyAliasFor(stickyKey) === 'alpha');
   codexInFlightStart('bravo');
-  check('the temporary seat remains eligible when other traffic makes it just as busy', claim.settle() === true);
+  check('a tie including the one hold sends the turn back', codexSeatLoad('bravo') === 4 && !claim.settle());
+  codexInFlightStart('bravo');
+  check('a busier temporary seat is also rejected', codexSeatLoad('bravo') === 5 && !claim.settle());
   codexInFlightEnd('alpha');
-  check('the temporary seat is rejected once the bound seat drops below the threshold', claim.settle() === false);
+  check('the temporary seat is rejected once the bound seat drops below the threshold', !claim.settle());
   codexInFlightStart('alpha');
 
   claim.backToRouted();
@@ -397,6 +405,27 @@ header('a temporary seat is rechecked after asynchronous work');
     codexInFlightEnd('bravo');
   }
   check('all seats are clear', codexSeatLoad('alpha') === 0 && codexSeatLoad('bravo') === 0, loads());
+}
+
+header('the local threshold accepts zero or a whole number and warns about an invalid setting');
+{
+  const errors = [];
+  const log = console.error;
+  console.error = (...args) => errors.push(args.join(' '));
+  try {
+    check('unset uses the default', codexOverflowThreshold() === 4);
+    check('zero disables borrowing', codexOverflowThreshold('0') === 0);
+    check('a whole number sets the threshold', codexOverflowThreshold(' 5 ') === 5);
+    check('valid settings need no warning', errors.length === 0);
+    for (const bad of ['-1', '2.5', '', '9007199254740992']) {
+      const before = errors.length;
+      check(`invalid ${JSON.stringify(bad)} uses the default and reports one warning`,
+        codexOverflowThreshold(bad) === 4 && errors.length === before + 1
+        && errors.at(-1).includes('DARIO_CODEX_MAX_INFLIGHT_PER_SEAT'));
+    }
+  } finally {
+    console.error = log;
+  }
 }
 
 await rm(sandbox, { recursive: true, force: true });

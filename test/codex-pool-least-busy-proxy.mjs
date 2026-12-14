@@ -3,7 +3,7 @@
 // backend for three seats: alpha and bravo list the same models, charlie
 // lists one more. Nothing leaves the machine.
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
@@ -64,6 +64,11 @@ const codexStub = createServer(async (req, res) => {
       if (body.previous_response_id && !String(body.previous_response_id).startsWith(`resp_${alias}_`)) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: `Previous response ${body.previous_response_id} not found.`, type: 'invalid_request_error' } }));
+        return;
+      }
+      if (state.declineAliases?.includes(alias)) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '20' });
+        res.end(JSON.stringify({ error: { message: 'Rate limit', type: 'rate_limit_error' } }));
         return;
       }
       if (state.holdAlpha && alias === 'alpha' && Array.isArray(body.input) && body.input.some((m) => JSON.stringify(m).includes(state.holdText))) await state.holdAlpha;
@@ -160,11 +165,12 @@ const anthropicFetch = async (url) => {
   });
 };
 
+const logFile = join(tmpHome, 'requests.ndjson');
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false,
   passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
   // Where a request goes when the Claude pool turns it away (the last section).
-  poolFallbackModel: MODEL,
+  poolFallbackModel: MODEL, logFile,
 });
 for (let i = 0; i < 50; i++) {
   try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); }
@@ -202,8 +208,9 @@ const askResponses = async (extra = {}, text = `thread ${Math.random()}`) => {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      model: MODEL, stream: true, ...extra,
+      model: MODEL, stream: true,
       input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
+      ...extra,
     }),
   });
   await r.text().catch(() => '');
@@ -326,24 +333,24 @@ header('bound overflow counts pending holds and honors the seat eligibility rule
   const [alpha, bravo] = await accounts.loadAllCodexAccounts().then((seats) =>
     ['alpha', 'bravo'].map((alias) => seats.find((seat) => seat.alias === alias)));
   const holds = await Promise.all(Array.from({ length: 4 }, () => accounts.claimCodexSeat(alpha)));
-  const bravoHolds = await Promise.all(Array.from({ length: 3 }, () => accounts.claimCodexSeat(bravo)));
+  const bravoHolds = await Promise.all(Array.from({ length: 2 }, () => accounts.claimCodexSeat(bravo)));
   const expect = async (name, alias, ask = () => askChat(MODEL, text)) => {
     state.seen.length = 0;
     check(name, await ask() === 200 && servedBy() === alias, servedBy());
   };
   try {
-    await expect('four pending assignments trigger overflow even when the peer is only one claim lighter', 'bravo');
-    busy('bravo');
-    try {
-      await expect('a peer tied with the bound seat takes the turn', 'bravo');
-      busy('bravo');
+    await expect('four pending assignments trigger overflow to a peer that stays less busy', 'bravo');
+    for (const [extraLoad, label] of [
+      [1, 'the bound seat keeps a turn that would make the peer just as busy'],
+      [2, 'a peer tied with the bound seat before the claim takes no turn'],
+      [3, 'a busier peer takes no turn'],
+    ]) {
+      busy('bravo', extraLoad);
       try {
-        await expect('the only eligible peer takes the turn even if it is busier', 'bravo');
+        await expect(label, 'alpha');
       } finally {
-        idle('bravo');
+        idle('bravo', extraLoad);
       }
-    } finally {
-      idle('bravo');
     }
     accounts.noteCodexDecline('bravo', 60_000);
     await expect('a cooling peer and an idle unequal catalog do not take the turn', 'alpha');
@@ -354,11 +361,6 @@ header('bound overflow counts pending holds and honors the seat eligibility rule
     process.env.DARIO_CODEX_ACCOUNT = 'alpha';
     await expect('an explicitly pinned seat keeps the turn', 'alpha');
     delete process.env.DARIO_CODEX_ACCOUNT;
-    process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT = '0';
-    await expect('zero disables bound overflow', 'alpha');
-    process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT = '5';
-    await expect('a configured threshold above the seat load keeps the turn', 'alpha');
-    delete process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT;
     for (const strategy of ['fill-first', 'expiring-first']) {
       accounts.setCodexRouting({ strategy, floor: 0.05 });
       await expect(`${strategy} keeps the bound seat`, 'alpha');
@@ -372,55 +374,114 @@ header('bound overflow counts pending holds and honors the seat eligibility rule
   } finally {
     for (const hold of [...holds, ...bravoHolds]) hold.release();
     delete process.env.DARIO_CODEX_ACCOUNT;
-    delete process.env.DARIO_CODEX_MAX_INFLIGHT_PER_SEAT;
     accounts.clearCodexDecline('bravo');
     headroom('bravo', 40);
   }
   check('no claims leaked after the eligibility checks', await noneHeld(), loads());
 }
 
-header('a turn never forwards on a bound login that changes while a stand-in loads');
+header('native Responses with account-bound reasoning keep the bound seat');
 {
-  const alphaPath = join(seatsDir, 'alpha.json');
-  const updateLogin = {
-    removed: () => rm(alphaPath),
-    replaced: () => writeFile(alphaPath, JSON.stringify({ ...seat('alpha'), grantedAt: GRANTED_AT + 1 })),
-    'replaced legacy': () => writeFile(alphaPath, JSON.stringify({
-      ...seat('alpha'), grantedAt: undefined, accessToken: 'codex-at-alpha-replacement',
-    })),
-  };
-  for (const [change, standInRefreshes] of [['removed', true], ['replaced', true], ['removed', false], ['replaced legacy', true]]) {
-    const text = `changing seat ${Math.random()}`;
-    accounts._resetCodexRefreshFailuresForTest();
-    if (change === 'replaced legacy') {
-      await writeFile(alphaPath, JSON.stringify({ ...seat('alpha'), grantedAt: undefined }));
-    }
-    await askChat(MODEL, text);
-    await writeSeat('bravo', Date.now() - 60_000);
-    const refreshesBefore = state.refreshes;
-    state.beforeRefresh = async () => {
-      await updateLogin[change]();
-      return standInRefreshes;
-    };
-    busy('alpha', 4);
+  const text = 'encrypted reasoning keeps its binding';
+  const stateless = { store: false };
+  await askResponses(stateless, text);
+  busy('alpha', 4);
+  try {
     state.seen.length = 0;
-    try {
-      const status = await askChat(MODEL, text);
-      const label = `${change} login (stand-in refresh ${standInRefreshes ? 'succeeded' : 'failed'})`;
-      check(`${label}: the mutation ran during refresh`, state.refreshes === refreshesBefore + 1);
-      check(`${label}: the turn returns a local 503 without forwarding`, status === 503 && state.seen.length === 0,
-        `${status} ${servedBy()}`);
-    } finally {
-      state.beforeRefresh = null;
-      idle('alpha', 4);
-      await writeSeat('alpha');
-      await writeSeat('bravo');
-    }
-    check('temporary holds clear on a changed login', await noneHeld(), loads());
+    const status = await askResponses({
+      ...stateless,
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+        { type: 'reasoning', summary: [], encrypted_content: 'opaque-test-fixture' },
+      ],
+    });
+    check('replaying encrypted reasoning stays on alpha at the threshold', status === 200 && servedBy() === 'alpha', servedBy());
+    state.seen.length = 0;
+    check('requesting encrypted reasoning stays on alpha at the threshold',
+      await askResponses({ ...stateless, include: ['reasoning.encrypted_content'] }, text) === 200 && servedBy() === 'alpha', servedBy());
+    state.seen.length = 0;
+    check('the same stateless conversation can still borrow when it sends only inline text',
+      await askResponses(stateless, text) === 200 && servedBy() === 'bravo', servedBy());
+  } finally {
+    idle('alpha', 4);
   }
+  check('no claims leaked after reasoning checks', await noneHeld(), loads());
 }
 
-header('a bound seat that cools during stand-in refresh stops the turn before forwarding');
+header('a temporary seat needs a fresh catalog at selection and before forwarding');
+{
+  const clock = Date.now;
+  const text = 'catalog freshness at the threshold';
+  await askChat(MODEL, text);
+  await backend._codexBackgroundListReadsSettled();
+  const [alpha, bravo] = await Promise.all(['alpha', 'bravo'].map(accounts.loadCodexAccount));
+  busy('alpha', 4);
+  try {
+    for (const catalog of ['unread', 'stale']) {
+      if (catalog === 'unread') backend.clearCodexModelCache();
+      else Date.now = () => clock() + 10 * 60_000 + 1_000;
+      await backend.getCodexModelSlugs(alpha);
+      state.seen.length = 0;
+      check(`a peer whose catalog is ${catalog} takes no turn`,
+        await askChat(MODEL, text) === 200 && servedBy() === 'alpha', servedBy());
+      await backend._codexBackgroundListReadsSettled();
+      await backend.getCodexModelSlugs(bravo);
+      state.seen.length = 0;
+      check(`a peer can borrow after its ${catalog} catalog is read`,
+        await askChat(MODEL, text) === 200 && servedBy() === 'bravo', servedBy());
+    }
+    await writeSeat('bravo', Date.now() - 60_000);
+    const refreshesBefore = state.refreshes;
+    state.beforeRefresh = () => {
+      Date.now = () => clock() + 21 * 60_000;
+      return true;
+    };
+    state.seen.length = 0;
+    check('a peer whose catalog expires while its login refreshes takes no turn',
+      await askChat(MODEL, text) === 200 && servedBy() === 'alpha', servedBy());
+    check('the stand-in was loaded before it lost catalog freshness', state.refreshes === refreshesBefore + 1);
+  } finally {
+    state.beforeRefresh = null;
+    await backend._codexBackgroundListReadsSettled();
+    Date.now = clock;
+    backend.clearCodexModelCache();
+    for (const alias of SEATS) await backend.getCodexModelSlugs(await accounts.loadCodexAccount(alias));
+    idle('alpha', 4);
+  }
+  check('no claims leaked during catalog checks', await noneHeld(), loads());
+}
+
+header("a replacement stand-in never uses the previous login's cached catalog");
+{
+  const path = join(seatsDir, 'bravo.json');
+  const text = 'stand-in sign-in changed';
+  await askChat(MODEL, text);
+  const legacy = { ...seat('bravo'), grantedAt: undefined };
+  await writeFile(path, JSON.stringify(legacy));
+  await backend.getCodexModelSlugs(legacy);
+  await writeFile(path, JSON.stringify({ ...legacy, expiresAt: Date.now() - 60_000 }));
+  const refreshesBefore = state.refreshes;
+  state.beforeRefresh = async () => {
+    await writeFile(path, JSON.stringify({
+      ...legacy, accessToken: 'codex-at-bravo-replacement', refreshToken: 'replacement', expiresAt: Date.now() + 12 * 3_600_000,
+    }));
+    return true;
+  };
+  busy('alpha', 4);
+  state.seen.length = 0;
+  try {
+    check('the replacement does not take the borrowed turn', await askChat(MODEL, text) === 200 && servedBy() === 'alpha', servedBy());
+    check('the replacement happened during the stand-in refresh', state.refreshes === refreshesBefore + 1);
+  } finally {
+    state.beforeRefresh = null;
+    idle('alpha', 4);
+    await writeSeat('bravo');
+    await backend.getCodexModelSlugs(await accounts.loadCodexAccount('bravo'));
+  }
+  check('no claims leaked after checking the replacement', await noneHeld(), loads());
+}
+
+header('a qualified stand-in serves the turn when the bound seat cools while it loads');
 {
   const routes = [
     ['chat/completions', (text) => ({ model: MODEL, messages: [{ role: 'user', content: text }] }), true],
@@ -446,22 +507,54 @@ header('a bound seat that cools during stand-in refresh stops the turn before fo
     try {
       const response = await ask(text);
       await response.text();
-      const retryAfter = Number(response.headers.get('retry-after'));
       check(`${path}: the stand-in attempted refresh exactly once`, state.refreshes === refreshesBefore + 1);
-      check(`${path}: the turn returns a local 429 with the bound seat's cool-down`,
-        response.status === 429 && retryAfter > 0 && retryAfter <= 43, `${response.status} ${retryAfter}`);
-      check(`${path}: no seat received the turn`, state.seen.length === 0, servedBy());
+      if (refreshed) {
+        check('the qualified stand-in answers while the original cools',
+          response.status === 200 && servedBy() === 'bravo', `${response.status} ${servedBy()}`);
+      } else {
+        const retryAfter = Number(response.headers.get('retry-after'));
+        check('when the stand-in cannot serve, the cooled seat is given no work',
+          response.status === 429 && retryAfter > 0 && retryAfter <= 43 && !servedBy(), `${response.status} ${retryAfter} ${servedBy()}`);
+        const logged = (await readFile(logFile, 'utf8')).trim().split('\n').map(JSON.parse);
+        const refusals = logged.filter((row) => row.path === '/v1/responses' && row.account === 'alpha' && row.status === 429);
+        check('one local refusal is written to the request log without tokens', refusals.length === 1
+          && refusals[0].in_tokens === 0 && refusals[0].out_tokens === 0, JSON.stringify(refusals));
+      }
     } finally {
       idle('alpha', 4);
       state.beforeRefresh = null;
       accounts.clearCodexDecline('alpha');
       await writeSeat('bravo');
     }
-    check(`${path}: temporary holds clear after the local 429`, await noneHeld(), loads());
+    check(`${path}: temporary holds clear`, await noneHeld(), loads());
     state.seen.length = 0;
     await (await ask(text)).text();
     check(`${path}: the next turn uses the original seat once it is askable`, servedBy() === 'alpha', servedBy());
   }
+}
+
+header('a borrowed turn changes its binding only after a decline on the bound seat');
+{
+  for (const [declines, retried, bound] of [
+    [['bravo'], 'bravo,alpha', 'alpha'],
+    [['bravo', 'alpha'], 'bravo,alpha,charlie', 'charlie'],
+  ]) {
+    const text = `declines ${declines.join(', ')}`;
+    await askChat(MODEL, text);
+    busy('alpha', 4);
+    state.seen.length = 0;
+    try {
+      state.declineAliases = declines;
+      check('normal failover serves the borrowed turn', await askChat(MODEL, text) === 200 && servedBy() === retried, servedBy());
+    } finally {
+      idle('alpha', 4);
+      state.declineAliases = undefined;
+      for (const alias of declines) accounts.clearCodexDecline(alias);
+    }
+    state.seen.length = 0;
+    check(`the next turn follows the ${bound} binding`, await askChat(MODEL, text) === 200 && servedBy() === bound, servedBy());
+  }
+  check('no claims leaked after failover', await noneHeld(), loads());
 }
 
 header('a /v1/responses request that may belong to a stored thread keeps the pick the order gives');

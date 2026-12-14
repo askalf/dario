@@ -63,7 +63,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, codexOverflowThreshold, compareCodexIdentity, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   previewCodexSeat,
   setCodexRouting,
@@ -249,6 +249,19 @@ function codexStickyKeyForBody(body: Buffer): string | null {
  * stateless conversations with the same opening.
  */
 const storedThreadRequests = new WeakSet<IncomingMessage>();
+
+function responsesBodyFitsTemporarySeat(body: Record<string, unknown>): boolean {
+  return responsesBodyFitsApiFallback(body)
+    && !(Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content'));
+}
+
+function sameTemporarySeatLogin(before: CodexAccountCredentials, after: CodexAccountCredentials): boolean {
+  if (before.alias !== after.alias || codexGrantKey(before) !== codexGrantKey(after)) return false;
+  const identity = compareCodexIdentity(before.idToken, after.idToken);
+  if (identity === 'mismatch' || identity === 'unconfirmed') return false;
+  return Number.isFinite(before.grantedAt)
+    || (before.accessToken === after.accessToken && before.refreshToken === after.refreshToken);
+}
 
 /**
  * The key a request's ChatGPT seat binding is kept under, from the key of its
@@ -1959,6 +1972,7 @@ export async function clearStaleSocket(path: string, timeoutMs = 1000): Promise<
 }
 
 export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
+  const codexTemporarySeatThreshold = codexOverflowThreshold();
   // A server-wide --model replaces the model of every request, on both paths; the Grok route
   // serves /v1/chat/completions only, so it is named per request instead.
   if (opts.model && parseGrokModel(opts.model)?.prefixed) {
@@ -5997,11 +6011,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               // A request that may belong to a stored thread is left where its
               // pick put it, and so is the resume of one (storedThreadRequests).
               const routed = codexCreds;
-              const allowOverflow = codexPick?.fromBinding === true && requestDepth === 0;
+              const allowOverflow = codexPick?.fromBinding === true && requestDepth === 0
+                && !storedThreadRequests.has(req)
+                && (!responsesBodyRaw || responsesBodyFitsTemporarySeat(responsesBodyRaw));
               codexClaim = await claimCodexSeat(routed, {
                 stickyKey: codexStickyKey,
                 binding: codexPick?.binding,
-                allowOverflow,
+                overflowThreshold: allowOverflow ? codexTemporarySeatThreshold : undefined,
                 standsIn: (codexPick?.fromOrder || allowOverflow) && !storedThreadRequests.has(req)
                   ? (seat) => (!allowOverflow || codexSeatHasSameModels(routed, codexModels))
                     && codexSeatHasSameModels(seat, codexModels)
@@ -6028,7 +6044,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   codexClaim.backToRouted();
                 }
               }
-              let overflowForward = false;
               while (codexSeat) {
                 // Resolved BEFORE the attempt: it decides whether this attempt may
                 // defer, and becomes the seat to retry on if it declines.
@@ -6056,42 +6071,34 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   }
                   peerTried.add(candidate.alias);
                 }
-                if (codexTried.size === 0 && selectingStandIn) {
-                  const [currentRouted, current] = await Promise.all([
-                    loadCodexAccount(routed.alias),
-                    codexClaim.temporary && standIn ? loadCodexAccount(standIn.alias) : null,
-                  ]);
-                  if (!currentRouted || codexGrantKey(currentRouted) !== codexGrantKey(routed)
-                    || (!Number.isFinite(routed.grantedAt) &&
-                      (currentRouted.accessToken !== routed.accessToken || currentRouted.refreshToken !== routed.refreshToken))) {
-                    res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-                    res.end(JSON.stringify({ error: { type: 'upstream_unavailable', message: 'The routed ChatGPT seat changed before forwarding. Retry the request.' } }));
-                    return;
-                  }
-                  const routedCooldownMs = codexCooldownRemainingMs(routed.alias);
-                  if (routedCooldownMs > 0) {
-                    const output = isResponses ? rawRes : res;
-                    const error = { type: 'rate_limit_error', message: 'The bound ChatGPT seat is rate-limited.' };
-                    output.writeHead(429, {
-                      ...JSON_HEADERS,
-                      'Access-Control-Allow-Origin': corsOrigin,
-                      'retry-after': String(Math.ceil(routedCooldownMs / 1000)),
-                    });
-                    output.end(JSON.stringify(isOpenAI || isResponses ? { error } : { type: 'error', error }));
-                    return;
-                  }
-                  if (codexClaim.temporary) {
-                    if (!current || !standIn || codexAccountNeedsRefresh(current)
-                      || codexGrantKey(current) !== codexGrantKey(standIn) || !codexClaim.settle(current)) {
-                      codexClaim.backToRouted();
-                      codexSeat = currentRouted;
-                      continue;
-                    }
+                if (codexTried.size === 0 && codexClaim.temporary) {
+                  const current = standIn ? await loadCodexAccount(standIn.alias) : null;
+                  if (current && standIn && sameTemporarySeatLogin(codexClaim.account, standIn)
+                    && sameTemporarySeatLogin(standIn, current) && !codexAccountNeedsRefresh(current)
+                    && codexClaim.settle(current)) {
                     codexSeat = current;
-                    overflowForward = true;
                     if (verbose) console.log(`[dario] #${codexReq} codex seat ${routed.alias} is at the local threshold: forwarding this turn to ${current.alias}`);
                   } else {
-                    codexSeat = currentRouted;
+                    const routedCooldownMs = codexCooldownRemainingMs(routed.alias);
+                    if (routedCooldownMs > 0) {
+                      const output = isResponses ? rawRes : res;
+                      const error = { type: 'rate_limit_error', message: 'The bound ChatGPT seat is rate-limited.' };
+                      output.writeHead(429, {
+                        ...JSON_HEADERS,
+                        'Access-Control-Allow-Origin': corsOrigin,
+                        'retry-after': String(Math.ceil(routedCooldownMs / 1000)),
+                      });
+                      output.end(JSON.stringify(isOpenAI || isResponses ? { error } : { type: 'error', error }));
+                      codexOnDone({
+                        alias: routed.alias, model: rawModel, status: 429, stream: false, latencyMs: Date.now() - arrivedAt,
+                        upstreamTtfbMs: 0, upstreamMs: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0,
+                        cacheCreateTokens: 0, reasoningTokens: 0,
+                      });
+                      return;
+                    }
+                    codexClaim.backToRouted();
+                    codexSeat = routed;
+                    continue;
                   }
                 }
                 codexTried.add(codexSeat.alias);
@@ -6139,9 +6146,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 }
                 if (served || !codexPeer) break;
                 console.log(`[dario] codex seat ${codexSeat.alias} declined — retrying this request on ${codexPeer.alias}`);
-                // The conversation follows the retry unless this turn had only
-                // borrowed a seat. In that case the original binding stays put.
-                if (!overflowForward) rebindCodexSticky(codexStickyKey, codexPeer.alias);
+                // A borrowed turn follows ordinary failover only after its bound seat declines.
+                if (!codexClaim.temporary || codexSeat.alias === routed.alias) rebindCodexSticky(codexStickyKey, codexPeer.alias);
                 codexSeat = await getFreshCodexAccount(codexPeer).catch(() => codexPeer);
               }
             }
