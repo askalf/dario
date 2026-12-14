@@ -183,7 +183,7 @@ header('through a real proxy: the level each wire carries');
   const { startProxy } = await import('../dist/proxy.js');
   const boot = async (extra) => {
     const port = await freePort();
-    await startProxy({ host: '127.0.0.1', port, verbose: false, noLiveCapture: true, fetchImpl: fakeFetch, overageGuardEnabled: false, keys: true, ...extra });
+    await startProxy({ host: '127.0.0.1', port, verbose: false, fetchImpl: fakeFetch, overageGuardEnabled: false, keys: true, ...extra, noLiveCapture: true });
     const base = `http://127.0.0.1:${port}`;
     for (let i = 0; i < 50; i++) { try { await fetch(`${base}/health`); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
     return base;
