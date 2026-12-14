@@ -154,7 +154,8 @@ header('ci.yml step, in bash on a scratch merge commit');
       && !ci.slice(ci.indexOf('- name: release authority')).split('\n      - ')[0].includes('pull_request.base.sha')
       // runStep below hands the script the merge commit itself, so the workflow's binding is
       // checked here: a step that lost it, or named the PR's head, would fail every pull request.
-      && ci.slice(ci.indexOf('- name: release authority')).split('\n      - ')[0].includes('MERGE_SHA: ${{ github.sha }}'), ciStep);
+      // A line of its own: the same text commented out binds nothing (review on #2082).
+      && /^\s+MERGE_SHA: \$\{\{ github\.sha \}\}\s*$/m.test(ci.slice(ci.indexOf('- name: release authority')).split('\n      - ')[0]), ciStep);
   const root = await mkdtemp(join(tmpdir(), 'dario-release-authority-ci-'));
   const g = (cwd, ...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=master', '-c', 'commit.gpgsign=false', ...a], { cwd, encoding: 'utf-8' });
   const sha = (cwd, rev) => g(cwd, 'rev-parse', rev).stdout.trim();

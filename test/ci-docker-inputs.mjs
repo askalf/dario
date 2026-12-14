@@ -38,10 +38,14 @@ const gate = step(ci, 'name: the image smoke passed, or no change owed one').run
 check('both scripts are found in ci.yml', selector.includes('git diff') && gate.includes('test "$INPUTS" = success'));
 check("fuzz.yml's Scope script is found", scopeStep.run.includes('git diff') && scopeStep.run.includes('run=true'));
 // The scripts below are handed the merge commit by this file, so the binding is checked here:
-// a step that lost it, or named the PR's head, would fail every pull request.
+// a step that lost it, or named the PR's head, would fail every pull request. The binding is a
+// line of its own: the same text commented out binds nothing (review on #2082).
+const bound = (head) => /^\s+MERGE_SHA: \$\{\{ github\.sha \}\}\s*$/m.test(head);
 for (const [name, s] of [['docker-inputs', selectorStep], ['fuzz scope', scopeStep]]) {
   check(`${name}: the step is handed the test merge, and never the event's base commit`,
-    s.head.includes('MERGE_SHA: ${{ github.sha }}') && !s.head.includes('pull_request.base.sha') && !s.run.includes('BASE_SHA'), s.head);
+    bound(s.head) && !s.head.includes('pull_request.base.sha') && !s.run.includes('BASE_SHA'), s.head);
+  check(`${name}: a binding that is commented out does not count`,
+    !bound(s.head.replace('MERGE_SHA: ${{ github.sha }}', '# MERGE_SHA: ${{ github.sha }}')));
 }
 
 const bash = (script, cwd, env) => spawnSync('bash', ['-e', '-c', script], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
@@ -58,8 +62,9 @@ if (process.platform === 'win32' || spawnSync('bash', ['-c', 'git --version']).s
   // of the head into master's tip (first parent master, second the head) is fetched at depth 1
   // and checked out detached, and `script` runs there with the workflow's env. Returns what it
   // wrote to GITHUB_OUTPUT under `key`, its exit status, and the paths a diff from the event's
-  // base to the merge lists.
-  const run = (script, key, change, { event = 'pull_request', masterMoves, behind = false, notAMerge = false } = {}) => {
+  // base to the merge lists. `baseGone` takes the remote away once the merge is checked out, so
+  // the step's fetch of the first parent fails.
+  const run = (script, key, change, { event = 'pull_request', masterMoves, behind = false, notAMerge = false, baseGone = false } = {}) => {
     const d = mkdtempSync(join(tmpdir(), 'docker-inputs-'));
     const origin = join(d, 'origin');
     mkdirSync(origin);
@@ -85,6 +90,7 @@ if (process.platform === 'win32' || spawnSync('bash', ['-c', 'git --version']).s
     git(work, 'remote', 'add', 'origin', `file://${origin}`);
     git(work, 'fetch', '-q', '--no-tags', '--depth=1', 'origin', notAMerge ? 'refs/heads/master' : 'refs/pull/1/merge');
     git(work, 'checkout', '-q', '--detach', 'FETCH_HEAD');
+    if (baseGone) git(work, 'remote', 'set-url', 'origin', `file://${join(d, 'gone')}`);
     const output = join(d, 'output');
     writeFileSync(output, '');
     const r = bash(script, work, { EVENT: event, MERGE_SHA: sha(work, 'HEAD'), GITHUB_OUTPUT: output });
@@ -114,6 +120,11 @@ if (process.platform === 'win32' || spawnSync('bash', ['-c', 'git --version']).s
     const r = select((p) => put(p, 'src/cli.ts', 'x\n'), { notAMerge: true });
     check('a commit that is not a test merge fails the step, deciding nothing',
       r.status !== 0 && r.value === null && /no decision: the event's commit is not a pull request merged into its base/.test(r.log), JSON.stringify(r));
+  }
+  {
+    // A real test merge whose first parent cannot be fetched: the step has nothing to diff from.
+    const r = select((p) => put(p, 'Dockerfile', 'FROM x\n'), { baseGone: true });
+    check('a test merge whose first parent cannot be fetched fails the step, deciding nothing', r.status !== 0 && r.value === null, JSON.stringify(r));
   }
   // pull_request.base.sha can be older than the master a PR merges into. Both ways a diff from it
   // is wrong (review on #2073):
@@ -157,6 +168,10 @@ if (process.platform === 'win32' || spawnSync('bash', ['-c', 'git --version']).s
     const r = scope((p) => put(p, 'src/cli.ts', 'x\n'), { notAMerge: true });
     check('fuzz scope: a commit that is not a test merge fails the step, deciding nothing',
       r.status !== 0 && r.value === null && /no decision: the event's commit is not a pull request merged into its base/.test(r.log), JSON.stringify(r));
+  }
+  {
+    const r = scope((p) => put(p, 'src/cli.ts', 'x\n'), { baseGone: true });
+    check('fuzz scope: a test merge whose first parent cannot be fetched fails the step, deciding nothing', r.status !== 0 && r.value === null, JSON.stringify(r));
   }
 
   // The gate, against each outcome of docker-inputs and docker-image-smoke.
