@@ -21,7 +21,7 @@
 import { unlink, writeFile } from 'node:fs/promises';
 import { formatLedgerSummary, formatLedgerConsumers, formatUsd, renderLedgerCard, readLedgerFile, resolveLedgerPath, summarizeLedger, type LedgerSummary } from './ledger.js';
 import { renderSpendDonuts } from './donuts.js';
-import { KeyStore, createKey, revokeKey, rotateKey, deleteKey, parseExpiry, publicKey, resolveKeysPath, KEY_NAME_RE, parseKeySocketSpec, setKeyBudget, setKeyEffort, setKeyModels, setKeyTranscript, isKeyEffort, KEY_EFFORT_VALUES, parseUsdBudget, parseTokenBudget, formatBudget, type KeyPublic, type KeyBudget, type KeySocket } from './keys.js';
+import { KeyStore, createKey, revokeKey, rotateKey, deleteKey, parseExpiry, publicKey, resolveKeysPath, KEY_NAME_RE, parseKeySocketSpec, setKeyBudget, setKeyEffort, setKeyModels, setKeyTranscript, setKeyClaudeCodeOnly, isKeyEffort, KEY_EFFORT_VALUES, parseUsdBudget, parseTokenBudget, formatBudget, type KeyPublic, type KeyBudget, type KeySocket } from './keys.js';
 
 /**
  * `--budget=$5/day` / `--budget-tokens=2M/day` → a KeyBudget, or undefined when
@@ -57,10 +57,10 @@ import { startAutoOAuthFlow, startManualOAuthFlow, detectHeadlessEnvironment, ge
 import { startProxy, sanitizeError, parseModelAliasSpecs } from './proxy.js';
 import { VALID_EFFORT_VALUES, type EffortValue } from './cc-template.js';
 import { grantAge, describeGrantAge } from './refresh-grant.js';
-import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS } from './accounts.js';
+import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS, isLoginSeatAlias } from './accounts.js';
 import { removeAccountEverywhere, type SharedRemovalResult } from './account-sync.js';
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
+import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, CodexReauthUnconfirmedError, compareCodexIdentity, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
 import { describeCodexWindow, type CodexUsageView } from './codex-usage.js';
 import { listGrokAccountAliases, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias } from './grok-accounts.js';
 import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
@@ -68,8 +68,10 @@ import { listAntigravityAccountAliases, loadAntigravityAccount, addAntigravityAc
 import { startAntigravitySignIn, exchangeAntigravityCode, ANTIGRAVITY_CLIENT_ID } from './antigravity-oauth.js';
 import { loadAntigravityProject } from './antigravity-backend.js';
 import { listBackends, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
+import { presetExamples } from './backend-presets.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
+import { usageStatusline } from './usage-report.js';
 
 // `args` / `command` at module scope — command handlers below close over
 // `args` to read their own flags. Reading argv is harmless on import; only
@@ -107,7 +109,10 @@ const command = positionalArgs[0] ?? DEFAULT_COMMAND;
 // the token lineage (see ensureLoginCredentialsInPool). Best-effort — a failure
 // here shouldn't fail an otherwise-successful login; the proxy back-fills again
 // at startup.
-async function materializeLoginPool(): Promise<void> {
+// `signedIn`: this `dario login` just completed a sign-in, so its credentials
+// are the account the operator chose for the login seat. Found or refreshed
+// credentials can be another account's, and re-sync only a file listed as `login`.
+async function materializeLoginPool(signedIn = false): Promise<void> {
   try {
     const alias = await ensureLoginCredentialsInPool();
     if (alias) {
@@ -122,7 +127,7 @@ async function materializeLoginPool(): Promise<void> {
     // move accounts/login.json aside for dario to rebuild it). Re-sync the
     // snapshot from the fresh credentials.json so login updates the pool store
     // for the matching account.
-    const resync = await resyncLoginFromCredentialsIfStale();
+    const resync = await resyncLoginFromCredentialsIfStale({ afterLogin: signedIn });
     if (resync === 'resynced') {
       console.log('  Pool: re-synced the `login` account with the fresh credentials.');
     }
@@ -210,7 +215,7 @@ async function login() {
 
     console.log('  Login successful!');
     console.log(`  Token expires in ${expiresIn} minutes (auto-refreshes).`);
-    await materializeLoginPool();
+    await materializeLoginPool(true);
     console.log('');
     if (noProxy) {
       console.log('  (--no-proxy / --manual: credentials saved, proxy not started.)');
@@ -801,6 +806,14 @@ async function proxy() {
   const honorClientThinking = args.includes('--honor-client-thinking')
     || ['1', 'true', 'yes', 'on'].includes((process.env['DARIO_HONOR_CLIENT_THINKING'] ?? '').toLowerCase());
 
+  // --claude-code-only (dario#2039): refuse requests that carry no Claude
+  // Code billing line, against a tool that inherited ANTHROPIC_BASE_URL by
+  // accident. Flag > env > file, like --stealth. See claude-code-only.ts.
+  const claudeCodeOnly = args.includes('--claude-code-only')
+    || parseBooleanEnv(process.env['DARIO_CLAUDE_CODE_ONLY'])
+    || fileCfg.claudeCodeOnly
+    || undefined;
+
   // --no-midstream-continue / DARIO_MIDSTREAM_CONTINUE=0 — turn off finishing
   // a streamed answer that dies mid-way from the other subscription (v6.1).
   // On by default; see ProxyOptions.midstreamContinue.
@@ -869,7 +882,7 @@ async function proxy() {
     process.exit(1);
   }
 
-  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, thinkTimeBaseMs, thinkTimePerTokenMs, thinkTimeJitterMs, thinkTimeMaxMs, sessionStartMinMs, sessionStartJitterMs, stealth, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, preserveOutputFormat, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
+  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, thinkTimeBaseMs, thinkTimePerTokenMs, thinkTimeJitterMs, thinkTimeMaxMs, sessionStartMinMs, sessionStartJitterMs, stealth, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, claudeCodeOnly, preserveOutputFormat, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
 }
 
 /**
@@ -906,6 +919,7 @@ async function keys() {
     console.log('  /analytics, the ledger (`dario usage --by-key`) and the log.');
     if (k.seat) console.log(`  Preferred seat: ${k.seat} (used when it has headroom; otherwise normal routing)`);
     if (k.models.length > 0) console.log(`  Models: ${k.models.join(', ')} (anything else is refused with 403)`);
+    if (k.claude_code_only) console.log('  Claude Code only: a request without Claude Code\'s billing line is refused with 403');
     if (k.expires) console.log(`  Expires: ${k.expires}`);
     console.log('  A running proxy picks this up on its next request; no restart.');
     console.log('');
@@ -934,9 +948,9 @@ async function keys() {
       return;
     }
     const w = Math.max(4, ...list.map((k) => k.name.length));
-    console.log(`  ${'NAME'.padEnd(w)}  ${'STATUS'.padEnd(7)}  ${'SEAT'.padEnd(12)}  ${'EFFORT'.padEnd(6)}  ${'TEXT'.padEnd(4)}  ${'LAST USED'.padEnd(10)}  ${'EXPIRES'.padEnd(10)}  ${'BUDGET'.padEnd(20)}  MODELS`);
+    console.log(`  ${'NAME'.padEnd(w)}  ${'STATUS'.padEnd(7)}  ${'SEAT'.padEnd(12)}  ${'EFFORT'.padEnd(6)}  ${'TEXT'.padEnd(4)}  ${'CC'.padEnd(4)}  ${'LAST USED'.padEnd(10)}  ${'EXPIRES'.padEnd(10)}  ${'BUDGET'.padEnd(20)}  MODELS`);
     for (const k of list) {
-      console.log(`  ${k.name.padEnd(w)}  ${k.status.padEnd(7)}  ${(k.seat ?? '-').padEnd(12)}  ${(k.effort ?? '-').padEnd(6)}  ${(k.transcript ? 'kept' : '-').padEnd(4)}  ${fmtAgo(k.last_used).padEnd(10)}  ${fmtDay(k.expires).padEnd(10)}  ${formatBudget(k.budget ? { usdPerDay: k.budget.usd_per_day ?? undefined, tokensPerDay: k.budget.tokens_per_day ?? undefined } : null).padEnd(20)}  ${k.models.length ? k.models.join(', ') : 'any'}`);
+      console.log(`  ${k.name.padEnd(w)}  ${k.status.padEnd(7)}  ${(k.seat ?? '-').padEnd(12)}  ${(k.effort ?? '-').padEnd(6)}  ${(k.transcript ? 'kept' : '-').padEnd(4)}  ${(k.claude_code_only ? 'only' : '-').padEnd(4)}  ${fmtAgo(k.last_used).padEnd(10)}  ${fmtDay(k.expires).padEnd(10)}  ${formatBudget(k.budget ? { usdPerDay: k.budget.usd_per_day ?? undefined, tokensPerDay: k.budget.tokens_per_day ?? undefined } : null).padEnd(20)}  ${k.models.length ? k.models.join(', ') : 'any'}`);
     }
     console.log('');
     console.log(`  ${list.length} key${list.length === 1 ? '' : 's'} in ${path}. Spend per key: dario usage --by-key`);
@@ -948,7 +962,7 @@ async function keys() {
     const name = args[2];
     if (!name || name.startsWith('--')) {
       console.error('');
-      console.error('  Usage: dario keys create <name> [--seat=<alias>] [--models=a,b,prefix*] [--expires=30d|12h|2w|<ISO date>] [--budget=$5/day] [--budget-tokens=2M/day] [--effort=low|medium|high|xhigh|max]');
+      console.error('  Usage: dario keys create <name> [--seat=<alias>] [--models=a,b,prefix*] [--expires=30d|12h|2w|<ISO date>] [--budget=$5/day] [--budget-tokens=2M/day] [--effort=low|medium|high|xhigh|max] [--claude-code-only]');
       console.error('');
       process.exit(1);
     }
@@ -971,7 +985,8 @@ async function keys() {
       process.exit(1);
     }
     try {
-      const made = store.mutate((file) => createKey(file, name, { seat, models, expiresAt, budget, effort, now }));
+      const claudeCodeOnly = args.includes('--claude-code-only') || undefined;
+      const made = store.mutate((file) => createKey(file, name, { seat, models, expiresAt, budget, effort, claudeCodeOnly, now }));
       printSecret('created', publicKey(made.record, now), made.secret);
     } catch (err) {
       console.error(`[dario] ${err instanceof Error ? err.message : String(err)}`);
@@ -1055,6 +1070,26 @@ async function keys() {
     return;
   }
 
+  // dario keys claude-code-only <name> on|off
+  if (sub === 'claude-code-only') {
+    const name = args[2];
+    const state = (args[3] ?? '').trim().toLowerCase();
+    if (!name || !KEY_NAME_RE.test(name) || (state !== 'on' && state !== 'off')) {
+      console.error('');
+      console.error('  Usage: dario keys claude-code-only <name> on|off');
+      console.error('');
+      console.error('  On: this key\'s requests that carry no Claude Code billing line are refused with 403,');
+      console.error('  so a script or SDK that picked the key up by accident cannot spend the subscription.');
+      console.error('  The line is request text any client can copy: this is not access control, the key is.');
+      console.error('');
+      process.exit(1);
+    }
+    const updated = store.mutateFound((file) => setKeyClaudeCodeOnly(file, name, state === 'on'));
+    if (!updated) { console.error(`[dario] No key named "${name}".`); process.exit(1); }
+    console.log(state === 'on' ? `[dario] Key "${name}": Claude Code requests only.` : `[dario] Key "${name}": any client.`);
+    return;
+  }
+
   // dario keys budget <name> --budget=$5/day --budget-tokens=2M/day | --clear
   if (sub === 'budget') {
     const name = args[2];
@@ -1111,7 +1146,7 @@ async function keys() {
   }
 
   console.error(`[dario] Unknown keys subcommand: ${sub}`);
-  console.error('Usage: dario keys [list|create <name> [--seat=..] [--models=..] [--expires=..] [--budget=..] [--budget-tokens=..] [--effort=..]|budget <name> ..|effort <name> <level>|--clear|revoke <name>|rotate <name>|remove <name>] [--json] [--keys-path=<file>]');
+  console.error('Usage: dario keys [list|create <name> [--seat=..] [--models=..] [--expires=..] [--budget=..] [--budget-tokens=..] [--effort=..] [--claude-code-only]|budget <name> ..|effort <name> <level>|--clear|claude-code-only <name> <on|off>|revoke <name>|rotate <name>|remove <name>] [--json] [--keys-path=<file>]');
   process.exit(1);
 }
 
@@ -1425,8 +1460,11 @@ export interface LiveSeat {
 export interface LivePayload { mode?: string; accounts?: LiveSeat[]; distinctWindows?: number }
 
 /**
- * Render the live pool listing. Pure — returns the lines rather than printing
- * them, so a legacy payload can be driven straight through it in a test.
+ * Render the live pool listing. Returns the lines rather than printing them, so
+ * a legacy payload can be driven straight through it in a test. It works from
+ * its arguments alone, with one exception: for a seat named by another
+ * capitalization of `login`, isLoginSeatAlias looks on disk for whether that is
+ * the login seat's file, to name the command that signs it in again.
  */
 export function formatLiveAccountsListing(payload: LivePayload, port: number, now: number): string[] {
   const seats = Array.isArray(payload.accounts) ? payload.accounts : [];
@@ -1454,7 +1492,8 @@ export function formatLiveAccountsListing(payload: LivePayload, port: number, no
     lines.push(`    ${alias.padEnd(20)} ${status.padEnd(26)} 5h ${(s.has5hWindow === false ? 'none' : pct(s.util5h)).padEnd(6)} 7d ${pct(s.util7d).padEnd(6)} ${age(s.utilAgeMs)}`);
     // The one-word next step (dario#1244): a parked seat wants nothing from
     // the operator; an auth-failure streak wants a re-grant.
-    const next = s.action === 'regrant' ? 'next: re-grant this seat (dario accounts remove + add)'
+    const regrant = isLoginSeatAlias(alias) ? 'dario login --force-reauth' : `dario accounts add ${alias} --force-reauth`;
+    const next = s.action === 'regrant' ? `next: re-grant this seat (${regrant})`
       : s.action === 'wait' ? 'next: nothing, it comes back on its own'
       : null;
     const facts = [
@@ -1490,6 +1529,8 @@ export interface LiveCodexSeat {
   status: 'ok' | 'cooling' | 'refresh-failed';
   cooldownRemainingMs: number;
   lastRefreshError: { at: number; status: number; message: string } | null;
+  /** Absent from a proxy older than this field. */
+  refreshRetryInMs?: number;
   /** Absent from a proxy older than the usage reading; null until the seat has answered or been read. */
   usage?: CodexUsageView | null;
 }
@@ -1507,7 +1548,8 @@ export function formatLiveCodexListing(accounts: readonly LiveCodexSeat[], port:
     let state: string;
     if (a.status === 'refresh-failed') {
       const e = a.lastRefreshError;
-      state = `refresh-failed (${e ? `${e.status}: ${e.message}` : 'token endpoint refused'}) — re-add the seat`;
+      const retry = a.refreshRetryInMs === undefined ? '' : a.refreshRetryInMs > 0 ? `, next try in ${Math.ceil(a.refreshRetryInMs / 1000)}s` : ', may try again now';
+      state = `refresh-failed (${e ? `${e.status}: ${e.message}` : 'token endpoint refused'}${retry}) — sign it in again: dario codex add ${a.alias} --force-reauth`;
     } else if (a.status === 'cooling') {
       state = `cooling ${Math.ceil(a.cooldownRemainingMs / 1000)}s — the backend declined it; selection skips it until then`;
     } else {
@@ -1632,10 +1674,15 @@ async function accounts() {
   }
 
   if (sub === 'add') {
-    const alias = args[2];
+    // The name is the first word after `add` that is not a flag, so flags can come before or after it.
+    const alias = args.slice(2).find((a) => !a.startsWith('-'));
+    // Sign an existing seat in again in place (dario#2019): its alias and client
+    // identity stay, and the stored credentials are replaced only by a completed
+    // sign-in to the same Claude account.
+    const reauth = args.includes('--force-reauth');
     if (!alias) {
       console.error('');
-      console.error('  Usage: dario accounts add <alias>');
+      console.error('  Usage: dario accounts add <alias> [--manual] [--force-reauth]');
       console.error('');
       console.error('  <alias> is any label you want for the account (e.g. "work", "personal").');
       console.error('');
@@ -1646,8 +1693,24 @@ async function accounts() {
       process.exit(1);
     }
     const existing = await listAccountAliases();
-    if (existing.includes(alias)) {
-      console.error(`[dario] Account "${alias}" already exists. Remove it first with \`dario accounts remove ${alias}\`.`);
+    const stored = reauth ? await loadAccount(alias) : null;
+    if (reauth && isLoginSeatAlias(alias)) {
+      console.error(`[dario] The "${alias}" seat is signed in again with \`dario login --force-reauth\`.`);
+      process.exit(1);
+    }
+    if (reauth && !stored) {
+      console.error(`[dario] No account "${alias}" to sign in again. Add it with \`dario accounts add ${alias}\`.`);
+      process.exit(1);
+    }
+    // Where the file system folds case `work` opens the seat listed as `Work`; the sign-in again takes the listed name.
+    if (reauth && !existing.includes(alias)) {
+      const listedAs = existing.find((a) => a.toLowerCase() === alias.toLowerCase()) ?? alias;
+      console.error(`[dario] Account "${alias}" is listed as "${listedAs}". Sign it in again with \`dario accounts add ${listedAs} --force-reauth\`.`);
+      process.exit(1);
+    }
+    if (!reauth && existing.includes(alias)) {
+      const again = isLoginSeatAlias(alias) ? 'dario login --force-reauth' : `dario accounts add ${alias} --force-reauth`;
+      console.error(`[dario] Account "${alias}" already exists. Sign it in again with \`${again}\`, or remove it with \`dario accounts remove ${alias}\`.`);
       process.exit(1);
     }
 
@@ -1659,7 +1722,7 @@ async function accounts() {
     // Skip silently when the user explicitly picks the reserved alias —
     // their intent wins, they can run `accounts add` again for the login
     // migration under a different alias.
-    if (existing.length === 0 && alias !== MIGRATED_LOGIN_ALIAS) {
+    if (!reauth && existing.length === 0 && alias !== MIGRATED_LOGIN_ALIAS) {
       const migrated = await ensureLoginCredentialsInPool();
       if (migrated) {
         console.log('');
@@ -1683,9 +1746,20 @@ async function accounts() {
       console.error('');
       process.exit(1);
     }
+    if (fromKeychain && reauth) {
+      console.error('');
+      console.error('  --force-reauth runs a sign-in, and --from-keychain imports one instead of signing in; use one of them.');
+      console.error('');
+      process.exit(1);
+    }
 
     console.log('');
-    console.log(`  Adding account "${alias}" to the pool${manualAccountFlag ? ' (manual / headless flow)' : fromKeychain ? ' (importing from OS keychain)' : ''}...`);
+    if (reauth) {
+      console.log(`  Signing account "${alias}" in again${manualAccountFlag ? ' (manual / headless flow)' : ''}. Its stored credentials are`);
+      console.log('  kept until the new sign-in completes, and only replaced by the same Claude account.');
+    } else {
+      console.log(`  Adding account "${alias}" to the pool${manualAccountFlag ? ' (manual / headless flow)' : fromKeychain ? ' (importing from OS keychain)' : ''}...`);
+    }
     console.log('');
 
     // Mirror the heuristic that `dario login` uses: if the user didn't
@@ -1698,7 +1772,7 @@ async function accounts() {
       const reason = detectHeadlessEnvironment();
       if (reason) {
         console.log(`  Note: ${reason}. If the browser redirect doesn't land,`);
-        console.log(`  re-run with: dario accounts add ${alias} --manual`);
+        console.log(`  re-run with: dario accounts add ${alias} --manual${reauth ? ' --force-reauth' : ''}`);
         console.log('');
       }
     }
@@ -1707,10 +1781,20 @@ async function accounts() {
       const creds = fromKeychain
         ? await addAccountFromKeychain(alias, keychainTarget)
         : manualAccountFlag
-          ? await addAccountViaManualOAuth(alias)
-          : await addAccountViaOAuth(alias);
+          ? await addAccountViaManualOAuth(alias, { reauth })
+          : await addAccountViaOAuth(alias, { reauth });
       const minutes = Math.round((creds.expiresAt - Date.now()) / 60000);
       console.log('');
+      if (reauth) {
+        console.log(`  Signed account "${creds.alias}" in again.`);
+        if (!stored?.accountId) {
+          console.log('  (The seat was stored before dario recorded its Claude account, so the two could not be compared.)');
+        }
+        console.log(`  Token expires in ${minutes} minutes (auto-refreshes in the background).`);
+        console.log('  Restart `dario proxy` if it is running, so it serves the seat on the new sign-in.');
+        console.log('');
+        return;
+      }
       console.log(`  Account "${alias}" added.`);
       console.log(`  Token expires in ${minutes} minutes (auto-refreshes in the background).`);
       const total = (await listAccountAliases()).length;
@@ -1726,6 +1810,25 @@ async function accounts() {
       }
       console.log('');
     } catch (err) {
+      if (err instanceof AccountReauthMismatchError) {
+        const held = maskEmail(err.heldEmail);
+        const signedIn = maskEmail(err.signedInEmail);
+        console.error('');
+        console.error(`  ${err.message.charAt(0).toUpperCase()}${err.message.slice(1)}.`);
+        if (held && signedIn) console.error(`  It holds ${held}; the sign-in was for ${signedIn}.`);
+        console.error(`  Sign in with the account it holds, or, to put another account under "${alias}",`);
+        console.error(`  run \`dario accounts remove ${alias}\`, then \`dario accounts add ${alias}\`.`);
+        console.error('');
+        process.exit(1);
+      }
+      if (err instanceof AccountReauthUnconfirmedError) {
+        const held = maskEmail(err.heldEmail);
+        console.error('');
+        console.error(`  ${err.message.charAt(0).toUpperCase()}${err.message.slice(1)}${held ? ` (${held})` : ''}.`);
+        console.error(`  Try \`dario accounts add ${alias} --force-reauth\` again in a moment.`);
+        console.error('');
+        process.exit(1);
+      }
       // KeychainImportError carries structured kind+candidates so we can
       // render a targeted next step without parsing the message.
       if (err instanceof KeychainImportError) {
@@ -1745,13 +1848,13 @@ async function accounts() {
       }
       const msg = sanitizeError(err);
       console.error('');
-      console.error(`  Failed to add account: ${msg}`);
+      console.error(`  Failed to ${reauth ? `sign account "${alias}" in again` : 'add account'}: ${msg}`);
       // Targeted hint for callback-server failures — same heuristic as
       // `dario login`. Auto flow can fail on EADDRINUSE (port already
       // bound), SSH-tunnel mismatch, or the browser timing out before
       // the user signs in. `--manual` works in all of those cases.
       if (!manualAccountFlag && !fromKeychain && /callback server|EADDRINUSE|bind|timed out|did not receive/i.test(msg)) {
-        console.error(`  Hint: try \`dario accounts add ${alias} --manual\` for headless / container setups.`);
+        console.error(`  Hint: try \`dario accounts add ${alias} --manual${reauth ? ' --force-reauth' : ''}\` for headless / container setups.`);
       }
       console.error('');
       process.exit(1);
@@ -1907,10 +2010,15 @@ async function codex() {
   }
 
   if (sub === 'add') {
-    const alias = args[2];
+    // The name is the first word after `add` that is not a flag, so --force-reauth can come before or after it.
+    const alias = args.slice(2).find((a) => !a.startsWith('-'));
+    // Sign an existing seat in again in place (dario#2019): its alias stays, and
+    // the stored credentials are replaced only by a completed sign-in to the same
+    // ChatGPT account.
+    const reauth = args.includes('--force-reauth');
     if (!alias) {
       console.error('');
-      console.error('  Usage: dario codex add <alias>');
+      console.error('  Usage: dario codex add <alias> [--force-reauth]');
       console.error('');
       process.exit(1);
     }
@@ -1918,13 +2026,29 @@ async function codex() {
       console.error('[dario] Invalid alias. Use letters, numbers, dot, underscore, dash only.');
       process.exit(1);
     }
-    const existing = await listCodexAccountAliases();
-    if (existing.includes(alias)) {
-      console.error(`[dario] Codex account "${alias}" already exists. Remove it first with \`dario codex remove ${alias}\`.`);
+    const stored = reauth ? await loadCodexAccount(alias) : null;
+    if (reauth && !stored) {
+      console.error(`[dario] No Codex account "${alias}" to sign in again. Add it with \`dario codex add ${alias}\`.`);
+      process.exit(1);
+    }
+    const listedCodex = await listCodexAccountAliases();
+    // Where the file system folds case `work` opens the seat listed as `Work`; the sign-in again takes the listed name.
+    if (reauth && !listedCodex.includes(alias)) {
+      const listedAs = listedCodex.find((a) => a.toLowerCase() === alias.toLowerCase()) ?? alias;
+      console.error(`[dario] Codex account "${alias}" is listed as "${listedAs}". Sign it in again with \`dario codex add ${listedAs} --force-reauth\`.`);
+      process.exit(1);
+    }
+    if (!reauth && listedCodex.includes(alias)) {
+      console.error(`[dario] Codex account "${alias}" already exists. Sign it in again with \`dario codex add ${alias} --force-reauth\`, or remove it with \`dario codex remove ${alias}\`.`);
       process.exit(1);
     }
 
     const { authorizeUrl, codeVerifier, state } = await startAddCodexAccount(alias);
+    if (reauth) {
+      console.log('');
+      console.log(`  Signing Codex account "${alias}" in again. Its stored credentials are kept`);
+      console.log('  until the new sign-in completes, and only replaced by the same ChatGPT account.');
+    }
     console.log('');
     console.log('  Open this URL and log in with your ChatGPT Plus/Pro account.');
     console.log('  The browser will land on a localhost page that does not load —');
@@ -1945,18 +2069,39 @@ async function codex() {
     // bare code — accepted shape #3) can't be checked and is left alone.
     if (pastedState !== null && pastedState !== state) {
       console.error('[dario] The pasted redirect does not match this login attempt (state mismatch).');
-      console.error('        Start over with `dario codex add ' + alias + '` and paste the URL from THAT browser tab.');
+      console.error('        Start over with `dario codex add ' + alias + (reauth ? ' --force-reauth' : '') + '` and paste the URL from THAT browser tab.');
       process.exit(1);
     }
     try {
-      await completeAddCodexAccount(alias, code, codeVerifier);
+      const creds = await completeAddCodexAccount(alias, code, codeVerifier, { reauth });
       console.log('');
-      console.log(`  Added Codex account "${alias}".`);
-      console.log('  A proxy that is already running picks it up within ~30s —');
-      console.log('  no restart needed (dario#1138).');
+      if (reauth) {
+        console.log(`  Signed Codex account "${creds.alias}" in again.`);
+        // A seat whose stored token names nothing took the sign-in unchecked; say so.
+        if (compareCodexIdentity(stored?.idToken, creds.idToken) === 'uncompared') {
+          console.log('  (The stored sign-in did not name its ChatGPT account or user, so the two could not be compared.)');
+        }
+        console.log('  A proxy that is already running uses it on the seat\'s next request —');
+        console.log('  no restart needed.');
+      } else {
+        console.log(`  Added Codex account "${alias}".`);
+        console.log('  A proxy that is already running picks it up within ~30s —');
+        console.log('  no restart needed (dario#1138).');
+      }
       console.log('');
     } catch (err) {
-      console.error(`[dario] Failed to add Codex account: ${(err as Error).message}`);
+      if (err instanceof CodexReauthUnconfirmedError) {
+        console.error(`[dario] ${err.message.charAt(0).toUpperCase()}${err.message.slice(1)}.`);
+        console.error(`        Try \`dario codex add ${alias} --force-reauth\` again.`);
+        process.exit(1);
+      }
+      if (err instanceof CodexReauthAccountMismatchError) {
+        console.error(`[dario] ${err.message.charAt(0).toUpperCase()}${err.message.slice(1)}.`);
+        console.error(`        Sign in with the ChatGPT account it holds, or, to put another account under "${alias}",`);
+        console.error(`        run \`dario codex remove ${alias}\`, then \`dario codex add ${alias}\`.`);
+        process.exit(1);
+      }
+      console.error(`[dario] Failed to ${reauth ? 'sign in Codex account again' : 'add Codex account'}: ${(err as Error).message}`);
       process.exit(1);
     }
     return;
@@ -2309,11 +2454,7 @@ async function backend() {
       console.error('  Usage: dario backend add <name> --key=<api-key> [--base-url=<url>]');
       console.error('');
       console.error('  Examples:');
-      console.error('    dario backend add openai --key=sk-proj-...');
-      console.error('    dario backend add groq   --key=gsk_... --base-url=https://api.groq.com/openai/v1');
-      console.error('    dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1');
-      console.error('    dario backend add minimax --key=<api-key>  (global; minimax-cn for China)');
-      console.error('    dario backend add aimlapi --key=<api-key>  (AI/ML API, https://api.aimlapi.com/v1)');
+      for (const example of presetExamples()) console.error(`    ${example}`);
       console.error('');
       process.exit(1);
     }
@@ -2439,7 +2580,7 @@ export const FULL_HELP = `
     dario accounts list      List accounts in the multi-account pool
                              (--live: the running proxy's view — status,
                              window, 429s, organization, shared windows)
-    dario accounts add NAME [--manual] [--from-keychain[=<target>]]
+    dario accounts add NAME [--manual] [--from-keychain[=<target>]] [--force-reauth]
                              Add a new account to the pool (runs OAuth flow).
                              --manual (alias: --headless) prints an authorize
                              URL and reads the code you paste back — for
@@ -2453,6 +2594,13 @@ export const FULL_HELP = `
                              entries exist). With =<target>: picks a specific
                              entry by its platform identifier (Linux account
                              attribute, Windows TargetName).
+                             --force-reauth signs an existing NAME in again
+                             (not login: dario login --force-reauth)
+                             in place, for a seat whose refresh token died:
+                             same alias and client identity, and the stored
+                             credentials are replaced only by a completed
+                             sign-in to the same Claude account. Restart a
+                             running proxy to serve the seat on it.
     dario accounts remove N  Remove an account from the pool
     dario keys create NAME [--seat=ALIAS] [--models=a,b,prefix*] [--expires=30d]
                              Mint a named key for one developer on a shared
@@ -2477,8 +2625,14 @@ export const FULL_HELP = `
     dario keys remove NAME   Forget a key entirely.
     dario codex list         List ChatGPT-subscription accounts, served on
                              /v1/chat/completions.
-    dario codex add NAME     Add a ChatGPT-subscription account (prints an
+    dario codex add NAME [--force-reauth]
+                             Add a ChatGPT-subscription account (prints an
                              authorize URL; paste the redirect URL back).
+                             --force-reauth signs an existing NAME in again
+                             in place, for a seat whose refresh token died:
+                             the stored credentials are replaced only by a
+                             completed sign-in to the same ChatGPT account.
+                             A running proxy uses it on the next request.
     dario codex remove NAME  Remove a ChatGPT-subscription account.
     dario add altman [NAME]  Attach a ChatGPT subscription — the same thing
                              as 'dario codex add', named by whose plan it is.
@@ -2585,6 +2739,10 @@ export const FULL_HELP = `
                              --by-key splits the lifetime number per
                              consumer: named key, x-dario-consumer
                              header, or hashed user id. (v6.8)
+                             --statusline prints one line from GET
+                             /usage (each provider's lead seat, its
+                             windows and weekly pace) for Claude
+                             Code's statusLine command or any bar.
     dario compare            Read the shadow-compare log written by
                              requests carrying \`x-dario-compare\`:
                              per-model calls, success rate, median
@@ -3018,6 +3176,19 @@ export const FULL_HELP = `
                              \`thinking\`. Env:
                              DARIO_HONOR_CLIENT_THINKING.
 
+    --claude-code-only       Refuse, with 403, a model request that
+                             carries no Claude Code billing line, so a
+                             script or SDK that inherited
+                             ANTHROPIC_BASE_URL by accident cannot
+                             spend the subscription. Not access
+                             control: the line is request text. Use
+                             DARIO_API_KEY or named keys for that.
+                             count_tokens and Claude Code's quota
+                             probe pass when bound for Anthropic,
+                             as does dario accounts check. Per key:
+                             dario keys claude-code-only <name> on.
+                             Env: DARIO_CLAUDE_CODE_ONLY.
+
     --preserve-output-format
                              Pass the client body's
                              \`output_config.format\` (structured-output
@@ -3440,6 +3611,13 @@ async function usage() {
     : process.env['DARIO_USAGE_PORT']
       ? parseInt(process.env['DARIO_USAGE_PORT']!, 10)
       : 3456;
+  // --statusline: one line from GET /usage for Claude Code's statusLine command
+  // or any other bar (dario#2000). It always exits 0 and always prints one
+  // line, since a status bar shows whatever the command printed.
+  if (args.includes('--statusline')) {
+    process.stdout.write(await usageStatusline(port) + '\n');
+    return;
+  }
   const asJson = args.includes('--json');
   // --card / --card=<file>: write the share card (SVG) of the lifetime number.
   const cardArg = args.find(a => a === '--card' || a.startsWith('--card='));
@@ -3453,7 +3631,7 @@ async function usage() {
   const usageHeaders: Record<string, string> = {};
   if (process.env['DARIO_API_KEY']) usageHeaders['x-api-key'] = process.env['DARIO_API_KEY']!;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(3000), headers: usageHeaders });
+    const res = await fetch(url, { signal: AbortSignal.timeout(3000), headers: usageHeaders, redirect: 'error' });
     if (!res.ok) {
       connectError = `proxy responded ${res.status}`;
     } else {
@@ -3682,7 +3860,8 @@ async function add() {
 
   if (CODEX.has(who)) {
     // Reshape argv into the `codex add [NAME]` form and reuse that one path.
-    args[2] = args[2] ?? who;
+    // The name defaults to the vendor word; a flag in its place (--force-reauth) is not a name.
+    if (!args.slice(2).some((a) => !a.startsWith('-'))) args.push(who);
     args[1] = 'add';
     return codex();
   }

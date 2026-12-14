@@ -311,7 +311,10 @@ jobs:
         # drift classes (v1: compat.range / SUPPORTED_CC_RANGE.maxTested
         # bumps), applies the patch, pushes to a bot branch and opens a
         # PR. The platform review gate merges it once Redline approves and
-        # the required checks pass (a version bump waits for the operator);
+        # the required checks pass (a version bump waits for the operator).
+        # live-test is one of them, and on a PR that raises maxTested its
+        # wire stage runs scripts/check-wire-drift.mjs against exactly the
+        # claimed version (docs/drift-monitor.md, "The maxTested gate");
         # cc-drift-auto-release.yml then tags the release and ships to npm.
         # Other drift classes still just open the plain issue via the
         # earlier step.

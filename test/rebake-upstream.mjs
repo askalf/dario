@@ -313,12 +313,15 @@ export async function startProxy(opts) {
   // PATH holds only Node's directory, so the runner starts the proxy on Node unless Bun sits beside it.
   const envFor = (port, extra) => ({ ...process.env, ...extra, REBAKE_CHECK_PORT: String(port), STUB_UPSTREAM: `http://127.0.0.1:${upstreamPort}/v1/messages`, PATH: dirname(process.execPath) });
   // `out` is the text of the check, which the watcher publishes. `err` is what goes to the job log.
-  const runCheck = async (extra = {}, upstreamAnswers = 200) => {
+  // `namePort: false` leaves REBAKE_CHECK_PORT out, so the check picks its own port.
+  const runCheck = async (extra = {}, upstreamAnswers = 200, { namePort = true } = {}) => {
     upstreamHits = [];
     answerWith = upstreamAnswers;
     const port = await freePort();
+    const env = envFor(port, extra);
+    if (!namePort) delete env.REBAKE_CHECK_PORT;
     const run = await new Promise((resolve) => {
-      const child = spawn(process.execPath, [join(root, 'scripts', 'rebake-upstream-check.mjs')], { cwd: root, env: envFor(port, extra) });
+      const child = spawn(process.execPath, [join(root, 'scripts', 'rebake-upstream-check.mjs')], { cwd: root, env });
       let out = '';
       let err = '';
       child.stdout.on('data', (d) => { out += d; });
@@ -327,6 +330,25 @@ export async function startProxy(opts) {
     });
     return { ...run, port, hits: upstreamHits, report: JSON.parse(readFileSync(join(root, 'upstream-check.json'), 'utf8')) };
   };
+
+  // The check's port was 3459 unless REBAKE_CHECK_PORT named another, and a
+  // service on the runner's host came to answer there. Here a server answers on
+  // 3459 for the length of the run. Where the port is already taken, whatever
+  // holds it stands in for that server.
+  header('the runner, with no port named and something answering on 3459');
+  {
+    const holder = createServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+    const held = await new Promise((resolve) => {
+      holder.once('error', () => resolve(false));
+      holder.listen(3459, '127.0.0.1', () => resolve(true));
+    });
+    const run = await runCheck({}, 200, { namePort: false });
+    if (held) await new Promise((resolve) => holder.close(resolve));
+    const listenedOn = run.hits[0]?.standIn?.options?.port;
+    check('exits 0 with a verdict on the bundle', run.code === 0 && run.report.outcome === 'pass', `exit ${run.code}: ${run.out}${run.err}`);
+    check('every probe reached upstream, once', run.hits.map((h) => h.model).join(',') === models.join(','), JSON.stringify(run.hits.map((h) => h.model)));
+    check('the proxy listened on a port the system gave, not on 3459', Number.isInteger(listenedOn) && listenedOn > 0 && listenedOn !== 3459, String(listenedOn));
+  }
 
   // Each of these changes how a proxy started through the CLI builds or sends a request,
   // or refuses the probes at its local key gate.

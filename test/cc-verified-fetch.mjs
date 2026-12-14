@@ -232,7 +232,7 @@ header('the live test');
 // than the runner's used to get it from `npm i` plus the package's own install script. It now comes from the
 // same verifying fetch, and a build that cannot be verified fails the check.
 const live = readFileSync(join(REPO, '.github', 'workflows', 'live-test.yml'), 'utf-8');
-const liveFrom = live.indexOf('- name: "Stages: install, build, cc-detect, cli, doctor"');
+const liveFrom = live.indexOf('- name: "Stages: install, build, cc-detect, cli, doctor, wire"');
 const liveRun = live.slice(liveFrom, live.indexOf('\n      - name: ', liveFrom + 10)).split('run: |')[1] ?? '';
 check('the claimed build is fetched by the verifying script into the run\'s throwaway HOME, under an empty environment',
   liveRun.includes('fetched="$(env -i PATH="$PATH" HOME="$WT_HOME" node scripts/cc-verified-fetch.mjs "$claimed" "$WT_HOME/cc" 2> "$WT_HOME/cc-fetch.err" || true)"'));

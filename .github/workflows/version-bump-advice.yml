@@ -9,8 +9,16 @@ name: Version bump advice
 # #1139, #1131, #1010) sat in exactly that state, each found by an after-the-
 # fact sweep rather than by anything the author saw while the PR was open.
 #
-# This does NOT block. It posts (and keeps updated) a single comment on the PR
-# saying whether a bump is missing. Deliberately advisory:
+# Since the release train (release-train.yml) the bump is not the PR's: a
+# change merges with its note in changelog.d/ and the daily release PR ships
+# it, and CI fails any PR but a release PR that bumps
+# (scripts/check-release-authority.mjs). So the comment tells a PR that
+# changes shipping code that the daily release PR carries it, and tells a PR
+# that bumps to take the bump out. Release PRs (bot/* and a same-repo
+# release-* branch) carry their bump by construction and get no comment.
+#
+# This does NOT block. It posts (and keeps updated) a single comment on the PR.
+# Deliberately advisory:
 #
 #   - Not a required check. Making it one would gate human PRs on a release
 #     decision that is sometimes legitimately "no" (a revert, a stacked PR
@@ -19,10 +27,6 @@ name: Version bump advice
 #   - Not a new required status either — it reports `success` in both
 #     directions, so adding it to branch protection later is a deliberate act,
 #     not something that happens by accident on the next merge.
-#
-# An outside contributor's fork PR is told the opposite: leave the version
-# alone, a maintainer releases after merge. CI's release-authority step
-# (scripts/check-release-authority.mjs) fails such a PR if it bumps anyway.
 #
 # The ordering question — is the proposed version ABOVE the base tip — is a
 # different one, already enforced for bot PRs by scripts/version-advances.sh
@@ -51,9 +55,10 @@ jobs:
     runs-on: ${{ (github.repository != 'askalf/dario' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","dario-exec"]') }}
     timeout-minutes: 5
     # Bot PRs already carry their bump by construction (the drift drafters
-    # call bumpPackageJsonPatch) and are gated on ordering by
+    # call bumpPackageJsonVersion) and are gated on ordering by
     # auto-merge-bot-prs.yml. Commenting on them would be noise on a PR nobody
-    # reads before it auto-merges.
+    # reads before it auto-merges. A release made by hand on a release-*
+    # branch here is skipped in the next step.
     if: |
       github.event.pull_request.user.login != 'dependabot[bot]' &&
       !startsWith(github.event.pull_request.head.ref, 'bot/')
@@ -73,8 +78,21 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
+
+          # A release made by hand on a release-* branch here carries its bump
+          # too, so it gets no comment. The test is the shell's, which is case
+          # sensitive like isReleaseBranch in check-release-authority.mjs. An
+          # expression's startsWith ignores case, and would skip a Release-*
+          # branch whose bump CI's check fails.
+          if [ "$HEAD_REPO" = "$REPO" ] && [[ "$HEAD_REF" == release-* ]]; then
+            echo "a release PR on $HEAD_REF: no advice"
+            echo "verdict=skip" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # Versions through the contents API, matching auto-merge-bot-prs.yml:
           # the sparse checkout holds only the script, and the two versions live
@@ -107,15 +125,13 @@ jobs:
             return 0
           }
 
-          base_ver=$(version_at "$BASE_SHA")
           head_ver=$(version_at "$HEAD_SHA")
 
           # Whether THIS PR changed the version is a question about the point
           # it branched from, not master's current tip: the drift bots release
           # often, and a PR opened at 6.12.7 whose base has since moved to
-          # 6.12.9 changed nothing. The tip stays base_ver, for the suggested
-          # next version. check-release-authority.mjs diffs from the merge base
-          # too, so the comment and the CI step agree.
+          # 6.12.9 changed nothing. check-release-authority.mjs diffs from the
+          # merge base too, so the comment and the CI step agree.
           fork_sha=$(gh api "repos/${REPO}/compare/${BASE_SHA}...${HEAD_SHA}" --jq '.merge_base_commit.sha' 2>/dev/null) || fork_sha=''
           fork_ver=''
           if [ -n "$fork_sha" ]; then
@@ -125,7 +141,7 @@ jobs:
           # Fail SILENT, not open and not closed: an advisory that could not
           # read a version has nothing useful to say, and a comment guessing at
           # one is worse than no comment.
-          if [ -z "$base_ver" ] || [ -z "$head_ver" ] || [ -z "$fork_ver" ]; then
+          if [ -z "$head_ver" ] || [ -z "$fork_ver" ]; then
             echo "::warning::Could not read package.json at both refs - skipping advice."
             echo "verdict=skip" >> "$GITHUB_OUTPUT"
             exit 0
@@ -138,11 +154,10 @@ jobs:
           needs=$(echo "$verdict" | head -1)
           reason=$(echo "$verdict" | tail -1)
 
-          echo "base=$base_ver fork=$fork_ver head=$head_ver -> needs_bump=$needs ($reason)"
+          echo "fork=$fork_ver head=$head_ver -> needs_bump=$needs ($reason)"
           {
             echo "verdict=$needs"
             echo "reason=$reason"
-            echo "base_ver=$base_ver"
             echo "fork_ver=$fork_ver"
             echo "head_ver=$head_ver"
           } >> "$GITHUB_OUTPUT"
@@ -155,85 +170,47 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           VERDICT: ${{ steps.advice.outputs.verdict }}
           REASON: ${{ steps.advice.outputs.reason }}
-          BASE_VER: ${{ steps.advice.outputs.base_ver }}
           FORK_VER: ${{ steps.advice.outputs.fork_ver }}
           HEAD_VER: ${{ steps.advice.outputs.head_ver }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
         run: |
           set -euo pipefail
 
-          # An outside contributor's fork PR does not decide a release: the
-          # merge of a bump publishes with no further step, and CI's release-
-          # authority check fails such a PR (scripts/check-release-authority.mjs,
-          # the same rule). This comment used to tell every PR to bump, forks
-          # included, and dario#1450 did. The merge shipped 6.12.8 on a
-          # contributor's say-so. Same-repo branches take write access, so only
-          # a fork head without a maintainer association counts as outside.
-          outside=true
-          if [ "$HEAD_REPO" = "$REPO" ]; then
-            outside=false
-          else
-            case "$AUTHOR_ASSOCIATION" in
-              OWNER|MEMBER|COLLABORATOR) outside=false ;;
-            esac
-          fi
+          # No PR that reaches this step is a release PR (the job's `if`), so
+          # none decides a release: the merge of a bump publishes with no
+          # further step, and CI's release-authority check fails such a PR
+          # (scripts/check-release-authority.mjs, the same rule). This comment
+          # used to tell every PR to bump; dario#1450 (a fork) and dario#2043 (a
+          # branch here) did, and the merges published releases of their own.
 
           # One comment per PR, edited in place. An HTML-comment marker is the
           # identity: a `synchronize` on a long-lived branch can fire dozens of
           # times, and a fresh comment each push would bury review discussion.
           MARKER='<!-- version-bump-advice -->'
 
-          if [ "$outside" = "true" ] && [ "$HEAD_VER" != "$FORK_VER" ]; then
+          if [ "$HEAD_VER" != "$FORK_VER" ]; then
             BODY=$(cat <<EOF
           $MARKER
           ### :no_entry: Please take the version bump out of this PR
 
           This PR moves \`package.json\` from $FORK_VER to $HEAD_VER. Merging a version
-          bump publishes to npm and GHCR with no further step, so the maintainer
-          decides when to ship, and CI fails a contributor PR that carries one.
+          bump publishes to npm and GHCR with no further step, so only a release PR
+          carries one, and CI fails any other PR that does.
 
           Revert the version in \`package.json\` and \`package-lock.json\`, and put
-          your \`CHANGELOG.md\` bullet under \`## [Unreleased]\` instead of a new
-          release heading. A maintainer cuts the release after merge.
-          EOF
-          )
-          elif [ "$outside" = "true" ] && [ "$VERDICT" = "true" ]; then
-            BODY=$(cat <<EOF
-          $MARKER
-          ### :package: Released by a maintainer after merge
-
-          $REASON
-
-          That is expected for a contributor PR: leave the version alone and keep
-          your \`CHANGELOG.md\` bullet under \`## [Unreleased]\`. Merging this ships
-          nothing on its own; a maintainer cuts the release that carries it.
+          your note in \`changelog.d/<branch>.md\` (\`changelog.d/README.md\`)
+          instead of a new release heading. The daily release PR ships it.
           EOF
           )
           elif [ "$VERDICT" = "true" ]; then
-            # Patch-bumps BASE_VER for the suggestion. join() rather than a JS
-            # template literal, because a `${...}` inside the single-quoted -e
-            # argument reads as an unexpanded shell expression to SC2016, and
-            # actionlint runs shellcheck over every `run:` block.
-            NEXT=$(node -e 'const p=process.argv[1].split(".").map(Number);console.log([p[0],p[1],p[2]+1].join("."))' "$BASE_VER")
             BODY=$(cat <<EOF
           $MARKER
-          ### :package: This PR will not cut a release
+          ### :package: Ships with the next release
 
           $REASON
 
-          \`cc-drift-auto-release\` tags and publishes only when \`package.json\`'s
-          version moves on \`master\`. As it stands this PR merges green and ships
-          nothing — the change sits on master until some later PR's bump carries it
-          out.
-
-          If that is intended (revert, docs-only refactor, or a stacked PR whose
-          partner carries the bump), ignore this. Otherwise bump all three slots
-          that \`scripts/preflight.mjs\` checks, in one commit:
-
-          - \`package.json\` → \`$NEXT\`
-          - \`package-lock.json\` → \`.version\` **and** \`.packages[""].version\`
-          - \`CHANGELOG.md\` → a \`## [$NEXT] - $(date -u +%Y-%m-%d)\` section under \`## [Unreleased]\`
+          That is expected: leave the version alone and keep your note in
+          \`changelog.d/\`. Merging this ships nothing on its own; the daily release
+          PR (\`.github/workflows/release-train.yml\`) carries it.
 
           This comment is advisory and updates itself on every push; it never
           blocks the merge.
@@ -263,7 +240,7 @@ jobs:
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/${REPO}/issues/comments/${existing}" -f body="$BODY" >/dev/null
             echo "updated comment $existing"
-          elif [ "$VERDICT" = "true" ] || { [ "$outside" = "true" ] && [ "$HEAD_VER" != "$FORK_VER" ]; }; then
+          elif [ "$VERDICT" = "true" ] || [ "$HEAD_VER" != "$FORK_VER" ]; then
             gh api -X POST "repos/${REPO}/issues/${PR}/comments" -f body="$BODY" >/dev/null
             echo "posted new comment"
           else

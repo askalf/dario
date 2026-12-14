@@ -2,7 +2,7 @@
 // Renumber a drift-bot PR's release version above the base branch tip.
 //
 // THE GAP THIS FILLS. Every drafter (auto-draft-drift-fix, label-sync,
-// rebake-release-prep) computes its bump with bumpPackageJsonPatch() off the
+// rebake-release-prep) computes its bump with bumpPackageJsonVersion() off the
 // package.json in its own checkout — i.e. off master AT DRAFT TIME. Two PRs
 // drafted before either merges therefore claim the SAME version (#954/#955
 // both took 5.5.10 off 5.5.9), and a PR drafted before an unrelated release

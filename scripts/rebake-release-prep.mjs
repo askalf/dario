@@ -41,22 +41,36 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  bumpPackageJsonPatch,
+  bumpPackageJsonVersion,
   promoteUnreleased,
   appendUnreleased,
   syncLockfileVersion,
-  patchMaxTested,
   addPinnedVersion,
   rangeBullet,
 } from './_drift-patch-helpers.mjs';
+import { patchMaxTested } from './_max-tested-source.mjs';
 import { describeBundleChange, formatRebakeChangelog, formatRebakeSummary } from './drift-report.mjs';
+import { planFragmentFold, applyFragmentFold, releaseLevel } from './changelog-fragments.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pkgPath = join(repoRoot, 'package.json');
 const changelogPath = join(repoRoot, 'CHANGELOG.md');
 const lockPath = join(repoRoot, 'package-lock.json');
 
-const { content: bumpedPkg, before, after } = bumpPackageJsonPatch(readFileSync(pkgPath, 'utf-8'));
+// Entries waiting in changelog.d/ ship in this release. Read and check them,
+// and compute the changelog with them folded, before any file is written: one
+// the fold refuses leaves package.json, the lockfile and the range as they
+// were.
+let fold;
+try {
+  fold = planFragmentFold(changelogPath);
+} catch (err) {
+  console.error(`[rebake-release-prep] error: ${err.message}`);
+  process.exit(1);
+}
+
+// The minor number when an entry folded above is named `*.minor.md` (releaseLevel), else the patch number.
+const { content: bumpedPkg, before, after } = bumpPackageJsonVersion(readFileSync(pkgPath, 'utf-8'), releaseLevel(fold.deletions));
 writeFileSync(pkgPath, bumpedPkg, 'utf-8');
 
 // Keep the lockfile's two version slots in step — preflight.mjs, run by the
@@ -127,15 +141,15 @@ writeFileSync(
   'utf-8',
 );
 
-const promoted = promoteUnreleased(readFileSync(changelogPath, 'utf-8'), after, today);
+// The planned changelog (entries folded under `## [Unreleased]`) is promoted,
+// written, and the entry files deleted (the workflow stages changelog.d).
+const promoted = promoteUnreleased(fold.text, after, today);
 const updated = appendUnreleased(
   promoted,
   bullet,
   new RegExp(`^## \\[${after}\\] - ${today}\\s*$`, 'm'),
 );
-if (updated !== promoted) {
-  writeFileSync(changelogPath, updated, 'utf-8');
-}
+const folded = applyFragmentFold(fold, updated === promoted ? fold.text : updated);
 
-console.error(`[rebake-release-prep] package.json ${before} → ${after}; CHANGELOG promoted${range ? `; maxTested ${range.before} → ${range.after}` : ''}`);
+console.error(`[rebake-release-prep] package.json ${before} → ${after}; CHANGELOG promoted${folded.length ? ` with ${folded.length} changelog.d entr${folded.length === 1 ? 'y' : 'ies'}` : ''}${range ? `; maxTested ${range.before} → ${range.after}` : ''}`);
 process.stdout.write(after + '\n');

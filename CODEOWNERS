@@ -1,2 +1,4 @@
-# Code ownership — all changes require review
-* @askalf
+# Every file has the same owners: the maintainer and the two review accounts
+# (sprayberry-redline and sprayberry-secondread). One owner's approval satisfies
+# code-owner review; the branch ruleset separately requires two approvals.
+* @askalf @sprayberry-redline @sprayberry-secondread
