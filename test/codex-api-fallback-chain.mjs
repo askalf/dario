@@ -110,7 +110,7 @@ const anthropicFetch = async (url) => {
     usage: { input_tokens: 1, output_tokens: 1 },
   }), { status: 200, headers: { 'content-type': 'application/json' } });
 };
-await startProxy({ port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, fetchImpl: anthropicFetch, poolFallbackModel: `${SLUG},claude-sonnet-5` });
+await startProxy({ port: PROXY_PORT, host: '127.0.0.1', verbose: false, noLiveCapture: true, passthrough: false, fetchImpl: anthropicFetch, poolFallbackModel: `${SLUG},claude-sonnet-5` });
 
 const ask = async (keyModels) => {
   const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
