@@ -14,6 +14,13 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.29.9] - 2026-12-14
+
+- **Claude Code 2.1.347 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.346.
+- **The bundled `Read` tool definition changed.** Its description moved with the capture from Claude Code 2.1.347.
+- **The bundled template is labelled Claude Code 2.1.347.** It was labelled 2.1.346. Its `user-agent` value is `claude-cli/2.1.347 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
 ## [6.29.8] - 2026-12-14
 
 - **The image smoke and the fuzzing are scoped against the master a PR merges into.** Two more CI steps read the base commit recorded on the pull request, which can be older than master: the one that decides whether a PR owes the Docker image smoke, and the one that decides whether it is fuzzed. A diff from that commit lists what master changed since, and misses a file master changed since that the PR puts back as it was, so such a PR skipped the smoke or the fuzzing. Both now diff GitHub's test merge against its first parent, as the changelog check does since #2073.
