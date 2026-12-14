@@ -471,7 +471,8 @@ header('ci.yml step, in bash on a scratch merge commit');
       // the script the merge commit itself, so the workflow's binding is checked here: a step
       // that lost it, or named the PR's head, would fail every pull request (review on #2073).
       && !ci.slice(ci.indexOf(STEP_NAME)).split(/\n {6}[-#]/)[0].includes('pull_request.base.sha')
-      && ci.slice(ci.indexOf(STEP_NAME)).split(/\n {6}[-#]/)[0].includes('MERGE_SHA: ${{ github.sha }}'));
+      // A line of its own: the same text commented out binds nothing (review on #2082).
+      && /^\s+MERGE_SHA: \$\{\{ github\.sha \}\}\s*$/m.test(ci.slice(ci.indexOf(STEP_NAME)).split(/\n {6}[-#]/)[0]));
   // master at the event: 6.0.22, nothing waiting.
   const { dir: origin, base: unversioned } = await repo();
   const work = [];
