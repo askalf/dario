@@ -67,6 +67,7 @@ const codexStub = createServer(async (req, res) => {
         return;
       }
       if (state.declineAliases?.includes(alias)) {
+        await state.beforeDecline?.();
         res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '20' });
         res.end(JSON.stringify({ error: { message: 'Rate limit', type: 'rate_limit_error' } }));
         return;
@@ -548,6 +549,26 @@ header('a borrowed turn changes its binding only after a decline on the bound se
     }
     state.seen.length = 0;
     check(`the next turn follows the ${bound} binding`, await askChat(MODEL, text) === 200 && servedBy() === bound, servedBy());
+  }
+  {
+    const text = 'the bound seat cannot be loaded for the retry';
+    await askChat(MODEL, text);
+    busy('alpha', 4);
+    state.seen.length = 0;
+    try {
+      state.declineAliases = ['bravo'];
+      state.beforeDecline = () => writeSeat('alpha', Date.now() - 60_000);
+      check('the failover skips the bound seat', await askChat(MODEL, text) === 200 && servedBy() === 'bravo,charlie', servedBy());
+    } finally {
+      idle('alpha', 4);
+      state.declineAliases = undefined;
+      state.beforeDecline = null;
+      accounts.clearCodexDecline('bravo');
+      accounts._resetCodexRefreshFailuresForTest();
+      await writeSeat('alpha');
+    }
+    state.seen.length = 0;
+    check('the bound seat never declined, so the next turn is back on it', await askChat(MODEL, text) === 200 && servedBy() === 'alpha', servedBy());
   }
   check('no claims leaked after failover', await noneHeld(), loads());
 }

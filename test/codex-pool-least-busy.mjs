@@ -407,6 +407,34 @@ header('a temporary seat is rechecked after asynchronous work');
   check('all seats are clear', codexSeatLoad('alpha') === 0 && codexSeatLoad('bravo') === 0, loads());
 }
 
+header('a temporary seat whose hold lapsed while its credentials loaded still counts the turn');
+{
+  _resetCodexPoolForTest();
+  const stickyKey = 'lapsed';
+  const alpha = (await pickCodexAccount(undefined, { stickyKey })).account;
+  for (let i = 0; i < 4; i++) codexInFlightStart('alpha');
+  for (let i = 0; i < 2; i++) codexInFlightStart('bravo');
+  const onlyBravo = (seat) => seat.alias === 'bravo';
+  const claim = await claimCodexSeat(alpha, { stickyKey, overflowThreshold: 4, standsIn: onlyBravo });
+  check('the turn holds bravo', claim.temporary && codexSeatLoad('bravo') === 3, loads());
+  const clock = Date.now;
+  Date.now = () => clock() + 16_000;
+  try {
+    check('the hold has lapsed', codexSeatLoad('bravo') === 2, loads());
+    check('with two other forwards the seat is still less busy, and the turn counts once', claim.settle() && codexSeatLoad('bravo') === 3, loads());
+    Date.now = () => clock() + 32_000;
+    codexInFlightStart('bravo');
+    check('with three, this turn would make the seats tie: sent back', !claim.settle(), loads());
+  } finally {
+    Date.now = clock;
+  }
+  claim.backToRouted();
+  claim.release();
+  check('only the forwards are left', codexSeatLoad('alpha') === 4 && codexSeatLoad('bravo') === 3, loads());
+  for (let i = 0; i < 4; i++) codexInFlightEnd('alpha');
+  for (let i = 0; i < 3; i++) codexInFlightEnd('bravo');
+}
+
 header('the local threshold accepts zero or a whole number and warns about an invalid setting');
 {
   const errors = [];

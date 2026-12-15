@@ -1202,6 +1202,9 @@ export async function claimCodexSeat(
       // A reading taken while the seat's credentials were loading may have put it under the floor.
       if (codexCooldowns.isCooled(claim.account.alias) || !codexSeatAboveFloor(loaded, now)) return false;
       if (overflow) {
+        // The hold may have lapsed while the credentials loaded. Placed again, it counts this turn once.
+        drop();
+        drop = holdCodexSeat(claim.account.alias, now);
         return canBorrow(now) && codexSeatAboveFloor(routed, now) && standsIn(loaded)
           && codexSeatLoad(loaded.alias, now) < codexSeatLoad(routed.alias, now);
       }

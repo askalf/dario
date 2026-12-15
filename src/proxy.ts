@@ -6202,8 +6202,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 }
               }
               let decline: CodexDecline | null = null;
+              let routedDeclined = false;
               const captureDecline = (info: CodexDecline): void => {
                 decline = info;
+                if (info.alias === routed.alias) routedDeclined = true;
                 codexOnDecline(info);
               };
               const codexRes = isResponses ? rawRes : res;
@@ -6295,8 +6297,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                       return writeUnavailableCodexRetry(codexRes, codexShape, priorDecline);
                     },
                     onAccepted: () => {
-                      // A borrowed turn leaves the binding alone until the bound seat was tried and another one served.
-                      if (borrowed && (acceptedAlias === routed.alias || !codexTried.has(routed.alias))) return;
+                      // A borrowed turn moves the binding only when the bound seat declined it and another one served.
+                      if (borrowed && !routedDeclined) return;
                       rebindCodexStickyIfUnchanged(codexStickyKey, stickyRevision, acceptedAlias);
                     },
                   } : undefined;
