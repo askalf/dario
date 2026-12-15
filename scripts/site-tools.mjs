@@ -30,6 +30,7 @@ const SLUGS = {
   [`Cline ${MIDDOT} Roo Code ${MIDDOT} Kilo Code`]: 'cline-roo-kilo',
   [`Codex CLI ${MIDDOT} OpenAI SDK ${MIDDOT} any OpenAI-compatible tool`]: 'openai-compatible',
   [`Claude Agent SDK ${MIDDOT} Anthropic SDK`]: 'sdk',
+  'Grok Build': 'cursor', // the page's address from before the rename, so links to it keep working
 };
 const HEADLINES = {
   'claude-code': 'Claude Code through dario: every seat you hold behind one URL',
