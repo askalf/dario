@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.30.1] - 2026-12-15
+
+- **Stored ChatGPT responses stay with the account and user that issued them.** Signing in again on the same seat as the same account and user keeps its threads. Another account or user under that alias is refused. When dario cannot identify the issuer, a follow-up routed to ChatGPT requires a configured pin or a single seat. An ID recorded without both identity claims can continue only on its original seat with the same stored credentials. With several seats and no pin, resend the full input after a restart for each stored thread. A ChatGPT follow-up stays on its seat on an error, and keeps its native model spelling and separately supplied reasoning effort when that seat's catalog is unavailable.
+- **Codex skips unavailable peers in its existing seat failover.** If a preselected seat was removed, changed sign-in, started cooling or could not refresh, dario skips it and checks the remaining configured targets. Seats near expiry can refresh before forwarding when their stored sign-in is still verifiable. A retry rejected at authentication ends there. The conversation moves only when a retry seat accepts, even if several seats declined first. When the retry loop ends locally without a configured provider fallback, it preserves a valid upstream Retry-After on the 429. This includes an expired peer whose refresh failed, where dario could previously return an upstream 401.
+
 ## [6.30.0] - 2026-12-15
 
 - **`DARIO_PACE_MIN_MS` and `DARIO_PACE_JITTER_MS` are deprecated, as `DARIO_MIN_INTERVAL_MS` already was.** Since v4, `config.json`'s pace defaults (500 and 0) mask all three in `dario proxy`, so setting one there changes nothing. A program that calls `startProxy` without pace options still gets them until the next major release removes them. dario names any that is set in one warning at startup. Use `--pace-min` and `--pace-jitter`, `pacing.minMs` and `pacing.jitterMs` in `config.json`, or the `pacingMinMs` and `pacingJitterMs` options.
