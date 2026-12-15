@@ -1029,7 +1029,7 @@ export function toResponsesTextFormat(format: unknown): Record<string, unknown> 
   const f = format as { type?: unknown; json_schema?: Record<string, unknown> | null };
   if (f.type === 'text') return undefined;
   if (f.type !== 'json_schema') return { ...f };
-  return { type: 'json_schema', ...f.json_schema, strict: f.json_schema?.strict === true };
+  return { ...f.json_schema, type: 'json_schema', strict: f.json_schema?.strict === true };
 }
 
 /**

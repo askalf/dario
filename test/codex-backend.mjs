@@ -943,17 +943,21 @@ header('structured output reaches the Codex backend as text.format');
   // missing name is a 400; JSON mode needs the word "json" in `input`, and one
   // in `instructions` does not count.
   const schema = { type: 'object', properties: { number: { type: 'integer' }, note: { type: 'string' } }, required: ['number'], additionalProperties: false };
-  const send = async (shape, extra) => {
+  // Strict takes a schema only when every property is required.
+  const strictSchema = { ...schema, required: ['number', 'note'] };
+  const ask = async (shape, extra, events = TEXT_STREAM) => {
     const sent = {};
-    await forwardToCodex({}, fakeRes(), Buffer.from(JSON.stringify({ model: 'gpt-5.6-sol', max_tokens: 200, messages: [{ role: 'user', content: 'Invoice 881.' }], ...extra })),
-      CREDS, '*', {}, 5000, false, shape, fakeUpstream(TEXT_STREAM, sent));
-    return sent.body;
+    const res = fakeRes();
+    await forwardToCodex({}, res, Buffer.from(JSON.stringify({ model: 'gpt-5.6-sol', max_tokens: 200, messages: [{ role: 'user', content: 'Invoice 881.' }], ...extra })),
+      CREDS, '*', {}, 5000, false, shape, fakeUpstream(events, sent));
+    return { sent: sent.body, status: res.statusCode, answer: res.body };
   };
+  const send = async (shape, extra) => (await ask(shape, extra)).sent;
   const chat = (response_format, messages) => send('openai', { response_format, ...(messages ? { messages } : {}) });
 
-  const strict = await chat({ type: 'json_schema', json_schema: { name: 'invoice', description: 'One invoice.', strict: true, schema } });
+  const strict = await chat({ type: 'json_schema', json_schema: { name: 'invoice', description: 'One invoice.', strict: true, schema: strictSchema } });
   check('chat: json_schema goes out flat, strict as the client set it',
-    JSON.stringify(strict.text) === JSON.stringify({ format: { type: 'json_schema', name: 'invoice', description: 'One invoice.', strict: true, schema } }), strict.text);
+    JSON.stringify(strict.text) === JSON.stringify({ format: { name: 'invoice', description: 'One invoice.', strict: true, schema: strictSchema, type: 'json_schema' } }), strict.text);
   for (const [name, value] of [['left out', undefined], ['null', null], ['false', false]]) {
     const b = await chat({ type: 'json_schema', json_schema: { name: 'invoice', schema, strict: value } });
     check(`chat: strict ${name} is stated as false`, b.text?.format?.strict === false && b.text.format.name === 'invoice', b.text);
@@ -970,12 +974,23 @@ header('structured output reaches the Codex backend as text.format');
     const b = await chat(f);
     check(`chat: response_format ${JSON.stringify(f)} sends no text field`, !('text' in b) && b.input.length === 1, b.text);
   }
+  const odd = await chat({ type: 'json_schema', json_schema: { type: 'text' } });
+  check('chat: a broken json_schema does not turn into another format', odd.text?.format?.type === 'json_schema', odd.text);
   const unknown = await chat({ type: 'grammar', grammar: 'x' });
   check('chat: a type dario does not know is left for the backend to refuse', JSON.stringify(unknown.text) === '{"format":{"type":"grammar","grammar":"x"}}', unknown.text);
 
   const ant = await send('anthropic', { output_config: { effort: 'low', format: { type: 'json_schema', schema } } });
   check('anthropic: output_config.format goes out named and not strict',
     JSON.stringify(ant.text) === JSON.stringify({ format: { type: 'json_schema', name: 'response', strict: false, schema } }), ant.text);
+  // The answer, split inside a string and a number, reaches the client as the same JSON.
+  const invoice = { number: 881, note: 'paid "in full"\n' };
+  const parts = JSON.stringify(invoice).match(/.{1,5}/gs);
+  const events = [TEXT_STREAM[0], ...parts.map((delta) => ({ type: 'response.output_text.delta', delta })),
+    { type: 'response.completed', response: { id: 'resp_x', model: 'gpt-5.6-sol', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: parts.join('') }] }] } }];
+  const chatAnswer = await ask('openai', { response_format: { type: 'json_schema', json_schema: { name: 'invoice', strict: true, schema: strictSchema } } }, events);
+  check('chat: the JSON answer reaches the client whole', chatAnswer.status === 200 && JSON.parse(chatAnswer.answer).choices[0].message.content === JSON.stringify(invoice), chatAnswer.answer);
+  const antAnswer = await ask('anthropic', { output_config: { format: { type: 'json_schema', schema: strictSchema } } }, events);
+  check('anthropic: the JSON answer reaches the client whole', antAnswer.status === 200 && JSON.parse(antAnswer.answer).content[0].text === JSON.stringify(invoice), antAnswer.answer);
   const plain = await send('anthropic', { output_config: { effort: 'low' } });
   check('anthropic: an output_config without a format sends no text field', !('text' in plain), plain.text);
 }

@@ -176,6 +176,16 @@ header('buildResumeBody — the client request, re-pointed, with the partial app
   check('client body not mutated', client.messages.length === 1 && client.stream === false);
   const o = buildResumeBody('openai', { model: 'x', messages: [{ role: 'user', content: 'hi' }] }, 'codex:gpt-5.6-sol', 'p');
   check('OpenAI shape uses string content', o.messages[1].content === 'p' && typeof o.messages[2].content === 'string');
+  const format = { type: 'json_schema', schema: { type: 'object' } };
+  const asked = { ...client, output_config: { effort: 'low', format } };
+  const rest = buildResumeBody('anthropic', asked, 'codex:gpt-5.6-sol', '{"a":');
+  check('the rest of a JSON answer is not held to the whole format, and the effort stays', JSON.stringify(rest.output_config) === '{"effort":"low"}', rest.output_config);
+  check('nothing is left of an output_config that held only the format', !('output_config' in buildResumeBody('anthropic', { ...client, output_config: { format } }, 'm', '{"a":')));
+  check('the same for a chat response_format', !('response_format' in buildResumeBody('openai', { model: 'x', messages: [], response_format: { type: 'json_object' } }, 'm', '{"a":')));
+  const whole = buildResumeBody('anthropic', asked, 'codex:gpt-5.6-sol', '');
+  const wholeChat = buildResumeBody('openai', { model: 'x', messages: [], response_format: { type: 'json_object' } }, 'm', '');
+  check('an answer that starts over keeps the format', whole.output_config.format === format && wholeChat.response_format?.type === 'json_object');
+  check('the client body itself is untouched', asked.output_config.format === format);
   const empty = buildResumeBody('anthropic', client, 'codex:gpt-5.6-sol', '');
   check('empty partial → plain re-issue, no turns appended', empty.messages.length === 1);
 }
