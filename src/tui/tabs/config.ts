@@ -13,8 +13,7 @@
  *   d         discard local changes
  *   r         reload from disk
  *
- * Coverage in v4.0: port, host, stealth, pacing/thinkTime/sessionStart
- * sub-knobs, drainOnClose. Additional fields (preserveTools, mergeTools,
+ * Coverage in v4.0: port, host, pacing sub-knobs, drainOnClose. Additional fields (preserveTools, mergeTools,
  * etc.) can follow the same FieldDef pattern in v4.x without API
  * change. The DarioConfig schema is the source of truth — adding a
  * field there + a row here lights it up.
@@ -48,17 +47,10 @@ interface FieldDef {
 const FIELDS: FieldDef[] = [
   { path: 'port',                       label: 'Port',                  type: 'number', hint: 'default 3456' },
   { path: 'host',                       label: 'Host',                  type: 'string', hint: '127.0.0.1 (loopback only)' },
-  { path: 'stealth',                    label: 'Stealth preset',        type: 'bool',   hint: 'enables behavioural pacing + jitter' },
   { path: 'drainOnClose',               label: 'Drain on close',        type: 'bool',   hint: 'finish upstream SSE after client disconnects' },
   { path: 'claudeCodeOnly',             label: 'Claude Code only',      type: 'bool',   hint: 'refuse requests without a Claude Code billing line' },
   { path: 'pacing.minMs',               label: 'Pacing min (ms)',       type: 'number', hint: 'min inter-request distance' },
   { path: 'pacing.jitterMs',            label: 'Pacing jitter (ms)',    type: 'number', hint: 'uniform-random extra delay' },
-  { path: 'thinkTime.baseMs',           label: 'Think-time base (ms)',  type: 'number' },
-  { path: 'thinkTime.perTokenMs',       label: 'Think-time per-token',  type: 'number', hint: 'ms per output token of last response' },
-  { path: 'thinkTime.jitterMs',         label: 'Think-time jitter',     type: 'number' },
-  { path: 'thinkTime.maxMs',            label: 'Think-time cap (ms)',   type: 'number', hint: 'upper bound for the whole formula' },
-  { path: 'sessionStart.minMs',         label: 'Session-start min',     type: 'number', hint: 'first-request delay floor' },
-  { path: 'sessionStart.jitterMs',      label: 'Session-start jitter',  type: 'number' },
   { path: 'pool.strategy',              label: 'Pool strategy',         type: 'string', hint: '"headroom" (default), "headroom-by-plan", "expiring-first" or "fill-first"' },
   // ── Overage-guard (v4.1, dario#288) ─────────────────────────
   { path: 'overageGuard.enabled',       label: 'Overage-guard',         type: 'bool',   hint: 'halt proxy on any representative-claim=overage' },
