@@ -103,6 +103,12 @@ header('the pool: what stays as it was');
   both.markRejected('pro', read({ 'retry-after': '17' }), 'opus');
   const waits = ['fable', 'opus'].map((family) => both.parkedUntil(Date.now(), family) - Date.now());
   check('a seat held by both limits states the later end', waits[0] > 50_000 && waits[1] > 0 && waits[1] <= 17_000, waits);
+  const floored = new AccountPool('headroom', 0.1);
+  seat(floored, 'pro');
+  floored.markRejected('pro', read(CREDITS_429), 'fable');
+  floored.updateRateLimits('pro', read({ ...OK_200, 'anthropic-ratelimit-unified-5h-utilization': '0.95' }), 'opus');
+  const floor = ['fable', 'opus'].map((family) => floored.parkedUntil(Date.now(), family));
+  check('a headroom floor that ends later is the one stated', floor[0] === (SECS + 3 * 3600) * 1000 && floor[1] === floor[0], floor);
 }
 
 // ── the real proxy, one Pro seat ───────────────────────────────────────

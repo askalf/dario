@@ -1773,7 +1773,8 @@ export class AccountPool {
           : a.rateLimit.reset * 1000;
       }
       if (isCoolingAfterRejection(a, now)) return a.rateLimit.cooldownUntil ?? now;
-      if (this.hardHeadroomFloor && isAccountEligible(a, now, family)) {
+      // The family's credits are added below, so they do not hide the floor here.
+      if (this.hardHeadroomFloor && isAccountEligible(a, now, familyCoolingUntil(a, family, now) === null ? family : null)) {
         return floorParkedUntil(a.rateLimit, family, this.headroomFloors, now);
       }
       return null;

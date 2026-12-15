@@ -6555,12 +6555,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // It is asked for the family a refusal will be recorded against:
       // a server-wide --model or --fast-model replaces the client's model when
       // the body is built below, and so does the OpenAI name map.
-      let clientModel = '';
+      let fromModel = '';
       try {
-        clientModel = String(((parsedBody ?? JSON.parse(body.toString())) as { model?: unknown }).model ?? '');
+        fromModel = String(((parsedBody ?? JSON.parse(body.toString())) as { model?: unknown }).model ?? '');
       } catch { /* not JSON: no family */ }
-      requestFamily = modelFamily(selectModelOverride(clientModel, modelOverride, fastModelOverride)
-        ?? ((isOpenAI && OPENAI_MODEL_MAP[clientModel]) || clientModel));
+      requestFamily = modelFamily(selectModelOverride(fromModel, modelOverride, fastModelOverride)
+        ?? ((isOpenAI && OPENAI_MODEL_MAP[fromModel]) || fromModel));
 
       // Family fallback first (see family-fallback.ts): a request for a family
       // every seat is parked on, Fable once its included credit is spent, is
@@ -6570,7 +6570,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // dropped so the Claude path cannot send the old model.
       if (familyFallback.size > 0 && !upstreamApiKey && !pinnedAccount && !modelOverride && !fastModelOverride && pool.size > 0) {
         const now = Date.now();
-        const toModel = clientModel ? familyFallbackModel(familyFallback, clientModel, {
+        const toModel = fromModel ? familyFallbackModel(familyFallback, fromModel, {
           parked: (f) => pool.familyRateLimited(f, now),
           servable: (f) => pool.canServe(f, now),
           allows: fallbackPolicy?.claude,
@@ -6580,8 +6580,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           body = Buffer.from(swapped);
           parsedBody = null;
           requestFamily = modelFamily(toModel);
-          res.setHeader('x-dario-family-fallback', clientModel);
-          console.log(`[dario] #${requestCount} every seat is parked for ${clientModel} -> served as ${toModel} (family fallback)`);
+          res.setHeader('x-dario-family-fallback', fromModel);
+          console.log(`[dario] #${requestCount} every seat is parked for ${fromModel} -> served as ${toModel} (family fallback)`);
         }
       }
       if (!selectPoolAccount()) return;
