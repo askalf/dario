@@ -14,7 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
-## [6.29.10] - 2026-12-15
+## [6.30.0] - 2026-12-15
+
+- **`DARIO_PACE_MIN_MS` and `DARIO_PACE_JITTER_MS` are deprecated, as `DARIO_MIN_INTERVAL_MS` already was.** Since v4, `config.json`'s pace defaults (500 and 0) mask all three in `dario proxy`, so setting one there changes nothing. A program that calls `startProxy` without pace options still gets them until the next major release removes them. dario names any that is set in one warning at startup. Use `--pace-min` and `--pace-jitter`, `pacing.minMs` and `pacing.jitterMs` in `config.json`, or the `pacingMinMs` and `pacingJitterMs` options.
+- **`--stealth` and the think-time and session-start delays are retired.** They held requests back only to imitate a person's timing. A setup that still sets one starts as before: a value that would have switched one on is named in one startup warning and otherwise ignored. `--pace-min` and `--pace-jitter` still set the gap between requests, and the TUI's Config tab no longer lists the retired rows. Named keys are now described as one key per tool or script.
 
 - **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.347.** It is 7098 characters; the bundle held a 6652-character one. Requests for Opus 5.5 models built from the bundled template carry it.
 - **The bundled Fable 5.2 system prompt stays the 11176-character one.** With no new Claude Code release, the capture for Fable 5.2 now returns a 6855-character prompt without the Fable 5.2 identity paragraph and without the "Finishing work" and "Memory, notes and feedback" sections. dario keeps the full prompt and treats the shorter one as another arm of the Fable 5.2 prompt, as it already does for the arms it has seen for other models.
