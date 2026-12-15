@@ -7,6 +7,7 @@ import {
   computePacingDelay,
   resolvePacingConfig,
   retiredPacingSettings,
+  unreadPaceEnv,
   PacingRegistry,
 } from '../dist/pacing.js';
 
@@ -126,56 +127,35 @@ header('resolvePacingConfig — no inputs → 500/0');
 }
 
 // ======================================================================
-//  resolvePacingConfig — explicit args win
+//  resolvePacingConfig: environment variables are not read
 // ======================================================================
-header('resolvePacingConfig — explicit args override env');
+header('resolvePacingConfig: no environment variable is read');
 {
-  const cfg = resolvePacingConfig(
-    { minGapMs: 1000, jitterMs: 250 },
-    { DARIO_PACE_MIN_MS: '2000', DARIO_PACE_JITTER_MS: '500' },
-  );
-  check('explicit minGap wins over DARIO_PACE_MIN_MS', cfg.minGapMs === 1000);
-  check('explicit jitter wins over DARIO_PACE_JITTER_MS', cfg.jitterMs === 250);
+  const saved = { ...process.env };
+  process.env.DARIO_PACE_MIN_MS = '2000';
+  process.env.DARIO_PACE_JITTER_MS = '500';
+  process.env.DARIO_MIN_INTERVAL_MS = '1500';
+  try {
+    const cfg = resolvePacingConfig({});
+    check('minGap stays at the default 500', cfg.minGapMs === 500);
+    check('jitter stays at the default 0', cfg.jitterMs === 0);
+    const cfg2 = resolvePacingConfig({ minGapMs: 1000, jitterMs: 250 });
+    check('explicit values are used', cfg2.minGapMs === 1000 && cfg2.jitterMs === 250);
+  } finally {
+    for (const key of ['DARIO_PACE_MIN_MS', 'DARIO_PACE_JITTER_MS', 'DARIO_MIN_INTERVAL_MS']) {
+      if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
+    }
+  }
+  const neg = resolvePacingConfig({ minGapMs: -5, jitterMs: -1 });
+  check('a negative explicit value takes the default', neg.minGapMs === 500 && neg.jitterMs === 0);
 }
 
-// ======================================================================
-//  resolvePacingConfig — env var precedence
-// ======================================================================
-header('resolvePacingConfig — DARIO_PACE_*_MS env vars');
+header('unreadPaceEnv: names a pace variable that is set');
 {
-  const cfg = resolvePacingConfig({}, { DARIO_PACE_MIN_MS: '750', DARIO_PACE_JITTER_MS: '250' });
-  check('minGap from env', cfg.minGapMs === 750);
-  check('jitter from env', cfg.jitterMs === 250);
-}
-
-// ======================================================================
-//  resolvePacingConfig — legacy DARIO_MIN_INTERVAL_MS still honored
-// ======================================================================
-header('resolvePacingConfig — legacy DARIO_MIN_INTERVAL_MS respected for back-compat');
-{
-  const cfg = resolvePacingConfig({}, { DARIO_MIN_INTERVAL_MS: '1500' });
-  check('legacy env var picked up for minGap', cfg.minGapMs === 1500);
-  check('jitter still defaults to 0', cfg.jitterMs === 0);
-
-  // New var beats legacy var
-  const cfg2 = resolvePacingConfig({}, {
-    DARIO_PACE_MIN_MS: '800',
-    DARIO_MIN_INTERVAL_MS: '1500',
-  });
-  check('DARIO_PACE_MIN_MS wins over legacy DARIO_MIN_INTERVAL_MS', cfg2.minGapMs === 800);
-}
-
-// ======================================================================
-//  resolvePacingConfig — invalid strings ignored, fall through
-// ======================================================================
-header('resolvePacingConfig — invalid env strings fall through to default');
-{
-  const cfg = resolvePacingConfig({}, { DARIO_PACE_MIN_MS: 'banana', DARIO_PACE_JITTER_MS: '-5' });
-  check('non-numeric env ignored → default 500', cfg.minGapMs === 500);
-  check('negative env ignored → default 0', cfg.jitterMs === 0);
-
-  const cfg2 = resolvePacingConfig({}, { DARIO_PACE_MIN_MS: '' });
-  check('empty string ignored → default 500', cfg2.minGapMs === 500);
+  check('nothing set', unreadPaceEnv({}).length === 0);
+  check('empty values are not named', unreadPaceEnv({ DARIO_PACE_MIN_MS: '', DARIO_PACE_JITTER_MS: '  ' }).length === 0);
+  const named = unreadPaceEnv({ DARIO_PACE_MIN_MS: '0', DARIO_PACE_JITTER_MS: '100', DARIO_MIN_INTERVAL_MS: '800' });
+  check('all three named, 0 included', named.join(',') === 'DARIO_PACE_MIN_MS,DARIO_PACE_JITTER_MS,DARIO_MIN_INTERVAL_MS');
 }
 
 // ======================================================================

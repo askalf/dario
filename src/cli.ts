@@ -471,11 +471,17 @@ async function proxy() {
   // --stealth and the think-time / session-start delays are retired: they
   // held requests back only to imitate a person's timing. A setup that
   // still names one starts as before and is told once (src/pacing.ts).
+  // The DARIO_PACE_* variables were never read here (the flags or
+  // config.json always gave a value) and are now read nowhere.
   {
-    const { retiredPacingSettings } = await import('./pacing.js');
+    const { retiredPacingSettings, unreadPaceEnv } = await import('./pacing.js');
     const retired = retiredPacingSettings(args, process.env, fileResult.raw);
     if (retired.length > 0) {
       console.warn(`[dario] ${retired.join(', ')}: no longer used and ignored. dario no longer delays requests to imitate a person's timing; --pace-min still sets the gap between requests.`);
+    }
+    const unreadEnv = unreadPaceEnv(process.env);
+    if (unreadEnv.length > 0) {
+      console.warn(`[dario] ${unreadEnv.join(', ')}: not read. Set the gap between requests with --pace-min and --pace-jitter, or pacing.minMs and pacing.jitterMs in config.json.`);
     }
   }
 

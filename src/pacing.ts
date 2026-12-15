@@ -61,41 +61,34 @@ export function computePacingDelay(
 }
 
 /**
- * Resolve a PacingConfig from explicit options, env vars, and defaults.
- *
- * Precedence (highest first):
- *   1. Explicit argument (typically from CLI flag)
- *   2. DARIO_PACE_MIN_MS / DARIO_PACE_JITTER_MS env vars
- *   3. Legacy DARIO_MIN_INTERVAL_MS env var (minGap only — matches v3.23
- *      behavior so existing setups don't regress silently)
- *   4. Defaults: minGap=500, jitter=0
- *
- * Invalid strings (non-numeric, negative) are ignored and fall through to
- * the next source — a typoed env var shouldn't fail-loud at startup.
+ * Resolve a PacingConfig from explicit options (the CLI passes `--pace-min`
+ * and `--pace-jitter`, else `pacing.minMs` and `pacing.jitterMs` from
+ * config.json). A missing or negative value takes the default: minGap=500,
+ * jitter=0. No environment variable is read.
  */
 export function resolvePacingConfig(
   explicit: { minGapMs?: number; jitterMs?: number } = {},
-  env: NodeJS.ProcessEnv = process.env,
 ): PacingConfig {
-  const minGap = pickNonNegativeInt(
-    explicit.minGapMs,
-    env.DARIO_PACE_MIN_MS,
-    env.DARIO_MIN_INTERVAL_MS,
-  ) ?? 500;
-  const jitter = pickNonNegativeInt(
-    explicit.jitterMs,
-    env.DARIO_PACE_JITTER_MS,
-  ) ?? 0;
-  return { minGapMs: minGap, jitterMs: jitter };
+  return {
+    minGapMs: nonNegativeInt(explicit.minGapMs) ?? 500,
+    jitterMs: nonNegativeInt(explicit.jitterMs) ?? 0,
+  };
 }
 
-function pickNonNegativeInt(...candidates: (number | string | undefined)[]): number | undefined {
-  for (const c of candidates) {
-    if (c === undefined || c === null || c === '') continue;
-    const n = typeof c === 'number' ? c : parseInt(c, 10);
-    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
-  }
-  return undefined;
+function nonNegativeInt(v: number | undefined): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined;
+}
+
+/**
+ * Pace environment variables that are set but not read. The CLI always
+ * passed explicit values from the flags or config.json (whose defaults
+ * are 500 and 0), so these never took effect there; the resolver no
+ * longer reads them at all. Any non-empty value is named, since 0 was a
+ * meaningful setting.
+ */
+export function unreadPaceEnv(env: NodeJS.ProcessEnv): string[] {
+  return ['DARIO_PACE_MIN_MS', 'DARIO_PACE_JITTER_MS', 'DARIO_MIN_INTERVAL_MS']
+    .filter((k) => (env[k] ?? '').trim() !== '');
 }
 
 /**
