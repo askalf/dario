@@ -21,7 +21,7 @@ import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity, buildMetadataUserId } from './body-identity.js';
 import { foldTiming, timingHeaders, timingLogFields, type RequestTiming } from './timing.js';
 import { describeTemplate, detectDrift, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
-import { AccountPool, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, weeklyWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, maskEmail } from './pool.js';
+import { AccountPool, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, weeklyWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, describeCreditsRefusal, isCreditsRefusal, maskEmail } from './pool.js';
 import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
 import { AccountSync, DEFAULT_ACCOUNT_SYNC_INTERVAL_MS } from './account-sync.js';
@@ -3403,6 +3403,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   ): Promise<boolean> => {
     const allows = policy?.allows;
     if (fallbackModels.length === 0) return false;
+    // Only Anthropic counts tokens: a ChatGPT seat would answer a count_tokens
+    // request with a generation. The caller answers with the pool's own verdict.
+    if (resolveProxyTarget(req.url?.split('?')[0] ?? '', false)?.thin) return false;
     // Never a second codex attempt in the same request, and never one while it
     // is cooling from an earlier 429. This is the revisit the 20:13:40 log
     // sequence shows: codex -> claude -> codex, all inside request #267.
@@ -4580,10 +4583,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // before that point they remain at their initial values, which is
     // also exactly what we want to log on early-failure paths.
     let requestModel = '';
-    // The Claude family the pool is asked to serve, known once the body's
-    // model is read (before `selectPoolAccount()` runs): a seat parked on a
-    // per-model bucket is off for that family only, so selection, the key's
-    // preferred seat and the all-parked answer all ask with it.
+    // The Claude family the pool is asked to serve: that of the model the
+    // request goes out as, set before `selectPoolAccount()` runs. A seat parked
+    // on a per-model bucket is off for that family only, so selection, the
+    // key's preferred seat and the all-parked answer all ask with it.
     let requestFamily: string | null = null;
     let detectedClientForLog: string | undefined;
     let preserveToolsEffective: boolean = Boolean(opts.preserveTools);
@@ -5746,12 +5749,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           ? keyDefaultEffort : undefined;
 
       // Never beside a request held to Anthropic: the comparison is a ChatGPT
-      // generation of the same prompt.
+      // generation of the same prompt. Nor beside a token count, which has no
+      // answer to compare.
       const compareAsked = readCompareTarget(req.headers as unknown as Record<string, unknown>);
       if (compareAsked && anthropicOnly !== null) {
         console.log(`[dario] #${requestCount} compare vs ${compareAsked} skipped: ${ccOnlyExemption} passed claude-code-only on Anthropic alone`);
       }
-      const compareTarget = anthropicOnly === null ? compareAsked : null;
+      const compareTarget = anthropicOnly === null && !isCountTokens ? compareAsked : null;
       if (compareTarget && previousResponseId === null) {
         const compareShape = isOpenAI ? ('openai' as const) : ('anthropic' as const);
         // Snapshot the body NOW. `body` is reassigned later by the codex→Claude
@@ -5824,7 +5828,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       if (body.length > 0) {
         try {
           let rawModel = String(parsedBody?.model ?? '');
-          requestFamily = modelFamily(rawModel);
           // A `/v1/responses` request that may belong to a stored thread: one
           // that names `previous_response_id`, and one that does not set
           // `store: false` and so may be named by a later request. Load has no
@@ -5953,7 +5956,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             requestEffort = initialWire.effort ?? requestEffort;
             parsedBody.model = rawModel;
             body = Buffer.from(JSON.stringify(parsedBody));
-            requestFamily = modelFamily(rawModel);
           }
           const requestPoolFallbackModels = selectPoolFallbackModels(poolFallbackSpec, rawModel);
           const requestPoolFallbackModel = requestPoolFallbackModels[0] ?? null;
@@ -5999,6 +6001,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             requestCount++;
             res.writeHead(409, JSON_HEADERS);
             res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `${SEAT_PIN_HEADER} names a Claude pool seat, but this request routes to ${decision.provider}; drop the header or ask for a Claude model` } }));
+            return;
+          }
+          // Only Anthropic counts tokens: the ChatGPT route has no such call and
+          // would run a generation. The status is the one Anthropic gives a model
+          // it does not serve.
+          if (isCountTokens && decision.provider !== 'claude') {
+            requestCount++;
+            res.writeHead(404, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+            res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'count_tokens counts for Claude models only; this model is served by a ChatGPT subscription, which has no token count' } }));
             return;
           }
           if (codexRoute?.ownershipUnknown
@@ -6541,6 +6552,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // legitimately empty Claude pool, and the empty-pool 503 used to answer
       // codex-bound requests before the adapter was ever consulted.
       //
+      // It is asked for the family a refusal will be recorded against:
+      // a server-wide --model or --fast-model replaces the client's model when
+      // the body is built below, and so does the OpenAI name map.
+      let fromModel = '';
+      try {
+        fromModel = String(((parsedBody ?? JSON.parse(body.toString())) as { model?: unknown }).model ?? '');
+      } catch { /* not JSON: no family */ }
+      requestFamily = modelFamily(selectModelOverride(fromModel, modelOverride, fastModelOverride)
+        ?? ((isOpenAI && OPENAI_MODEL_MAP[fromModel]) || fromModel));
+
       // Family fallback first (see family-fallback.ts): a request for a family
       // every seat is parked on, Fable once its included credit is spent, is
       // re-pointed at the configured model of a family the pool can serve, so
@@ -6548,10 +6569,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // as the codex-unavailable path above: `body` rebuilt, `parsedBody`
       // dropped so the Claude path cannot send the old model.
       if (familyFallback.size > 0 && !upstreamApiKey && !pinnedAccount && !modelOverride && !fastModelOverride && pool.size > 0) {
-        let fromModel = '';
-        try {
-          fromModel = String(((parsedBody ?? JSON.parse(body.toString())) as { model?: unknown }).model ?? '');
-        } catch { /* not JSON: nothing to re-point */ }
         const now = Date.now();
         const toModel = fromModel ? familyFallbackModel(familyFallback, fromModel, {
           parked: (f) => pool.familyRateLimited(f, now),
@@ -7301,7 +7318,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // noop: either res is already ended (normal teardown) or upstream
         // is already aborted for another reason.
       };
-      req.on('close', onClientClose);
+      // On `res`, not `req`: a request's own 'close' comes once its body has been
+      // read, which is before this line, so a hang-up never reached the handler.
+      res.on('close', onClientClose);
+      // Gone already, while the request sat out its pacing delay: 'close' has
+      // been emitted and does not come again.
+      if (res.destroyed) onClientClose();
 
       const startTime = Date.now();
       // Upstream stamps for the timing split (src/timing.ts). The fetch stamp is
@@ -7435,19 +7457,23 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         if (poolAccount) {
           // The family is what lets a bucket the wire does not name by family
           // (`7d_oi`) be learned as binding THIS request's model (dario#1262).
-          const snapshot = parseRateLimits(upstream.headers, modelFamily(requestModel));
+          const family = modelFamily(requestModel);
+          const snapshot = parseRateLimits(upstream.headers, family);
           if (upstream.status === 429) {
             // Say so the moment a seat leaves rotation. With a peer to fail
             // over to the client sees 200, and nothing else named the seat,
             // the reading, or when it comes back (dario#1244). Once per
             // parking: the all-exhausted fallback re-probes parked seats, and
             // those repeats are verbose-only.
-            const parked = pool.markRejected(poolAccount.alias, snapshot);
+            const parked = pool.markRejected(poolAccount.alias, snapshot, family);
             if (parked || verbose) {
-              console.error(`[dario] #${requestCount} rate limited (429) on account "${poolAccount.alias}": ${describeRejection(pool.get(poolAccount.alias)?.rateLimit ?? snapshot)}`);
+              const why = isCreditsRefusal(snapshot, family)
+                ? describeCreditsRefusal(snapshot, family)
+                : describeRejection(pool.get(poolAccount.alias)?.rateLimit ?? snapshot);
+              console.error(`[dario] #${requestCount} rate limited (429) on account "${poolAccount.alias}": ${why}`);
             }
           } else {
-            pool.updateRateLimits(poolAccount.alias, snapshot);
+            pool.updateRateLimits(poolAccount.alias, snapshot, family);
           }
           // Which organization answered (dario#1244). Held in the pool at
           // once; written to the seat's record by its next token refresh —
@@ -8363,7 +8389,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // setup happens after the body-read phase, so on fast-path errors
       // (413, body read timeout) these may still be null — guard accordingly.
       if (upstreamTimeout !== null) upstreamTimeout.clear();
-      if (onClientClose !== null) req.off('close', onClientClose);
+      if (onClientClose !== null) res.off('close', onClientClose);
       releaseQueueSlot();
       codexClaim?.release();
       if (budgetInflightKey !== null) {
