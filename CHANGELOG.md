@@ -14,6 +14,12 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.29.10] - 2026-12-15
+
+- **The bundled Fable 5.2 system prompt is the one captured from Claude Code 2.1.347.** It is 6855 characters; the bundle held a 11176-character one. Requests for Fable 5.2 models built from the bundled template carry it.
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.347.** It is 7098 characters; the bundle held a 6652-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+
 ## [6.29.9] - 2026-12-14
 
 - **Claude Code 2.1.347 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.346.
