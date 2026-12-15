@@ -325,6 +325,50 @@ header('a 401, the seat replaced during the refresh: the retry\'s reading and ro
   check('its room is the replacement\'s account\'s, not the first login\'s', usage.codexRoomSeenSince(codexAccountKey(replacement), 'primary:10080', 0) && !usage.codexRoomSeenSince(codexAccountKey(old), 'primary:10080', 0));
 }
 
+header('the translated forwarder checks the issuing login before both POSTs');
+{
+  const idOf = (account) => 'e30.' + Buffer.from(JSON.stringify({
+    'https://api.openai.com/auth': { chatgpt_account_id: account },
+  })).toString('base64url') + '.sig';
+  for (const [mode, expectedStatus, expectedCalls, expectedTokens] of [
+    ['different at entry', 400, [], 0],
+    ['changed during refresh', 400, ['Bearer tok-old'], 1],
+    ['same login after refresh', 200, ['Bearer tok-old', 'Bearer tok-guarded-new'], 1],
+  ]) {
+    tokenCalls = 0;
+    const alias = 'seat-guarded-' + expectedStatus + '-' + expectedTokens;
+    const issuing = await seat(alias, { grantedAt: 50, idToken: idOf('issuing-account') });
+    const replacement = { ...issuing, accessToken: 'tok-replacement', refreshToken: 'ref-replacement', grantedAt: 51 };
+    const checkIssuer = async (candidate) => candidate.alias === alias && codexGrantKey(candidate) === codexGrantKey(issuing)
+      ? null
+      : 'The issuing ChatGPT login is unavailable.';
+    mint = () => {
+      if (mode === 'changed during refresh') {
+        writeFileSync(join(tmpHome, '.dario', 'codex-accounts', alias + '.json'), JSON.stringify(replacement));
+      }
+      return { access_token: 'tok-guarded-new', refresh_token: 'ref-guarded-new', expires_in: 3600 };
+    };
+    const seen = [];
+    const declined = [];
+    const res = fakeRes();
+    const served = await forwardToCodex(
+      {}, res, BODY, mode === 'different at entry' ? replacement : issuing, '*', {}, 5000, false,
+      'anthropic', upstreamSeq([401, 200], seen), true, undefined, (decline) => declined.push(decline),
+      undefined, null, undefined, checkIssuer,
+    );
+    check(mode + ': only the issuing login may be called',
+      JSON.stringify(seen) === JSON.stringify(expectedCalls) && tokenCalls === expectedTokens,
+      JSON.stringify({ seen, tokenCalls }));
+    if (expectedStatus === 400) {
+      check(mode + ': refusal is terminal and preserves the Anthropic error envelope',
+        served === true && declined.length === 0 && res.statusCode === 400
+          && JSON.parse(res.body).error.code === 'previous_response_not_found', res.body);
+    } else {
+      check(mode + ': refreshed credentials can serve', served === true && res.statusCode === expectedStatus, String(res.statusCode));
+    }
+  }
+}
+
 tokenServer.close();
 await rm(tmpHome, { recursive: true, force: true }).catch(() => {});
 console.log(`\n${pass} passed, ${fail} failed`);

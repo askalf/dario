@@ -87,7 +87,7 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
 }));
 const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
 await mkdir(seatsDir, { recursive: true });
-const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ sub: `user-${accountId}`, 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
 const GRANTED_AT = Date.now() - 86_400_000;
 const seat = (alias, expiresAt = SIX_HOURS) => ({
   alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt,
@@ -287,9 +287,10 @@ header('a /v1/responses request that may belong to a stored thread keeps the pic
   status = await askResponses({ store: true });
   check('so does one that sets store: true', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
   state.seen.length = 0;
-  status = await askResponses({ store: false, previous_response_id: 'resp_alpha_1' });
-  check('so does one that names previous_response_id', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
-  check('and it reached the backend with that id', state.seen[0]?.previous === 'resp_alpha_1', JSON.stringify(state.seen[0]));
+  const previous = state.lastId;
+  status = await askResponses({ store: false, previous_response_id: previous });
+  check('a follow-up stays on the issuing seat', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
+  check('and it reached the backend with that id', state.seen[0]?.previous === previous, JSON.stringify(state.seen[0]));
   state.seen.length = 0;
   status = await askResponses({ store: false });
   check('one that sets store: false and names no earlier response is placed by load', status === 200 && servedBy() === 'bravo', `${status} ${servedBy()}`);
