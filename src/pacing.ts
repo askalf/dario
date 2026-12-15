@@ -72,6 +72,11 @@ export function computePacingDelay(
  *
  * Invalid strings (non-numeric, negative) are ignored and fall through to
  * the next source — a typoed env var shouldn't fail-loud at startup.
+ *
+ * The env vars are deprecated and go in the next major release. They still
+ * count for a caller of startProxy that passes no pace option. `dario
+ * proxy` passes the flag or the config.json value, and config.json's
+ * defaults (500 and 0) mask them there.
  */
 export function resolvePacingConfig(
   explicit: { minGapMs?: number; jitterMs?: number } = {},
@@ -87,6 +92,12 @@ export function resolvePacingConfig(
     env.DARIO_PACE_JITTER_MS,
   ) ?? 0;
   return { minGapMs: minGap, jitterMs: jitter };
+}
+
+/** The deprecated pace env vars that are set. 0 counts: it turns the gap off. */
+export function deprecatedPaceEnv(env: NodeJS.ProcessEnv): string[] {
+  return ['DARIO_PACE_MIN_MS', 'DARIO_PACE_JITTER_MS', 'DARIO_MIN_INTERVAL_MS']
+    .filter((name) => (env[name] ?? '').trim() !== '');
 }
 
 function pickNonNegativeInt(...candidates: (number | string | undefined)[]): number | undefined {

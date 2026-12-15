@@ -7,6 +7,7 @@ import {
   computePacingDelay,
   resolvePacingConfig,
   retiredPacingSettings,
+  deprecatedPaceEnv,
   PacingRegistry,
 } from '../dist/pacing.js';
 
@@ -163,6 +164,15 @@ header('resolvePacingConfig — legacy DARIO_MIN_INTERVAL_MS respected for back-
     DARIO_MIN_INTERVAL_MS: '1500',
   });
   check('DARIO_PACE_MIN_MS wins over legacy DARIO_MIN_INTERVAL_MS', cfg2.minGapMs === 800);
+}
+
+header('deprecatedPaceEnv: names each pace variable that is set');
+{
+  check('nothing set', deprecatedPaceEnv({}).length === 0);
+  check('empty values are not named', deprecatedPaceEnv({ DARIO_PACE_MIN_MS: '', DARIO_PACE_JITTER_MS: '  ' }).length === 0);
+  for (const name of ['DARIO_PACE_MIN_MS', 'DARIO_PACE_JITTER_MS', 'DARIO_MIN_INTERVAL_MS']) {
+    check(`${name}=0 is named on its own`, deprecatedPaceEnv({ [name]: '0' }).join(',') === name);
+  }
 }
 
 // ======================================================================
