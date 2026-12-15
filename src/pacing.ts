@@ -68,21 +68,20 @@ export function computePacingDelay(
  *   2. DARIO_PACE_MIN_MS / DARIO_PACE_JITTER_MS env vars
  *   3. Legacy DARIO_MIN_INTERVAL_MS env var (minGap only — matches v3.23
  *      behavior so existing setups don't regress silently)
- *   4. Defaults: minGap=500, jitter=0 (or jitter=300 under stealth)
- *
- * `stealth` enables a behavioral-stealth preset: when true and the
- * specific knob isn't overridden by explicit/env, fall through to a
- * non-zero default that adds inter-request jitter. The minGap floor is
- * already 500ms by default and isn't touched.
+ *   4. Defaults: minGap=500, jitter=0
  *
  * Invalid strings (non-numeric, negative) are ignored and fall through to
  * the next source — a typoed env var shouldn't fail-loud at startup.
+ *
+ * The env vars are deprecated and go in the next major release. They still
+ * count for a caller of startProxy that passes no pace option. `dario
+ * proxy` passes the flag or the config.json value, and config.json's
+ * defaults (500 and 0) mask them there.
  */
 export function resolvePacingConfig(
-  explicit: { minGapMs?: number; jitterMs?: number; stealth?: boolean } = {},
+  explicit: { minGapMs?: number; jitterMs?: number } = {},
   env: NodeJS.ProcessEnv = process.env,
 ): PacingConfig {
-  const stealth = explicit.stealth === true;
   const minGap = pickNonNegativeInt(
     explicit.minGapMs,
     env.DARIO_PACE_MIN_MS,
@@ -91,8 +90,14 @@ export function resolvePacingConfig(
   const jitter = pickNonNegativeInt(
     explicit.jitterMs,
     env.DARIO_PACE_JITTER_MS,
-  ) ?? (stealth ? 300 : 0);
+  ) ?? 0;
   return { minGapMs: minGap, jitterMs: jitter };
+}
+
+/** The deprecated pace env vars that are set. 0 counts: it turns the gap off. */
+export function deprecatedPaceEnv(env: NodeJS.ProcessEnv): string[] {
+  return ['DARIO_PACE_MIN_MS', 'DARIO_PACE_JITTER_MS', 'DARIO_MIN_INTERVAL_MS']
+    .filter((name) => (env[name] ?? '').trim() !== '');
 }
 
 function pickNonNegativeInt(...candidates: (number | string | undefined)[]): number | undefined {
@@ -105,131 +110,64 @@ function pickNonNegativeInt(...candidates: (number | string | undefined)[]): num
 }
 
 /**
- * Post-response "think time" simulation (behavioral smoothing extension).
+ * Settings that no longer do anything: the `--stealth` preset and the
+ * think-time and session-start delays, which held requests back only to
+ * imitate a person's timing. They are still recognized so a setup that
+ * names one starts as before and is told once, instead of failing on an
+ * unknown setting or changing without a word. Returns what was found, for
+ * that one startup warning; an empty list means nothing is set.
  *
- * Inter-request `computePacingDelay` enforces a floor on the wall-clock
- * distance between two outbound requests. Think time models the
- * orthogonal axis: how long a real interactive Claude Code user would
- * spend reading a response before sending the next message. Without it,
- * agentic loops fire the next request as fast as the client can stamp
- * one out, which creates an inter-arrival distribution that's
- * structurally absent in real interactive sessions (read-then-type has
- * variance correlated with response length; agent loops don't).
- *
- *   delay = baseMs + perTokenMs * lastResponseTokens + U(0, jitterMs)
- *
- * Then clamped to [0, maxMs] and reduced by elapsed time since the
- * response completed (so a slow downstream consumer doesn't double-pay).
- *
- * `lastResponseTime === 0` returns 0 — there's no response to read on
- * the first request of a session. Session-start jitter is a separate
- * function (`computeSessionStartDelay`) since it has different semantics.
+ * Only a value that would have switched something on counts: `--stealth`
+ * or a true `DARIO_STEALTH`, and a positive number for a delay. A delay
+ * set to 0 was already off, so it is not reported, and neither is the
+ * think-time cap (`--think-time-max`), which turned nothing on by itself.
  */
-export interface ThinkTimeConfig {
-  /** Constant ms added to every think-time sample, regardless of tokens. */
-  baseMs: number;
-  /** Additional ms per output token of the previous response (linear). */
-  perTokenMs: number;
-  /** Max uniform-random jitter (ms) added on top. */
-  jitterMs: number;
-  /** Upper bound on think time. Prevents pathological pauses on very long responses. */
-  maxMs: number;
-}
+const RETIRED_FLAGS: readonly string[] = [
+  '--think-time-base', '--think-time-per-token', '--think-time-jitter',
+  '--session-start-min', '--session-start-jitter',
+];
+const RETIRED_ENV: readonly string[] = [
+  'DARIO_THINK_TIME_BASE_MS', 'DARIO_THINK_TIME_PER_TOKEN_MS', 'DARIO_THINK_TIME_JITTER_MS',
+  'DARIO_SESSION_START_MIN_MS', 'DARIO_SESSION_START_JITTER_MS',
+];
 
-export function computeThinkTimeDelay(
-  now: number,
-  lastResponseTime: number,
-  lastResponseTokens: number,
-  cfg: ThinkTimeConfig,
-  rng: () => number = Math.random,
-): number {
-  if (lastResponseTime <= 0) return 0;
-  const base = Math.max(0, cfg.baseMs);
-  const perToken = Math.max(0, cfg.perTokenMs);
-  const jitter = Math.max(0, cfg.jitterMs);
-  const max = Math.max(0, cfg.maxMs);
-  const tokens = Math.max(0, lastResponseTokens);
-  // Short-circuit when all knobs are zero — avoids unnecessary rng calls
-  // and the elapsed-time math on the hot path when think time is off.
-  if (base === 0 && perToken === 0 && jitter === 0) return 0;
-  const jitterAdd = jitter > 0 ? Math.floor(rng() * jitter) : 0;
-  let target = base + perToken * tokens + jitterAdd;
-  if (max > 0 && target > max) target = max;
-  const elapsed = now - lastResponseTime;
-  if (elapsed >= target) return 0;
-  return target - elapsed;
-}
-
-/**
- * Resolve a ThinkTimeConfig from explicit options, env vars, and
- * defaults. All defaults are 0 — feature is opt-in. `maxMs` defaults to
- * 30000 (30s) when any think-time knob is enabled and the user hasn't
- * set their own cap; on a fully-disabled config the cap doesn't matter
- * since the short-circuit above returns 0 first.
- */
-export function resolveThinkTimeConfig(
-  explicit: { baseMs?: number; perTokenMs?: number; jitterMs?: number; maxMs?: number; stealth?: boolean } = {},
-  env: NodeJS.ProcessEnv = process.env,
-): ThinkTimeConfig {
-  // Behavioral-stealth preset: when `stealth` is on and the specific
-  // knob isn't overridden by explicit/env, fall through to non-zero
-  // defaults sized for typical interactive CC pacing — ~800ms minimum
-  // read time, ~4ms per output token (skimming speed), ±1500ms jitter,
-  // capped at 25s so a 5000-token response doesn't pause for half a
-  // minute. Defaults all stay 0 (off) when stealth isn't set.
-  const stealth = explicit.stealth === true;
-  const base = pickNonNegativeInt(explicit.baseMs, env.DARIO_THINK_TIME_BASE_MS) ?? (stealth ? 800 : 0);
-  const perToken = pickNonNegativeInt(explicit.perTokenMs, env.DARIO_THINK_TIME_PER_TOKEN_MS) ?? (stealth ? 4 : 0);
-  const jitter = pickNonNegativeInt(explicit.jitterMs, env.DARIO_THINK_TIME_JITTER_MS) ?? (stealth ? 1500 : 0);
-  const max = pickNonNegativeInt(explicit.maxMs, env.DARIO_THINK_TIME_MAX_MS) ?? (stealth ? 25000 : 30000);
-  return { baseMs: base, perTokenMs: perToken, jitterMs: jitter, maxMs: max };
-}
-
-/**
- * Session-start delay (behavioral smoothing extension).
- *
- * Every new single-account session — first request after startup, first
- * request after a session-id rotation — currently fires at machine
- * speed (lastRequestTime resets to 0, computePacingDelay returns 0).
- * Every session opens with an identical zero-delay first request, which
- * is a detectable signal on long-run traffic statistics. Real CC users
- * open a new session by opening the binary and typing a prompt — that's
- * seconds of latency, not microseconds.
- *
- *   delay = minMs + U(0, jitterMs)
- *
- * Returns the sampled delay directly (no elapsed-time check — this is a
- * one-shot delay applied to the first request of a session, before any
- * upstream call has happened).
- */
-export interface SessionStartConfig {
-  /** Constant ms floor for session-start delay. */
-  minMs: number;
-  /** Max uniform-random jitter (ms) added on top. */
-  jitterMs: number;
-}
-
-export function computeSessionStartDelay(
-  cfg: SessionStartConfig,
-  rng: () => number = Math.random,
-): number {
-  const min = Math.max(0, cfg.minMs);
-  const jitter = Math.max(0, cfg.jitterMs);
-  if (min === 0 && jitter === 0) return 0;
-  const jitterAdd = jitter > 0 ? Math.floor(rng() * jitter) : 0;
-  return min + jitterAdd;
-}
-
-export function resolveSessionStartConfig(
-  explicit: { minMs?: number; jitterMs?: number; stealth?: boolean } = {},
-  env: NodeJS.ProcessEnv = process.env,
-): SessionStartConfig {
-  // Stealth preset: 1200ms floor + up to 3000ms uniform jitter ≈ 1.2s–4.2s
-  // first-request latency, matching observed real-CC session-open ranges.
-  const stealth = explicit.stealth === true;
-  const min = pickNonNegativeInt(explicit.minMs, env.DARIO_SESSION_START_MIN_MS) ?? (stealth ? 1200 : 0);
-  const jitter = pickNonNegativeInt(explicit.jitterMs, env.DARIO_SESSION_START_JITTER_MS) ?? (stealth ? 3000 : 0);
-  return { minMs: min, jitterMs: jitter };
+export function retiredPacingSettings(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  file: unknown,
+): string[] {
+  const found: string[] = [];
+  // Read each source the way it used to be read: parseInt for flags and
+  // env (so `800ms` counted as 800), and only numbers under the keys the
+  // config sanitizer knew for config.json.
+  const positive = (v: string | undefined): boolean => {
+    if (v === undefined) return false;
+    const n = parseInt(v, 10);
+    return Number.isFinite(n) && n > 0;
+  };
+  if (args.includes('--stealth')) found.push('--stealth');
+  for (const f of RETIRED_FLAGS) {
+    const arg = args.find((a) => a.startsWith(`${f}=`));
+    if (arg !== undefined && positive(arg.slice(f.length + 1))) found.push(f);
+  }
+  const stealthEnv = (env.DARIO_STEALTH ?? '').trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(stealthEnv)) found.push('DARIO_STEALTH');
+  for (const v of RETIRED_ENV) {
+    if (positive(env[v])) found.push(v);
+  }
+  if (typeof file === 'object' && file !== null && !Array.isArray(file)) {
+    const cfg = file as Record<string, unknown>;
+    if (cfg.stealth === true) found.push('"stealth" in config.json');
+    // maxMs was only a cap on the think-time delay; on its own it turned nothing on.
+    const groups: [string, string[]][] = [['thinkTime', ['baseMs', 'perTokenMs', 'jitterMs']], ['sessionStart', ['minMs', 'jitterMs']]];
+    for (const [group, keys] of groups) {
+      const g = cfg[group];
+      if (typeof g !== 'object' || g === null || Array.isArray(g)) continue;
+      const vals = g as Record<string, unknown>;
+      if (keys.some((k) => typeof vals[k] === 'number' && (vals[k] as number) > 0)) found.push(`"${group}" in config.json`);
+    }
+  }
+  return found;
 }
 
 /**
@@ -247,10 +185,6 @@ export function resolveSessionStartConfig(
 export interface SeatPacingState {
   /** When the seat's last request STARTED (feeds the inter-request floor). */
   lastRequestTime: number;
-  /** When the seat's last 2xx response COMPLETED (feeds think-time). */
-  lastResponseTime: number;
-  /** Output tokens of that response (feeds think-time's per-token term). */
-  lastResponseTokens: number;
 }
 
 export class PacingRegistry {
@@ -260,17 +194,10 @@ export class PacingRegistry {
   seat(key: string): SeatPacingState {
     let s = this.seats.get(key);
     if (!s) {
-      s = { lastRequestTime: 0, lastResponseTime: 0, lastResponseTokens: 0 };
+      s = { lastRequestTime: 0 };
       this.seats.set(key, s);
     }
     return s;
-  }
-
-  /** Stamp a completed 2xx response on the seat, for the next request's think-time. */
-  noteResponse(key: string, at: number, outputTokens: number): void {
-    const s = this.seat(key);
-    s.lastResponseTime = at;
-    s.lastResponseTokens = outputTokens;
   }
 
   /** Seats the registry has seen, for tests and status. */

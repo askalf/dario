@@ -35,6 +35,8 @@ The strategy orders seats with the same model fit. Under the headroom strategies
 
 After a 429 on a stateless request, dario can retry the requested name on a seat that lists its base model and use the suffix as effort. It checks the peer's own list and the request key's allowlist before forwarding, including when the peer's list is cold. A peer that cannot refresh gives way to the next eligible seat. Retried seats stop on an authentication refusal.
 
+When a ChatGPT seat returns a Responses ID, dario remembers the last 2,000 IDs in that proxy process. A known follow-up, under the key that opened it, uses the same seat. Signing that seat in again as the same ChatGPT account and user keeps its threads; another account or user under the same alias cannot continue them. When the seat's ID token does not name both the account and the user, the follow-up continues only while the seat holds the same stored credentials and is the pin or the only seat. An explicit provider prefix on the request still selects that provider's route. When the ID is unknown and the request routes to ChatGPT, dario can forward it only to the seat named by an explicit pin or to the only configured seat. This includes IDs created before a proxy restart or on a different instance. For unknown IDs the proxy has no record of which named key opened the response. Recovery through a pin or a single seat relies on the ChatGPT login for access control. A ChatGPT follow-up is never retried on another seat or provider.
+
 `dario codex list --live` and `GET /codex` show each seat's used %, window and reset time, and its headroom:
 
 ```
@@ -51,16 +53,16 @@ Use `--pool-headroom-floor-5h` and `--pool-headroom-floor-7d` to override the sh
 
 For ChatGPT seats, the thresholds affect the order for new conversations and failover. The reported window duration determines the override. Unrecognized or missing durations use the shared floor. Below-floor seats remain fallback candidates. `GET /status` reports `headroomFloor5h` and `headroomFloor7d` alongside the shared `headroomFloor` when a Claude pool is loaded.
 
-## One key per developer
+## One key per tool
 
-A shared dario serves several people through one `DARIO_API_KEY`, and nothing says whose traffic is whose except a header any client can set. Since 6.8 a **named key** ties attribution to the credential:
+One dario usually serves several tools and scripts through one `DARIO_API_KEY`, and nothing says which traffic is which except a header any client can set. Since 6.8 a **named key** ties attribution to the credential:
 
 ```bash
-dario keys create alice
-dario keys create bob --seat=bobs-max --models=claude-sonnet-5,claude-haiku*
+dario keys create aider
+dario keys create zed --seat=work-max --models=claude-sonnet-5,claude-haiku*
 ```
 
-Since 6.10 a key can carry a **daily budget** — `--budget=$5/day`, `--budget-tokens=2M/day` — read from the ledger, refused with a `429` and a `retry-after` at UTC midnight, with the headroom on every response as `x-dario-budget-*` headers ([details](keys.md#budgets)). The secret is printed once and only its hash is kept, in `~/.dario/keys.json`. The request authenticated with alice's key *is* alice's in `/analytics`, in the ledger (`dario usage --by-key`) and on every log line; a key can prefer one pool seat (taken while it has headroom, normal routing otherwise, so a developer's conversations ride their own subscription) and can be held to a model allowlist (`403` before anything goes upstream, in either wire shape). The running proxy picks up a created, rotated or revoked key on its next request; the root `DARIO_API_KEY` keeps working beside them; `/admin/keys` does the same over HTTP. Details: [keys.md](keys.md).
+Since 6.10 a key can carry a **daily budget** (`--budget=5/day` for $5, `--budget-tokens=2M/day`), read from the ledger, refused with a `429` and a `retry-after` at UTC midnight, with the headroom on every response as `x-dario-budget-*` headers ([details](keys.md#budgets)). The secret is printed once and only its hash is kept, in `~/.dario/keys.json`. The request authenticated with aider's key *is* aider's in `/analytics`, in the ledger (`dario usage --by-key`) and on every log line; a key can prefer one pool seat (taken while it has headroom, normal routing otherwise, so that tool's conversations ride the seat you chose for it) and can be held to a model allowlist (`403` before anything goes upstream, in either wire shape). The running proxy picks up a created, rotated or revoked key on its next request; the root `DARIO_API_KEY` keeps working beside them; `/admin/keys` does the same over HTTP. Details: [keys.md](keys.md).
 
 ## Watch it happen
 

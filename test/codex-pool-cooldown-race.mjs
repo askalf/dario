@@ -171,17 +171,10 @@ console.log('\n=== every codex forward shares the safe decline handler ===');
 
   // Three forwards can decline: the Claude-to-Codex fallback, the translated
   // Messages path, and the native Responses passthrough. Each must pass it.
-  const forwards = [...proxySrc.matchAll(/\bawait forward(?:ToCodex|ResponsesToCodex)\([\s\S]*?\);/g)];
-  const direct = forwards.filter(([call]) => /,\s*codexOnDecline\s*,/.test(call)).length;
-  const wrapped = forwards.filter(([call]) => /,\s*captureDecline\s*,/.test(call)).length;
-  check('every codex forward passes the decline handler directly or through a capture',
-    direct + wrapped === 3, `${direct} direct, ${wrapped} wrapped`);
-
-  const captures = [...proxySrc.matchAll(/const captureDecline = \((\w+)\) => \{([^}]*)\};/g)];
-  check('each capture forwards the decline info to the shared handler',
-    (wrapped === 0 || captures.length > 0)
-      && captures.length === count(proxySrc, 'const captureDecline =')
-      && captures.every(([, info, body]) => body.includes(`codexOnDecline(${info});`)));
+  const recorders = count(proxySrc, 'codexOnDecline(info)');
+  check('both retry loops use the shared decline handler', recorders === 2, recorders + ' loops');
+  const passed = count(proxySrc, 'captureDecline,');
+  check('every codex forward captures and records declines', passed === 3, passed + ' call sites');
 
   // And the Responses passthrough must be able to decline at all — it took a
   // decline contract to put it in the loop.

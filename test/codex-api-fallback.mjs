@@ -118,7 +118,7 @@ const anthropicFetch = async (url) => {
     status: 500, headers: { 'content-type': 'application/json' },
   });
 };
-await startProxy({ port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, fetchImpl: anthropicFetch });
+await startProxy({ port: PROXY_PORT, host: '127.0.0.1', verbose: false, noLiveCapture: true, passthrough: false, fetchImpl: anthropicFetch });
 
 let last = null;
 const { encodeKeyModelsHeader } = await import('../dist/proxy.js');

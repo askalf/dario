@@ -41,7 +41,7 @@ import { createTokenBucket } from './rate-limit.js';
 import { getOpenAIBackend, listBackends, isOpenAIModel, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
 import { PROVIDER_PREFIXES, SHORTHAND_PRESETS, type ProviderRoute } from './backend-presets.js';
 import { responsesBodyFitsApiFallback, codexApiFallbackBackend, codexApiFallbackSeat, codexApiFallbackCap, takeCodexApiFallbackSlot, codexApiFallbackUsedToday } from './codex-api-fallback.js';
-import { forwardToCodex, forwardResponsesToCodex, apiKeySeatBase, getCodexModelSlugs, peekCodexModelSlugs, cachedCodexCatalog, codexSeatHasSameModels, isCodexAuthFailure, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
+import { forwardToCodex, forwardResponsesToCodex, apiKeySeatBase, getCodexModelSlugs, peekCodexModelSlugs, cachedCodexCatalog, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import type { ModelAllows, FallbackPolicy } from './claude-model.js';
 import { formatCacheTraceLine } from './cache-trace.js';
 import { effortForCodex, requestNamesEffort, withResponsesEffort } from './effort.js';
@@ -63,12 +63,13 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, loadCodexRouteLogin, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, loadCodexRouteLogin, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   previewCodexSeat,
-  setCodexRouting,
+  setCodexRouting, validateCodexRetrySeat,
 } from './codex-accounts.js';
 import { CODEX_ROUTE_ATTEMPTS, codexModelRank, codexWireModel, currentCodexDispatchCredentials, resolveCodexRetryPeer, resolveCodexRoute, type CodexRoute } from './codex-routing.js';
+import { checkCodexIssuer, CodexResponseIssuers, codexPreviousResponseError, matchesCodexResponseIssuer } from './codex-response-issuer.js';
 import { codexUsageView, codexUsageFor, resolveCodexUsagePollMs } from './codex-usage.js';
 import { buildUsageReport } from './usage-report.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
@@ -283,6 +284,9 @@ function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | 
 //   logs) can read it without going through the registry. It's refreshed
 //   after every dispatch-path call that assigns a new id.
 let SESSION_ID: string = randomUUID();
+
+// The pace env deprecation notice is printed once per process.
+let _paceEnvWarned = false;
 const OS_NAME = platform === 'win32' ? 'Windows' : platform === 'darwin' ? 'MacOS' : 'Linux';
 
 // Claude Code device identity — required for Max plan billing classification.
@@ -444,12 +448,20 @@ export function budgetModelsFor(
     cliModelRaw: string | null | undefined;
     isOpenAI: boolean;
     compatBackend?: CompatBackendKind;
+    codexIssuerKnown?: boolean;
   },
 ): string[] {
   const out = new Set<string>();
-  const aliased = presetShorthand(applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel, ctx.compatBackend ?? null);
+  const clientTarget = applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel;
+  const explicit = parseProviderPrefix(clientTarget);
+  const followsIssuer = ctx.codexIssuerKnown && (!explicit || explicit.provider === 'codex');
+  const aliased = followsIssuer ? clientTarget : presetShorthand(clientTarget, ctx.compatBackend ?? null);
   const prefix = parseProviderPrefix(aliased);
-  if (prefix) {
+  if (followsIssuer) {
+    const model = prefix?.model ?? clientTarget;
+    out.add(model);
+    out.add(parseEffortSuffix(model).model);
+  } else if (prefix) {
     out.add(prefix.provider === 'claude' ? resolveClaudeAlias(parseEffortSuffix(prefix.model).model) : prefix.model);
   } else if (ctx.cliProviderOverride === 'openai' && ctx.cliModelRaw) {
     out.add(ctx.cliModelRaw);
@@ -1278,22 +1290,6 @@ interface ProxyOptions {
   strictTls?: boolean;      // Refuse to start unless under Bun ≥ JA3-verified floor (v3.23, direction #3; #813)
   pacingMinMs?: number;     // Minimum ms between requests (v3.24, direction #6 — default 500)
   pacingJitterMs?: number;  // Max uniform-random jitter added on top of pacingMinMs (v3.24 — default 0)
-  // Behavioral smoothing extension (post-response think time + session-start
-  // jitter). All defaults 0 = off — opt-in. Closes the temporal/behavioral
-  // axis that wire-fidelity work doesn't touch: response-length-correlated
-  // read time and per-session opening latency, both present in real CC
-  // traffic and absent in machine-paced agent loops.
-  thinkTimeBaseMs?: number;       // Constant ms added to every think-time sample
-  thinkTimePerTokenMs?: number;   // Additional ms per output token of the previous response
-  thinkTimeJitterMs?: number;     // Max uniform-random jitter added on top
-  thinkTimeMaxMs?: number;        // Upper bound on think time (default 30000)
-  sessionStartMinMs?: number;     // Floor on session-start delay
-  sessionStartJitterMs?: number;  // Max uniform-random jitter on session-start delay
-  // Single-knob behavioral preset (default off). When set, the resolvers
-  // for pacing / think-time / session-start fall through to non-zero
-  // stealth defaults instead of 0, simulating real-CC inter-arrival
-  // statistics. Explicit per-knob flags and env vars still win.
-  stealth?: boolean;
   drainOnClose?: boolean;   // Keep draining upstream after client disconnects (v3.25, direction #5 — default off)
   /**
    * Finish a streamed answer that dies mid-way from the other subscription
@@ -2877,52 +2873,26 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // in src/pacing.ts so the edge cases are unit-tested without timers.
   const {
     computePacingDelay,
+    deprecatedPaceEnv,
     resolvePacingConfig,
-    computeThinkTimeDelay,
-    resolveThinkTimeConfig,
-    computeSessionStartDelay,
-    resolveSessionStartConfig,
     PacingRegistry,
   } = await import('./pacing.js');
   // The governor's clocks, PER SEAT (v6.9.1, src/pacing.ts PacingRegistry):
-  // when a seat's last request started (the inter-request floor) and when its
-  // last 2xx response completed with how many output tokens (think-time).
+  // when a seat's last request started (the inter-request floor).
   // One clock for the whole proxy used to pace every seat against every
   // other, so a pool moved at one seat's speed. API-key mode is one seat.
   const pacingClocks = new PacingRegistry();
-  // --stealth toggles the behavioral-stealth preset across all three
-  // pacing layers (pace, think-time, session-start). When on, each
-  // resolver's zero-default flips to its stealth preset; explicit flags
-  // and env vars still win.
-  const stealth = Boolean(opts.stealth);
   const pacingCfg = resolvePacingConfig({
     minGapMs: opts.pacingMinMs,
     jitterMs: opts.pacingJitterMs,
-    stealth,
   });
-  const thinkTimeCfg = resolveThinkTimeConfig({
-    baseMs: opts.thinkTimeBaseMs,
-    perTokenMs: opts.thinkTimePerTokenMs,
-    jitterMs: opts.thinkTimeJitterMs,
-    maxMs: opts.thinkTimeMaxMs,
-    stealth,
-  });
-  const sessionStartCfg = resolveSessionStartConfig({
-    minMs: opts.sessionStartMinMs,
-    jitterMs: opts.sessionStartJitterMs,
-    stealth,
-  });
-  const thinkTimeEnabled = thinkTimeCfg.baseMs > 0 || thinkTimeCfg.perTokenMs > 0 || thinkTimeCfg.jitterMs > 0;
-  const sessionStartEnabled = sessionStartCfg.minMs > 0 || sessionStartCfg.jitterMs > 0;
+  const paceEnv = deprecatedPaceEnv(process.env);
+  if (paceEnv.length > 0 && !_paceEnvWarned) {
+    _paceEnvWarned = true;
+    console.warn(`[dario] ${paceEnv.join(', ')}: deprecated, to be removed in the next major release. Any valid pace value from a flag, config.json (500 and 0 by default) or a startProxy option is used instead. Set --pace-min and --pace-jitter, pacing.minMs and pacing.jitterMs in config.json, or pacingMinMs and pacingJitterMs.`);
+  }
   if (verbose) {
-    if (stealth) console.log('[dario] stealth: behavioral-stealth preset active (pace+think+session-start defaults non-zero)');
     console.log(`[dario] pacing: min=${pacingCfg.minGapMs}ms jitter=${pacingCfg.jitterMs}ms (per seat)`);
-    if (thinkTimeEnabled) {
-      console.log(`[dario] think-time: base=${thinkTimeCfg.baseMs}ms perToken=${thinkTimeCfg.perTokenMs}ms jitter=${thinkTimeCfg.jitterMs}ms max=${thinkTimeCfg.maxMs}ms`);
-    }
-    if (sessionStartEnabled) {
-      console.log(`[dario] session-start: min=${sessionStartCfg.minMs}ms jitter=${sessionStartCfg.jitterMs}ms`);
-    }
   }
 
   // Stream-consumption replay (v3.25, direction #5). When on, a client
@@ -3200,6 +3170,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const ERR_CROSS_ORIGIN = JSON.stringify({ error: 'Forbidden', message: 'Cross-origin browser request refused. A browser client on another origin needs DARIO_CORS_ORIGIN set to that origin.' });
   const ERR_HOST = JSON.stringify({ error: 'Forbidden', message: 'Request refused: the Host header is not localhost or an IP address, and DARIO_API_KEY is not set. Reach dario at localhost or 127.0.0.1, set DARIO_API_KEY, or set DARIO_CORS_ORIGIN to the origin you serve it under.' });
 
+  const responseIssuers = new CodexResponseIssuers();
   interface RequestAuth { ok: boolean; key: KeyRecord | null }
   /** The named key each key-socket connection is (opts.keySockets); absent for TCP. */
   const keySocketOf = new WeakMap<object, string>();
@@ -3267,6 +3238,42 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // and the late write then cools a pool that has recovered.
       if (allAliasesCooled(aliases)) providerCooldowns.note('codex', d.retryAfterMs);
     }).catch(() => { /* a status read must never fail a request */ });
+  };
+
+  const writeUnavailableCodexRetry = (
+    res: ServerResponse,
+    shape: 'openai' | 'anthropic',
+    decline: CodexDecline | null,
+  ): number => {
+    if (res.destroyed || res.writableEnded) return 499;
+    const limited = decline?.status === 429;
+    const status = limited ? 429 : 503;
+    console.log(`[dario] codex retry unavailable; returning ${limited ? 429 : 503}`);
+    const retryAfter = limited && decline.retryAfter && decline.retryAfterMs !== null
+      ? { 'retry-after': decline.retryAfter }
+      : {};
+    const error = limited
+      ? { type: 'rate_limit_error', message: 'The ChatGPT seat is rate-limited.' }
+      : { type: 'upstream_unavailable', message: 'The ChatGPT backend is unavailable.' };
+    res.writeHead(status, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...retryAfter });
+    res.end(JSON.stringify(shape === 'anthropic' ? { type: 'error', error } : { error }));
+    return status;
+  };
+
+  const writeExhaustedCodexRetry = (
+    res: ServerResponse,
+    shape: 'openai' | 'anthropic',
+    decline: CodexDecline,
+  ): true => {
+    const status = writeUnavailableCodexRetry(res, shape, decline);
+    decline.report?.(status);
+    return true;
+  };
+
+  const retryCodexSeat = async (seat: CodexAccountCredentials): Promise<CodexAccountCredentials | null> => {
+    const current = await validateCodexRetrySeat(seat);
+    if (!current) console.log(`[dario] codex seat ${seat.alias} unavailable before retry; skipping`);
+    return current;
   };
 
   /** What the row of a codex request needs from the request handler. */
@@ -3399,8 +3406,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // that reaches the subscription twice lands on the same seat both times,
     // so the second turn reads the prefix the first one paid to create.
     const stickyKey = codexKeyFor(req, codexStickyKeyForBody(body));
-    const stored = await selectCodexAccount(undefined, { stickyKey }).catch(() => null);
-    if (!stored) return false;
+    const pick = await pickCodexAccount(undefined, { stickyKey }).catch(() => null);
+    if (!pick) return false;
+    const stored = pick.account;
     let seat: CodexAccountCredentials | null;
     try {
       seat = await getFreshCodexAccount(stored);
@@ -3440,11 +3448,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         if (!candidate) return null;
         let peerSlugs = peekCodexModelSlugs(candidate.alias);
         if (!peerSlugs && allows) {
-          const fresh = await getFreshCodexAccount(candidate).catch(() => null);
+          const fresh = await retryCodexSeat(candidate);
           peerSlugs = fresh ? await getCodexModelSlugs(fresh).catch(() => null) : null;
-          if (!peerSlugs || peerSlugs.length === 0) { skipped.add(candidate.alias); continue; }
+          if (fresh && peerSlugs?.length && pickCodexFallback(fallbackModels, peerSlugs, allows)) return fresh;
+        } else if (!peerSlugs || pickCodexFallback(fallbackModels, peerSlugs, allows)) {
+          return candidate;
         }
-        if (!peerSlugs || pickCodexFallback(fallbackModels, peerSlugs, allows)) return candidate;
         skipped.add(candidate.alias);
       }
     };
@@ -3461,25 +3470,42 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // nextFallbackPeer never returns one already in it.
     const tried = new Set<string>();
     let served = false;
+    let firstAttemptAlias: string | undefined;
+    let decline: CodexDecline | null = null;
+    const captureDecline = (info: CodexDecline): void => {
+      decline = info;
+      codexOnDecline(info);
+    };
     while (seat) {
       tried.add(seat.alias);
+      const initialAlias = firstAttemptAlias;
+      if (initialAlias !== undefined) {
+        const current = await retryCodexSeat(seat);
+        if (!current) { seat = await nextFallbackPeer(tried); continue; }
+        seat = current;
+      }
       const slugs = await getCodexModelSlugs(seat).catch(() => [] as string[]);
       const fallbackPick = pickCodexFallback(fallbackModels, slugs, allows);
-      // Resolved BEFORE the attempt: it decides whether this attempt may defer,
-      // and becomes the seat to retry on if it declines.
       const peer = await nextFallbackPeer(tried);
       if (!fallbackPick) {
-        // This seat lists none of the fallback models. That used to end the
-        // attempt outright; a peer may still list one.
-        if (!peer) return false;
-        seat = await getFreshCodexAccount(peer).catch(() => peer);
+        seat = peer && initialAlias === undefined ? await getFreshCodexAccount(peer).catch(() => peer) : peer;
         continue;
       }
       const fallbackModel = fallbackPick.model;
       const fallbackBody = buildPoolFallbackBody(body, fallbackModel);
       if (!fallbackBody) return false;
-      // The body as built, at the send: under a key's allowlist its model must be one the key allows.
       if (allows) { const w = wireModelOf(fallbackBody); if (w.length === 0 || !allows(w)) return false; }
+      if (initialAlias !== undefined) {
+        const current = await retryCodexSeat(seat);
+        if (!current) { seat = peer; continue; }
+        seat = current;
+        console.log(`[dario] retrying codex fallback on ${seat.alias} (started on ${initialAlias})`);
+      }
+      firstAttemptAlias ??= seat.alias;
+      const priorDecline = decline;
+      let retryAuthUnavailable = false;
+      const acceptedAlias = seat.alias;
+      decline = null;
       const reqNo = requestCount;
       console.log(`[dario] #${reqNo} ${why} → codex account ${seat.alias} as ${fallbackModel}`);
       requestCount++;
@@ -3495,7 +3521,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // one when the seat named none. The client's own model is the Claude
         // one, which this request never reached.
         (o) => onDone({ ...o, model: o.model || fallbackModel }, reqNo),
-        codexOnDecline,
+        captureDecline,
         // The mirror of the Claude side (dario#1161): an operator who writes
         // `--pool-fallback=gpt-5.6-terra:high` is choosing the effort the
         // failover runs at, so the entry's own suffix reaches the request rather
@@ -3503,15 +3529,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         effortForCodex(fallbackPick.effort),
         undefined,
         timing,
+        undefined,
+        initialAlias !== undefined ? {
+          onAuthUnavailable: () => {
+            retryAuthUnavailable = true;
+            return writeUnavailableCodexRetry(res, shape, priorDecline);
+          },
+          onAccepted: () => rebindCodexStickyIfUnchanged(stickyKey, pick.stickyRevision, acceptedAlias),
+        } : undefined,
       );
-      if (served || !peer) break;
-      console.log(`[dario] codex seat ${seat.alias} declined — retrying this fallback on ${peer.alias}`);
-      // The conversation follows the request. Its binding still names the seat
-      // that just declined; leaving it there would send the next turn back to a
-      // cooling seat and re-pick from scratch.
-      rebindCodexSticky(stickyKey, peer.alias);
-      seat = await getFreshCodexAccount(peer).catch(() => peer);
+      if (retryAuthUnavailable) return true;
+      if (served) break;
+      seat = peer;
     }
+    if (!served && !hasNextOption && decline) return writeExhaustedCodexRetry(res, shape, decline);
     if (served) {
       providerCooldowns.clear('codex');
     }
@@ -5219,6 +5250,35 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       }
 
+      const previousResponseId = isResponses && typeof parsedBody?.previous_response_id === 'string'
+        ? parsedBody.previous_response_id
+        : null;
+      const responsePrincipal = requestAuth.key?.hash ?? null;
+      const followUpClientModel = previousResponseId !== null && typeof parsedBody?.model === 'string'
+        ? parsedBody.model.trim() : null;
+      const followUpAlias = followUpClientModel === null ? null : applyModelAlias(followUpClientModel, modelAliases);
+      const followUpTarget = followUpAlias ?? followUpClientModel;
+      const followUpPrefix = followUpTarget === null ? null : parseProviderPrefix(followUpTarget);
+      const followUpNamesAnotherProvider = (followUpPrefix !== null && followUpPrefix.provider !== 'codex')
+        || [followUpClientModel, followUpTarget].some((model) => model !== null
+          && (parseGrokModel(model)?.prefixed || parseAntigravityModel(model) !== null));
+      const rememberedIssuer = previousResponseId === null || followUpNamesAnotherProvider
+        ? undefined : responseIssuers.get(previousResponseId);
+      const refusePreviousResponse = (message: string): void => {
+        requestCount++;
+        writeLogLine(logFileStream, {
+          ts: new Date().toISOString(), req: requestCount,
+          method: req.method ?? '', path: urlPath, status: 400, reject: 'previous_response_not_found',
+          ...(requestAuth.key ? { consumer: requestAuth.key.name } : {}),
+        });
+        res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+        res.end(JSON.stringify(codexPreviousResponseError(message)));
+      };
+      if (rememberedIssuer === null || (rememberedIssuer && rememberedIssuer.principal !== responsePrincipal)) {
+        refusePreviousResponse('This previous_response_id is unavailable. Send the full input instead.');
+        return;
+      }
+
       // A named key's daily budget (dario#1318 follow-up): what the ledger has
       // counted for this key today against its caps, refused here in the
       // request's own wire shape before anything goes upstream. Checked at
@@ -5248,9 +5308,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const outboundMax = passthrough
             ? (typeof clientMax === 'number' ? clientMax : null)
             : resolveMaxTokens(opts.maxTokens, { max_tokens: clientMax });
-          const billedAs = budgetModelsFor(typeof pb?.model === 'string' ? pb.model : '', {
+          const billedAs = budgetModelsFor(typeof pb?.model === 'string' ? (rememberedIssuer ? pb.model.trim() : pb.model) : '', {
             modelAliases, modelOverride, fastModelOverride, cliProviderOverride, cliModelRaw, isOpenAI,
             compatBackend: compatBackendKind(openaiBackend),
+            codexIssuerKnown: rememberedIssuer !== undefined,
           });
           budgetReserved = requestBudgetReservation(
             billedAs, body.length, outboundMax, costOfTokensFailClosed, Date.now(),
@@ -5585,14 +5646,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const translatedModel = typeof parsed.model === 'string' ? parsed.model : '';
           responsesEffort = responsesBodyRaw && translatedModel !== clientModel
             ? parseEffortSuffix(translatedModel).effort : undefined;
-          const aliasTarget = applyModelAlias(clientModel, modelAliases);
+          const aliasTarget = followUpClientModel === null ? applyModelAlias(clientModel, modelAliases) : followUpAlias;
           const rawModel = aliasTarget ?? clientModel;
-          if (aliasTarget !== null || (responsesBodyRaw && translatedModel !== rawModel)) {
+          if (rawModel !== translatedModel) {
             parsed.model = rawModel;
             body = Buffer.from(JSON.stringify(parsed));
-            if (verbose && aliasTarget !== null) console.log(`[dario] model alias: ${clientModel} → ${aliasTarget}`);
+            if (verbose && aliasTarget !== null) console.log('[dario] model alias: ' + clientModel + ' -> ' + aliasTarget);
           }
-          const prefix = parseProviderPrefix(presetShorthand(rawModel, compatBackendKind(openaiBackend)));
+          const prefix = parseProviderPrefix(rememberedIssuer ? rawModel : presetShorthand(rawModel, compatBackendKind(openaiBackend)));
           codexRequestModel = prefix?.model ?? rawModel;
           if (prefix) {
             forcedProvider = prefix.provider;
@@ -5615,6 +5676,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               const effNote = requestEffort ? ` (effort: ${requestEffort})` : '';
               console.log(`[dario] provider prefix: ${rawModel} → ${prefix.provider} backend with model ${resolvedModel}${aliasNote}${effNote}`);
             }
+          } else if (rememberedIssuer) {
+            forcedProvider = 'codex';
           } else if (cliProviderOverride === 'openai' && cliModelRaw) {
             // --model=openai:<name> forces the openai backend and replaces
             // the model name server-wide. Body gets rewritten so the openai
@@ -5626,7 +5689,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // saved legacy ids) use the compatible backend unchanged. Gateway ids still
             // need a prefix.
             forcedProvider = 'openai';
-          } else if (!isOpenAIModel(rawModel) && forcedProvider !== 'openai') {
+          } else if (previousResponseId === null && !isOpenAIModel(rawModel) && forcedProvider !== 'openai') {
             // dario#419 — bare Claude model name carrying an effort suffix with no
             // provider prefix (e.g. Cursor's `claude-opus-4-8-high`). OpenAI-bound
             // models are excluded so their own suffixes pass through untouched.
@@ -5683,7 +5746,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         console.log(`[dario] #${requestCount} compare vs ${compareAsked} skipped: ${ccOnlyExemption} passed claude-code-only on Anthropic alone`);
       }
       const compareTarget = anthropicOnly === null ? compareAsked : null;
-      if (compareTarget) {
+      if (compareTarget && previousResponseId === null) {
         const compareShape = isOpenAI ? ('openai' as const) : ('anthropic' as const);
         // Snapshot the body NOW. `body` is reassigned later by the codex→Claude
         // fall-through, and the finish callback below closes over it — so a
@@ -5770,9 +5833,38 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           if (mayJoinStoredThread || resumesStoredThread) storedThreadRequests.add(req);
           const codexStickyKey = codexKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null);
           const requestedModel = codexRequestModel || rawModel;
+          const listedCodexModels = (seat: CodexAccountCredentials): readonly string[] | null => {
+            const catalog = cachedCodexCatalog(seat);
+            return catalog.authoritative ? catalog.slugs : null;
+          };
+          const acceptsCodex = forcedProvider === null || forcedProvider === 'codex';
+          const issuer = acceptsCodex ? rememberedIssuer : undefined;
+          const lookupMessage = issuer?.identity.verified
+            ? 'The ChatGPT login that issued this previous_response_id is unavailable. Send the full input instead.'
+            : 'The ChatGPT login for this previous_response_id is unknown. Send the full input or configure DARIO_CODEX_ACCOUNT to name the issuing seat.';
+          let codexScope: CodexAccountCredentials | null = null;
+          let codexRouteModels: readonly string[] = [];
           let codexRoute: CodexRoute | null = null;
-          if (rawModel && (forcedProvider === 'codex' || forcedProvider === null)
-            && await hasAnyCodexAccount()) {
+          const scopedFollowUp = acceptsCodex && previousResponseId !== null;
+          let stored: CodexAccountCredentials | null = null;
+          if (issuer?.identity.verified) {
+            stored = await loadCodexAccount(issuer.alias);
+            if (!stored || !matchesCodexResponseIssuer(issuer, stored)) {
+              refusePreviousResponse(lookupMessage);
+              return;
+            }
+            codexScope = stored;
+          } else if (scopedFollowUp) {
+            const aliases = await listCodexAccountAliases();
+            const configured = await Promise.all(aliases.map(loadCodexAccount));
+            codexRouteModels = configured.flatMap((seat) => seat ? listedCodexModels(seat) ?? [] : []);
+            const pin = process.env.DARIO_CODEX_ACCOUNT || (aliases.length === 1 ? aliases[0] : null);
+            const scoped = pin && (!issuer || issuer.alias === pin) ? await loadCodexAccount(pin) : null;
+            if (scoped && scoped.alias === pin && (!issuer || matchesCodexResponseIssuer(issuer, scoped))) stored = codexScope = scoped;
+            if (!stored && codexRouteModels.length === 0 && forcedProvider !== 'codex') {
+              stored = (await pickCodexAccount())?.account ?? await soonestCodexSeat();
+            }
+          } else if (rawModel && acceptsCodex && await hasAnyCodexAccount()) {
             for (let attempt = 0; attempt < CODEX_ROUTE_ATTEMPTS; attempt++) {
               const route = await resolveCodexRoute(requestedModel, codexStickyKey, forcedProvider === 'codex');
               if (route && (!route.creds || route.pinned || route.bound === codexStickyAliasFor(codexStickyKey))) {
@@ -5790,9 +5882,61 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               return;
             }
           }
-          const codexCreds = codexRoute?.creds ?? null;
-          const codexUnavailable = codexRoute?.unavailable ?? null;
-          const codexModels = codexRoute?.catalog ?? [];
+          let codexCreds = codexRoute?.creds ?? null;
+          let codexUnavailable = codexRoute?.unavailable ?? null;
+          let codexModels = codexRoute?.catalog ?? [];
+          const checkIssuer = codexScope ? checkCodexIssuer(codexScope, lookupMessage) : undefined;
+          if (stored) {
+            try {
+              codexCreds = await getFreshCodexAccount(stored);
+              if (await checkIssuer?.(codexCreds)) {
+                refusePreviousResponse(lookupMessage);
+                return;
+              }
+              codexModels = await getCodexModelSlugs(codexCreds);
+            } catch (err) {
+              if (!(err instanceof CodexCredentialsUnavailableError)) throw err;
+              if (await checkIssuer?.(stored)) {
+                refusePreviousResponse(lookupMessage);
+                return;
+              }
+              codexUnavailable = err;
+              codexModels = (codexScope ? listedCodexModels(stored) : peekCodexModelSlugs(stored.alias)) ?? [];
+            }
+          }
+          // dario#1260 — an effort suffix on a CODEX model (`gpt-5.6-terra:high`).
+          // The two strip sites further up deliberately leave OpenAI-shaped names
+          // alone: an openai-compat backend may serve a model whose real id ends
+          // in `-high`/`-low`, and stripping there would rewrite a legitimate
+          // name against a catalog this proxy cannot see. Codex is the one
+          // provider that publishes its routable set, so here — and only here —
+          // the ambiguity is decidable: strip when the name as written matches no
+          // slug and the stripped name matches one.
+          //
+          // That guard is what makes this strictly additive. The only requests
+          // whose routing changes are the ones that answer 400 `model_unroutable`
+          // today, because a name that already routes is never re-read.
+          //
+          // Only a follow-up of a stored response is read here, against its own
+          // seat's list. Every other request was resolved against the list of
+          // the seat its route names (codexWireModel, below).
+          const ownModelEvidence = scopedFollowUp && codexCreds
+            ? listedCodexModels(codexCreds)
+            : codexModels;
+          if (scopedFollowUp && rawModel && ownModelEvidence?.length && !isCodexModel(rawModel, ownModelEvidence)) {
+            const eff = parseEffortSuffix(rawModel);
+            if (eff.effort && isCodexModel(eff.model, ownModelEvidence)) {
+              if (verbose) console.log(`[dario] effort suffix: ${rawModel} → model ${eff.model} (codex, effort: ${eff.effort})`);
+              requestEffort = eff.effort;
+              rawModel = eff.model;
+              // The suffix must not survive into the outbound body: the backend
+              // 400s on a slug it does not list, which is the very failure this
+              // fixes. `body` is re-serialized from `parsedBody` exactly as the
+              // alias and provider-prefix blocks above do.
+              if (parsedBody) parsedBody.model = rawModel;
+              body = Buffer.from(JSON.stringify(parsedBody));
+            }
+          }
           const destinationModels = codexRoute?.seat?.slugs ?? [];
           const codexCooling = codexRoute?.retryAfterMs && codexRoute.seat
             ? { alias: codexRoute.seat.account.alias, retryAfterMs: codexRoute.retryAfterMs }
@@ -5806,17 +5950,38 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           }
           const requestPoolFallbackModels = selectPoolFallbackModels(poolFallbackSpec, rawModel);
           const requestPoolFallbackModel = requestPoolFallbackModels[0] ?? null;
+          const routingModels = [...codexModels, ...codexRouteModels];
+          const suffix = scopedFollowUp && !issuer?.identity.verified ? parseEffortSuffix(rawModel) : null;
+          const peerBase = suffix?.effort && !isCodexModel(rawModel, ownModelEvidence ?? [])
+            && isCodexModel(suffix.model, codexRouteModels) ? suffix : null;
+          const routingModel = peerBase && !isCodexModel(rawModel, routingModels) ? peerBase.model : rawModel;
           const decision = routeProvider({
             isOpenAIPath: isOpenAI,
-            model: codexRoute?.owned ? codexWireModel(requestedModel, codexModels).model : rawModel,
+            model: codexRoute?.owned ? codexWireModel(requestedModel, codexModels).model : routingModel,
             forcedProvider,
             hasOpenAIBackend: openaiBackend !== null,
-            hasCodexAccount: codexRoute?.owned ?? false,
-            codexModels,
+            hasCodexAccount: codexRoute?.owned || codexCreds !== null || codexUnavailable !== null || codexRouteModels.length > 0 || (scopedFollowUp && forcedProvider === 'codex'),
+            codexModels: routingModels,
             poolFallbackModel: requestPoolFallbackModel,
             poolSize: pool.size,
           });
           if (decision.provider !== 'claude' && heldFrom(decision.provider === 'codex' ? 'a ChatGPT seat' : 'the openai-compatible backend')) return;
+          if (scopedFollowUp && decision.provider === 'codex') {
+            if (!codexScope) {
+              refusePreviousResponse(lookupMessage);
+              return;
+            }
+            if (peerBase && codexCreds) {
+              if (!ownModelEvidence?.length || isCodexModel(rawModel, codexRouteModels)) {
+                refusePreviousResponse('The pinned ChatGPT seat has no unambiguous model match for this previous_response_id. Resend the full input without previous_response_id.');
+                return;
+              }
+              rawModel = peerBase.model;
+              requestEffort = peerBase.effort;
+              if (parsedBody) parsedBody.model = rawModel;
+              body = Buffer.from(JSON.stringify(parsedBody));
+            }
+          }
           // A pin names a Claude POOL seat, so it is only meaningful for a request
           // this proxy would dispatch through that pool. Provider routing happens
           // here, BEFORE selectPoolAccount(), so a pinned request naming a Codex or
@@ -5852,10 +6017,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             writeCodexCredentialsUnavailable(codexUnavailable, isOpenAI ? 'openai' : 'anthropic');
             return;
           }
-          if (rawModel && codexRoute && (codexCreds || codexCooling) && decision.provider === 'codex') {
+          if (rawModel && (codexCreds || codexCooling) && decision.provider === 'codex') {
             if (fallbackWireRefused(() => wireModelOf(body))) return;
             if (verbose) {
-              console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → codex account ${codexRoute.seat?.account.alias}`);
+              console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → codex account ${codexCreds?.alias ?? codexCooling?.alias}`);
             }
             requestCount++;
             // Symmetric failover (v6.0.0). When the chain nominates a model the
@@ -5884,7 +6049,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             ) !== null) {
               console.log(`[dario] #${requestCount} the key's allowlist holds no model in the Claude half of the fallback chain, so this request does not fail over to the Claude pool`);
             }
-            const canDefer = claudeTarget !== null && pool.size > 0 && !upstreamApiKey;
+            const canDefer = !scopedFollowUp && claudeTarget !== null && pool.size > 0 && !upstreamApiKey;
             // DARIO_CODEX_API_FALLBACK: with no Claude target for this request, a
             // GPT request every ChatGPT seat refuses goes on to the configured
             // OpenAI API backend under the same model name, up to the day's cap.
@@ -5905,9 +6070,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // asked again. Skipping straight to the Claude half of the chain is
             // the whole saving — the doomed attempt was spending quota on BOTH
             // accounts to rediscover a limit the previous request already found.
+            const issuerCooldown = scopedFollowUp && codexCreds ? codexCooldownRemainingMs(codexCreds.alias) : 0;
+            if (issuerCooldown > 0) {
+              const wait = Math.max(1, Math.ceil(issuerCooldown / 1000));
+              res.writeHead(429, { ...JSON_HEADERS, 'retry-after': String(wait) });
+              res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'The ChatGPT login for this previous_response_id is rate-limited.' } }));
+              return;
+            }
             // With the paid API next, a seat askable again is tried first even
             // while the provider-wide cool-down (set by the longest wait) runs.
-            const canProbeCooling = codexRoute.pinned || (codexRoute.sole && !seatsMayDecline);
+            const canProbeCooling = codexRoute !== null && (codexRoute.pinned || (codexRoute.sole && !seatsMayDecline));
             const codexAvailable = (canProbeCooling && !attemptedProviders.has('codex') && codexCreds !== null)
               || (!codexCooling && (canAttempt('codex', attemptedProviders, providerCooldowns)
                 || (apiFallback !== null && !attemptedProviders.has('codex') && codexCreds !== null && codexCooldownRemainingMs(codexCreds.alias) === 0)));
@@ -5923,7 +6095,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             const claudeContinuation: ContinuationTarget | null = claudeTarget && pool.size > 0 && !upstreamApiKey
               ? { model: `claude:${claudeTarget.model}${claudeTarget.effort ? `:${claudeTarget.effort}` : ''}`, label: `${claudeTarget.model} (claude pool)` }
               : null;
-            const codexGuard: MidstreamGuard | null = midstreamContinue && !isContinuation
+            const codexGuard: MidstreamGuard | null = !scopedFollowUp && midstreamContinue && !isContinuation
               ? guardFor(res, {
                   shape: isOpenAI ? 'openai' : 'anthropic',
                   write: (chunk) => { if (!res.destroyed) res.write(chunk); },
@@ -5970,10 +6142,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // Terminates by construction: every pass adds a seat to `codexTried`, and
             // selectCodexAccountExcluding never returns a seat already in it.
             let served = false;
-            let lastWire = initialWire;
+            let lastWire = scopedFollowUp ? { model: rawModel, effort: requestEffort } : initialWire;
             if (codexAvailable && codexCreds) {
-              const codexBinding = codexRoute.pinned ? null
-                : commitCodexRoute(codexStickyKey, codexRoute.bound, codexCreds.alias, codexRoute.fromOrder);
+              const placed = codexRoute && !codexRoute.pinned
+                ? commitCodexRoute(codexStickyKey, codexRoute.bound, codexCreds.alias, codexRoute.fromOrder)
+                : { binding: null, stickyRevision: null };
               const codexTried = new Set<string>();
               // Placement by load. The request is routed by now, on codexCreds'
               // list, exactly as it was before load was read; all that is left
@@ -5981,11 +6154,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               // goes to the least busy seat whose own list is that same list.
               // A request that may belong to a stored thread is left where its
               // pick put it, and so is the resume of one (storedThreadRequests).
-              const { warmAliases } = codexRoute;
+              const warmAliases = codexRoute?.warmAliases;
               codexClaim = await claimCodexSeat(codexCreds, {
                 stickyKey: codexStickyKey,
-                binding: codexBinding,
-                standsIn: codexRoute.fromOrder && !storedThreadRequests.has(req)
+                binding: placed.binding,
+                standsIn: warmAliases && codexRoute?.fromOrder && !storedThreadRequests.has(req)
                   ? (seat) => warmAliases.has(seat.alias) && codexSeatHasSameModels(seat, destinationModels)
                   : undefined,
               });
@@ -6005,44 +6178,39 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   codexClaim.backToRouted();
                 }
               }
-              const refuseUnavailableCodexSeat = (
-                message = 'The selected ChatGPT seat changed before forwarding. Retry the request.',
-              ): void => {
-                const target = isResponses ? rawRes : res;
-                target.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-                target.end(JSON.stringify(isOpenAI || isResponses
-                  ? { error: { type: 'upstream_unavailable', message } }
-                  : { type: 'error', error: { type: 'api_error', message } }));
-              };
-              let priorCodexAlias: string | null = null;
-              let retrySlugs = destinationModels;
-              const decline: { last?: CodexDecline } = {};
+              let decline: CodexDecline | null = null;
               const captureDecline = (info: CodexDecline): void => {
-                decline.last = info;
+                decline = info;
                 codexOnDecline(info);
               };
+              const codexRes = isResponses ? rawRes : res;
+              const codexShape = isOpenAI || isResponses ? 'openai' : 'anthropic';
+              const initialAlias = codexSeat.alias;
+              const stickyRevision = codexClaim.settledRevision ?? placed.stickyRevision;
+              let retrySlugs = destinationModels;
               const retryModelFits = (slugs: readonly string[]): boolean => {
                 if (codexModelRank(requestedModel, slugs) === 0) return false;
                 const wire = codexWireModel(requestedModel, slugs);
                 const sameWire = wire.model.toLowerCase() === lastWire.model.toLowerCase();
-                const ordinaryRetry = decline.last?.status === 429 && !storedThreadRequests.has(req) && apiFallbackShape;
+                const ordinaryRetry = decline?.status === 429 && !storedThreadRequests.has(req) && apiFallbackShape;
                 return (sameWire || ordinaryRetry) && (!fallbackAllows || fallbackAllows(wire.model));
               };
-              const findPeer = async (): Promise<CodexAccountCredentials | null> => {
-                const tried = new Set(codexTried);
-                for (;;) {
-                  const candidate = await selectCodexAccountExcluding(tried).catch(() => null);
+              const nextCodexPeer = async (): Promise<CodexAccountCredentials | null> => {
+                const peerTried = new Set(codexTried);
+                while (!scopedFollowUp) {
+                  const candidate = await selectCodexAccountExcluding(peerTried).catch(() => null);
                   if (!candidate) return null;
                   const catalog = cachedCodexCatalog(candidate);
                   if (!catalog.authoritative || (codexModelRank(requestedModel, catalog.slugs) > 0
                     && (!fallbackAllows || fallbackAllows(codexWireModel(requestedModel, catalog.slugs).model)))) return candidate;
-                  tried.add(candidate.alias);
+                  peerTried.add(candidate.alias);
                 }
+                return null;
               };
               while (codexSeat) {
-                const retrying = priorCodexAlias !== null;
+                const retrying = codexTried.size > 0;
                 codexTried.add(codexSeat.alias);
-                let codexPeer = await findPeer();
+                let codexPeer = await nextCodexPeer();
                 // A Responses client on a ChatGPT-subscription model: the backend speaks
                 // that shape natively, so the body goes through as written (model
                 // resolved) and the SSE comes back untouched — no round trip through the
@@ -6056,28 +6224,48 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // following request and a healthy peer was never reached — the single-seat
                 // outage this change exists to remove, surviving on the one shape Codex
                 // CLI actually speaks (caught in review of #1288).
-                // The forwarders count the request against its seat from here, so
-                // the hold placed at the pick is dropped: counted once, not twice.
-                const current = await currentCodexDispatchCredentials(codexSeat);
-                if (!current && !retrying) { refuseUnavailableCodexSeat(); return; }
+                //
+                // The login is checked again before each forward; a follow-up's is
+                // checked by the forwarder, against the login that issued the response.
+                const current = scopedFollowUp ? codexSeat
+                  : retrying ? await retryCodexSeat(codexSeat) : await currentCodexDispatchCredentials(codexSeat);
+                if (!current && !retrying) {
+                  const message = 'The selected ChatGPT seat changed before forwarding. Retry the request.';
+                  codexRes.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+                  codexRes.end(JSON.stringify(codexShape === 'openai'
+                    ? { error: { type: 'upstream_unavailable', message } }
+                    : { type: 'error', error: { type: 'api_error', message } }));
+                  return;
+                }
                 if (current) codexSeat = current;
-                const remaining = codexCooldownRemainingMs(codexSeat.alias);
-                const cooling = remaining > 0 && (retrying || !canProbeCooling);
-                if (cooling && !retrying) decline.last = { status: 429, retryAfterMs: remaining, alias: codexSeat.alias };
+                const remaining = retrying || scopedFollowUp || canProbeCooling ? 0 : codexCooldownRemainingMs(codexSeat.alias);
+                if (remaining > 0) {
+                  decline = { status: 429, retryAfterMs: remaining, retryAfter: String(Math.max(1, Math.ceil(remaining / 1000))), alias: codexSeat.alias };
+                }
                 const updatedCatalog = retrying && current ? cachedCodexCatalog(current) : null;
                 const slugs = updatedCatalog?.known ? updatedCatalog.slugs : retrySlugs;
-                if (current && !cooling && (!retrying || retryModelFits(slugs))) {
-                  lastWire = codexWireModel(requestedModel, slugs);
+                if (current && remaining === 0 && (!retrying || retryModelFits(slugs))) {
+                  if (!scopedFollowUp) lastWire = codexWireModel(requestedModel, slugs);
                   const chatEffort = isOpenAI && typeof parsedBody?.reasoning_effort !== 'string'
                     ? effortForCodex(lastWire.effort) : undefined;
                   const wireBody = lastWire.model === rawModel && !chatEffort ? body : Buffer.from(JSON.stringify({
                     ...parsedBody, model: lastWire.model, ...(chatEffort ? { reasoning_effort: chatEffort } : {}),
                   }));
                   if (fallbackWireRefused(() => lastWire.model, retrying)) return;
-                  if (priorCodexAlias !== null) {
-                    console.log(`[dario] codex seat ${priorCodexAlias} declined, forwarding the existing retry to ${codexSeat.alias}`);
-                    rebindCodexSticky(codexStickyKey, codexSeat.alias);
-                  }
+                  if (retrying) console.log(`[dario] retrying codex request on ${codexSeat.alias} (started on ${initialAlias})`);
+                  const priorDecline = decline;
+                  let retryAuthUnavailable = false;
+                  const acceptedAlias = codexSeat.alias;
+                  const retryPeer = retrying ? {
+                    onAuthUnavailable: () => {
+                      retryAuthUnavailable = true;
+                      return writeUnavailableCodexRetry(codexRes, codexShape, priorDecline);
+                    },
+                    onAccepted: () => rebindCodexStickyIfUnchanged(codexStickyKey, stickyRevision, acceptedAlias),
+                  } : undefined;
+                  decline = null;
+                  // The forwarders count the request against its seat from here, so
+                  // the hold placed at the pick is dropped: counted once, not twice.
                   codexClaim?.release();
                   if (isResponses && responsesBodyRaw) {
                     served = await forwardResponsesToCodex(
@@ -6088,8 +6276,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                       upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
                       captureDecline, seatsMayDecline || codexPeer !== null,
                       { queueMs, arrivedAt },
-                      true,
-                      retrying,
+                      {
+                        checkIssuer,
+                        noteResponse: (id, credentials) => responseIssuers.note(id, credentials, responsePrincipal),
+                      },
+                      retryPeer,
+                      !scopedFollowUp,
                     );
                   } else {
                     served = await forwardToCodex(
@@ -6105,13 +6297,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                       effortForCodex(lastWire.effort ?? codexKeyEffort),
                       codexGuard,
                       { queueMs, arrivedAt },
-                      true,
-                      retrying,
+                      checkIssuer,
+                      retryPeer,
+                      !scopedFollowUp,
                     );
                   }
+                  if (retryAuthUnavailable) return;
                 }
                 if (served) break;
-                priorCodexAlias = codexSeat.alias;
                 codexSeat = null;
                 while (codexPeer) {
                   const peer = await resolveCodexRetryPeer(codexPeer, requestedModel);
@@ -6121,18 +6314,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     break;
                   }
                   codexTried.add(codexPeer.alias);
-                  codexPeer = await findPeer();
+                  codexPeer = await nextCodexPeer();
                 }
               }
-              if (!served && !seatsMayDecline && decline.last) {
-                const last = decline.last;
-                if (last.status === 429) {
-                  writeAllProvidersRateLimited(['codex'], { alias: last.alias, retryAfterMs: last.retryAfterMs ?? 60_000 });
-                } else if (isCodexAuthFailure(last.status)) {
-                  refuseUnavailableCodexSeat('The selected ChatGPT seat could not authenticate.');
-                } else {
-                  refuseUnavailableCodexSeat('The selected ChatGPT seats are unavailable. Retry the request.');
-                }
+              if (!served && !seatsMayDecline && decline) {
+                writeExhaustedCodexRetry(codexRes, codexShape, decline);
                 return;
               }
             }
@@ -6268,7 +6454,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               : { type: 'error', error: { type: 'invalid_request_error', message } }));
             return;
           }
-        } catch { /* not JSON — fall through to existing path */ }
+        } catch (err) {
+          if (previousResponseId !== null && (forcedProvider === 'codex' || forcedProvider === null)) {
+            if (verbose) console.error('[dario] Codex follow-up routing failed:', sanitizeError(err));
+            if (!res.headersSent) refusePreviousResponse('This previous_response_id is unavailable. Send the full input instead.');
+            else if (!res.writableEnded) res.end();
+            return;
+          }
+        }
       }
 
       // A Responses feature only the codex passthrough can honour, on a
@@ -6969,33 +7162,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       }
 
-      // Rate governor — prevent inhuman request cadence. See src/pacing.ts
-      // for the pure delay calculators. Three layers, all defaults preserve
-      // v3.37.20 behaviour:
-      //   1. pacingDelay      — floor on inter-request distance (always on,
-      //                         500ms default since v3.24).
-      //   2. thinkTimeDelay   — post-response read-time, proportional to
-      //                         the previous response's output tokens.
-      //                         Opt-in via --think-time-* flags.
-      //   3. sessionStartDelay — one-shot startup latency on the first
-      //                          request of a session (lastResponseTime===0).
-      //                          Opt-in via --session-start-* flags.
-      // We take the max because each layer enforces an independent floor
-      // — waiting longer satisfies all of them, so we never need to sum.
+      // Rate governor: a floor on the distance between two requests to one
+      // seat (500ms by default since v3.24), plus the optional jitter on it.
+      // See src/pacing.ts for the pure delay calculator.
       // The clocks are the selected seat's. A mid-flight failover to a peer
       // (below) does not re-pace on the peer: the retry is the rare path, and
       // holding it for a floor would stack a second wait on a request that
       // has already been refused once.
       const seatClock = pacingClocks.seat(accountKeyNow());
       const nowForPacing = Date.now();
-      const pacingDelay = computePacingDelay(nowForPacing, seatClock.lastRequestTime, pacingCfg);
-      const thinkDelay = thinkTimeEnabled
-        ? computeThinkTimeDelay(nowForPacing, seatClock.lastResponseTime, seatClock.lastResponseTokens, thinkTimeCfg)
-        : 0;
-      const sessionStartDelay = (sessionStartEnabled && seatClock.lastResponseTime === 0 && seatClock.lastRequestTime === 0)
-        ? computeSessionStartDelay(sessionStartCfg)
-        : 0;
-      const totalDelay = Math.max(pacingDelay, thinkDelay, sessionStartDelay);
+      const totalDelay = computePacingDelay(nowForPacing, seatClock.lastRequestTime, pacingCfg);
       if (totalDelay > 0) {
         pacingMs += totalDelay;
         await new Promise(r => setTimeout(r, clampTimerMs(totalDelay)));
@@ -7996,14 +8172,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           if (!upstreamAbort.signal.aborted) upstreamAbort.abort();
         }
         if (guard) await guard.finish(); else res.end();
-        // Stamp the response-completion timestamp + token count so the
-        // next request's think-time delay can model human read time.
-        // Only on 2xx — error responses don't represent content the user
-        // would read, and using their (often zero) output_tokens would
-        // pin think time to baseMs+jitter on the next request needlessly.
-        if (upstream.status >= 200 && upstream.status < 300) {
-          pacingClocks.noteResponse(accountKeyNow(),Date.now(), streamOutputTokens);
-        }
         {
           const rl = poolAccount?.rateLimit ?? parseRateLimits(upstream.headers);
           analytics.record({
@@ -8076,14 +8244,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           bufferedThinkingDrops = thinkingDropsFrom(parsed);
           bufferedUsage = Analytics.parseUsage(parsed);
         } catch { /* malformed body — log without usage */ }
-
-        // Stamp response-completion state for the next request's think-time
-        // delay. Same 2xx-only rule as the streaming path. Falls back to 0
-        // tokens when the body wasn't JSON or had no usage block — base +
-        // jitter still apply but the per-token component is 0.
-        if (upstream.status >= 200 && upstream.status < 300) {
-          pacingClocks.noteResponse(accountKeyNow(),Date.now(), bufferedUsage?.outputTokens ?? 0);
-        }
 
         if (bufferedUsage) {
           try {

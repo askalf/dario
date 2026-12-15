@@ -171,7 +171,7 @@ const { startProxy } = await import('../dist/proxy.js');
 const proxyOpts = { host: '127.0.0.1', verbose: false, noLiveCapture: true, fetchImpl, pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false };
 const start = async (extra) => {
   const port = await freePort();
-  await startProxy({ ...proxyOpts, ...extra, port });
+  await startProxy({ ...proxyOpts, ...extra, port, noLiveCapture: true });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 50; i++) { try { await fetch(`${base}/health`); break; } catch { await sleep(100); } }
   return base;

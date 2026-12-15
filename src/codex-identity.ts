@@ -47,18 +47,6 @@ export function extractChatGPTSubject(idToken: string | undefined): string | nul
 }
 
 /**
- * Which login a seat's readings belong to: its ChatGPT account and when it was granted. A seat removed
- * and added again under the same alias, even for the same account, is another grant.
- */
-export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'idToken' | 'grantedAt'>): string {
-  return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
-}
-
-export function codexHasGrantTime(creds: CodexAccountCredentials): boolean {
-  return Number.isSafeInteger(creds.grantedAt) && (creds.grantedAt ?? 0) > 0;
-}
-
-/**
  * How a new sign-in's id token compares with the one a seat stores, on the
  * ChatGPT account (`chatgpt_account_id`, a workspace) and the user (`sub`).
  * 'mismatch': a value both tokens carry differs. 'unconfirmed': the stored
@@ -84,6 +72,24 @@ export function sameCodexLogin(before: CodexAccountCredentials, after: CodexAcco
   if (identity === 'mismatch' || identity === 'unconfirmed') return false;
   return codexHasGrantTime(before) || extractChatGPTSubject(before.idToken) !== null
     || (before.accessToken === after.accessToken && before.refreshToken === after.refreshToken);
+}
+
+/**
+ * Which login a seat's readings belong to: its ChatGPT account and when it was granted. A seat removed
+ * and added again under the same alias, even for the same account, is another grant.
+ */
+export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'idToken' | 'grantedAt'>): string {
+  return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
+}
+
+export function codexHasGrantTime(creds: CodexAccountCredentials): boolean {
+  return Number.isSafeInteger(creds.grantedAt) && (creds.grantedAt ?? 0) > 0;
+}
+
+export function codexResponseIdentity(idToken: string | undefined): { key: string; verified: boolean } {
+  const account = extractChatGPTAccountId(idToken);
+  const subject = extractChatGPTSubject(idToken);
+  return { key: JSON.stringify([account, subject]), verified: account !== null && subject !== null };
 }
 
 /**

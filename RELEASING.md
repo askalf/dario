@@ -24,7 +24,7 @@ The flow chosen because `GITHUB_TOKEN`-created releases don't fire `release:publ
 ## Pre-merge checklist (PR author / reviewer)
 
 - [ ] `npm run build` — clean
-- [ ] `npm test`: all green (339 test files via `test/all.test.mjs`)
+- [ ] `npm test`: all green (352 test files via `test/all.test.mjs`)
 - [ ] `package.json.version` bumped if and only if the PR is a release
 - [ ] Only a release PR changes the version or adds a release heading to `CHANGELOG.md`: the release train's (`bot/release-train-*`), a drift bot's, or one made by hand on a `release-*` branch in this repository. CI fails any other PR, ours or a contributor's, that does (`scripts/check-release-authority.mjs`; dario#1450 from a fork, dario#2043 from a branch here). Such a PR puts its note in `changelog.d/` (`changelog.d/README.md`), and the daily release PR ships it.
 - [ ] `CHANGELOG.md` promotes `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` with at least one bullet, and leaves `## [Unreleased]` and `changelog.d/` empty, including notes from PRs that merged while this one was open: `node scripts/fold-unreleased.mjs` moves the waiting `changelog.d/` entries and the Unreleased bullets into the release and deletes the entry files, then `git add CHANGELOG.md changelog.d`. CI fails a bump that strands a note; 6.8.7 and 6.10.3 shipped code whose notes sat in Unreleased. If one still slips through (a bot bump auto-merged on stale CI), the release job lists it under "Also in this build" and the next release does not repeat it.

@@ -98,7 +98,7 @@ const reserveAt = (billedAs, clientModel) => requestBudgetReservation(
 
 async function startOn(opts) {
   const port = await freePort();
-  await startProxy({ host: '127.0.0.1', port, verbose: false, noLiveCapture: true, fetchImpl, pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, maxTokens: 'client', keys: true, ...opts });
+  await startProxy({ host: '127.0.0.1', port, verbose: false, fetchImpl, pacingMinMs: 0, pacingJitterMs: 0, overageGuardEnabled: false, maxTokens: 'client', keys: true, ...opts, noLiveCapture: true });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 50; i++) { try { await fetch(`${base}/health`); break; } catch { await sleep(100); } }
   return base;
