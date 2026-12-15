@@ -1,6 +1,6 @@
 # Returning to dario
 
-If you used dario before — set it up, hit a drift / capacity / tool-compat wall during the v3.30s, drifted to Codex or Cursor's BYOK or pure API keys — this page is the 5-minute path back.
+If you used dario before — set it up, hit a drift / capacity / tool-compat wall during the v3.30s, drifted to Codex, the BYOK in Cursor (now Grok Build) or pure API keys — this page is the 5-minute path back.
 
 ## What changed while you were gone
 
@@ -43,7 +43,7 @@ docker run -d -p 3456:3456 -v dario-config:/home/dario/.dario \
 
 Point your tools at `http://localhost:3456` (Anthropic) or `http://localhost:3456/v1` (OpenAI) with the same `DARIO_API_KEY`.
 
-## I picked up Codex CLI / Cursor BYOK / OpenAI direct in the gap — keep them?
+## I picked up Codex CLI / Grok Build BYOK / OpenAI direct in the gap — keep them?
 
 Yes. dario routes both protocols through one endpoint:
 
@@ -51,7 +51,7 @@ Yes. dario routes both protocols through one endpoint:
 dario backend add openai --key=sk-proj-...
 ```
 
-Now Codex CLI hits dario at `OPENAI_BASE_URL=http://localhost:3456/v1` and gets routed to OpenAI (your existing OpenAI cost path stays as-is), while Claude Code / Cursor / Aider hit dario at `ANTHROPIC_BASE_URL=http://localhost:3456` and get routed to your Claude subscription. Same proxy. Same restart.
+Now Codex CLI hits dario at `OPENAI_BASE_URL=http://localhost:3456/v1` and gets routed to OpenAI (your existing OpenAI cost path stays as-is), while Claude Code / Grok Build / Aider hit dario at `ANTHROPIC_BASE_URL=http://localhost:3456` and get routed to your Claude subscription. Same proxy. Same restart.
 
 Force a specific backend with a model prefix when the default routing isn't what you want:
 
