@@ -14,6 +14,31 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.30.1] - 2026-12-15
+
+- **Stored ChatGPT responses stay with the account and user that issued them.** Signing in again on the same seat as the same account and user keeps its threads. Another account or user under that alias is refused. When dario cannot identify the issuer, a follow-up routed to ChatGPT requires a configured pin or a single seat. An ID recorded without both identity claims can continue only on its original seat with the same stored credentials. With several seats and no pin, resend the full input after a restart for each stored thread. A ChatGPT follow-up stays on its seat on an error, and keeps its native model spelling and separately supplied reasoning effort when that seat's catalog is unavailable.
+- **Codex skips unavailable peers in its existing seat failover.** If a preselected seat was removed, changed sign-in, started cooling or could not refresh, dario skips it and checks the remaining configured targets. Seats near expiry can refresh before forwarding when their stored sign-in is still verifiable. A retry rejected at authentication ends there. The conversation moves only when a retry seat accepts, even if several seats declined first. When the retry loop ends locally without a configured provider fallback, it preserves a valid upstream Retry-After on the 429. This includes an expired peer whose refresh failed, where dario could previously return an upstream 401.
+
+## [6.30.0] - 2026-12-15
+
+- **`DARIO_PACE_MIN_MS` and `DARIO_PACE_JITTER_MS` are deprecated, as `DARIO_MIN_INTERVAL_MS` already was.** Since v4, `config.json`'s pace defaults (500 and 0) mask all three in `dario proxy`, so setting one there changes nothing. A program that calls `startProxy` without pace options still gets them until the next major release removes them. dario names any that is set in one warning at startup. Use `--pace-min` and `--pace-jitter`, `pacing.minMs` and `pacing.jitterMs` in `config.json`, or the `pacingMinMs` and `pacingJitterMs` options.
+- **`--stealth` and the think-time and session-start delays are retired.** They held requests back only to imitate a person's timing. A setup that still sets one starts as before: a value that would have switched one on is named in one startup warning and otherwise ignored. `--pace-min` and `--pace-jitter` still set the gap between requests, and the TUI's Config tab no longer lists the retired rows. Named keys are now described as one key per tool or script.
+
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.347.** It is 7098 characters; the bundle held a 6652-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundled Fable 5.2 system prompt stays the 11176-character one.** With no new Claude Code release, the capture for Fable 5.2 now returns a 6855-character prompt without the Fable 5.2 identity paragraph and without the "Finishing work" and "Memory, notes and feedback" sections. dario keeps the full prompt and treats the shorter one as another arm of the Fable 5.2 prompt, as it already does for the arms it has seen for other models.
+- **`_variantShapeHashes` remembers one more prompt shape each for Fable 5.2 and Opus 5.5:** the two captured for this release. A later capture of the 6855-character Fable 5.2 shape keeps the bundled prompt and is not reported as drift.
+
+## [6.29.9] - 2026-12-14
+
+- **Claude Code 2.1.347 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.346.
+- **The bundled `Read` tool definition changed.** Its description moved with the capture from Claude Code 2.1.347.
+- **The bundled template is labelled Claude Code 2.1.347.** It was labelled 2.1.346. Its `user-agent` value is `claude-cli/2.1.347 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
+## [6.29.8] - 2026-12-14
+
+- **The image smoke and the fuzzing are scoped against the master a PR merges into.** Two more CI steps read the base commit recorded on the pull request, which can be older than master: the one that decides whether a PR owes the Docker image smoke, and the one that decides whether it is fuzzed. A diff from that commit lists what master changed since, and misses a file master changed since that the PR puts back as it was, so such a PR skipped the smoke or the fuzzing. Both now diff GitHub's test merge against its first parent, as the changelog check does since #2073.
+
 ## [6.29.7] - 2026-12-14
 
 - **Only a release PR changes the version now, ours included.** CI's release-authority check failed a version bump only in an outside contributor's fork PR. It now fails any PR that changes the version in `package.json` or `package-lock.json`, or adds a release heading to `CHANGELOG.md`, unless its head is a release branch in this repository: the daily release PR's, a drift bot's, or one made by hand on a branch named `release-*`. The version bump advice comment no longer asks our own PRs for a bump: it tells a PR that changes shipping code that the daily release PR ships it, and a PR that bumps to take the bump out.

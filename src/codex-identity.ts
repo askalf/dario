@@ -47,11 +47,49 @@ export function extractChatGPTSubject(idToken: string | undefined): string | nul
 }
 
 /**
+ * How a new sign-in's id token compares with the one a seat stores, on the
+ * ChatGPT account (`chatgpt_account_id`, a workspace) and the user (`sub`).
+ * 'mismatch': a value both tokens carry differs. 'unconfirmed': the stored
+ * token carries a value the new one lacks. 'same': each value the stored token
+ * carries, the new one carries too, equal. 'uncompared': the stored token
+ * carries neither (a seat stored without one), so nothing is known to compare.
+ */
+export type CodexIdentityComparison = 'same' | 'mismatch' | 'unconfirmed' | 'uncompared';
+
+export function compareCodexIdentity(storedIdToken: string | undefined, newIdToken: string | undefined): CodexIdentityComparison {
+  const pairs = [
+    [extractChatGPTAccountId(storedIdToken), extractChatGPTAccountId(newIdToken)],
+    [extractChatGPTSubject(storedIdToken), extractChatGPTSubject(newIdToken)],
+  ];
+  if (pairs.some(([before, after]) => before !== null && after !== null && before !== after)) return 'mismatch';
+  if (pairs.some(([before, after]) => before !== null && after === null)) return 'unconfirmed';
+  return pairs.some(([before]) => before !== null) ? 'same' : 'uncompared';
+}
+
+export function sameCodexLogin(before: CodexAccountCredentials, after: CodexAccountCredentials): boolean {
+  if (before.alias !== after.alias || before.grantedAt !== after.grantedAt) return false;
+  const identity = compareCodexIdentity(before.idToken, after.idToken);
+  if (identity === 'mismatch' || identity === 'unconfirmed') return false;
+  return codexHasGrantTime(before) || extractChatGPTSubject(before.idToken) !== null
+    || (before.accessToken === after.accessToken && before.refreshToken === after.refreshToken);
+}
+
+/**
  * Which login a seat's readings belong to: its ChatGPT account and when it was granted. A seat removed
  * and added again under the same alias, even for the same account, is another grant.
  */
 export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'idToken' | 'grantedAt'>): string {
   return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
+}
+
+export function codexHasGrantTime(creds: CodexAccountCredentials): boolean {
+  return Number.isSafeInteger(creds.grantedAt) && (creds.grantedAt ?? 0) > 0;
+}
+
+export function codexResponseIdentity(idToken: string | undefined): { key: string; verified: boolean } {
+  const account = extractChatGPTAccountId(idToken);
+  const subject = extractChatGPTSubject(idToken);
+  return { key: JSON.stringify([account, subject]), verified: account !== null && subject !== null };
 }
 
 /**

@@ -48,7 +48,7 @@ header('the doc parses into one page per tool');
   check('a page per tool plus the index', pages.size === doc.tools.length + 1 && pages.has('tools/index.html') && doc.tools.every((t) => pages.has(`tools/${t.slug}/index.html`)));
   check('the shared intro and outro came through', /Two base URLs, one key/.test(doc.intro) && /Something not listed/.test(doc.outro));
   const cursor = doc.tools.find((t) => t.slug === 'cursor');
-  check('the tagline after the name is kept, the dash before it is not', !!cursor && /^needs a public HTTPS tunnel/.test(cursor.tagline) && !DASH.test(cursor.tagline[0]), cursor && cursor.tagline);
+  check('the tagline after the name is kept, the dash before it is not', !!cursor && /^formerly Cursor, needs a public HTTPS tunnel/.test(cursor.tagline) && !DASH.test(cursor.tagline[0]), cursor && cursor.tagline);
   check('every tool has a headline and a description between 40 and 160 characters', doc.tools.every((t) => t.headline.length > 10 && t.description.length >= 40 && t.description.length <= 160), doc.tools.map((t) => `${t.slug}:${t.description.length}`).join(' '));
 }
 
@@ -68,7 +68,7 @@ header('descriptions are whole sentences that name the tool');
   check('no description stops in the middle of a sentence', doc.tools.every((t) => whole(t.description)), doc.tools.filter((t) => !whole(t.description)).map((t) => t.description).join(' | '));
   check('the check above would have caught the old Cursor description', !whole("needs a public HTTPS tunnel, and the anthropic: prefix. Cursor's BYOK is backend-mediated: the app sends your base URL up to Cursor's servers and they make the."));
   const cursor = doc.tools.find((t) => t.slug === 'cursor');
-  check('Cursor: the headline, then its tagline as a sentence of its own', cursor.description === 'Cursor on the Claude plan you already pay for. Needs a public HTTPS tunnel, and the anthropic: prefix.', cursor.description);
+  check('Grok Build: the headline, then its tagline as a sentence of its own', cursor.description === 'Grok Build on the Claude plan you already pay for. Formerly Cursor, needs a public HTTPS tunnel, and the anthropic: prefix.', cursor.description);
   check('the same text is what the page and the share card carry', pages.get('tools/cursor/index.html').includes(`name="description" content="${cursor.description}"`) && pages.get('tools/cursor/index.html').includes(`property="og:description" content="${cursor.description}"`));
 
   const H = 'Tool on the Claude plan you already pay for';
@@ -87,9 +87,9 @@ header('descriptions are whole sentences that name the tool');
   check('Docker runs dario and is not told to point at it', !!docker && !/points? it at dario/.test(docker.description), docker && docker.description);
 }
 
-// A page should answer the search that lands on it. The messages below are what Cursor shows
+// A page should answer the search that lands on it. The messages below are what Grok Build shows
 // when one of the setup steps is wrong (docs/integrations/agent-compat.md has the long form).
-header('the Cursor page names the errors people search for');
+header('the Grok Build page names the errors people search for');
 {
   const cursor = pages.get('tools/cursor/index.html');
   for (const needle of ['Access to private networks is forbidden', 'ssrf_blocked', 'connection to private IP is blocked', 'this model is already available as', 'Tool: Read']) {

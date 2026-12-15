@@ -89,7 +89,6 @@ Off by default, each one a deliberate divergence from what real CC sends.
 
 | Variable | Flag | Notes |
 |---|---|---|
-| `DARIO_STEALTH` | `--stealth` | Behavioural-stealth preset. Per-knob pacing vars below still win, so you can flip this on and tune one axis. |
 | `DARIO_HONOR_CLIENT_THINKING` | `--honor-client-thinking` | Pass a client's own `thinking` block through unchanged. |
 | `DARIO_PRESERVE_OUTPUT_FORMAT` | `--preserve-output-format` | Carry a client's `output_config.format` schema through, for structured-output SDKs. |
 | `DARIO_PRESERVE_ORCHESTRATION_TAGS` | `--preserve-orchestration-tags` | Keep orchestration tags instead of stripping them ([`#78`](https://github.com/askalf/dario/issues/78)). |
@@ -138,16 +137,12 @@ run into its own timeout.
 
 ## Pacing
 
-Only meaningful with stealth, and all default to 0 (off) except the cap. See [`wire-fidelity.md`](./wire-fidelity.md).
-
-| Variable | Flag | Default |
+| Flag | `config.json` | Default |
 |---|---|---|
-| `DARIO_THINK_TIME_BASE_MS` | `--think-time-base=MS` | `0` |
-| `DARIO_THINK_TIME_PER_TOKEN_MS` | `--think-time-per-token=MS` | `0` |
-| `DARIO_THINK_TIME_JITTER_MS` | `--think-time-jitter=MS` | `0` |
-| `DARIO_THINK_TIME_MAX_MS` | `--think-time-max=MS` | `30000` |
-| `DARIO_SESSION_START_MIN_MS` | `--session-start-min=MS` | `0` |
-| `DARIO_SESSION_START_JITTER_MS` | `--session-start-jitter=MS` | `0` |
+| `--pace-min=MS` | `pacing.minMs` | `500` |
+| `--pace-jitter=MS` | `pacing.jitterMs` | `0` |
+
+The gap is kept per seat. `DARIO_STEALTH` (`--stealth`) and the think-time and session-start settings (`DARIO_THINK_TIME_*`, `DARIO_SESSION_START_*` and their flags) are no longer used. A value that would have switched one on is named in one warning at startup and otherwise ignored; a delay set to 0 or the think-time cap on its own switched nothing on, so it is not named.
 
 ## Pool and routing
 

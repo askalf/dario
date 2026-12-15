@@ -61,7 +61,7 @@ A request's wall-clock time through dario is five stamps (`src/timing.ts`), all 
 | leg | measures | where it shows |
 |---|---|---|
 | `queueMs` | waited for a `--max-concurrent` slot | `x-dario-queue-ms`, `dario_queue_wait_ms`, log `queue_ms` |
-| `pacingMs` | slept in the rate governor (`--pace-min`, think-time, session-start floors) | `x-dario-pacing-ms`, `dario_pacing_wait_ms`, log `pacing_ms` |
+| `pacingMs` | slept in the rate governor (`--pace-min` floor and `--pace-jitter`) | `x-dario-pacing-ms`, `dario_pacing_wait_ms`, log `pacing_ms` |
 | `upstreamTtfbMs` | first outbound byte → upstream response headers; the provider's time to first byte, failover attempts included | `x-dario-upstream-ttfb-ms`, `dario_upstream_ttfb_ms`, log `upstream_ttfb_ms` |
 | `upstreamMs` | first outbound byte → upstream body fully consumed | `dario_upstream_latency_ms`, log `upstream_ms` |
 | `totalMs` | request arrived at dario → response ended | log `total_ms` |

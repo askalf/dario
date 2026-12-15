@@ -3,7 +3,7 @@
 // backend for three seats: alpha and bravo list the same models, charlie
 // lists one more. Nothing leaves the machine.
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
@@ -101,7 +101,7 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
 }));
 const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
 await mkdir(seatsDir, { recursive: true });
-const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
+const idTokenFor = (accountId) => `x.${Buffer.from(JSON.stringify({ sub: `user-${accountId}`, 'https://api.openai.com/auth': { chatgpt_account_id: accountId } })).toString('base64url')}.y`;
 const GRANTED_AT = Date.now() - 86_400_000;
 const seat = (alias, expiresAt = SIX_HOURS) => ({
   alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt,
@@ -165,12 +165,11 @@ const anthropicFetch = async (url) => {
   });
 };
 
-const logFile = join(tmpHome, 'requests.ndjson');
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false,
   passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch,
   // Where a request goes when the Claude pool turns it away (the last section).
-  poolFallbackModel: MODEL, logFile,
+  poolFallbackModel: MODEL,
 });
 for (let i = 0; i < 50; i++) {
   try { await fetch(`http://127.0.0.1:${PROXY_PORT}/health`); break; } catch { await sleep(100); }
@@ -512,13 +511,8 @@ header('a qualified stand-in serves the turn when the bound seat cools while it 
         check('the qualified stand-in answers while the original cools',
           response.status === 200 && servedBy() === 'bravo', `${response.status} ${servedBy()}`);
       } else {
-        const retryAfter = Number(response.headers.get('retry-after'));
-        check('when the stand-in cannot serve, the cooled seat is given no work',
-          response.status === 429 && retryAfter > 0 && retryAfter <= 43 && !servedBy(), `${response.status} ${retryAfter} ${servedBy()}`);
-        const logged = (await readFile(logFile, 'utf8')).trim().split('\n').map(JSON.parse);
-        const refusals = logged.filter((row) => row.path === '/v1/responses' && row.account === 'alpha' && row.status === 429);
-        check('one local refusal is written to the request log without tokens', refusals.length === 1
-          && refusals[0].in_tokens === 0 && refusals[0].out_tokens === 0, JSON.stringify(refusals));
+        check('when the stand-in cannot serve, the cooled seat is given no work and the next seat answers',
+          response.status === 200 && servedBy() === 'charlie', `${response.status} ${servedBy()}`);
       }
     } finally {
       idle('alpha', 4);
@@ -529,7 +523,8 @@ header('a qualified stand-in serves the turn when the bound seat cools while it 
     check(`${path}: temporary holds clear`, await noneHeld(), loads());
     state.seen.length = 0;
     await (await ask(text)).text();
-    check(`${path}: the next turn uses the original seat once it is askable`, servedBy() === 'alpha', servedBy());
+    const next = refreshed ? 'alpha' : 'charlie';
+    check(`${path}: ${refreshed ? 'a borrowed turn left the binding on alpha' : 'the failover moved the binding to charlie'}`, servedBy() === next, servedBy());
   }
 }
 
@@ -567,9 +562,10 @@ header('a /v1/responses request that may belong to a stored thread keeps the pic
   status = await askResponses({ store: true });
   check('so does one that sets store: true', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
   state.seen.length = 0;
-  status = await askResponses({ store: false, previous_response_id: 'resp_alpha_1' });
-  check('so does one that names previous_response_id', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
-  check('and it reached the backend with that id', state.seen[0]?.previous === 'resp_alpha_1', JSON.stringify(state.seen[0]));
+  const previous = state.lastId;
+  status = await askResponses({ store: false, previous_response_id: previous });
+  check('a follow-up stays on the issuing seat', status === 200 && servedBy() === 'alpha', `${status} ${servedBy()}`);
+  check('and it reached the backend with that id', state.seen[0]?.previous === previous, JSON.stringify(state.seen[0]));
   state.seen.length = 0;
   status = await askResponses({ store: false });
   check('one that sets store: false and names no earlier response is placed by load', status === 200 && servedBy() === 'bravo', `${status} ${servedBy()}`);
@@ -620,7 +616,7 @@ header('a request routed to Claude takes no ChatGPT seat and moves no conversati
   check('it held none while it was upstream', state.loadsAtClaude === 'alpha=1 bravo=0 charlie=0', state.loadsAtClaude);
   check('and holds none afterwards', loads() === 'alpha=1 bravo=0 charlie=0', loads());
   await askChat(MODEL, text);
-  check('the conversation is still where the order put it, not on the less busy seat', servedBy() === 'alpha', servedBy());
+  check('catalog discovery for Claude did not bind the conversation to alpha', servedBy() === 'bravo', servedBy());
   idle('alpha');
   check('no seat is held afterwards', await noneHeld(), loads());
 }

@@ -25,7 +25,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { CodexAccountCredentials } from './codex-accounts.js';
 import { timingHeaders } from './timing.js';
-import { forceRefreshCodexAccount, getFreshCodexAccount, codexInFlightStart, codexInFlightEnd } from './codex-accounts.js';
+import { forceRefreshCodexAccount, getFreshCodexAccount, codexCooldownRemainingMs, codexInFlightStart, codexInFlightEnd } from './codex-accounts.js';
 import {
   anthropicToResponsesRequest,
   anthropicUsageFromResponses,
@@ -47,8 +47,9 @@ import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, forgetCodexAccount, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
-import { loadCodexAccount } from './codex-accounts.js';
-import { extractChatGPTAccountId, codexGrantKey, codexAccountKey } from './codex-identity.js';
+import { loadCodexAccount, loadCodexRouteLogin } from './codex-accounts.js';
+import { extractChatGPTAccountId, codexGrantKey, codexAccountKey, codexHasGrantTime, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
+import { codexPreviousResponseError, type CodexIssuerCheck } from './codex-response-issuer.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
 import { CacheTrace, itemHash, prefixHash, traceKey, type CacheTraceInput, type CacheTraceResult } from './cache-trace.js';
 
@@ -484,6 +485,7 @@ interface ModelCacheEntry {
   slugs: readonly string[];
   fetchedAt: number;
   ttlMs: number;
+  known: boolean;
   /** The login whose read this is (codexGrantKey). An alias added again holds another login, and this list is not its. */
   grant: string;
 }
@@ -517,10 +519,11 @@ export async function fetchCodexModels(
   const headers = buildCodexHeaders(creds);
   // Discovery is JSON, not SSE — the shared header builder asks for a stream.
   headers['Accept'] = 'application/json';
-  const res = await fetchImpl(target, { method: 'GET', headers });
+  const res = await fetchImpl(target, { method: 'GET', headers, signal: AbortSignal.timeout(5_000) });
   if (!res.ok) throw new Error(`codex /models ${res.status}`);
   const parsed = (await res.json()) as CodexModelsResponse;
-  const entries = parsed.models ?? parsed.data ?? [];
+  const entries = parsed?.models ?? parsed?.data;
+  if (!Array.isArray(entries)) throw new Error('codex /models did not return a model list');
   const slugs: string[] = [];
   for (const m of entries) {
     const slug = m?.slug ?? m?.id;
@@ -595,9 +598,31 @@ function rememberTrace(traced: CacheTraceInput | undefined): void {
 export interface CodexDecline {
   status: number;
   retryAfterMs: number | null;
+  retryAfter?: string;
+  report?: (status: number) => void;
   /** The seat that declined. Without it a caller can cool the provider but
    *  not the account, which is the whole point of a pool. */
   alias: string;
+}
+
+interface CodexRetryPeer {
+  onAuthUnavailable(): number;
+  onAccepted(): void;
+}
+
+function codexDecline(response: Response, alias: string, report: (status: number) => void): CodexDecline {
+  const value = response.headers.get('retry-after');
+  let retryAfter: string | undefined;
+  let retryAfterMs: number | null = null;
+  if (value) {
+    const asctime = /^[A-Z][a-z]{2} [A-Z][a-z]{2} (?: [1-9]|[12]\d|3[01]) \d{2}:\d{2}:\d{2} \d{4}$/.test(value);
+    const rfc850 = /^[A-Z][a-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT$/.test(value);
+    if (/^\d+$/.test(value) || asctime || rfc850 || new Date(value).toUTCString() === value) {
+      retryAfterMs = parseRetryAfterMs(asctime ? value + ' GMT' : value);
+      if (retryAfterMs !== null) retryAfter = value;
+    }
+  }
+  return { status: response.status, retryAfter, retryAfterMs, alias, report };
 }
 
 /** The cached slug list for an alias WITHOUT fetching. For the admin surface:
@@ -605,6 +630,32 @@ export interface CodexDecline {
 export function peekCodexModelSlugs(alias: string): readonly string[] | null {
   const hit = modelCache.get(alias);
   return hit ? hit.slugs : null;
+}
+
+function codexCatalogLogin(seat: CodexAccountCredentials): string {
+  const grant = codexGrantKey(seat);
+  if (codexHasGrantTime(seat)) return `${grant}:${extractChatGPTSubject(seat.idToken) ?? ''}`;
+  const fingerprint = createHash('sha256').update(JSON.stringify([seat.accessToken, seat.refreshToken])).digest('hex');
+  return `${grant}:${fingerprint}`;
+}
+
+export function cachedCodexCatalog(seat: CodexAccountCredentials): {
+  slugs: readonly string[];
+  current: boolean;
+  authoritative: boolean;
+  known: boolean;
+} {
+  const hit = modelCache.get(seat.alias);
+  if (!hit || hit.grant !== codexCatalogLogin(seat)) return { slugs: [], current: false, authoritative: false, known: false };
+  const current = Date.now() - hit.fetchedAt < hit.ttlMs;
+  return { slugs: hit.slugs, current, authoritative: current && hit.ttlMs === MODEL_CACHE_TTL_MS, known: hit.known === true };
+}
+
+export function carryCodexCatalog(before: CodexAccountCredentials, after: CodexAccountCredentials): void {
+  const hit = modelCache.get(before.alias);
+  if (hit && hit.grant === codexCatalogLogin(before)) {
+    modelCache.set(after.alias, { ...hit, grant: codexCatalogLogin(after) });
+  }
 }
 
 /**
@@ -625,7 +676,7 @@ async function readCodexModelSlugs(
   fetchImpl: typeof fetch,
   forRequest: boolean,
 ): Promise<readonly string[]> {
-  const grant = codexGrantKey(creds);
+  const grant = codexCatalogLogin(creds);
   const cached = modelCache.get(creds.alias);
   // A list another login read under this alias (the seat was signed in again) is not this login's.
   const hit = cached && cached.grant === grant ? cached : undefined;
@@ -644,7 +695,7 @@ async function readCodexModelSlugs(
   pending.read = (async (): Promise<readonly string[]> => {
     try {
       const slugs = await fetchCodexModels(creds, fetchImpl);
-      modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_TTL_MS, grant });
+      modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_TTL_MS, grant, known: true });
       return slugs;
     } catch {
       // A failed background read of a login with no list leaves it unread. An
@@ -652,7 +703,7 @@ async function readCodexModelSlugs(
       // nothing, where a seat whose list is unknown gets a try.
       if (!pending.forRequest && !hit) return [];
       const slugs = hit?.slugs ?? [];
-      modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_ERROR_TTL_MS, grant });
+      modelCache.set(creds.alias, { slugs, fetchedAt: Date.now(), ttlMs: MODEL_CACHE_ERROR_TTL_MS, grant, known: hit?.known ?? false });
       return slugs;
     }
   })();
@@ -689,6 +740,10 @@ function readCodexModelsInBackground(creds: CodexAccountCredentials, now: number
   backgroundListReads.set(creds.alias, entry);
 }
 
+export function prewarmCodexCatalog(seat: CodexAccountCredentials): void {
+  readCodexModelsInBackground(seat, Date.now());
+}
+
 /** Test seam: resolves when no background list read is running. */
 export async function _codexBackgroundListReadsSettled(): Promise<void> {
   await Promise.all([...backgroundListReads.values()].map((r) => r.running));
@@ -710,7 +765,7 @@ export function codexSeatHasSameModels(seat: CodexAccountCredentials, models: re
   const now = Date.now();
   const hit = modelCache.get(seat.alias);
   const fresh = hit !== undefined && hit.ttlMs === MODEL_CACHE_TTL_MS && now - hit.fetchedAt < hit.ttlMs
-    && hit.grant === codexGrantKey(seat);
+    && hit.grant === codexCatalogLogin(seat);
   if (!hit || !fresh) {
     readCodexModelsInBackground(seat, now);
     return false;
@@ -1607,11 +1662,13 @@ export function isCodexAuthFailure(status: number): boolean {
 export async function refreshAfterCodexAuthFailure(
   creds: CodexAccountCredentials,
   verbose: boolean,
+  protectRouteLogin = false,
 ): Promise<CodexAccountCredentials | null> {
   if (!creds.refreshToken) return null;
   try {
-    const fresh = await forceRefreshCodexAccount(creds);
-    if (fresh.accessToken === creds.accessToken) return null;
+    const fresh = await (protectRouteLogin ? loadCodexRouteLogin(creds, true) : forceRefreshCodexAccount(creds));
+    if (!fresh || fresh.accessToken === creds.accessToken) return null;
+    if (protectRouteLogin) carryCodexCatalog(creds, fresh);
     if (verbose) console.log(`[dario] codex account ${creds.alias}: upstream rejected a stored token — refreshed, retrying once`);
     return fresh;
   } catch (err) {
@@ -1619,6 +1676,31 @@ export async function refreshAfterCodexAuthFailure(
       + `(${err instanceof Error ? err.message : String(err)}) — re-add the seat with \`dario add altman ${creds.alias}\``);
     return null;
   }
+}
+
+async function codexRouteAuthStop(
+  expected: CodexAccountCredentials,
+): Promise<{ status: number; message: string; headers?: Record<string, string> } | null> {
+  const current = await loadCodexAccount(expected.alias);
+  if (!current || !sameCodexLogin(expected, current)) {
+    return { status: 503, message: 'The selected ChatGPT sign-in changed during authentication. Retry the request.' };
+  }
+  const remaining = codexCooldownRemainingMs(expected.alias);
+  return remaining > 0 ? {
+    status: 429,
+    message: 'The selected ChatGPT seat is rate-limited.',
+    headers: { 'retry-after': String(Math.max(1, Math.ceil(remaining / 1000))) },
+  } : null;
+}
+
+function codexIssuerGuard(check: CodexIssuerCheck | undefined, refuse: (reason: string) => void) {
+  if (!check) return undefined;
+  return async (candidate: CodexAccountCredentials): Promise<boolean> => {
+    const reason = await check(candidate);
+    if (!reason) return false;
+    refuse(reason);
+    return true;
+  };
 }
 
 async function forwardResponsesToCodexUntracked(
@@ -1642,6 +1724,12 @@ async function forwardResponsesToCodexUntracked(
   deferOnUnavailable = false,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  ownership?: {
+    noteResponse: (id: string, creds: CodexAccountCredentials) => void;
+    checkIssuer?: CodexIssuerCheck;
+  },
+  retryPeer?: CodexRetryPeer,
+  protectRouteLogin = false,
 ): Promise<boolean> {
   const startedAt = Date.now();
   // Timing split (src/timing.ts): the first outbound fetch and the headers of
@@ -1731,11 +1819,38 @@ async function forwardResponsesToCodexUntracked(
     // pass through dario, so its cache affinity is rebuilt here from the key
     // it sends in the body.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: typeof body.prompt_cache_key === 'string' ? body.prompt_cache_key : '', model };
+    const refuseOtherLogin = codexIssuerGuard(ownership?.checkIssuer, (reason) => {
+      if (!clientGone) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders });
+        res.end(JSON.stringify(codexPreviousResponseError(reason)));
+      }
+      report(clientGone ? 499 : 400, null);
+    });
+    if (await refuseOtherLogin?.(activeCreds)) return true;
     let upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
     if (isCodexAuthFailure(upstream.status) && apiKeySeatBase(activeCreds) === undefined) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
-      const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
+      if (retryPeer) {
+        finished = true;
+        const status = retryPeer.onAuthUnavailable();
+        report(status, null);
+        return true;
+      }
+      if (await refuseOtherLogin?.(activeCreds)) return true;
+      const blockedBefore = protectRouteLogin ? await codexRouteAuthStop(creds) : null;
+      const fresh = blockedBefore ? null : await refreshAfterCodexAuthFailure(activeCreds, verbose, protectRouteLogin);
+      const blocked = blockedBefore ?? (protectRouteLogin ? await codexRouteAuthStop(fresh ?? creds) : null);
+      if (blocked) {
+        finished = true;
+        if (!clientGone) {
+          res.writeHead(blocked.status, { 'Content-Type': 'application/json', ...securityHeaders, ...blocked.headers });
+          res.end(JSON.stringify({ error: { type: blocked.status === 429 ? 'rate_limit_error' : 'upstream_unavailable', message: blocked.message } }));
+        }
+        report(clientGone ? 499 : blocked.status, null);
+        return true;
+      }
       if (fresh) {
+        if (await refuseOtherLogin?.(fresh)) return true;
         activeCreds = fresh;
         upstream = await timedFetch(target, { method: 'POST', headers: buildCodexHeaders(activeCreds, requestHeaders), body: JSON.stringify(upstreamBody), signal: abort.signal }, activeCreds);
       }
@@ -1749,9 +1864,10 @@ async function forwardResponsesToCodexUntracked(
       // seat cannot serve until someone re-adds it, so cool it and let the
       // chain move on instead of handing the client a 401 it cannot act on.
       const unavailable = upstream.status === 429 || upstream.status >= 500 || isCodexAuthFailure(upstream.status);
-      if (unavailable) {
-        try { onDecline?.({ status: upstream.status, retryAfterMs: parseRetryAfterMs(upstream.headers.get('retry-after')), alias: creds.alias }); }
-        catch { /* a reporting failure must never break a request */ }
+      if (unavailable && onDecline) {
+        try {
+          onDecline(codexDecline(upstream, creds.alias, (status) => report(status, null)));
+        } catch { /* a reporting failure must never break a request */ }
       }
       if (deferOnUnavailable && unavailable) {
         if (verbose) console.log(`[dario] codex account ${creds.alias} unavailable (${upstream.status}) — deferring`);
@@ -1768,37 +1884,38 @@ async function forwardResponsesToCodexUntracked(
       report(clientGone ? 499 : upstream.status, null);
       return true;
     }
+    if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders, ...splitHeaders() });
     timeout.streaming();
     const reader = upstream.body.getReader();
     const decoder = new TextDecoder();
-    let tail = '';
+    const parser = createResponsesSSEParser();
     let terminal = false;
+    const noteResponse = body.store === false ? undefined : ownership?.noteResponse;
+    const observe = (events: ReturnType<typeof parser.push>): void => {
+      for (const event of events) {
+        const isTerminal = isTerminalResponsesEvent(event.type);
+        const id = event.response?.id;
+        if ((isTerminal || event.type === 'response.created' || event.type === 'response.in_progress')
+          && typeof id === 'string' && id.length > 0) noteResponse?.(id, activeCreds);
+        if (!isTerminal) continue;
+        terminal = true;
+        usage = splitResponsesUsage(event.response?.usage) ?? usage;
+      }
+    };
     try {
       while (true) {
         const { done, value } = await reader.read();
         timeout.touch();
-        if (done) break;
-        if (clientGone) break;
-        res.write(value);
-        // Usage rides the terminal event; read it off the wire as it passes.
-        // The terminal event also ENDS the response here: Codex CLI closes
-        // its side the moment it has `response.completed`, and waiting for the
-        // backend's EOF instead turned every finished turn into a "client
-        // disconnected" abort in the log.
-        tail += decoder.decode(value, { stream: true });
-        const frames = tail.split('\n\n');
-        tail = frames.pop() ?? '';
-        for (const f of frames) {
-          const line = f.split('\n').find((l) => l.startsWith('data:'));
-          if (!line) continue;
-          let ev: { type?: string; response?: { usage?: unknown } };
-          try { ev = JSON.parse(line.slice(5)) as typeof ev; } catch { continue; }
-          if (!isTerminalResponsesEvent(ev.type ?? '')) continue;
-          terminal = true;
-          usage = splitResponsesUsage(ev.response?.usage) ?? usage;
+        if (done) {
+          observe(parser.push(decoder.decode()));
+          observe(parser.flush());
+          break;
         }
+        if (clientGone) break;
+        observe(parser.push(decoder.decode(value, { stream: true })));
+        res.write(value);
         if (terminal) break;
       }
     } finally {
@@ -1886,6 +2003,9 @@ async function forwardToCodexUntracked(
   midstream?: MidstreamGuard | null,
   /** Queue wait and arrival stamp from the proxy: the response carries the timing headers (src/timing.ts) like a Claude-path response does. */
   timing?: { queueMs: number; arrivedAt: number },
+  checkIssuer?: CodexIssuerCheck,
+  retryPeer?: CodexRetryPeer,
+  protectRouteLogin = false,
 ): Promise<boolean> {
   void req;
   const isAnthropic = shape === 'anthropic';
@@ -2054,6 +2174,15 @@ async function forwardToCodexUntracked(
     // The key the body goes out with, derived or the client's own, is the
     // session the backend routes the conversation by.
     const requestHeaders: CodexRequestHeaderInput = { cacheKey: String(scrubbed.prompt_cache_key ?? ''), model: String(scrubbed.model ?? model) };
+    const refuseOtherLogin = codexIssuerGuard(checkIssuer, (reason) => {
+      if (!clientGone) {
+        res.writeHead(400, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders });
+        const error = codexPreviousResponseError(reason);
+        res.end(JSON.stringify(isAnthropic ? { type: 'error', ...error } : error));
+      }
+      report(clientGone ? 499 : 400, null, clientWantsStream, model);
+    });
+    if (await refuseOtherLogin?.(activeCreds)) return true;
     let upstream = await timedFetch(target, {
       method: 'POST',
       headers: buildCodexHeaders(activeCreds, requestHeaders),
@@ -2064,8 +2193,27 @@ async function forwardToCodexUntracked(
     // ask again, before any of the decline/report machinery below runs.
     if (isCodexAuthFailure(upstream.status) && apiKeySeatBase(activeCreds) === undefined) {
       await upstream.text().catch(() => ''); // release the rejected response before retrying
-      const fresh = await refreshAfterCodexAuthFailure(activeCreds, verbose);
+      if (retryPeer) {
+        finished = true;
+        const status = retryPeer.onAuthUnavailable();
+        report(status, null, clientWantsStream, model);
+        return true;
+      }
+      if (await refuseOtherLogin?.(activeCreds)) return true;
+      const blockedBefore = protectRouteLogin ? await codexRouteAuthStop(creds) : null;
+      const fresh = blockedBefore ? null : await refreshAfterCodexAuthFailure(activeCreds, verbose, protectRouteLogin);
+      const blocked = blockedBefore ?? (protectRouteLogin ? await codexRouteAuthStop(fresh ?? creds) : null);
+      if (blocked) {
+        finished = true;
+        if (!clientGone) {
+          res.writeHead(blocked.status, { 'Content-Type': 'application/json', ...securityHeaders, ...blocked.headers });
+          res.end(errBody(blocked.message));
+        }
+        report(clientGone ? 499 : blocked.status, null, clientWantsStream, model);
+        return true;
+      }
       if (fresh) {
+        if (await refuseOtherLogin?.(fresh)) return true;
         activeCreds = fresh;
         upstream = await timedFetch(target, {
           method: 'POST',
@@ -2104,9 +2252,10 @@ async function forwardToCodexUntracked(
       // the notice inside the branch, a 429 went straight to the client and
       // the seat was never cooled, so selection returned the same limited
       // account forever (found writing the proxy-level test for #1288).
-      if (unavailable) {
-        try { onDecline?.({ status: upstream.status, retryAfterMs: parseRetryAfterMs(upstream.headers.get('retry-after')), alias: creds.alias }); }
-        catch { /* a reporting failure must never break a request */ }
+      if (unavailable && onDecline) {
+        try {
+          onDecline(codexDecline(upstream, creds.alias, (status) => report(status, null, clientWantsStream, model)));
+        } catch { /* a reporting failure must never break a request */ }
       }
       if (deferOnUnavailable && unavailable) {
         console.log(`[dario] codex account ${creds.alias} unavailable (${upstream.status}) — deferring to the next provider`);
@@ -2122,6 +2271,7 @@ async function forwardToCodexUntracked(
       report(upstream.status, null, clientWantsStream, model);
       return true;
     }
+    if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
 
     // OpenAI shape: one stateful line-in/line-out translator (unchanged).
