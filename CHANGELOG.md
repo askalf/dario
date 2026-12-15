@@ -17,7 +17,7 @@ deletes the entry files, and CI fails a bump that strands one.
 ## [6.29.10] - 2026-12-15
 
 - **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.347.** It is 7098 characters; the bundle held a 6652-character one. Requests for Opus 5.5 models built from the bundled template carry it.
-- **The bundled Fable 5.2 system prompt stays the 11176-character one.** The capture for Fable 5.2 in this rebake returned a 6855-character prompt that does not name Fable 5.2 and has neither the Fable 5.2 identity paragraph nor the "Finishing work" and "Memory, notes and feedback" sections, so it is not taken as the Fable 5.2 prompt.
+- **The bundled Fable 5.2 system prompt stays the 11176-character one.** With no new Claude Code release, the capture for Fable 5.2 now returns a 6855-character prompt without the Fable 5.2 identity paragraph and without the "Finishing work" and "Memory, notes and feedback" sections. dario keeps the full prompt and treats the shorter one as another arm of the Fable 5.2 prompt, as it already does for the arms it has seen for other models.
 - **`_variantShapeHashes` remembers one more prompt shape each for Fable 5.2 and Opus 5.5:** the two captured for this release. A later capture of the 6855-character Fable 5.2 shape keeps the bundled prompt and is not reported as drift.
 
 ## [6.29.9] - 2026-12-14
