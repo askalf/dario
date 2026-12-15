@@ -104,7 +104,7 @@ level in the model itself, and only that request changes:
 
 ```
 claude-opus-4-8:high      colon form
-claude-opus-4-8-high      hyphen form, for Grok Build (formerly Cursor), which rewrites colons
+claude-opus-4-8-high      hyphen form, for a client that rewrites colons
 gpt-5.6-terra:high        a Codex model, same two spellings
 ```
 

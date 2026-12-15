@@ -161,7 +161,7 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
       <div>
         <div class="eyebrow">One local endpoint · every AI tool you own · who paid for what</div>
         <h1 style="margin-top:12px">Your Claude and ChatGPT subscriptions each live inside their own apps. dario makes them work <em>everywhere</em>, and keeps the receipt.</h1>
-        <p class="lede">Point Claude Code, Grok Build (formerly Cursor), Aider, Cline, Codex CLI, the SDKs and anything with a base-URL setting at <code>localhost:3456</code>. Each request goes to a seat with headroom; with a fallback chain the other plan takes it when one hits its window; and the ledger prices every request at API rates so you can see what each plan absorbed.</p>
+        <p class="lede">Point Claude Code, Aider, Cline, Codex CLI, the SDKs and anything else that calls a base URL from your machine at <code>localhost:3456</code>. Grok Build (formerly Cursor) calls from its own servers, so it <a href="tools/cursor/">connects through an HTTPS tunnel</a>. Each request goes to a seat with headroom; with a fallback chain the other plan takes it when one hits its window; and the ledger prices every request at API rates so you can see what each plan absorbed.</p>
         <div class="cta">
           <a class="btn primary" href="#start">Start in 60 seconds</a>
           <a class="btn" href="https://github.com/askalf/dario">Source on GitHub</a>
@@ -187,7 +187,7 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
       </div>
     </div>
     <div class="hero-art">
-      <img class="art" src="art/hero.jpg" alt="Every AI tool you own, the subscriptions you already pay for. Claude Code, Grok Build, Cline, Aider, Codex CLI and the Agent SDK send requests to dario at localhost:3456, which forwards each one to your Claude plan or your ChatGPT plan and, with a fallback chain configured, fails over between them on a 429.">
+      <img class="art" src="art/hero.jpg" alt="Every AI tool you own, the subscriptions you already pay for. Claude Code, Cline, Aider, Codex CLI and the Agent SDK send requests to dario at localhost:3456, and Grok Build reaches it through an HTTPS tunnel. dario forwards each one to your Claude plan or your ChatGPT plan and, with a fallback chain configured, fails over between them on a 429.">
     </div>
   </div>
 </section>

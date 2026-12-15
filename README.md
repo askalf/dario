@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src=".github/readme/hero.jpg" alt="dario routes every AI tool you use to the subscriptions you already pay for. Claude Code, Grok Build (formerly Cursor), Cline, Aider, Codex CLI and the Agent SDK send requests to dario at localhost:3456, which forwards each one to your Claude plan or your ChatGPT plan and, with a fallback chain configured, fails over between them on a 429." width="100%">
+<img src=".github/readme/hero.jpg" alt="dario routes every AI tool you use to the subscriptions you already pay for. Claude Code, Cline, Aider, Codex CLI and the Agent SDK send requests to dario at localhost:3456, and Grok Build (formerly Cursor) reaches it through an HTTPS tunnel. dario forwards each one to your Claude plan or your ChatGPT plan and, with a fallback chain configured, fails over between them on a 429." width="100%">
 
 # `dario`
 

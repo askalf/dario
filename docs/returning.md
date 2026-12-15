@@ -51,7 +51,9 @@ Yes. dario routes both protocols through one endpoint:
 dario backend add openai --key=sk-proj-...
 ```
 
-Now Codex CLI hits dario at `OPENAI_BASE_URL=http://localhost:3456/v1` and gets routed to OpenAI (your existing OpenAI cost path stays as-is), while Claude Code / Grok Build / Aider hit dario at `ANTHROPIC_BASE_URL=http://localhost:3456` and get routed to your Claude subscription. Same proxy. Same restart.
+Now Codex CLI hits dario at `OPENAI_BASE_URL=http://localhost:3456/v1` and gets routed to OpenAI (your existing OpenAI cost path stays as-is), while Claude Code and Aider hit dario at `ANTHROPIC_BASE_URL=http://localhost:3456` and get routed to your Claude subscription. Same proxy. Same restart.
+
+Grok Build has no Anthropic base URL setting and its servers cannot reach `localhost`, so it takes a public HTTPS tunnel and the `anthropic:` model names instead: [Grok Build setup](integrations/agent-compat.md#grok-build).
 
 Force a specific backend with a model prefix when the default routing isn't what you want:
 

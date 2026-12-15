@@ -89,13 +89,13 @@ Two name gotchas to dodge in this step. Both are about Grok Build's behavior, no
 
 Use the [provider prefix](./usage.md#provider-prefix) form that dodges **both** gotchas:
 
-- **Claude**: `anthropic:opus`, `anthropic:sonnet`, `anthropic:haiku` (or full IDs: `anthropic:claude-opus-5` / `anthropic:claude-sonnet-5` / `anthropic:claude-haiku-4-5`). The `anthropic:` prefix routes through dario's Claude backend identically to `claude:`, but the visible model name doesn't contain the `claude-` substring, so Grok Build ships OpenAI-shape `tool_calls` and dario's translator handles them cleanly.
+- **Claude**: `anthropic:opus`, `anthropic:sonnet`, `anthropic:haiku`. Use these short names, not full IDs: `anthropic:claude-opus-5` still contains `claude-` and sets off Gotcha B. The `anthropic:` prefix routes through dario's Claude backend identically to `claude:`, and with a short name nothing the app sees contains `claude-`, so Grok Build ships OpenAI-shape `tool_calls` and dario's translator handles them cleanly.
 - **OpenAI** *(if you've run `dario backend add openai --key=sk-...`)*: `openai:gpt-4o`, `openai:gpt-5`, `openai:o1`, etc. The `openai:` prefix dodges the app's `gpt-*` collision the same way.
 - **Other OpenAI-compat backends** *(Groq, OpenRouter, local LiteLLM, Ollama, etc.)* — `groq:llama-3.3-70b`, `openrouter:moonshotai/kimi-k2`, `local:qwen-coder-32b`, etc.
 
-dario v3.36+ resolves `anthropic:fable`/`opus`/`sonnet`/`haiku` (and `fable1m`/`opus1m`/`sonnet1m`) shortcuts to canonical Anthropic model IDs at request time. Older dario versions (≤ v3.35) need the full canonical form: `anthropic:claude-opus-4-7` etc.
+dario v3.36+ resolves `anthropic:fable`/`opus`/`sonnet`/`haiku` (and `fable1m`/`opus1m`/`sonnet1m`) shortcuts to canonical Anthropic model IDs at request time. Older dario versions (≤ v3.35) accept only full IDs, which contain `claude-`, so Agent mode does not work with them. Update dario first.
 
-> **Older docs / muscle memory note:** earlier versions of this guide recommended the `claude:` prefix. That works fine on tool-less Chat (Gotcha B doesn't fire when no tools are sent) but breaks Agent mode. Prefer `anthropic:` going forward — it's drop-in compatible with every dario version that supports `claude:`.
+> **Older docs / muscle memory note:** earlier versions of this guide recommended the `claude:` prefix. That works fine on tool-less Chat (Gotcha B doesn't fire when no tools are sent) but breaks Agent mode. Use `anthropic:` with a short name instead.
 
 Select one of the registered models in Grok Build's model picker.
 
