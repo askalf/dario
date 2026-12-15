@@ -24,7 +24,7 @@
 | `GET /health` · `GET /livez` | Serviceability (503 when not) · liveness. `/health?probe=1` sends one real request |
 | `GET /status` · `GET /accounts` · `GET /analytics` | OAuth detail · per-seat utilization and grant age · per-account / per-model stats and burn rate |
 | `GET /usage` | Every seat, Claude and ChatGPT, in one shape: each measured window's used % and reset, when it was measured, and a weekly pace. `dario usage --statusline` prints each provider's lead seat from it as one line. [limits-and-pace.md](limits-and-pace.md) |
-| `POST /v1/messages/count_tokens` · `POST /v1/complete` | Token counting and the legacy Text Completions shape |
+| `POST /v1/messages/count_tokens` · `POST /v1/complete` | Token counting (Claude models only; a ChatGPT model gets `404`) and the legacy Text Completions shape |
 | `GET /analytics/stream` · `GET /analytics/requests` · `GET /analytics/ledger` · `GET /codex` | Live analytics over SSE · the `--log-file` request log by byte offset · the ledger's per-day table · ChatGPT-seat status and utilisation (used %, window, reset, headroom), read without spending or exposing a token |
 | `GET /analytics/transcripts` | What armed keys said and got back, by `?after=<next>`. Its own token only (`--transcript-token`), off without one. [keys.md](keys.md#transcripts) |
 | `/admin/*` | Provisioning, `GET /admin/accounts`, `/admin/keys`, `POST /admin/resume`; only with `DARIO_ADMIN=1` ([admin API](admin-api.md)) |

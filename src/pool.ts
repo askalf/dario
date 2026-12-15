@@ -111,6 +111,12 @@ export interface RateLimitSnapshot {
   /** Epoch ms a non-exhausted rejection stops being ineligible. */
   cooldownUntil?: number;
   /**
+   * True when the response carried an `anthropic-ratelimit-unified-credits-*`
+   * header. A 429 does when the plan has no allowance for the request's model
+   * and the account has no usage credits to run it on (see `isCreditsRefusal`).
+   */
+  creditsStated?: boolean;
+  /**
    * Which per-model buckets the upstream has shown to bind which model
    * family on THIS account, learned from responses: `{ fable: ['oi'] }`. Merged
    * across readings by the pool, so a binding learned on one response holds
@@ -310,6 +316,11 @@ export function describeRejection(rl: RateLimitSnapshot, now: number = Date.now(
   return `429 without an exhausted window (5h ${fiveHourText(rl)}, 7d ${Math.round(rl.util7d * 100)}%, claim ${rl.claim}; ${stated}) — cooling ${formatDurationMs(cool)}, seat stays probeable`;
 }
 
+/** The log line for a credits refusal: the seat keeps serving, so it names the family that does not. */
+export function describeCreditsRefusal(rl: RateLimitSnapshot, family: string): string {
+  return `usage credits are required for ${family} and the account has none to use; ${family} cooling ${formatDurationMs(rl.retryAfterMs ?? NON_WINDOW_REJECTION_COOLDOWN_MS)} on this seat, other families still served`;
+}
+
 function formatDurationMs(ms: number): string {
   const totalMins = Math.max(1, Math.round(ms / 60_000));
   const h = Math.floor(totalMins / 60);
@@ -377,6 +388,12 @@ export interface PoolAccount {
   rejectedCount: number;
   /** Epoch ms of the most recent 429 on this account; undefined if never. */
   lastRejectedAt?: number;
+  /**
+   * Model families the upstream refused this seat for want of usage credits
+   * (see `isCreditsRefusal`), each with the epoch ms it may be asked again.
+   * The seat's own windows, and every other family, are unaffected.
+   */
+  familyCooldowns?: Record<string, number>;
   /**
    * The Anthropic account uuid behind this seat's token, from the OAuth
    * profile at grant time (accounts.ts). The one fact that says whether two
@@ -540,6 +557,7 @@ export function accountIneligibility(
     // the parked buckets were carried forward: still off for this family.
     return 'rate-limited';
   }
+  if (familyCoolingUntil(account, family, now) !== null) return 'rate-limited';
   if (account.expiresAt <= now + TOKEN_EXPIRY_MARGIN_MS) return 'token-expired';
   if (isInAuthCooldown(account, now)) return 'auth-cooldown';
   return null;
@@ -633,6 +651,12 @@ export function isCoolingAfterRejection(account: PoolAccount, now: number = Date
     && rl.cooldownUntil !== undefined && now < rl.cooldownUntil;
 }
 
+/** Epoch ms `family` may be asked for on this seat again after a credits refusal; null when nothing holds it. */
+export function familyCoolingUntil(account: PoolAccount, family: string | null | undefined, now: number = Date.now()): number | null {
+  const until = family ? account.familyCooldowns?.[family] : undefined;
+  return until !== undefined && now < until ? until : null;
+}
+
 /**
  * Whether the router may send this seat a request RIGHT NOW, for reasons that
  * expire on their own: an auth cool-down, a live rate-limit window, or the
@@ -652,7 +676,8 @@ export function isCoolingAfterRejection(account: PoolAccount, now: number = Date
 export function isProbeable(account: PoolAccount, now: number = Date.now(), family?: string | null): boolean {
   return !isInAuthCooldown(account, now)
     && !isParkedInLiveWindow(account, now, family)
-    && !isCoolingAfterRejection(account, now);
+    && !isCoolingAfterRejection(account, now)
+    && familyCoolingUntil(account, family, now) === null;
 }
 
 /**
@@ -826,6 +851,8 @@ interface QueuedRequest {
 const PER_MODEL_7D_HEADER = /^anthropic-ratelimit-unified-7d_([a-z0-9-]+)-utilization$/i;
 /** `…-7d_<bucket>-status`: `rejected` names the bucket that refused this request. */
 const PER_MODEL_7D_STATUS_HEADER = /^anthropic-ratelimit-unified-7d_([a-z0-9-]+)-status$/i;
+/** `…-credits-can-purchase`, `…-credits-exhausted-included`, `…-credits-has-payment-method`. */
+const CREDITS_HEADER_PREFIX = 'anthropic-ratelimit-unified-credits-';
 
 /**
  * Which wire buckets bind which model family, when the wire does not say it
@@ -993,7 +1020,9 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
   const entries = (typeof headers.entries === 'function')
     ? headers.entries()
     : (headers as unknown as Iterable<[string, string]>);
+  let creditsStated = false;
   for (const [k, v] of entries as Iterable<[string, string]>) {
+    if (k.toLowerCase().startsWith(CREDITS_HEADER_PREFIX)) creditsStated = true;
     const m = k.match(PER_MODEL_7D_HEADER);
     if (m && m[1]) {
       perModel7d[m[1].toLowerCase()] = parseFloat(v) || 0;
@@ -1052,6 +1081,7 @@ export function parseRateLimits(headers: Headers, family?: string | null): RateL
     fallbackPct: parseFloat(get('fallback-percentage')) || 0,
     updatedAt: now,
     retryAfterMs: parseRetryAfterMs(headers.get('retry-after')),
+    ...(creditsStated ? { creditsStated } : {}),
     ...(boundBuckets ? { boundBuckets } : {}),
     ...(seatStatus ? { seatStatus } : {}),
     ...(measured5h ? { measured5h } : {}),
@@ -1075,6 +1105,18 @@ export function isWindowRejection(rl: RateLimitSnapshot): boolean {
   // reading into a mere cool-down — under-parking a genuinely exhausted seat
   // re-probes it every minute, which is the loop #1254 removed.
   return isUnifiedWindowRejection(rl) || exhaustedBuckets(rl).length > 0;
+}
+
+/**
+ * Does this 429 refuse one model family for want of usage credits? A live Pro
+ * seat answered Fable with `rate_limit_error`, `error_code: credits_required`,
+ * "Usage credits are required for this model." (2026-12-15): the credits
+ * headers, no window utilization, and a reset at the turn of the month, while
+ * the same seat served Haiku before and after it. A 429 that shows an exhausted
+ * window stays that window's verdict, whatever credits headers come with it.
+ */
+export function isCreditsRefusal(rl: RateLimitSnapshot, family: string | null | undefined): family is string {
+  return !!family && rl.creditsStated === true && !isWindowRejection(rl);
 }
 
 /** The 429 showed one of the seat's own windows (5h or 7d) at the threshold. */
@@ -1588,6 +1630,7 @@ export class AccountPool {
       requestCount: keep?.requestCount ?? 0,
       rejectedCount: keep?.rejectedCount ?? 0,
       lastRejectedAt: keep?.lastRejectedAt,
+      familyCooldowns: keep?.familyCooldowns,
       lastAuthFailureAt: keep?.lastAuthFailureAt,
       consecutiveAuthFailures: keep?.consecutiveAuthFailures ?? 0,
     });
@@ -1730,6 +1773,8 @@ export class AccountPool {
           : a.rateLimit.reset * 1000;
       }
       if (isCoolingAfterRejection(a, now)) return a.rateLimit.cooldownUntil ?? now;
+      const familyUntil = familyCoolingUntil(a, family, now);
+      if (familyUntil !== null) return familyUntil;
       if (this.hardHeadroomFloor && isAccountEligible(a, now, family)) {
         return floorParkedUntil(a.rateLimit, family, this.headroomFloors, now);
       }
@@ -1932,9 +1977,11 @@ export class AccountPool {
     return null;
   }
 
-  updateRateLimits(alias: string, snapshot: RateLimitSnapshot): void {
+  /** Take the reading of a response that was not a 429. `family` is the request's: the seat answered it, so its credits cool-down is over. */
+  updateRateLimits(alias: string, snapshot: RateLimitSnapshot, family?: string | null): void {
     const account = this.accounts.get(alias);
     if (!account) return;
+    if (family && account.familyCooldowns) delete account.familyCooldowns[family];
     const at = snapshot.updatedAt || Date.now();
     // A reading without the 7d-reset header does not un-learn it while it is
     // still ahead: expiring-first would otherwise send the seat to the back.
@@ -1952,11 +1999,22 @@ export class AccountPool {
    * already parked inside a live window: the all-exhausted fallback in
    * `select()` re-probes parked seats, so a pool with nothing left can 429
    * the same seat many times, and only the transition is worth a log line.
+   *
+   * `family` is the request's. A 429 that refuses that family for want of
+   * usage credits (`isCreditsRefusal`) cools the family on this seat and
+   * leaves the seat's reading alone: it measured nothing about the windows.
    */
-  markRejected(alias: string, snapshot: RateLimitSnapshot): boolean {
+  markRejected(alias: string, snapshot: RateLimitSnapshot, family?: string | null): boolean {
     const account = this.accounts.get(alias);
     if (!account) return false;
     const now = snapshot.updatedAt || Date.now();
+    if (isCreditsRefusal(snapshot, family)) {
+      const wasCooling = familyCoolingUntil(account, family, now) !== null;
+      account.familyCooldowns = { ...account.familyCooldowns, [family]: now + (snapshot.retryAfterMs ?? NON_WINDOW_REJECTION_COOLDOWN_MS) };
+      account.rejectedCount++;
+      account.lastRejectedAt = now;
+      return !wasCooling;
+    }
     const wasParked = account.rateLimit.status === 'rejected' && !rateLimitWindowPassed(account.rateLimit, now);
     // The status code says "no"; the headers say WHY. Only a 429 that names an
     // exhausted window is parked until that window's reset. Any other 429 —
