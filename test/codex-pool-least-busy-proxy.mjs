@@ -134,6 +134,8 @@ const dyingClaudeStream = () => new ReadableStream({
 });
 
 const anthropicFetch = async (url) => {
+  // dario's own heartbeat, every 5 s: it must not use up an entry of the plan.
+  if (String(url).includes('/client/presence')) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
   if (String(url).includes('/v1/models')) {
     return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-5', type: 'model' }] }), {
       status: 200, headers: { 'content-type': 'application/json' },

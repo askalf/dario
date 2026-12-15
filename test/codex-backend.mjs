@@ -983,10 +983,11 @@ header('structured output reaches the Codex backend as text.format');
   check('anthropic: output_config.format goes out named and not strict',
     JSON.stringify(ant.text) === JSON.stringify({ format: { type: 'json_schema', name: 'response', strict: false, schema } }), ant.text);
   // The answer, split inside a string and a number, reaches the client as the same JSON.
+  // The terminal event carries no output, as on this backend.
   const invoice = { number: 881, note: 'paid "in full"\n' };
   const parts = JSON.stringify(invoice).match(/.{1,5}/gs);
   const events = [TEXT_STREAM[0], ...parts.map((delta) => ({ type: 'response.output_text.delta', delta })),
-    { type: 'response.completed', response: { id: 'resp_x', model: 'gpt-5.6-sol', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: parts.join('') }] }] } }];
+    { type: 'response.completed', response: { id: 'resp_x', model: 'gpt-5.6-sol', status: 'completed', output: [] } }];
   const chatAnswer = await ask('openai', { response_format: { type: 'json_schema', json_schema: { name: 'invoice', strict: true, schema: strictSchema } } }, events);
   check('chat: the JSON answer reaches the client whole', chatAnswer.status === 200 && JSON.parse(chatAnswer.answer).choices[0].message.content === JSON.stringify(invoice), chatAnswer.answer);
   const antAnswer = await ask('anthropic', { output_config: { format: { type: 'json_schema', schema: strictSchema } } }, events);
