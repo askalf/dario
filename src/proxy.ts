@@ -282,6 +282,9 @@ function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | 
 //   logs) can read it without going through the registry. It's refreshed
 //   after every dispatch-path call that assigns a new id.
 let SESSION_ID: string = randomUUID();
+
+// The pace env deprecation notice is printed once per process.
+let _paceEnvWarned = false;
 const OS_NAME = platform === 'win32' ? 'Windows' : platform === 'darwin' ? 'MacOS' : 'Linux';
 
 // Claude Code device identity — required for Max plan billing classification.
@@ -2860,6 +2863,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // in src/pacing.ts so the edge cases are unit-tested without timers.
   const {
     computePacingDelay,
+    deprecatedPaceEnv,
     resolvePacingConfig,
     PacingRegistry,
   } = await import('./pacing.js');
@@ -2872,6 +2876,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     minGapMs: opts.pacingMinMs,
     jitterMs: opts.pacingJitterMs,
   });
+  const paceEnv = deprecatedPaceEnv(process.env);
+  if (paceEnv.length > 0 && !_paceEnvWarned) {
+    _paceEnvWarned = true;
+    console.warn(`[dario] ${paceEnv.join(', ')}: deprecated, to be removed in the next major release. Any valid pace value from a flag, config.json (500 and 0 by default) or a startProxy option is used instead. Set --pace-min and --pace-jitter, pacing.minMs and pacing.jitterMs in config.json, or pacingMinMs and pacingJitterMs.`);
+  }
   if (verbose) {
     console.log(`[dario] pacing: min=${pacingCfg.minGapMs}ms jitter=${pacingCfg.jitterMs}ms (per seat)`);
   }

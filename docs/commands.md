@@ -61,6 +61,7 @@ This page is the per-flag reference. For environment variables grouped by task â
 | `DARIO_CORS_ORIGIN` | The one browser origin besides dario's own that it serves: the CORS `Access-Control-Allow-Origin`, and the only other origin whose POSTs are not refused as cross-origin. Set it for a web UI or a browser extension that calls dario directly (`chrome-extension://<id>` works). Without `DARIO_API_KEY`, its host is also a name dario may be reached by. | `http://localhost:${port}` |
 | `DARIO_QUIET_TLS` | Suppress the runtime/TLS mismatch startup banner | unset |
 | `DARIO_NO_BUN` | Disable automatic Bun relaunch | unset |
+| `DARIO_PACE_MIN_MS`, `DARIO_PACE_JITTER_MS`, `DARIO_MIN_INTERVAL_MS` | Deprecated, to be removed in the next major release. `config.json`'s pace defaults mask them in `dario proxy`; a program that calls `startProxy` without pace options still gets them. Use `--pace-min` and `--pace-jitter`, or the `pacingMinMs` and `pacingJitterMs` options. | unset |
 | `DARIO_CC_PATH` | Override path to the Claude Code binary for OAuth detection | auto-detect |
 | `DARIO_OAUTH_CLIENT_ID` | Override the detected Claude OAuth client id as an emergency escape hatch | unset |
 | `DARIO_OAUTH_AUTHORIZE_URL` | Override the detected Claude OAuth authorize URL | unset |
