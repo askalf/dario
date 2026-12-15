@@ -1,25 +1,25 @@
-# Named keys — one credential per developer
+# Named keys: one credential per tool
 
-A team runs one dario for several people. `DARIO_API_KEY` is one secret for
-all of them, so nothing says whose traffic is whose except an
+One dario usually serves several tools and scripts. `DARIO_API_KEY` is one
+secret for all of them, so nothing says which traffic is which except an
 `x-dario-consumer` header any client can set to anything. A named key ties
-attribution to the credential: the request authenticated with alice's key
-*is* alice's — in `/analytics`, in the ledger, on every log line — and a key
+attribution to the credential: the request authenticated with aider's key
+*is* aider's (in `/analytics`, in the ledger, on every log line), and a key
 can carry two things a header never could: a preferred seat and a model
 allowlist.
 
 ```bash
-dario keys create alice
-#   Key "alice" created (id 3f1c9a2b).
+dario keys create aider
+#   Key "aider" created (id 3f1c9a2b).
 #
 #     dk_7c0e…   ← shown once; dario keeps only a hash
 #
-dario keys create bob --seat=bobs-max --models=claude-sonnet-5,claude-haiku*
+dario keys create zed --seat=work-max --models=claude-sonnet-5,claude-haiku*
 dario keys create ci --expires=30d
 dario keys list
 ```
 
-Give each person their key as the API key of whatever they point at dario
+Give each tool its own key, as the API key it sends to dario
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, a `Bearer` header — both wire shapes,
 both headers). Nothing else changes: the root `DARIO_API_KEY` keeps working
 beside the named keys, and a running proxy sees a new, rotated or revoked key
@@ -46,7 +46,7 @@ models and expiry, and the old secret stops at once; `dario keys remove
 
 ## Default effort
 
-`dario keys create alice --effort=low`, or `dario keys effort alice low` on an
+`dario keys create aider --effort=low`, or `dario keys effort aider low` on an
 existing key (`--clear` to remove it), sets the effort the key's requests run
 at when they name none themselves. Resolution per request, first match wins:
 
@@ -78,8 +78,8 @@ column; `GET /admin/keys` and `dario keys --json` carry `effort`.
 
 ## Budgets
 
-`dario keys create alice --budget=$5/day --budget-tokens=2M/day` — or
-`dario keys budget alice --budget=$5/day` on an existing key, `--clear` to
+`dario keys create aider --budget=5/day --budget-tokens=2M/day`, or
+`dario keys budget aider --budget=5/day` on an existing key, `--clear` to
 remove it — caps what a key may use **per UTC day**:
 
 - **`--budget=$5/day`**: the API-equivalent price of the key's traffic, the
@@ -114,7 +114,7 @@ with today's use; `GET /metrics` exports `dario_key_budget_usd_per_day`,
 
 Budgets are **read from the ledger**. With the ledger off (`--no-ledger`,
 `DARIO_LEDGER=0`) there is nothing to read; the proxy says so at startup
-(`budgets on alice are NOT enforced`) and the key is served as if it had none.
+(`budgets on aider are NOT enforced`) and the key is served as if it had none.
 Over HTTP: `budget_usd_per_day` / `budget_tokens_per_day` on
 `POST /admin/keys`, and `POST /admin/keys/<name>/budget` with the same
 fields (an empty body clears), audited as `key_budget`.
@@ -122,7 +122,7 @@ fields (an empty body clears), audited as `key_budget`.
 
 ## Transcripts
 
-`dario keys transcript alice on` keeps what that key's requests said and what came back, one private file per request under `~/.dario/transcripts`. `off` stops it. `dario keys list` shows `kept` in the TEXT column for an armed key.
+`dario keys transcript aider on` keeps what that key's requests said and what came back, one private file per request under `~/.dario/transcripts`. `off` stops it. `dario keys list` shows `kept` in the TEXT column for an armed key.
 
 - Only a key armed by name is kept. A client cannot arm it, and the root key is never kept.
 - A record is served for 48 hours, read or not, and its file goes at the next hourly cleanup, so a file can sit up to an hour past that. Cleanup needs a running proxy: a stopped proxy removes nothing until it starts, and it cleans up as it starts. Turning a key off changes none of this for what is already there.
@@ -241,11 +241,11 @@ the same file is editable without shell access:
 ```bash
 curl -s -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys
 curl -s -X POST -H "authorization: Bearer $DARIO_ADMIN_TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"alice","seat":"work","models":["claude-sonnet-5"],"expires":"30d"}' \
+  -d '{"name":"aider","seat":"work","models":["claude-sonnet-5"],"expires":"30d"}' \
   http://localhost:3456/admin/keys
 # -> 201 { "key": { "id", "name", "status", "seat", "models", "expires", … }, "secret": "dk_…" }
-curl -s -X POST   -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys/alice/rotate
-curl -s -X DELETE -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys/alice
+curl -s -X POST   -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys/aider/rotate
+curl -s -X DELETE -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys/aider
 ```
 
 Every mutation is audited by key name; the secret appears in exactly one
