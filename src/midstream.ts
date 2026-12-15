@@ -445,6 +445,16 @@ export function buildResumeBody(
   const body: Record<string, unknown> = { ...clientBody, model: targetModel, stream: true };
   const messages = Array.isArray(clientBody.messages) ? [...(clientBody.messages as unknown[])] : [];
   if (partial.length > 0) {
+    // The rest of a JSON answer is not a whole one: held to the client's
+    // format, the model starts a second object, spliced onto the first.
+    delete body.response_format;
+    const output = clientBody.output_config;
+    if (output !== null && typeof output === 'object' && 'format' in output) {
+      const rest: Record<string, unknown> = { ...output };
+      delete rest.format;
+      if (Object.keys(rest).length > 0) body.output_config = rest;
+      else delete body.output_config;
+    }
     const notice = resumeNotice(anchorOf(partial));
     if (shape === 'anthropic') {
       messages.push({ role: 'assistant', content: [{ type: 'text', text: partial }] });

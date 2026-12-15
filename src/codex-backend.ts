@@ -920,6 +920,7 @@ const CHAT_COMPLETIONS_FIELD_TRANSLATIONS: Record<string, string> = {
   stream: 'stream',
   reasoning_effort: 'reasoning',
   prompt_cache_key: 'prompt_cache_key',
+  response_format: 'text',
   temperature: 'temperature',
   top_p: 'top_p',
   max_tokens: 'max_output_tokens',
@@ -1015,6 +1016,23 @@ export function toResponsesToolChoice(choice: unknown): unknown {
 }
 
 /**
+ * Translate a chat/completions `response_format` into the Responses `text.format`.
+ *
+ * A JSON schema sits under `json_schema` there and flat here. `strict` is
+ * always stated: left out, chat/completions means false, while this backend
+ * takes it as true and refuses a schema with an optional property (probed
+ * 2026-12-15). Plain text is the default and is not sent. Anything else goes as
+ * it is, for the backend to reject. Pure; exported for tests.
+ */
+export function toResponsesTextFormat(format: unknown): Record<string, unknown> | undefined {
+  if (format === null || typeof format !== 'object') return undefined;
+  const f = format as { type?: unknown; json_schema?: Record<string, unknown> | null };
+  if (f.type === 'text') return undefined;
+  if (f.type !== 'json_schema') return { ...f };
+  return { ...f.json_schema, type: 'json_schema', strict: f.json_schema?.strict === true };
+}
+
+/**
  * Translate an OpenAI chat/completions request body into a Responses request.
  *
  * - system messages collapse into `instructions` (Responses has no system role)
@@ -1099,6 +1117,15 @@ export function chatCompletionsToResponses(body: Record<string, unknown>): Recor
     out.max_output_tokens = body.max_completion_tokens ?? body.max_tokens;
   }
   if (body.reasoning_effort != null) out.reasoning = { effort: body.reasoning_effort };
+  const format = toResponsesTextFormat(body.response_format);
+  if (format) {
+    out.text = { format };
+    // The backend refuses JSON mode unless the word is in `input`, and does not
+    // look in `instructions`, where the system message that has it went.
+    if (format.type === 'json_object') {
+      input.unshift({ type: 'message', role: 'developer', content: 'Answer with a JSON object.' });
+    }
+  }
   // The public chat/completions API takes this field; a client that sets one
   // (a harness keying on its own conversation id) knows its prefix better
   // than any derivation here can.
@@ -1525,6 +1552,9 @@ export const CODEX_SUPPORTED_FIELDS: readonly string[] = [
   // Sent by the Codex CLI on every request (codex-rs ResponsesApiRequest), so
   // accepted by construction; see codexPromptCacheKey.
   'prompt_cache_key',
+  // `text.format`, the structured output setting: json_schema and json_object
+  // both accepted and applied, probed 2026-12-15.
+  'text',
 ];
 
 /** Drop every field this backend does not accept. Pure; exported for tests. */
