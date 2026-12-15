@@ -16,9 +16,9 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [6.29.10] - 2026-12-15
 
-- **The bundled Fable 5.2 system prompt is the one captured from Claude Code 2.1.347.** It is 6855 characters; the bundle held a 11176-character one. Requests for Fable 5.2 models built from the bundled template carry it.
 - **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.347.** It is 7098 characters; the bundle held a 6652-character one. Requests for Opus 5.5 models built from the bundled template carry it.
-- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+- **The bundled Fable 5.2 system prompt stays the 11176-character one.** The capture for Fable 5.2 in this rebake returned a 6855-character prompt that does not name Fable 5.2 and has neither the Fable 5.2 identity paragraph nor the "Finishing work" and "Memory, notes and feedback" sections, so it is not taken as the Fable 5.2 prompt.
+- **`_variantShapeHashes` remembers one more prompt shape each for Fable 5.2 and Opus 5.5:** the two captured for this release. A later capture of the 6855-character Fable 5.2 shape keeps the bundled prompt and is not reported as drift.
 
 ## [6.29.9] - 2026-12-14
 
