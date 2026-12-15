@@ -689,7 +689,10 @@ export async function loadCodexRouteLogin(
   if (!current || !sameCodexLogin(expected, current)) return null;
   const state = codexSeatStatus(current.alias, Date.now(), current);
   if ((!force || current.accessToken !== expected.accessToken) && !codexAccountNeedsRefresh(current)) {
-    if (!state.lastRefreshError) return current;
+    // A failed refresh holds a seat with an unexpired token back for the retry
+    // wait only. After it the token is sent again: the backend accepting it, or
+    // the refresh its next 401 asks for, is what ends the failure.
+    if (!state.lastRefreshError || state.refreshRetryInMs === 0) return current;
     throw new CodexCredentialsUnavailableError(current.alias, state.lastRefreshError);
   }
   const { credentials: fresh, committedFrom } = await refreshNow(current);

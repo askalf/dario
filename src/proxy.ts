@@ -6144,6 +6144,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // selectCodexAccountExcluding never returns a seat already in it.
             let served = false;
             let lastWire = scopedFollowUp ? { model: rawModel, effort: requestEffort } : initialWire;
+            // A chat body carries its effort itself: the forwarder's own effort
+            // parameter is for the Messages shape.
+            const codexChatBody = (model: string, effort: EffortValue | undefined): Buffer => {
+              const chatEffort = isOpenAI && typeof parsedBody?.reasoning_effort !== 'string' ? effortForCodex(effort) : undefined;
+              return model === rawModel && !chatEffort ? body : Buffer.from(JSON.stringify({
+                ...parsedBody, model, ...(chatEffort ? { reasoning_effort: chatEffort } : {}),
+              }));
+            };
             if (codexAvailable && codexCreds) {
               const placed = codexRoute && !codexRoute.pinned
                 ? commitCodexRoute(codexStickyKey, codexRoute.bound, codexCreds.alias, codexRoute.fromOrder)
@@ -6247,11 +6255,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 const slugs = updatedCatalog?.known ? updatedCatalog.slugs : retrySlugs;
                 if (current && remaining === 0 && (!retrying || retryModelFits(slugs))) {
                   if (!scopedFollowUp) lastWire = codexWireModel(requestedModel, slugs);
-                  const chatEffort = isOpenAI && typeof parsedBody?.reasoning_effort !== 'string'
-                    ? effortForCodex(lastWire.effort) : undefined;
-                  const wireBody = lastWire.model === rawModel && !chatEffort ? body : Buffer.from(JSON.stringify({
-                    ...parsedBody, model: lastWire.model, ...(chatEffort ? { reasoning_effort: chatEffort } : {}),
-                  }));
+                  const wireBody = codexChatBody(lastWire.model, lastWire.effort);
                   if (fallbackWireRefused(() => lastWire.model, retrying)) return;
                   if (retrying) console.log(`[dario] retrying codex request on ${codexSeat.alias} (started on ${initialAlias})`);
                   const priorDecline = decline;
@@ -6358,7 +6362,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 );
               } else {
                 await forwardToCodex(
-                  req, res, body, apiFallback, corsOrigin, SECURITY_HEADERS,
+                  req, res, codexChatBody(rawModel, requestEffort), apiFallback, corsOrigin, SECURITY_HEADERS,
                   upstreamTimeoutMs, verbose, isOpenAI ? 'openai' : 'anthropic',
                   codexFetch, false, apiOnDone, undefined,
                   effortForCodex(requestEffort ?? codexKeyEffort),
