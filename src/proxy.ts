@@ -5944,6 +5944,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const initialWire = codexWireModel(requestedModel, destinationModels);
           if (codexRoute?.owned && parsedBody) {
             rawModel = initialWire.model;
+            requestEffort = initialWire.effort ?? requestEffort;
             parsedBody.model = rawModel;
             body = Buffer.from(JSON.stringify(parsedBody));
             requestFamily = modelFamily(rawModel);

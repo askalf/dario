@@ -69,7 +69,7 @@ const apiStub = createServer((req, res) => {
     seen.api.push({
       url: req.url, auth: req.headers['authorization'],
       chatgptOnly: ['chatgpt-account-id', 'originator', 'openai-beta', 'session-id', 'thread-id', 'x-codex-routing-hint'].filter((h) => req.headers[h] !== undefined),
-      model: body?.model, stream: body?.stream, maxOut: body?.max_output_tokens,
+      model: body?.model, effort: body?.reasoning?.effort, stream: body?.stream, maxOut: body?.max_output_tokens,
       instructions: body?.instructions, first: Array.isArray(body?.input) ? body.input[0] : undefined,
       second: Array.isArray(body?.input) ? body.input[1] : undefined,
     });
@@ -196,6 +196,7 @@ header('a changed system prompt on the same conversation is logged as a changed 
 header('a stateless Responses-shape client is served the same way');
 {
   const r = await askResponses({
+    model: `${SLUG}:high`,
     store: false,
     tools: [{ type: 'function', name: 'look', parameters: { type: 'object', properties: {} } }],
     input: [
@@ -206,6 +207,8 @@ header('a stateless Responses-shape client is served the same way');
   });
   check('served by the API at /v1/responses', r.status === 200 && r.via === 'openai-api' && seen.api.at(-1)?.url === '/v1/responses', JSON.stringify(r).slice(0, 200));
   check('with the backend key', seen.api.at(-1)?.auth === `Bearer ${API_KEY}`, String(seen.api.at(-1)?.auth));
+  check('under the listed model, with the effort the suffix named', seen.api.at(-1)?.model === SLUG && seen.api.at(-1)?.effort === 'high',
+    JSON.stringify(seen.api.at(-1)));
 }
 
 header('a Responses request that may belong to a stored thread does not go to the API');
