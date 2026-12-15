@@ -125,7 +125,7 @@ for (const m of ['log', 'error', 'warn']) console[m] = (...a) => { log.push(a.ma
 const { startProxy } = await import('../dist/proxy.js');
 const start = async (opts) => {
   const port = await freePort();
-  await startProxy({ host: '127.0.0.1', port, noLiveCapture: true, pacingMinMs: 0, fetchImpl, ...opts });
+  await startProxy({ host: '127.0.0.1', port, pacingMinMs: 0, fetchImpl, ...opts, noLiveCapture: true });
   for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
   return async (model) => {
     const from = sent.length;

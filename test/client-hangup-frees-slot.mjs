@@ -36,8 +36,8 @@ const proxy = async ({ chunks = Infinity, ...opts } = {}) => {
   const up = { started: 0, aborted: 0, ended: 0 };
   const port = await freePort();
   await startProxy({
-    host: '127.0.0.1', port, noLiveCapture: true, upstreamApiKey: 'sk-ant-test-not-a-real-key', noClaudeAuth: true,
-    maxConcurrent: 1, upstreamTimeoutMs: UPSTREAM_TIMEOUT_MS, pacingMinMs: 0, ...opts,
+    host: '127.0.0.1', port, upstreamApiKey: 'sk-ant-test-not-a-real-key', noClaudeAuth: true,
+    maxConcurrent: 1, upstreamTimeoutMs: UPSTREAM_TIMEOUT_MS, pacingMinMs: 0, ...opts, noLiveCapture: true,
     fetchImpl: async (url, init) => {
       if (!String(url).includes('/v1/messages')) return new Response('{"data":[]}', { status: 200, headers: { 'content-type': 'application/json' } });
       const signal = init?.signal;
