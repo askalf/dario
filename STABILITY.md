@@ -24,7 +24,7 @@ Every public export in `src/index.ts` (the library surface), every documented CL
 
 - **Contract:** will be removed in the next major release. Stays functional with a runtime warning (logged once per process) pointing at the replacement.
 - **Use:** migrate away — we'll tell you what to migrate to.
-- **Examples:** `DARIO_MIN_INTERVAL_MS` (superseded by `DARIO_PACE_MIN_MS` in v3.24; still honored for backward compat).
+- **Examples:** `DARIO_MIN_INTERVAL_MS`, `DARIO_PACE_MIN_MS` and `DARIO_PACE_JITTER_MS` (use `--pace-min` and `--pace-jitter`, or the `pacingMinMs` and `pacingJitterMs` options of `startProxy`).
 
 ### Unmarked (internal)
 
@@ -91,7 +91,7 @@ All `@experimental` items graduate to `@stable` after at least one minor release
 
 ### `@deprecated`
 
-- **Env vars:** `DARIO_MIN_INTERVAL_MS` (superseded by `DARIO_PACE_MIN_MS` in v3.24)
+- **Env vars:** `DARIO_MIN_INTERVAL_MS` (since v3.24), `DARIO_PACE_MIN_MS` and `DARIO_PACE_JITTER_MS`. Use `--pace-min` and `--pace-jitter`, or the `pacingMinMs` and `pacingJitterMs` options of `startProxy`.
 
 ## Reporting a stability incident
 

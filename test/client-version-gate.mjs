@@ -92,6 +92,7 @@ console.error = (...args) => { gateLogs.push(args.join(' ')); };
 await startProxy({
   port: PORT,
   host: '127.0.0.1',
+  noLiveCapture: true,
   upstreamApiKey: 'sk-ant-test-not-a-real-key', // API-key mode: x-api-key upstream
   noClaudeAuth: true, // don't read or refresh the real OAuth pool for a unit test
   fetchImpl: fakeFetch,

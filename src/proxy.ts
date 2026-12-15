@@ -63,10 +63,10 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexSticky, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   previewCodexSeat,
-  setCodexRouting,
+  setCodexRouting, validateCodexRetrySeat,
 } from './codex-accounts.js';
 import { checkCodexIssuer, CodexResponseIssuers, codexPreviousResponseError, matchesCodexResponseIssuer } from './codex-response-issuer.js';
 import { codexUsageView, codexUsageFor, resolveCodexUsagePollMs } from './codex-usage.js';
@@ -283,6 +283,9 @@ function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | 
 //   logs) can read it without going through the registry. It's refreshed
 //   after every dispatch-path call that assigns a new id.
 let SESSION_ID: string = randomUUID();
+
+// The pace env deprecation notice is printed once per process.
+let _paceEnvWarned = false;
 const OS_NAME = platform === 'win32' ? 'Windows' : platform === 'darwin' ? 'MacOS' : 'Linux';
 
 // Claude Code device identity — required for Max plan billing classification.
@@ -1286,22 +1289,6 @@ interface ProxyOptions {
   strictTls?: boolean;      // Refuse to start unless under Bun ≥ JA3-verified floor (v3.23, direction #3; #813)
   pacingMinMs?: number;     // Minimum ms between requests (v3.24, direction #6 — default 500)
   pacingJitterMs?: number;  // Max uniform-random jitter added on top of pacingMinMs (v3.24 — default 0)
-  // Behavioral smoothing extension (post-response think time + session-start
-  // jitter). All defaults 0 = off — opt-in. Closes the temporal/behavioral
-  // axis that wire-fidelity work doesn't touch: response-length-correlated
-  // read time and per-session opening latency, both present in real CC
-  // traffic and absent in machine-paced agent loops.
-  thinkTimeBaseMs?: number;       // Constant ms added to every think-time sample
-  thinkTimePerTokenMs?: number;   // Additional ms per output token of the previous response
-  thinkTimeJitterMs?: number;     // Max uniform-random jitter added on top
-  thinkTimeMaxMs?: number;        // Upper bound on think time (default 30000)
-  sessionStartMinMs?: number;     // Floor on session-start delay
-  sessionStartJitterMs?: number;  // Max uniform-random jitter on session-start delay
-  // Single-knob behavioral preset (default off). When set, the resolvers
-  // for pacing / think-time / session-start fall through to non-zero
-  // stealth defaults instead of 0, simulating real-CC inter-arrival
-  // statistics. Explicit per-knob flags and env vars still win.
-  stealth?: boolean;
   drainOnClose?: boolean;   // Keep draining upstream after client disconnects (v3.25, direction #5 — default off)
   /**
    * Finish a streamed answer that dies mid-way from the other subscription
@@ -2885,52 +2872,26 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // in src/pacing.ts so the edge cases are unit-tested without timers.
   const {
     computePacingDelay,
+    deprecatedPaceEnv,
     resolvePacingConfig,
-    computeThinkTimeDelay,
-    resolveThinkTimeConfig,
-    computeSessionStartDelay,
-    resolveSessionStartConfig,
     PacingRegistry,
   } = await import('./pacing.js');
   // The governor's clocks, PER SEAT (v6.9.1, src/pacing.ts PacingRegistry):
-  // when a seat's last request started (the inter-request floor) and when its
-  // last 2xx response completed with how many output tokens (think-time).
+  // when a seat's last request started (the inter-request floor).
   // One clock for the whole proxy used to pace every seat against every
   // other, so a pool moved at one seat's speed. API-key mode is one seat.
   const pacingClocks = new PacingRegistry();
-  // --stealth toggles the behavioral-stealth preset across all three
-  // pacing layers (pace, think-time, session-start). When on, each
-  // resolver's zero-default flips to its stealth preset; explicit flags
-  // and env vars still win.
-  const stealth = Boolean(opts.stealth);
   const pacingCfg = resolvePacingConfig({
     minGapMs: opts.pacingMinMs,
     jitterMs: opts.pacingJitterMs,
-    stealth,
   });
-  const thinkTimeCfg = resolveThinkTimeConfig({
-    baseMs: opts.thinkTimeBaseMs,
-    perTokenMs: opts.thinkTimePerTokenMs,
-    jitterMs: opts.thinkTimeJitterMs,
-    maxMs: opts.thinkTimeMaxMs,
-    stealth,
-  });
-  const sessionStartCfg = resolveSessionStartConfig({
-    minMs: opts.sessionStartMinMs,
-    jitterMs: opts.sessionStartJitterMs,
-    stealth,
-  });
-  const thinkTimeEnabled = thinkTimeCfg.baseMs > 0 || thinkTimeCfg.perTokenMs > 0 || thinkTimeCfg.jitterMs > 0;
-  const sessionStartEnabled = sessionStartCfg.minMs > 0 || sessionStartCfg.jitterMs > 0;
+  const paceEnv = deprecatedPaceEnv(process.env);
+  if (paceEnv.length > 0 && !_paceEnvWarned) {
+    _paceEnvWarned = true;
+    console.warn(`[dario] ${paceEnv.join(', ')}: deprecated, to be removed in the next major release. Any valid pace value from a flag, config.json (500 and 0 by default) or a startProxy option is used instead. Set --pace-min and --pace-jitter, pacing.minMs and pacing.jitterMs in config.json, or pacingMinMs and pacingJitterMs.`);
+  }
   if (verbose) {
-    if (stealth) console.log('[dario] stealth: behavioral-stealth preset active (pace+think+session-start defaults non-zero)');
     console.log(`[dario] pacing: min=${pacingCfg.minGapMs}ms jitter=${pacingCfg.jitterMs}ms (per seat)`);
-    if (thinkTimeEnabled) {
-      console.log(`[dario] think-time: base=${thinkTimeCfg.baseMs}ms perToken=${thinkTimeCfg.perTokenMs}ms jitter=${thinkTimeCfg.jitterMs}ms max=${thinkTimeCfg.maxMs}ms`);
-    }
-    if (sessionStartEnabled) {
-      console.log(`[dario] session-start: min=${sessionStartCfg.minMs}ms jitter=${sessionStartCfg.jitterMs}ms`);
-    }
   }
 
   // Stream-consumption replay (v3.25, direction #5). When on, a client
@@ -3278,6 +3239,42 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     }).catch(() => { /* a status read must never fail a request */ });
   };
 
+  const writeUnavailableCodexRetry = (
+    res: ServerResponse,
+    shape: 'openai' | 'anthropic',
+    decline: CodexDecline | null,
+  ): number => {
+    if (res.destroyed || res.writableEnded) return 499;
+    const limited = decline?.status === 429;
+    const status = limited ? 429 : 503;
+    console.log(`[dario] codex retry unavailable; returning ${limited ? 429 : 503}`);
+    const retryAfter = limited && decline.retryAfter && decline.retryAfterMs !== null
+      ? { 'retry-after': decline.retryAfter }
+      : {};
+    const error = limited
+      ? { type: 'rate_limit_error', message: 'The ChatGPT seat is rate-limited.' }
+      : { type: 'upstream_unavailable', message: 'The ChatGPT backend is unavailable.' };
+    res.writeHead(status, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, ...retryAfter });
+    res.end(JSON.stringify(shape === 'anthropic' ? { type: 'error', error } : { error }));
+    return status;
+  };
+
+  const writeExhaustedCodexRetry = (
+    res: ServerResponse,
+    shape: 'openai' | 'anthropic',
+    decline: CodexDecline,
+  ): true => {
+    const status = writeUnavailableCodexRetry(res, shape, decline);
+    decline.report?.(status);
+    return true;
+  };
+
+  const retryCodexSeat = async (seat: CodexAccountCredentials): Promise<CodexAccountCredentials | null> => {
+    const current = await validateCodexRetrySeat(seat);
+    if (!current) console.log(`[dario] codex seat ${seat.alias} unavailable before retry; skipping`);
+    return current;
+  };
+
   /** What the row of a codex request needs from the request handler. */
   interface CodexReportContext {
     consumer: string | undefined;
@@ -3408,8 +3405,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // that reaches the subscription twice lands on the same seat both times,
     // so the second turn reads the prefix the first one paid to create.
     const stickyKey = codexKeyFor(req, codexStickyKeyForBody(body));
-    const stored = await selectCodexAccount(undefined, { stickyKey }).catch(() => null);
-    if (!stored) return false;
+    const pick = await pickCodexAccount(undefined, { stickyKey }).catch(() => null);
+    if (!pick) return false;
+    const stored = pick.account;
     let seat: CodexAccountCredentials | null;
     try {
       seat = await getFreshCodexAccount(stored);
@@ -3449,11 +3447,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         if (!candidate) return null;
         let peerSlugs = peekCodexModelSlugs(candidate.alias);
         if (!peerSlugs && allows) {
-          const fresh = await getFreshCodexAccount(candidate).catch(() => null);
+          const fresh = await retryCodexSeat(candidate);
           peerSlugs = fresh ? await getCodexModelSlugs(fresh).catch(() => null) : null;
-          if (!peerSlugs || peerSlugs.length === 0) { skipped.add(candidate.alias); continue; }
+          if (fresh && peerSlugs?.length && pickCodexFallback(fallbackModels, peerSlugs, allows)) return fresh;
+        } else if (!peerSlugs || pickCodexFallback(fallbackModels, peerSlugs, allows)) {
+          return candidate;
         }
-        if (!peerSlugs || pickCodexFallback(fallbackModels, peerSlugs, allows)) return candidate;
         skipped.add(candidate.alias);
       }
     };
@@ -3470,25 +3469,42 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // nextFallbackPeer never returns one already in it.
     const tried = new Set<string>();
     let served = false;
+    let firstAttemptAlias: string | undefined;
+    let decline: CodexDecline | null = null;
+    const captureDecline = (info: CodexDecline): void => {
+      decline = info;
+      codexOnDecline(info);
+    };
     while (seat) {
       tried.add(seat.alias);
+      const initialAlias = firstAttemptAlias;
+      if (initialAlias !== undefined) {
+        const current = await retryCodexSeat(seat);
+        if (!current) { seat = await nextFallbackPeer(tried); continue; }
+        seat = current;
+      }
       const slugs = await getCodexModelSlugs(seat).catch(() => [] as string[]);
       const fallbackPick = pickCodexFallback(fallbackModels, slugs, allows);
-      // Resolved BEFORE the attempt: it decides whether this attempt may defer,
-      // and becomes the seat to retry on if it declines.
       const peer = await nextFallbackPeer(tried);
       if (!fallbackPick) {
-        // This seat lists none of the fallback models. That used to end the
-        // attempt outright; a peer may still list one.
-        if (!peer) return false;
-        seat = await getFreshCodexAccount(peer).catch(() => peer);
+        seat = peer && initialAlias === undefined ? await getFreshCodexAccount(peer).catch(() => peer) : peer;
         continue;
       }
       const fallbackModel = fallbackPick.model;
       const fallbackBody = buildPoolFallbackBody(body, fallbackModel);
       if (!fallbackBody) return false;
-      // The body as built, at the send: under a key's allowlist its model must be one the key allows.
       if (allows) { const w = wireModelOf(fallbackBody); if (w.length === 0 || !allows(w)) return false; }
+      if (initialAlias !== undefined) {
+        const current = await retryCodexSeat(seat);
+        if (!current) { seat = peer; continue; }
+        seat = current;
+        console.log(`[dario] retrying codex fallback on ${seat.alias} (started on ${initialAlias})`);
+      }
+      firstAttemptAlias ??= seat.alias;
+      const priorDecline = decline;
+      let retryAuthUnavailable = false;
+      const acceptedAlias = seat.alias;
+      decline = null;
       const reqNo = requestCount;
       console.log(`[dario] #${reqNo} ${why} → codex account ${seat.alias} as ${fallbackModel}`);
       requestCount++;
@@ -3504,7 +3520,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // one when the seat named none. The client's own model is the Claude
         // one, which this request never reached.
         (o) => onDone({ ...o, model: o.model || fallbackModel }, reqNo),
-        codexOnDecline,
+        captureDecline,
         // The mirror of the Claude side (dario#1161): an operator who writes
         // `--pool-fallback=gpt-5.6-terra:high` is choosing the effort the
         // failover runs at, so the entry's own suffix reaches the request rather
@@ -3512,15 +3528,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         effortForCodex(fallbackPick.effort),
         undefined,
         timing,
+        undefined,
+        initialAlias !== undefined ? {
+          onAuthUnavailable: () => {
+            retryAuthUnavailable = true;
+            return writeUnavailableCodexRetry(res, shape, priorDecline);
+          },
+          onAccepted: () => rebindCodexStickyIfUnchanged(stickyKey, pick.stickyRevision, acceptedAlias),
+        } : undefined,
       );
-      if (served || !peer) break;
-      console.log(`[dario] codex seat ${seat.alias} declined — retrying this fallback on ${peer.alias}`);
-      // The conversation follows the request. Its binding still names the seat
-      // that just declined; leaving it there would send the next turn back to a
-      // cooling seat and re-pick from scratch.
-      rebindCodexSticky(stickyKey, peer.alias);
-      seat = await getFreshCodexAccount(peer).catch(() => peer);
+      if (retryAuthUnavailable) return true;
+      if (served) break;
+      seat = peer;
     }
+    if (!served && !hasNextOption && decline) return writeExhaustedCodexRetry(res, shape, decline);
     if (served) {
       providerCooldowns.clear('codex');
     }
@@ -5833,6 +5854,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // be swapped for a less busy one when the request forwards.
           let codexFromOrder = false;
           let codexBinding: symbol | null = null;
+          let codexStickyRevision: symbol | null = null;
           const acceptsCodex = forcedProvider === null || forcedProvider === 'codex';
           const issuer = acceptsCodex ? rememberedIssuer : undefined;
           const lookupMessage = issuer?.identity.verified
@@ -5863,6 +5885,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             const pick = await pickCodexAccount(undefined, { stickyKey: codexStickyKey });
             codexFromOrder = pick?.fromOrder ?? false;
             codexBinding = pick?.binding ?? null;
+            codexStickyRevision = pick?.stickyRevision ?? null;
             stored = pick?.account ?? await soonestCodexSeat();
           }
           const checkIssuer = codexScope ? checkCodexIssuer(codexScope, lookupMessage) : undefined;
@@ -6124,33 +6147,30 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   codexClaim.backToRouted();
                 }
               }
-              while (codexSeat) {
-                codexTried.add(codexSeat.alias);
-                // Resolved BEFORE the attempt: it decides whether this attempt may
-                // defer, and becomes the seat to retry on if it declines.
-                // A peer that demonstrably does not list this model cannot serve it;
-                // trying it would trade a 429 for a 400. peek is the cached read, so
-                // this never costs an upstream call — an unknown list still gets a try.
-                //
-                // Scanning rather than testing one candidate: with mixed model
-                // availability across seats, the alphabetically-next peer may be the
-                // one that cannot serve this model while a later one can. Stopping at
-                // the first incompatible candidate left `codexPeer` null and abandoned
-                // a usable seat — with no Claude fallback the declining seat's 429 went
-                // straight to the client (caught in review of #1288). `peerTried` is
-                // seeded from `codexTried` and grows every pass, so this terminates.
-                let codexPeer: CodexAccountCredentials | null = null;
+              let decline: CodexDecline | null = null;
+              const captureDecline = (info: CodexDecline): void => {
+                decline = info;
+                codexOnDecline(info);
+              };
+              const codexRes = isResponses ? rawRes : res;
+              const codexShape = isOpenAI || isResponses ? 'openai' : 'anthropic';
+              const initialAlias = codexSeat.alias;
+              const stickyRevision = codexClaim.settledRevision ?? codexStickyRevision;
+              const nextCodexPeer = async (): Promise<CodexAccountCredentials | null> => {
                 const peerTried = new Set(codexTried);
                 while (!scopedFollowUp) {
                   const candidate = await selectCodexAccountExcluding(peerTried).catch(() => null);
-                  if (!candidate) break;
+                  if (!candidate) return null;
                   const peerSlugs = rawModel ? peekCodexModelSlugs(candidate.alias) : null;
-                  if (!peerSlugs || isCodexModel(rawModel!, peerSlugs)) {
-                    codexPeer = candidate;
-                    break;
-                  }
+                  if (!peerSlugs || isCodexModel(rawModel!, peerSlugs)) return candidate;
                   peerTried.add(candidate.alias);
                 }
+                return null;
+              };
+              while (codexSeat) {
+                const retrying = codexTried.size > 0;
+                codexTried.add(codexSeat.alias);
+                const codexPeer = await nextCodexPeer();
                 // A Responses client on a ChatGPT-subscription model: the backend speaks
                 // that shape natively, so the body goes through as written (model
                 // resolved) and the SSE comes back untouched — no round trip through the
@@ -6167,6 +6187,23 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 // The forwarders count the request against its seat from here, so
                 // the hold placed at the pick is dropped: counted once, not twice.
                 codexClaim?.release();
+                if (retrying) {
+                  const current = await retryCodexSeat(codexSeat);
+                  if (!current) { codexSeat = codexPeer; continue; }
+                  codexSeat = current;
+                  console.log(`[dario] retrying codex request on ${codexSeat.alias} (started on ${initialAlias})`);
+                }
+                const priorDecline = decline;
+                let retryAuthUnavailable = false;
+                const acceptedAlias = codexSeat.alias;
+                const retryPeer = retrying ? {
+                  onAuthUnavailable: () => {
+                    retryAuthUnavailable = true;
+                    return writeUnavailableCodexRetry(codexRes, codexShape, priorDecline);
+                  },
+                  onAccepted: () => rebindCodexStickyIfUnchanged(codexStickyKey, stickyRevision, acceptedAlias),
+                } : undefined;
+                decline = null;
                 if (isResponses && responsesBodyRaw) {
                   served = await forwardResponsesToCodex(
                     // The body as written, plus `reasoning.effort` from the model-name
@@ -6174,12 +6211,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     rawRes, withResponsesEffort({ ...responsesBodyRaw, model: rawModel }, effortForCodex(requestEffort ?? keyDefaultEffort)),
                     codexSeat, corsOrigin, SECURITY_HEADERS,
                     upstreamTimeoutMs, verbose, codexFetch, codexOnDone,
-                    codexOnDecline, seatsMayDecline || codexPeer !== null,
+                    captureDecline, seatsMayDecline || codexPeer !== null,
                     { queueMs, arrivedAt },
                     {
                       checkIssuer,
                       noteResponse: (id, credentials) => responseIssuers.note(id, credentials, responsePrincipal),
                     },
+                    retryPeer,
                   );
                 } else {
                   served = await forwardToCodex(
@@ -6187,7 +6225,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     upstreamTimeoutMs, verbose, isOpenAI ? 'openai' : 'anthropic',
                     codexFetch, seatsMayDecline || codexPeer !== null,
                     codexOnDone,
-                    codexOnDecline,
+                    captureDecline,
                     // dario#1260 — the effort named by the model-name suffix stripped
                     // above, else the named key's default unless the client's thinking
                     // budget already picks one. Undefined for every request that has
@@ -6196,15 +6234,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     codexGuard,
                     { queueMs, arrivedAt },
                     checkIssuer,
+                    retryPeer,
                   );
                 }
-                if (served || !codexPeer) break;
-                console.log(`[dario] codex seat ${codexSeat.alias} declined — retrying this request on ${codexPeer.alias}`);
-                // The conversation follows the request. Its binding still names
-                // the seat that just declined; leaving it there would send the
-                // next turn back to a cooling seat and re-pick from scratch.
-                rebindCodexSticky(codexStickyKey, codexPeer.alias);
-                codexSeat = await getFreshCodexAccount(codexPeer).catch(() => codexPeer);
+                if (retryAuthUnavailable) return;
+                if (served) break;
+                codexSeat = codexPeer;
+              }
+              if (!served && !seatsMayDecline && decline) {
+                writeExhaustedCodexRetry(codexRes, codexShape, decline);
+                return;
               }
             }
             if (served) {
@@ -7047,33 +7086,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       }
 
-      // Rate governor — prevent inhuman request cadence. See src/pacing.ts
-      // for the pure delay calculators. Three layers, all defaults preserve
-      // v3.37.20 behaviour:
-      //   1. pacingDelay      — floor on inter-request distance (always on,
-      //                         500ms default since v3.24).
-      //   2. thinkTimeDelay   — post-response read-time, proportional to
-      //                         the previous response's output tokens.
-      //                         Opt-in via --think-time-* flags.
-      //   3. sessionStartDelay — one-shot startup latency on the first
-      //                          request of a session (lastResponseTime===0).
-      //                          Opt-in via --session-start-* flags.
-      // We take the max because each layer enforces an independent floor
-      // — waiting longer satisfies all of them, so we never need to sum.
+      // Rate governor: a floor on the distance between two requests to one
+      // seat (500ms by default since v3.24), plus the optional jitter on it.
+      // See src/pacing.ts for the pure delay calculator.
       // The clocks are the selected seat's. A mid-flight failover to a peer
       // (below) does not re-pace on the peer: the retry is the rare path, and
       // holding it for a floor would stack a second wait on a request that
       // has already been refused once.
       const seatClock = pacingClocks.seat(accountKeyNow());
       const nowForPacing = Date.now();
-      const pacingDelay = computePacingDelay(nowForPacing, seatClock.lastRequestTime, pacingCfg);
-      const thinkDelay = thinkTimeEnabled
-        ? computeThinkTimeDelay(nowForPacing, seatClock.lastResponseTime, seatClock.lastResponseTokens, thinkTimeCfg)
-        : 0;
-      const sessionStartDelay = (sessionStartEnabled && seatClock.lastResponseTime === 0 && seatClock.lastRequestTime === 0)
-        ? computeSessionStartDelay(sessionStartCfg)
-        : 0;
-      const totalDelay = Math.max(pacingDelay, thinkDelay, sessionStartDelay);
+      const totalDelay = computePacingDelay(nowForPacing, seatClock.lastRequestTime, pacingCfg);
       if (totalDelay > 0) {
         pacingMs += totalDelay;
         await new Promise(r => setTimeout(r, clampTimerMs(totalDelay)));
@@ -8074,14 +8096,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           if (!upstreamAbort.signal.aborted) upstreamAbort.abort();
         }
         if (guard) await guard.finish(); else res.end();
-        // Stamp the response-completion timestamp + token count so the
-        // next request's think-time delay can model human read time.
-        // Only on 2xx — error responses don't represent content the user
-        // would read, and using their (often zero) output_tokens would
-        // pin think time to baseMs+jitter on the next request needlessly.
-        if (upstream.status >= 200 && upstream.status < 300) {
-          pacingClocks.noteResponse(accountKeyNow(),Date.now(), streamOutputTokens);
-        }
         {
           const rl = poolAccount?.rateLimit ?? parseRateLimits(upstream.headers);
           analytics.record({
@@ -8154,14 +8168,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           bufferedThinkingDrops = thinkingDropsFrom(parsed);
           bufferedUsage = Analytics.parseUsage(parsed);
         } catch { /* malformed body — log without usage */ }
-
-        // Stamp response-completion state for the next request's think-time
-        // delay. Same 2xx-only rule as the streaming path. Falls back to 0
-        // tokens when the body wasn't JSON or had no usage block — base +
-        // jitter still apply but the per-token component is 0.
-        if (upstream.status >= 200 && upstream.status < 300) {
-          pacingClocks.noteResponse(accountKeyNow(),Date.now(), bufferedUsage?.outputTokens ?? 0);
-        }
 
         if (bufferedUsage) {
           try {
