@@ -136,12 +136,12 @@ run into its own timeout.
 
 ## Pacing
 
-| Variable | Flag | Default |
+| Flag | `config.json` | Default |
 |---|---|---|
-| `DARIO_PACE_MIN_MS` | `--pace-min=MS` | `500` |
-| `DARIO_PACE_JITTER_MS` | `--pace-jitter=MS` | `0` |
+| `--pace-min=MS` | `pacing.minMs` | `500` |
+| `--pace-jitter=MS` | `pacing.jitterMs` | `0` |
 
-The gap is kept per seat. `DARIO_STEALTH` (`--stealth`) and the think-time and session-start settings (`DARIO_THINK_TIME_*`, `DARIO_SESSION_START_*` and their flags) are no longer used. When one is still set, dario prints one warning at startup and otherwise ignores it.
+The gap is kept per seat. `DARIO_STEALTH` (`--stealth`) and the think-time and session-start settings (`DARIO_THINK_TIME_*`, `DARIO_SESSION_START_*` and their flags) are no longer used. A value that would have switched one on is named in one warning at startup and otherwise ignored; a delay set to 0 or the think-time cap on its own switched nothing on, so it is not named.
 
 ## Pool and routing
 

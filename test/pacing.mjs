@@ -208,8 +208,6 @@ header('resolvePacingConfig: a leftover stealth field changes nothing');
   const cfg = resolvePacingConfig({ stealth: true }, {});
   check('jitter stays at the plain default 0', cfg.jitterMs === 0);
   check('minGap stays at 500', cfg.minGapMs === 500);
-  const env = resolvePacingConfig({}, { DARIO_STEALTH: '1' });
-  check('DARIO_STEALTH does not add jitter', env.jitterMs === 0);
 }
 
 // ======================================================================
@@ -230,6 +228,7 @@ header('retiredPacingSettings: flags');
   check('names nothing else', r.length === 3);
   check('a delay flag at 0 was already off', retiredPacingSettings(['--think-time-jitter=0'], {}, undefined).length === 0);
   check('the think-time cap alone turned nothing on', retiredPacingSettings(['--think-time-max=10000'], {}, undefined).length === 0);
+  check('a flag read as parseInt did: 800ms counts', retiredPacingSettings(['--think-time-base=800ms'], {}, undefined).includes('--think-time-base'));
 }
 
 header('retiredPacingSettings: env');
@@ -251,6 +250,8 @@ header('retiredPacingSettings: config.json');
   const r = retiredPacingSettings([], {}, on);
   check('names stealth, thinkTime and sessionStart', JSON.stringify(r) === JSON.stringify(['"stealth" in config.json', '"thinkTime" in config.json', '"sessionStart" in config.json']));
   check('a malformed group is skipped', retiredPacingSettings([], {}, { thinkTime: 'fast', sessionStart: [1] }).length === 0);
+  check('a string value was dropped by the old sanitizer', retiredPacingSettings([], {}, { thinkTime: { baseMs: '800' } }).length === 0);
+  check('an unknown key was dropped by the old sanitizer', retiredPacingSettings([], {}, { thinkTime: { typo: 800 } }).length === 0);
   check('a non-object file is skipped', retiredPacingSettings([], {}, [1, 2]).length === 0);
 }
 

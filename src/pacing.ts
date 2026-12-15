@@ -126,8 +126,12 @@ export function retiredPacingSettings(
   file: unknown,
 ): string[] {
   const found: string[] = [];
-  const positive = (v: unknown): boolean => {
-    const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v.trim()) : NaN;
+  // Read each source the way it used to be read: parseInt for flags and
+  // env (so `800ms` counted as 800), and only numbers under the keys the
+  // config sanitizer knew for config.json.
+  const positive = (v: string | undefined): boolean => {
+    if (v === undefined) return false;
+    const n = parseInt(v, 10);
     return Number.isFinite(n) && n > 0;
   };
   if (args.includes('--stealth')) found.push('--stealth');
@@ -143,11 +147,13 @@ export function retiredPacingSettings(
   if (typeof file === 'object' && file !== null && !Array.isArray(file)) {
     const cfg = file as Record<string, unknown>;
     if (cfg.stealth === true) found.push('"stealth" in config.json');
-    for (const group of ['thinkTime', 'sessionStart']) {
+    // maxMs was only a cap on the think-time delay; on its own it turned nothing on.
+    const groups: [string, string[]][] = [['thinkTime', ['baseMs', 'perTokenMs', 'jitterMs']], ['sessionStart', ['minMs', 'jitterMs']]];
+    for (const [group, keys] of groups) {
       const g = cfg[group];
       if (typeof g !== 'object' || g === null || Array.isArray(g)) continue;
-      // maxMs was only a cap on the think-time delay; on its own it turned nothing on.
-      if (Object.entries(g).some(([k, v]) => k !== 'maxMs' && positive(v))) found.push(`"${group}" in config.json`);
+      const vals = g as Record<string, unknown>;
+      if (keys.some((k) => typeof vals[k] === 'number' && (vals[k] as number) > 0)) found.push(`"${group}" in config.json`);
     }
   }
   return found;

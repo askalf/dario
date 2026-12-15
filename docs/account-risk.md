@@ -5,7 +5,7 @@ The most common question about dario, and it deserves a straight answer: **I can
 **What dario does:**
 
 - **Runs entirely on your machine.** Your subscription token never touches my servers or anyone else's; requests go straight from your computer to Anthropic.
-- **Authenticates as you, with your own Claude login**, the same OAuth credential Claude Code itself uses. It uses no one else's account and shares nothing. It does make each request look like one from Claude Code: the request shape always, and with `--strict-tls` the TLS handshake too.
+- **Authenticates as you, with your own Claude login**, the same OAuth credential Claude Code itself uses. It uses no one else's account and shares nothing. It does make each request look like one from Claude Code: the request shape always, and `--strict-tls` refuses to start unless the TLS handshake would match too.
 - **Doesn't modify your account, billing, or subscription settings.**
 - **Sends requests in the shape the official client sends them**, rebuilt from your own installed binary, not spoofed from a hardcoded fake.
 - **Reports nothing, anywhere.** No telemetry, no analytics, nothing phones home; [verifiable in the source](../README.md#trust--transparency), which is the point of keeping it small enough to audit.

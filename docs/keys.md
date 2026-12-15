@@ -78,8 +78,8 @@ column; `GET /admin/keys` and `dario keys --json` carry `effort`.
 
 ## Budgets
 
-`dario keys create aider --budget=$5/day --budget-tokens=2M/day`, or
-`dario keys budget aider --budget=$5/day` on an existing key, `--clear` to
+`dario keys create aider --budget=5/day --budget-tokens=2M/day`, or
+`dario keys budget aider --budget=5/day` on an existing key, `--clear` to
 remove it — caps what a key may use **per UTC day**:
 
 - **`--budget=$5/day`**: the API-equivalent price of the key's traffic, the
