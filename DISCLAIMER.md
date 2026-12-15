@@ -41,7 +41,7 @@ Where liability cannot be fully excluded under applicable law, it is limited to 
 
 dario is an **independent, unofficial, third-party project**. It is:
 
-- **not affiliated with, endorsed by, sponsored by, or in any way officially connected to** Anthropic PBC, OpenAI OpenCorp, Google LLC, Groq Inc., OpenRouter, Cursor, Continue, Aider, Cline, Zed, OpenHands, Nous Research, or any other company, product, or service mentioned in the documentation, source code, or test fixtures
+- **not affiliated with, endorsed by, sponsored by, or in any way officially connected to** Anthropic PBC, OpenAI OpenCorp, Google LLC, Groq Inc., OpenRouter, Grok Build (formerly Cursor), Continue, Aider, Cline, Zed, OpenHands, Nous Research, or any other company, product, or service mentioned in the documentation, source code, or test fixtures
 - **not an official client, SDK, integration, or partner** of any of the above
 - **not authorized to speak on behalf of** any of the above
 

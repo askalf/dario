@@ -42,7 +42,7 @@ dario proxy                                     # terminal 1
 cloudflared tunnel --url http://localhost:3456   # terminal 2 → https://<random>.trycloudflare.com
 ```
 
-In **Grok Build Settings** → **Models**: enable **Override OpenAI Base URL** with `https://<random>.trycloudflare.com/v1`, key `dario`, and add models as `anthropic:opus` / `anthropic:sonnet` / `anthropic:haiku`. The `anthropic:` prefix routes to the Claude backend without the `claude-` substring that makes the app switch to a tool format the OpenAI path can't parse, and it dodges the collision with the app's built-in names. Use **Agent** mode (<kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>I</kbd>); Chat sends no tools. Treat the tunnel URL as a credential. Full walkthrough with every gotcha, written under the old name: [agent-compat.md#cursor](integrations/agent-compat.md#cursor).
+In **Grok Build Settings** → **Models**: enable **Override OpenAI Base URL** with `https://<random>.trycloudflare.com/v1`, key `dario`, and add models as `anthropic:opus` / `anthropic:sonnet` / `anthropic:haiku`. The `anthropic:` prefix routes to the Claude backend without the `claude-` substring that makes the app switch to a tool format the OpenAI path can't parse, and it dodges the collision with the app's built-in names. Use **Agent** mode (<kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>I</kbd>); Chat sends no tools. Treat the tunnel URL as a credential. Full walkthrough with every gotcha: [agent-compat.md#grok-build](integrations/agent-compat.md#grok-build).
 
 When it does not work, the message tells you which step:
 

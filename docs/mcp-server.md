@@ -1,6 +1,6 @@
 # dario as MCP server (v3.27)
 
-`dario mcp` turns dario itself into a **stdio JSON-RPC 2.0 MCP server**. Claude Desktop, Cursor, Zed, any MCP-aware editor can introspect dario's state without leaving the editor.
+`dario mcp` turns dario itself into a **stdio JSON-RPC 2.0 MCP server**. Claude Desktop, Grok Build (formerly Cursor), Zed, any MCP-aware editor can introspect dario's state without leaving the editor.
 
 ```bash
 dario mcp        # spawns the MCP server on stdin/stdout — wire it up to your MCP client

@@ -12,7 +12,7 @@ Status legend:
 | Tool | Protocol | Routes via | Status | Setup |
 |---|---|---|---|---|
 | **Claude Code** | Anthropic Messages | Claude backend | ✅ Working | Default — what dario was built around. `dario login`, `dario proxy`, no per-tool config. |
-| **Cursor** (BYOK Custom OpenAI) | Anthropic Messages | Claude backend | ✅ Working | Cloudflared tunnel + `anthropic:` model prefix + Agent mode. Long form: [`agent-compat.md#cursor`](./agent-compat.md#cursor). |
+| **Grok Build**, formerly Cursor (BYOK Custom OpenAI) | OpenAI Chat Completions | Claude backend | ✅ Working | Cloudflared tunnel + `anthropic:` model prefix + Agent mode. Long form: [`agent-compat.md#grok-build`](./agent-compat.md#grok-build). |
 | **Continue.dev** | Anthropic / OpenAI | Either | ✅ Working | [`agent-compat.md#continuedev`](./agent-compat.md#continuedev) |
 | **Aider** | Anthropic / OpenAI | Either | ✅ Working | [`agent-compat.md#aider`](./agent-compat.md#aider) |
 | **Cline / Roo Code / Kilo Code** | Anthropic (text-tool) | Claude backend | ✅ Working | Auto-flips into preserve-tools mode via system-prompt identity markers. [`agent-compat.md#cline--roo-code--kilo-code`](./agent-compat.md#cline--roo-code--kilo-code) |
@@ -39,7 +39,7 @@ If an Inferred entry doesn't work for you, the failure is almost always upstream
 
 - A "tested at version vX.Y.Z" column — the matrix is moment-in-time, not historical.
 - Performance characteristics (latency, throughput) — see the per-tool walkthroughs.
-- Per-tool feature matrices (does Cursor's BYOK pass `tools`? does Cline's text-tool mode survive `--system-prompt=partial`? etc) — those live in the long-form docs.
+- Per-tool feature matrices (does Grok Build's BYOK pass `tools`? does Cline's text-tool mode survive `--system-prompt=partial`? etc); those live in the long-form docs.
 
 ## Adding a tool to this matrix
 

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>dario: every AI tool on the subscriptions you already pay for</title>
-<meta name="description" content="dario is one local endpoint that routes Claude Code, Cursor, Aider, Cline, Codex CLI, the SDKs and any tool with a base URL through the Claude and ChatGPT plans you already pay for. Seats first, then the fallback chain you configure: the other plan on a 429, a metered key only as the last rung. A ledger of who paid for what. Zero runtime dependencies, nothing phones home.">
+<meta name="description" content="dario is one local endpoint that routes Claude Code, Grok Build (formerly Cursor), Aider, Cline, Codex CLI, the SDKs and any tool with a base URL through the Claude and ChatGPT plans you already pay for. Seats first, then the fallback chain you configure: the other plan on a 429, a metered key only as the last rung. A ledger of who paid for what. Zero runtime dependencies, nothing phones home.">
 <link rel="canonical" href="https://askalf.github.io/dario/">
 <meta name="theme-color" content="#0a0a0f" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -161,7 +161,7 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
       <div>
         <div class="eyebrow">One local endpoint · every AI tool you own · who paid for what</div>
         <h1 style="margin-top:12px">Your Claude and ChatGPT subscriptions each live inside their own apps. dario makes them work <em>everywhere</em>, and keeps the receipt.</h1>
-        <p class="lede">Point Claude Code, Cursor, Aider, Cline, Codex CLI, the SDKs and anything with a base-URL setting at <code>localhost:3456</code>. Each request goes to a seat with headroom; with a fallback chain the other plan takes it when one hits its window; and the ledger prices every request at API rates so you can see what each plan absorbed.</p>
+        <p class="lede">Point Claude Code, Aider, Cline, Codex CLI, the SDKs and anything else that calls a base URL from your machine at <code>localhost:3456</code>. Grok Build (formerly Cursor) calls from its own servers, so it <a href="tools/cursor/">connects through an HTTPS tunnel</a>. Each request goes to a seat with headroom; with a fallback chain the other plan takes it when one hits its window; and the ledger prices every request at API rates so you can see what each plan absorbed.</p>
         <div class="cta">
           <a class="btn primary" href="#start">Start in 60 seconds</a>
           <a class="btn" href="https://github.com/askalf/dario">Source on GitHub</a>
@@ -187,7 +187,7 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
       </div>
     </div>
     <div class="hero-art">
-      <img class="art" src="art/hero.jpg" alt="Every AI tool you own, the subscriptions you already pay for. Claude Code, Cursor, Cline, Aider, Codex CLI and the Agent SDK send requests to dario at localhost:3456, which forwards each one to your Claude plan or your ChatGPT plan and, with a fallback chain configured, fails over between them on a 429.">
+      <img class="art" src="art/hero.jpg" alt="Every AI tool you own, the subscriptions you already pay for. Claude Code, Cline, Aider, Codex CLI and the Agent SDK send requests to dario at localhost:3456, and Grok Build reaches it through an HTTPS tunnel. dario forwards each one to your Claude plan or your ChatGPT plan and, with a fallback chain configured, fails over between them on a 429.">
     </div>
   </div>
 </section>
@@ -210,7 +210,7 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
     <p class="sub" style="margin-top:18px">Works with every tool that honors those variables or has a Base URL field. <a href="tools/">Per-tool setup</a>, with the gotchas each one has:</p>
     <div class="chips">
       <a class="chip" href="tools/claude-code/">Claude Code</a>
-      <a class="chip" href="tools/cursor/">Cursor</a>
+      <a class="chip" href="tools/cursor/">Grok Build</a>
       <a class="chip" href="tools/aider/">Aider</a>
       <a class="chip" href="tools/cline-roo-kilo/">Cline · Roo Code · Kilo Code</a>
       <a class="chip" href="tools/continue-dev/">Continue.dev</a>
@@ -256,7 +256,7 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
         <div class="body"><h3>Many seats, one endpoint</h3><p>Per-model headroom routing, a session-sticky prompt cache and in-flight 429 failover across every seat you hold. New conversations go to the seat with the most headroom; <code>fill-first</code>, <code>expiring-first</code> and <code>headroom-by-plan</code> are a flag away.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/pool-keys-and-analytics.md">The pool</a></div>
       </div>
       <div class="card art-card">
-        <img class="art" src="art/overage.jpg" alt="dario halted: the lines from Claude Code, Cursor, Cline, Aider and the Agent SDK are cut at a red barrier after the Claude plan returned a response tagged overage." loading="lazy">
+        <img class="art" src="art/overage.jpg" alt="dario halted: the lines from Claude Code, Grok Build, Cline, Aider and the Agent SDK are cut at a red barrier after the Claude plan returned a response tagged overage." loading="lazy">
         <div class="body"><h3>Stops before it costs you</h3><p>The overage guard halts the proxy the moment a response bills outside your subscription, and tells you why. Resume from the dashboard, the API or the CLI.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/guardrails.md">Guardrails</a></div>
       </div>
       <div class="card art-card">
@@ -335,7 +335,7 @@ cd $(npm root -g)/@askalf/dario &amp;&amp; npm ls --production</pre></div>
     <div class="eyebrow">Reference</div>
     <h2>The docs</h2>
     <ul class="docs">
-      <li><a href="tools/">Per-tool setup</a>: Codex CLI, Claude Code, Cursor, Cline / Roo / Kilo, Aider, Continue, Zed, OpenHands, OpenClaw, the SDKs, curl, Docker (<a href="https://github.com/askalf/dario/blob/master/docs/tools.md">the source doc</a>)</li>
+      <li><a href="tools/">Per-tool setup</a>: Codex CLI, Claude Code, Grok Build, Cline / Roo / Kilo, Aider, Continue, Zed, OpenHands, OpenClaw, the SDKs, curl, Docker (<a href="https://github.com/askalf/dario/blob/master/docs/tools.md">the source doc</a>)</li>
       <li><a href="https://github.com/askalf/dario/blob/master/docs/routing.md">Routing and the model lineup</a></li>
       <li><a href="https://github.com/askalf/dario/blob/master/docs/two-plans.md">Two plans</a>: your ChatGPT plan on both endpoints, failover between subscriptions, shadow compare</li>
       <li><a href="https://github.com/askalf/dario/blob/master/docs/pool-keys-and-analytics.md">Seats, keys and analytics</a>: the pool, named keys and budgets, the TUI, the ledger, <code>/metrics</code></li>
