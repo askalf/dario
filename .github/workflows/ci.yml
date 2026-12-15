@@ -201,7 +201,7 @@ jobs:
       # for our own pull requests: they skip steps of validate-package-json, and most skip the image
       # smoke. It is this job's word that it reads nothing another job made (askalf/ci#320).
       - id: tree
-        uses: askalf/ci/actions/tree-tested@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
+        uses: askalf/ci/actions/tree-tested@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-15, askalf/ci#320
         with:
           same-on-pull-request: true
           evidence: job
@@ -249,7 +249,7 @@ jobs:
       # for our own pull requests: they skip steps of validate-package-json, and most skip the image
       # smoke. It is this job's word that it reads nothing another job made (askalf/ci#320).
       - id: tree
-        uses: askalf/ci/actions/tree-tested@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
+        uses: askalf/ci/actions/tree-tested@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-15, askalf/ci#320
         with:
           same-on-pull-request: true
           evidence: job
