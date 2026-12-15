@@ -936,6 +936,51 @@ header('unsupported params never reach the Codex backend (dario#1144)');
 }
 
 
+header('structured output reaches the Codex backend as text.format');
+{
+  // What the live backend does with each form (2026-12-15): strict left out is
+  // taken as true, and a schema with an optional property is then a 400; a
+  // missing name is a 400; JSON mode needs the word "json" in `input`, and one
+  // in `instructions` does not count.
+  const schema = { type: 'object', properties: { number: { type: 'integer' }, note: { type: 'string' } }, required: ['number'], additionalProperties: false };
+  const send = async (shape, extra) => {
+    const sent = {};
+    await forwardToCodex({}, fakeRes(), Buffer.from(JSON.stringify({ model: 'gpt-5.6-sol', max_tokens: 200, messages: [{ role: 'user', content: 'Invoice 881.' }], ...extra })),
+      CREDS, '*', {}, 5000, false, shape, fakeUpstream(TEXT_STREAM, sent));
+    return sent.body;
+  };
+  const chat = (response_format, messages) => send('openai', { response_format, ...(messages ? { messages } : {}) });
+
+  const strict = await chat({ type: 'json_schema', json_schema: { name: 'invoice', description: 'One invoice.', strict: true, schema } });
+  check('chat: json_schema goes out flat, strict as the client set it',
+    JSON.stringify(strict.text) === JSON.stringify({ format: { type: 'json_schema', name: 'invoice', description: 'One invoice.', strict: true, schema } }), strict.text);
+  for (const [name, value] of [['left out', undefined], ['null', null], ['false', false]]) {
+    const b = await chat({ type: 'json_schema', json_schema: { name: 'invoice', schema, strict: value } });
+    check(`chat: strict ${name} is stated as false`, b.text?.format?.strict === false && b.text.format.name === 'invoice', b.text);
+  }
+  check('chat: a schema request gets no extra message', strict.input.length === 1 && strict.input[0].role === 'user', strict.input);
+
+  const json = await chat({ type: 'json_object' }, [{ role: 'system', content: 'Answer as JSON.' }, { role: 'user', content: 'Invoice 881.' }]);
+  check('chat: json_object goes out as it is', JSON.stringify(json.text) === '{"format":{"type":"json_object"}}', json.text);
+  check('chat: and the word the backend looks for is in the input, ahead of the conversation',
+    json.input.length === 2 && json.input[0].role === 'developer' && /json/i.test(json.input[0].content) && json.input[1].role === 'user', json.input);
+  check('chat: the system prompt stays in the instructions', json.instructions === 'Answer as JSON.', json.instructions);
+
+  for (const f of [undefined, null, 'json', { type: 'text' }]) {
+    const b = await chat(f);
+    check(`chat: response_format ${JSON.stringify(f)} sends no text field`, !('text' in b) && b.input.length === 1, b.text);
+  }
+  const unknown = await chat({ type: 'grammar', grammar: 'x' });
+  check('chat: a type dario does not know is left for the backend to refuse', JSON.stringify(unknown.text) === '{"format":{"type":"grammar","grammar":"x"}}', unknown.text);
+
+  const ant = await send('anthropic', { output_config: { effort: 'low', format: { type: 'json_schema', schema } } });
+  check('anthropic: output_config.format goes out named and not strict',
+    JSON.stringify(ant.text) === JSON.stringify({ format: { type: 'json_schema', name: 'response', strict: false, schema } }), ant.text);
+  const plain = await send('anthropic', { output_config: { effort: 'low' } });
+  check('anthropic: an output_config without a format sends no text field', !('text' in plain), plain.text);
+}
+
+
 header('verbose reports fields that are translated and THEN scrubbed');
 {
   // The diagnostic has to answer "did this reach Codex", not "did the
@@ -955,10 +1000,10 @@ header('verbose reports fields that are translated and THEN scrubbed');
     console.log = realLog;
   }
   const dropped = new Set(lines.map(l => l.split('dropping unsupported chat field ')[1]).filter(Boolean));
-  for (const f of ['temperature', 'top_p', 'max_tokens', 'max_completion_tokens', 'response_format']) {
+  for (const f of ['temperature', 'top_p', 'max_tokens', 'max_completion_tokens']) {
     check(`verbose reports ${f} as dropped`, dropped.has(f));
   }
-  for (const f of ['model', 'messages', 'stream', 'tools', 'tool_choice', 'reasoning_effort']) {
+  for (const f of ['model', 'messages', 'stream', 'tools', 'tool_choice', 'reasoning_effort', 'response_format']) {
     check(`verbose stays quiet about ${f} (it really does reach Codex)`, !dropped.has(f));
   }
   check('chatFieldReachesCodex agrees with the scrub allowlist',

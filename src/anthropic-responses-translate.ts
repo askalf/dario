@@ -145,6 +145,7 @@ export interface AnthropicRequest {
   stream?: boolean;
   thinking?: AnthropicThinkingConfig;
   metadata?: { user_id?: string | null };
+  output_config?: { format?: { type?: string; schema?: unknown } | null };
 }
 
 export type AnthropicStopReason =
@@ -313,6 +314,8 @@ export interface ResponsesRequest {
   top_p?: number;
   stream?: boolean;
   store?: boolean;
+  /** Structured output: the JSON schema the answer follows. */
+  text?: { format: { type: 'json_schema'; name: string; strict: boolean; schema: unknown } };
   /** Routing hint for the backend's prompt cache; see `codexPromptCacheKey`. */
   prompt_cache_key?: string;
 }
@@ -819,6 +822,14 @@ export function anthropicToResponsesRequest(
   if (!effort) {
     if (typeof body.temperature === 'number') out.temperature = body.temperature;
     if (typeof body.top_p === 'number') out.top_p = body.top_p;
+  }
+
+  // The Responses API requires a name, which Anthropic's format does not have.
+  // Not strict, for the reason given at the tools above: Anthropic's schemas
+  // may have optional properties, which strict refuses.
+  const format = body.output_config?.format;
+  if (format?.type === 'json_schema') {
+    out.text = { format: { type: 'json_schema', name: 'response', strict: false, schema: format.schema } };
   }
 
   if (body.stream === true) out.stream = true;
