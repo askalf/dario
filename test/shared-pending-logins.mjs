@@ -37,6 +37,16 @@ function check(name, cond, detail) {
 }
 function header(n) { console.log(`\n=== ${n} ===`); }
 
+/**
+ * One of two overlapping completions went through and the other was refused. The loser finds the login
+ * claimed (410). On codex it can also find the seat the winner has just stored, which is looked up before
+ * the claim (409).
+ */
+function oneCompleted(engine, x, y) {
+  const [first, second] = [x.status, y.status].sort();
+  return first === 200 && (second === 410 || (engine === 'codex' && second === 409));
+}
+
 const MIN = 60_000;
 const LOCK_TOKEN = 'lock-secret';
 const ADMIN_TOKEN = 'admin-secret';
@@ -549,7 +559,7 @@ async function scenario(name, make) {
     serviceDown = false;
     let before = exchanges.length;
     let [x, y] = await Promise.all([finish(A, alias, 'code-a'), finish(A, alias, 'code-a')]);
-    check(`${engine}: a login kept on this instance alone: one 200, one 410`, [x.status, y.status].sort().join() === '200,410', [x.status, y.status].join());
+    check(`${engine}: a login kept on this instance alone: one 200, one refused`, oneCompleted(engine, x, y), [x.status, y.status].join());
     check(`${engine}: one exchange`, exchanges.length === before + 1);
     secrets.add(exchanges.at(-1)?.verifier);
 
@@ -559,7 +569,7 @@ async function scenario(name, make) {
     before = exchanges.length;
     [x, y] = await Promise.all([finish(A, `${alias}-b`, 'code-b'), finish(A, `${alias}-b`, 'code-b')]);
     serviceDown = false;
-    check(`${engine}: on the local copy while the service is down: one 200, one 410`, [x.status, y.status].sort().join() === '200,410', [x.status, y.status].join());
+    check(`${engine}: on the local copy while the service is down: one 200, one refused`, oneCompleted(engine, x, y), [x.status, y.status].join());
     check(`${engine}: one exchange`, exchanges.length === before + 1);
     secrets.add(exchanges.at(-1)?.verifier);
     await raw(`/logins/${engine}/${alias}-b/remove`, { state: authParam(s2, 'state') });
@@ -725,7 +735,7 @@ async function scenario(name, make) {
       failRemove = true;
       const [x, y] = await Promise.all([finish(A, alias, 'code-f'), finish(A, alias, 'code-f')]);
       failRemove = false;
-      check(`${engine}: removes failing: one 200, one 410`, [x.status, y.status].sort().join() === '200,410', [x.status, y.status].join());
+      check(`${engine}: removes failing: one 200, one refused`, oneCompleted(engine, x, y), [x.status, y.status].join());
       check(`${engine}: one exchange`, exchanges.length === before + 1);
       secrets.add(exchanges.at(-1)?.verifier);
       await raw(`/logins/${engine}/${alias}/remove`, { state: authParam(st, 'state') });
@@ -823,7 +833,7 @@ async function offScenario() {
     await begin(A, alias);
     const before = exchanges.length;
     const [x, y] = await Promise.all([finish(A, alias, 'code-d'), finish(A, alias, 'code-d')]);
-    check(`${engine}: overlapping completions: one 200, one 410`, [x.status, y.status].sort().join() === '200,410', [x.status, y.status].join());
+    check(`${engine}: overlapping completions: one 200, one refused`, oneCompleted(engine, x, y), [x.status, y.status].join());
     check(`${engine}: one exchange`, exchanges.length === before + 1);
   }
   check('the service was never called', serviceCalls === 0);
