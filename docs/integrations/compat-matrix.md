@@ -39,7 +39,7 @@ If an Inferred entry doesn't work for you, the failure is almost always upstream
 
 - A "tested at version vX.Y.Z" column — the matrix is moment-in-time, not historical.
 - Performance characteristics (latency, throughput) — see the per-tool walkthroughs.
-- Per-tool feature matrices (does Grok Build's BYOK pass `tools`? does Cline's text-tool mode survive `--system-prompt=partial`? etc) — those live in the long-form docs.
+- Per-tool feature matrices (does Grok Build's BYOK pass `tools`? does Cline's text-tool mode survive `--system-prompt=partial`? etc); those live in the long-form docs.
 
 ## Adding a tool to this matrix
 

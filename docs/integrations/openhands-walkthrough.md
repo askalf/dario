@@ -249,7 +249,7 @@ dario doctor --usage   # claim=five_hour (subscription) ✓
 
 ## Related guides
 
-- [`agent-compat.md`](./agent-compat.md) — short setup snippets for every other agent dario supports (Grok Build, Continue, Aider, Cline, Zed, GitHub Copilot, etc.)
+- [`agent-compat.md`](./agent-compat.md): short setup snippets for every other agent dario supports (Grok Build, Continue, Aider, Cline, Zed, GitHub Copilot, etc.)
 - [`multi-account-pool.md`](./multi-account-pool.md) — adding 2+ Claude accounts to extend rate limits
 - [`commands.md`](./commands.md) — full dario CLI reference
 - [`faq.md`](./faq.md) — common dario questions independent of which agent you're running
