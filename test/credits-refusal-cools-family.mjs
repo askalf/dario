@@ -97,6 +97,12 @@ header('the pool: what stays as it was');
   check('any other 429 without a window still rests the whole seat', !isAccountEligible(pool.get('b'), Date.now(), 'opus') && !isAccountEligible(pool.get('b')));
   seat(pool, 'a', { grantedAt: Date.now() });
   check('a new sign-in under the alias starts clean', pool.select('fable')?.alias === 'a');
+  const both = new AccountPool();
+  seat(both, 'pro');
+  both.markRejected('pro', read(CREDITS_429), 'fable');
+  both.markRejected('pro', read({ 'retry-after': '17' }), 'opus');
+  const waits = ['fable', 'opus'].map((family) => both.parkedUntil(Date.now(), family) - Date.now());
+  check('a seat held by both limits states the later end', waits[0] > 50_000 && waits[1] > 0 && waits[1] <= 17_000, waits);
 }
 
 // ── the real proxy, one Pro seat ───────────────────────────────────────
@@ -116,7 +122,7 @@ const fetchImpl = async (url, init) => {
   }
   const { model } = JSON.parse(Buffer.from(init.body).toString());
   sent.push(model);
-  return /fable/.test(model)
+  return /fable|opus-4-8/.test(model)
     ? new Response(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Usage credits are required for this model.', details: { error_code: 'credits_required' } } }), { status: 429, headers: { 'content-type': 'application/json', ...CREDITS_429 } })
     : new Response(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 1 } }), { status: 200, headers: { 'content-type': 'application/json', ...OK_200 } });
 };
@@ -127,9 +133,9 @@ const start = async (opts) => {
   const port = await freePort();
   await startProxy({ host: '127.0.0.1', port, pacingMinMs: 0, fetchImpl, ...opts, noLiveCapture: true });
   for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
-  return async (model) => {
+  return async (model, path = '/v1/messages') => {
     const from = sent.length;
-    const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }) });
+    const r = await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }) });
     return { status: r.status, marker: r.headers.get('x-dario-family-fallback'), model: (await r.json()).model, sent: sent.slice(from) };
   };
 };
@@ -151,6 +157,20 @@ header('the proxy without one: only Fable is refused');
   check('Fable gets its 429', fable.status === 429, fable);
   const haiku = await ask('claude-haiku-5-5');
   check('Haiku is served by the seat right after', haiku.status === 200 && haiku.sent.join() === 'claude-haiku-5-5', haiku);
+}
+
+header('the model that goes out is the one that rests, not the one the client named');
+{
+  const ask = await start({ model: 'claude-fable-5-2', fastModel: 'claude-haiku-5-5' });
+  const first = await ask('claude-sonnet-5-5');
+  check('a forced --model=fable is refused upstream once', first.status === 429 && first.sent.join() === 'claude-fable-5-2', first);
+  const second = await ask('claude-sonnet-5-5');
+  check('the next request under it is answered locally', second.status === 429 && second.sent.length === 0, second);
+  const fast = await ask('claude-haiku-5-5');
+  check('a request --fast-model takes is still served', fast.status === 200 && fast.sent.join() === 'claude-haiku-5-5', fast);
+  const askPlain = await start({});
+  const mapped = [await askPlain('gpt-5.4', '/v1/chat/completions'), await askPlain('gpt-5.4', '/v1/chat/completions')];
+  check('an OpenAI name mapped to a Claude model rests that model\'s family', mapped[0].sent.join() === 'claude-opus-4-8' && mapped[1].status === 429 && mapped[1].sent.length === 0, mapped);
 }
 
 out(`\ncredits-refusal-cools-family: ${pass} passed, ${fail} failed`);

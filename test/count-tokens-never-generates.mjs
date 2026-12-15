@@ -82,9 +82,9 @@ const start = async () => {
     },
   });
   for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await sleep(100); } }
-  return async (path, model) => {
+  return async (path, model, headers = {}) => {
     const r = await fetch(`http://127.0.0.1:${port}${path}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify({ model, ...(path.endsWith('count_tokens') ? {} : { max_tokens: 16 }), messages: [{ role: 'user', content: 'hi' }] }),
     });
     return { status: r.status, retryAfter: r.headers.get('retry-after'), marker: r.headers.get('x-dario-pool-fallback'), body: await r.json().catch(() => null) };
@@ -97,6 +97,9 @@ const call = await start();
 {
   const r = await call(COUNT, 'claude-sonnet-5');
   check('200 with input_tokens', r.status === 200 && r.body?.input_tokens === 9, r);
+  const c = await call(COUNT, 'claude-sonnet-5', { 'x-dario-compare': SLUG });
+  await sleep(500);
+  check('x-dario-compare runs no comparison beside it', c.status === 200 && c.body?.input_tokens === 9 && generations === 0, [c, generations]);
 }
 
 header('the seat is refused on the count itself');

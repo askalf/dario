@@ -1766,19 +1766,23 @@ export class AccountPool {
     // 429 again (dario#1264 review). An auth cool-down or an expired token
     // still does NOT count — those are not rate limits and must not be
     // reported, or cooled, as if they were.
-    const until = all.map((a): number | null => {
+    const seatUntil = (a: PoolAccount): number | null => {
       if (isParkedInLiveWindow(a, now, family)) {
         return familyParkedOnBuckets(a.rateLimit, family, now)
           ? (a.rateLimit.parkedBucketsUntil ?? a.rateLimit.reset * 1000)
           : a.rateLimit.reset * 1000;
       }
       if (isCoolingAfterRejection(a, now)) return a.rateLimit.cooldownUntil ?? now;
-      const familyUntil = familyCoolingUntil(a, family, now);
-      if (familyUntil !== null) return familyUntil;
       if (this.hardHeadroomFloor && isAccountEligible(a, now, family)) {
         return floorParkedUntil(a.rateLimit, family, this.headroomFloors, now);
       }
       return null;
+    };
+    // A seat can be held by its own limit and by the family's credits at once: the later end counts.
+    const until = all.map((a): number | null => {
+      const seat = seatUntil(a);
+      const credits = familyCoolingUntil(a, family, now);
+      return seat === null || credits === null ? seat ?? credits : Math.max(seat, credits);
     });
     return until.every((reset): reset is number => reset !== null) ? Math.min(...until) : null;
   }

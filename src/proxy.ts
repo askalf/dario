@@ -4583,10 +4583,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // before that point they remain at their initial values, which is
     // also exactly what we want to log on early-failure paths.
     let requestModel = '';
-    // The Claude family the pool is asked to serve, known once the body's
-    // model is read (before `selectPoolAccount()` runs): a seat parked on a
-    // per-model bucket is off for that family only, so selection, the key's
-    // preferred seat and the all-parked answer all ask with it.
+    // The Claude family the pool is asked to serve: that of the model the
+    // request goes out as, set before `selectPoolAccount()` runs. A seat parked
+    // on a per-model bucket is off for that family only, so selection, the
+    // key's preferred seat and the all-parked answer all ask with it.
     let requestFamily: string | null = null;
     let detectedClientForLog: string | undefined;
     let preserveToolsEffective: boolean = Boolean(opts.preserveTools);
@@ -5749,12 +5749,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           ? keyDefaultEffort : undefined;
 
       // Never beside a request held to Anthropic: the comparison is a ChatGPT
-      // generation of the same prompt.
+      // generation of the same prompt. Nor beside a token count, which has no
+      // answer to compare.
       const compareAsked = readCompareTarget(req.headers as unknown as Record<string, unknown>);
       if (compareAsked && anthropicOnly !== null) {
         console.log(`[dario] #${requestCount} compare vs ${compareAsked} skipped: ${ccOnlyExemption} passed claude-code-only on Anthropic alone`);
       }
-      const compareTarget = anthropicOnly === null ? compareAsked : null;
+      const compareTarget = anthropicOnly === null && !isCountTokens ? compareAsked : null;
       if (compareTarget && previousResponseId === null) {
         const compareShape = isOpenAI ? ('openai' as const) : ('anthropic' as const);
         // Snapshot the body NOW. `body` is reassigned later by the codex→Claude
@@ -5827,7 +5828,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       if (body.length > 0) {
         try {
           let rawModel = String(parsedBody?.model ?? '');
-          requestFamily = modelFamily(rawModel);
           // A `/v1/responses` request that may belong to a stored thread: one
           // that names `previous_response_id`, and one that does not set
           // `store: false` and so may be named by a later request. Load has no
@@ -5956,7 +5956,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             requestEffort = initialWire.effort ?? requestEffort;
             parsedBody.model = rawModel;
             body = Buffer.from(JSON.stringify(parsedBody));
-            requestFamily = modelFamily(rawModel);
           }
           const requestPoolFallbackModels = selectPoolFallbackModels(poolFallbackSpec, rawModel);
           const requestPoolFallbackModel = requestPoolFallbackModels[0] ?? null;
@@ -6553,6 +6552,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // legitimately empty Claude pool, and the empty-pool 503 used to answer
       // codex-bound requests before the adapter was ever consulted.
       //
+      // It is asked for the family a refusal will be recorded against:
+      // a server-wide --model or --fast-model replaces the client's model when
+      // the body is built below, and so does the OpenAI name map.
+      let clientModel = '';
+      try {
+        clientModel = String(((parsedBody ?? JSON.parse(body.toString())) as { model?: unknown }).model ?? '');
+      } catch { /* not JSON: no family */ }
+      requestFamily = modelFamily(selectModelOverride(clientModel, modelOverride, fastModelOverride)
+        ?? ((isOpenAI && OPENAI_MODEL_MAP[clientModel]) || clientModel));
+
       // Family fallback first (see family-fallback.ts): a request for a family
       // every seat is parked on, Fable once its included credit is spent, is
       // re-pointed at the configured model of a family the pool can serve, so
@@ -6560,12 +6569,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // as the codex-unavailable path above: `body` rebuilt, `parsedBody`
       // dropped so the Claude path cannot send the old model.
       if (familyFallback.size > 0 && !upstreamApiKey && !pinnedAccount && !modelOverride && !fastModelOverride && pool.size > 0) {
-        let fromModel = '';
-        try {
-          fromModel = String(((parsedBody ?? JSON.parse(body.toString())) as { model?: unknown }).model ?? '');
-        } catch { /* not JSON: nothing to re-point */ }
         const now = Date.now();
-        const toModel = fromModel ? familyFallbackModel(familyFallback, fromModel, {
+        const toModel = clientModel ? familyFallbackModel(familyFallback, clientModel, {
           parked: (f) => pool.familyRateLimited(f, now),
           servable: (f) => pool.canServe(f, now),
           allows: fallbackPolicy?.claude,
@@ -6575,8 +6580,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           body = Buffer.from(swapped);
           parsedBody = null;
           requestFamily = modelFamily(toModel);
-          res.setHeader('x-dario-family-fallback', fromModel);
-          console.log(`[dario] #${requestCount} every seat is parked for ${fromModel} -> served as ${toModel} (family fallback)`);
+          res.setHeader('x-dario-family-fallback', clientModel);
+          console.log(`[dario] #${requestCount} every seat is parked for ${clientModel} -> served as ${toModel} (family fallback)`);
         }
       }
       if (!selectPoolAccount()) return;
