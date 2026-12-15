@@ -14,6 +14,13 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.30.5] - 2026-12-15
+
+- **Claude Code 2.1.348 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.347.
+- **The bundled `Workflow` tool definition changed.** Its description moved with the capture from Claude Code 2.1.348.
+- **The bundled template is labelled Claude Code 2.1.348.** It was labelled 2.1.347. Its `user-agent` value is `claude-cli/2.1.348 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
 ## [6.30.4] - 2026-12-15
 
 - **The bundled `Bash` and `Read` tool definitions changed.** With the capture from Claude Code 2.1.347: `Bash` (description) and `Read` (description).
