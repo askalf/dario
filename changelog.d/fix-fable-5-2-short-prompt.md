@@ -1,0 +1,1 @@
+- **Fable 5.2 requests carry the system prompt Claude Code sends now.** Claude Code 2.1.348 sends Fable 5.2 a 6855-character prompt, and dario still sent the earlier 11176-character one. The shorter prompt has no paragraph naming the model and no "Finishing work" or "Memory, notes and feedback" section. Requests from Claude Code itself keep the prompt they arrive with, as before.
