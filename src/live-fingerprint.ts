@@ -265,8 +265,8 @@ export interface VariantFamily {
  * invariants. Without either, the bundle must hold a variant.
  */
 export const VARIANT_FAMILIES: readonly VariantFamily[] = [
-  // Fable's prompt names the model version ("This iteration of Claude is
-  // Claude Fable 5.2"), so each version is captured on its own. The version
+  // Fable's prompt can name the model version ("This iteration of Claude is
+  // Claude Fable 5.1"), so each version is captured on its own. The version
   // is bounded like `-5` below: a dated claude-fable-5-20260601 is Fable 5,
   // not Fable 5.2.
   { key: 'fable-5-2', captureModel: 'claude-fable-5-2', matches: (m) => /fable-5-2(?!\d)/.test(m), within: 'fable' },
