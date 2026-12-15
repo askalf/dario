@@ -1,0 +1,193 @@
+import {
+  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexStickyAliasFor, CodexCredentialsUnavailableError,
+  listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, loadCodexRouteLogin, orderCodexSeats, type CodexAccountCredentials,
+} from './codex-accounts.js';
+import { cachedCodexCatalog, carryCodexCatalog, getCodexModelSlugs, isCodexModel, prewarmCodexCatalog } from './codex-backend.js';
+import { sameCodexLogin } from './codex-identity.js';
+import { parseEffortSuffix } from './effort.js';
+
+export const CODEX_ROUTE_ATTEMPTS = 3;
+
+interface CatalogSeat {
+  account: CodexAccountCredentials;
+  slugs: readonly string[];
+  loaded?: CodexAccountCredentials;
+  unavailable?: CodexCredentialsUnavailableError;
+  changed?: boolean;
+}
+
+export interface CodexRoute {
+  owned: boolean;
+  catalog: readonly string[];
+  seat?: CatalogSeat;
+  creds?: CodexAccountCredentials;
+  unavailable?: CodexCredentialsUnavailableError;
+  retryAfterMs?: number;
+  ownershipUnknown?: boolean;
+  pinNoFit?: boolean;
+  fromOrder: boolean;
+  bound: string | null;
+  pinned: boolean;
+  sole: boolean;
+  warmAliases: ReadonlySet<string>;
+}
+
+async function loadCredentials(seat: CatalogSeat): Promise<CatalogSeat> {
+  if (seat.loaded || seat.unavailable || seat.changed) return seat;
+  try {
+    const loaded = await loadCodexRouteLogin(seat.account);
+    if (!loaded) return { ...seat, changed: true };
+    carryCodexCatalog(seat.account, loaded);
+    return { ...seat, account: loaded, loaded };
+  } catch (err) {
+    if (!(err instanceof CodexCredentialsUnavailableError)) throw err;
+    return { ...seat, unavailable: err };
+  }
+}
+
+async function discoverCatalog(account: CodexAccountCredentials): Promise<CatalogSeat> {
+  const { slugs, current } = cachedCodexCatalog(account);
+  const seat = { account, slugs };
+  if (current) return seat;
+  const loaded = await loadCredentials(seat);
+  return loaded.loaded
+    ? { ...loaded, slugs: await getCodexModelSlugs(loaded.loaded) }
+    : loaded;
+}
+
+export async function currentCodexDispatchCredentials(expected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
+  const current = await loadCodexAccount(expected.alias);
+  return current && sameCodexLogin(expected, current) && !codexAccountNeedsRefresh(current) ? current : null;
+}
+
+export function codexWireModel(model: string, slugs: readonly string[]) {
+  if (isCodexModel(model, slugs)) return { model };
+  const base = parseEffortSuffix(model);
+  return base.effort && isCodexModel(base.model, slugs) ? base : { model };
+}
+
+export function codexModelRank(model: string, slugs: readonly string[]): number {
+  if (isCodexModel(model, slugs)) return 2;
+  return codexWireModel(model, slugs).effort ? 1 : 0;
+}
+
+export async function resolveCodexRoute(
+  model: string,
+  stickyKey: string | null,
+  explicit: boolean,
+): Promise<CodexRoute | null> {
+  const accounts = orderCodexSeats(await loadAllCodexAccounts());
+  const bound = codexStickyAliasFor(stickyKey);
+  const pinned = accounts.find(({ alias }) => alias === process.env.DARIO_CODEX_ACCOUNT);
+  const warmAliases = new Set(accounts.filter((seat) => cachedCodexCatalog(seat).current).map(({ alias }) => alias));
+  const preferred = pinned ?? accounts.find(({ alias }) => alias === bound && !codexCooldownRemainingMs(alias))
+    ?? accounts.find(({ alias }) => !codexCooldownRemainingMs(alias));
+  const missing = accounts.filter((seat) => !warmAliases.has(seat.alias));
+  const settlesRoute = (seat: CodexAccountCredentials, slugs: readonly string[]): boolean => {
+    const rank = codexModelRank(model, slugs);
+    return rank === 2 || (rank > 0 && (seat.alias === bound || seat.alias === pinned?.alias));
+  };
+  const preferredReady = preferred && warmAliases.has(preferred.alias) && settlesRoute(preferred, cachedCodexCatalog(preferred).slugs);
+  if (!preferredReady) {
+    for (const seat of missing) {
+      if (seat.alias !== preferred?.alias) prewarmCodexCatalog(seat);
+    }
+  }
+  const primary = preferred && await discoverCatalog(preferred);
+  const ready = primary && settlesRoute(primary.account, primary.slugs) && !codexCooldownRemainingMs(primary.account.alias)
+    ? await loadCredentials(primary)
+    : undefined;
+  if (ready?.changed || primary?.changed) return null;
+  const others = accounts.filter((seat) => seat.alias !== preferred?.alias);
+  let peers: CatalogSeat[];
+  if (ready?.loaded && !codexCooldownRemainingMs(ready.account.alias)) {
+    for (const seat of missing) {
+      if (seat.alias !== preferred?.alias) prewarmCodexCatalog(seat);
+    }
+    peers = others.map((account) => ({ account, slugs: cachedCodexCatalog(account).slugs }));
+  } else {
+    peers = await Promise.all(others.map(discoverCatalog));
+  }
+  if (peers.some((seat) => seat.changed)) return null;
+  const byAlias = new Map(peers.map((seat) => [seat.account.alias, seat]));
+  if (primary) byAlias.set(primary.account.alias, ready ?? primary);
+  const seats = accounts.map(({ alias }) => byAlias.get(alias)!);
+  const catalog = [...new Set(seats.flatMap(({ slugs }) => slugs))];
+  const owned = seats.length > 0 && (explicit || codexModelRank(model, catalog) > 0);
+  const route = { owned, catalog, bound, warmAliases, pinned: pinned !== undefined, sole: accounts.length === 1, fromOrder: false };
+  if (!owned) {
+    const aliases = await listCodexAccountAliases();
+    const reread = await Promise.all(aliases.map((alias) => loadCodexAccount(alias)));
+    const current = reread.filter((account) => account !== null);
+    const snapshot = new Map(seats.map(({ account }) => [account.alias, account]));
+    if (current.length !== snapshot.size || current.some((account) => {
+      const consulted = snapshot.get(account.alias);
+      return !consulted || !sameCodexLogin(consulted, account);
+    })) return null;
+    const catalogs = seats.map((seat) => ({ seat, catalog: cachedCodexCatalog(seat.account) }));
+    if (catalogs.some(({ catalog }) => codexModelRank(model, catalog.slugs) > 0)) return null;
+    for (const { seat, catalog } of catalogs) {
+      if (!catalog.known && seat.unavailable) {
+        console.log(`[dario] codex account ${seat.account.alias} has no catalog and cannot load credentials; excluded from model ownership`);
+      }
+    }
+    return {
+      ...route,
+      seat: primary ?? seats[0],
+      ownershipUnknown: current.length !== aliases.length
+        || catalogs.some(({ seat, catalog }) => !catalog.known && !seat.unavailable),
+    };
+  }
+
+  const pin = pinned && byAlias.get(pinned.alias);
+  const matching = seats.filter(({ slugs }) => codexModelRank(model, slugs) > 0);
+  if (pin && codexModelRank(model, pin.slugs) === 0 && matching.length > 0) {
+    const current = await loadCodexAccount(pin.account.alias);
+    if (!current || !sameCodexLogin(pin.account, current)) return null;
+    const { known } = cachedCodexCatalog(current);
+    return { ...route, seat: pin, pinNoFit: known, ownershipUnknown: !known };
+  }
+  const eligible = pin ? [pin] : matching.length > 0 ? matching : seats;
+  const ordered = [...eligible].sort((a, b) => Number(b.account.alias === bound) - Number(a.account.alias === bound)
+      || codexModelRank(model, b.slugs) - codexModelRank(model, a.slugs));
+  let unavailable: CodexRoute | undefined;
+  let cooling: CodexRoute | undefined;
+  for (const seat of ordered) {
+    const retryAfterMs = codexCooldownRemainingMs(seat.account.alias);
+    if (retryAfterMs > 0 && !route.pinned && !route.sole) {
+      if (!cooling?.retryAfterMs || retryAfterMs < cooling.retryAfterMs) {
+        cooling = { ...route, seat, retryAfterMs };
+      }
+      continue;
+    }
+    const loaded = await loadCredentials(seat);
+    if (loaded.changed) return null;
+    if (loaded.loaded) {
+      const current = await currentCodexDispatchCredentials(loaded.loaded);
+      if (!current) return null;
+      const remaining = codexCooldownRemainingMs(seat.account.alias);
+      if (remaining > 0 && !route.pinned && !route.sole) {
+        if (!cooling?.retryAfterMs || remaining < cooling.retryAfterMs) {
+          cooling = { ...route, seat: loaded, retryAfterMs: remaining };
+        }
+        continue;
+      }
+      return {
+        ...route, seat: loaded, creds: current, retryAfterMs: remaining || undefined,
+        fromOrder: !pin && seat.account.alias !== bound,
+      };
+    }
+    unavailable ??= { ...route, seat, unavailable: loaded.unavailable };
+  }
+  return cooling ?? unavailable ?? route;
+}
+
+export async function resolveCodexRetryPeer(
+  candidate: CodexAccountCredentials,
+  model: string,
+): Promise<{ creds: CodexAccountCredentials; slugs: readonly string[] } | null> {
+  const seat = await loadCredentials(await discoverCatalog(candidate));
+  if (!seat.loaded || seat.changed || !cachedCodexCatalog(seat.account).known || codexModelRank(model, seat.slugs) === 0) return null;
+  const creds = await currentCodexDispatchCredentials(seat.loaded);
+  return creds && codexCooldownRemainingMs(creds.alias) === 0 ? { creds, slugs: seat.slugs } : null;
+}

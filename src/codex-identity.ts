@@ -70,7 +70,7 @@ export function sameCodexLogin(before: CodexAccountCredentials, after: CodexAcco
   if (before.alias !== after.alias || before.grantedAt !== after.grantedAt) return false;
   const identity = compareCodexIdentity(before.idToken, after.idToken);
   if (identity === 'mismatch' || identity === 'unconfirmed') return false;
-  return Number.isFinite(before.grantedAt) || extractChatGPTSubject(before.idToken) !== null
+  return codexHasGrantTime(before) || extractChatGPTSubject(before.idToken) !== null
     || (before.accessToken === after.accessToken && before.refreshToken === after.refreshToken);
 }
 
@@ -80,6 +80,10 @@ export function sameCodexLogin(before: CodexAccountCredentials, after: CodexAcco
  */
 export function codexGrantKey(creds: Pick<CodexAccountCredentials, 'alias' | 'idToken' | 'grantedAt'>): string {
   return `${extractChatGPTAccountId(creds.idToken) ?? `alias:${creds.alias}`}@${creds.grantedAt ?? 0}`;
+}
+
+export function codexHasGrantTime(creds: CodexAccountCredentials): boolean {
+  return Number.isSafeInteger(creds.grantedAt) && (creds.grantedAt ?? 0) > 0;
 }
 
 export function codexResponseIdentity(idToken: string | undefined): { key: string; verified: boolean } {

@@ -30,7 +30,7 @@ import { durableWriteFile } from './durable-write.js';
 import { withAccountLock } from './account-lock.js';
 import { ProviderCooldowns } from './provider-cooldown.js';
 import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
-import { codexGrantKey, compareCodexIdentity, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
+import { codexGrantKey, codexHasGrantTime, compareCodexIdentity, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -681,6 +681,29 @@ export async function forceRefreshCodexAccount(creds: CodexAccountCredentials): 
   return (await refreshNow(creds)).credentials;
 }
 
+export async function loadCodexRouteLogin(
+  expected: CodexAccountCredentials,
+  force = false,
+): Promise<CodexAccountCredentials | null> {
+  const current = await loadCodexAccount(expected.alias);
+  if (!current || !sameCodexLogin(expected, current)) return null;
+  const state = codexSeatStatus(current.alias, Date.now(), current);
+  if ((!force || current.accessToken !== expected.accessToken) && !codexAccountNeedsRefresh(current)) {
+    // A failed refresh holds a seat with an unexpired token back for the retry
+    // wait only. After it the token is sent again: the backend accepting it, or
+    // the refresh its next 401 asks for, is what ends the failure.
+    if (!state.lastRefreshError || state.refreshRetryInMs === 0) return current;
+    throw new CodexCredentialsUnavailableError(current.alias, state.lastRefreshError);
+  }
+  const { credentials: fresh, committedFrom } = await refreshNow(current);
+  const legacy = !codexHasGrantTime(current) && extractChatGPTSubject(current.idToken) === null;
+  if (legacy ? !committedFrom || !sameCodexLogin(current, committedFrom) : !sameCodexLogin(current, fresh)) return null;
+  const stored = await loadCodexAccount(expected.alias);
+  if (!stored || !sameCodexLogin(fresh, stored) || codexAccountNeedsRefresh(stored)) return null;
+  if (legacy && (stored.accessToken !== fresh.accessToken || stored.refreshToken !== fresh.refreshToken)) return null;
+  return stored;
+}
+
 /** The refresh itself: one in flight per alias, and a remembered failure short-circuits. */
 async function refreshNow(creds: CodexAccountCredentials): Promise<CodexRefreshCommit> {
   const existing = inflightRefresh.get(creds.alias);
@@ -913,7 +936,7 @@ export async function validateCodexRetrySeat(selected: CodexAccountCredentials):
   const result = await refreshNow(current).catch(() => null);
   if (!result) return null;
   const { credentials: fresh, committedFrom } = result;
-  const legacy = !Number.isFinite(current.grantedAt) && extractChatGPTSubject(current.idToken) === null;
+  const legacy = !codexHasGrantTime(current) && extractChatGPTSubject(current.idToken) === null;
   if (legacy ? !committedFrom || !sameCodexLogin(current, committedFrom) : !sameCodexLogin(current, fresh)) return null;
   const stored = await loadCodexAccount(selected.alias);
   if (!usableCodexRetrySeat(stored) || !sameCodexLogin(fresh, stored) || codexAccountNeedsRefresh(stored)) return null;
@@ -977,6 +1000,24 @@ export function rebindCodexSticky(key: string | null | undefined, alias: string)
 
 export function rebindCodexStickyIfUnchanged(key: string | null, revision: symbol | null, alias: string): void {
   if (key && revision !== null && codexSticky.get(key)?.revision === revision) bindCodexSticky(key, alias);
+}
+
+export function commitCodexRoute(
+  key: string | null,
+  before: string | null,
+  alias: string,
+  fromOrder: boolean,
+): Pick<CodexPick, 'binding' | 'stickyRevision'> {
+  const unbound = { binding: null, stickyRevision: null };
+  if (!key) return unbound;
+  const current = codexSticky.get(key);
+  if (current?.alias === alias) {
+    current.shared = true;
+    return { binding: null, stickyRevision: current.revision };
+  }
+  if (!fromOrder || (current?.alias ?? null) !== before) return unbound;
+  const binding = bindCodexSticky(key, alias, false);
+  return { binding, stickyRevision: binding };
 }
 
 /**

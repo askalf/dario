@@ -542,7 +542,7 @@ header('a login replaced while the issuer refreshes never receives the follow-up
   }
 }
 
-header('a response served after a refresh changed the login is owned by the login that served it');
+header('a login replaced while its token is refreshed serves the request only when it is sent again, and owns that response');
 {
   process.env.DARIO_CODEX_ACCOUNT = 'bravo';
   state.unauthorized.add('bravo');
@@ -550,10 +550,13 @@ header('a response served after a refresh changed the login is owned by the logi
     alias: 'bravo', accessToken: 'codex-at-swapped', refreshToken: 'codex-rt-swapped', expiresAt: SIX_HOURS, idToken: idTokenFor('acct-swapped'), grantedAt: Date.now(),
   }));
   state.seen.length = 0;
+  const changed = await ask({ text: 'a thread whose token is rejected' });
+  check('the request whose login changed asks for a retry', changed.status === 503 && !state.seen.some((s) => s.alias === 'swapped'),
+    `${changed.status} ${state.seen.map((s) => s.alias).join(',')}`);
   const opened = await ask({ text: 'a thread whose token is rejected' });
   delete process.env.DARIO_CODEX_ACCOUNT;
   state.unauthorized.clear();
-  check('the opening turn is served by the replacement login', opened.status === 200 && servedBy() === 'swapped', `${opened.status} ${servedBy()}`);
+  check('the request sent again is served by the replacement login', opened.status === 200 && servedBy() === 'swapped', `${opened.status} ${servedBy()}`);
   state.seen.length = 0;
   const followUp = await ask({ text: 'and then?', previous: opened.id });
   check('the follow-up reaches the login that issued the response', followUp.status === 200 && servedBy() === 'swapped',

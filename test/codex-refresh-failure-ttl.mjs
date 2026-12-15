@@ -55,8 +55,16 @@ await new Promise((r) => tokenStub.listen(TOKEN_PORT, '127.0.0.1', r));
 
 // The codex backend. A credential known to be bad must never reach it.
 let backendHits = 0;
+let inferenceHits = 0;
 const backendStub = createServer((req, res) => {
   backendHits++;
+  if (req.url.startsWith('/responses')) {
+    inferenceHits++;
+    req.resume();
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify({ type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`);
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ models: [{ slug: LISTED_SLUG, visibility: 'list' }] }));
 });
@@ -75,6 +83,7 @@ const {
   saveCodexAccount,
   loadCodexAccount,
   getFreshCodexAccount,
+  forceRefreshCodexAccount,
   getCodexRefreshFailure,
   CodexCredentialsUnavailableError,
   _resetCodexPresenceCacheForTest,
@@ -214,6 +223,36 @@ header('same request in Anthropic shape → Anthropic-shaped error');
     JSON.stringify(json));
   check('the message names the codex account', String(json.error?.message ?? '').includes(`"${ALIAS}"`),
     JSON.stringify(json));
+}
+
+header('a failed refresh holds back a seat whose token has not expired for the retry wait only');
+{
+  _resetCodexRefreshFailuresForTest();
+  await writeAccountFile(Date.now() + 24 * 3600_000);
+  // What a 401 on a token that still looks valid asks for, with the token endpoint failing.
+  await forceRefreshCodexAccount(await loadCodexAccount(ALIAS)).catch(() => {});
+  check('the failure is remembered', getCodexRefreshFailure(ALIAS) !== null);
+  const ask = async () => {
+    const res = await fetch(`${BASE}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: `codex:${LISTED_SLUG}`, messages: [{ role: 'user', content: 'ping' }] }),
+    });
+    await res.text();
+    return res.status;
+  };
+  const posts = tokenPosts;
+  const held = await ask();
+  check('inside the wait: 503, with nothing sent', held === 503 && inferenceHits === 0 && tokenPosts === posts, `${held} ${inferenceHits}`);
+  const clock = Date.now;
+  Date.now = () => clock() + 61_000;
+  try {
+    const after = await ask();
+    check('after the wait the stored token is sent again and serves', after === 200 && inferenceHits === 1, `${after} ${inferenceHits}`);
+    check('the accepted request ends the failure', getCodexRefreshFailure(ALIAS) === null, JSON.stringify(getCodexRefreshFailure(ALIAS)));
+  } finally {
+    Date.now = clock;
+  }
 }
 
 tokenStub.close();

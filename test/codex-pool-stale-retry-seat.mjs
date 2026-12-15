@@ -287,7 +287,8 @@ try {
 } finally {
   Date.now = wallClock;
   stub.close();
-  await rm(home, { recursive: true, force: true });
+  // The proxies are still up and may be writing under it.
+  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
 console.log(`${checks - failures.length} pass, ${failures.length} fail`);
 process.exit(failures.length ? 1 : 0);
