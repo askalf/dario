@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.30.3] - 2026-12-15
+
+- **Structured output reaches a ChatGPT plan.** dario dropped `response_format` from a chat request and `output_config.format` from a Messages request when a ChatGPT model served it, so a client that asked for JSON got prose. Both are now sent to the backend. A chat schema keeps its own `strict` setting. A Messages schema is best effort: it always goes without `strict`, because it may have optional properties that ChatGPT's strict mode refuses. The answer can then miss the schema, so check it before you use it. JSON mode (`json_object`) adds one short message asking for a JSON object, because the backend refuses the mode unless the messages themselves mention JSON. An answer that is resumed after a dropped connection is finished without the format, so the rest joins what the client already has. `/v1/responses` requests already carried their format. A schema the backend does not accept is now a `400`, as it is at OpenAI (`--verbose` logs the reason); before, it was ignored.
+
 ## [6.30.2] - 2026-12-15
 
 - **ChatGPT routing checks the configured seats' model lists before choosing a provider.** A listed model stays on the subscription while its seat cools or cannot refresh. If a catalog read fails, dario keeps the last list for that sign-in. A cold catalog failure returns a local 503 for an unprefixed GPT request only when usable credentials have never returned a list. After a 429 on a stateless request, dario can use the suffix as effort on a peer that lists the base model when the key allows that wire name. The OpenAI API fallback keeps an effort the model suffix named. A separate `reasoning.effort` on Responses stays separate from the model name. Pinned seats must list peer-owned models to serve them. Comparisons honor the key's model allowlist and use their own effort when specified. Addresses #1934.
