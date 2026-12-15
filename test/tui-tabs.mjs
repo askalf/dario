@@ -101,7 +101,8 @@ header('Config tab — read + dirty + edit states');
   const initial = ConfigTab.initialState();
   const r1 = ConfigTab.render(initial, DIM);
   check('initial: shows Port label',       r1.includes('Port'));
-  check('initial: shows stealth row',      r1.includes('Stealth preset'));
+  check('initial: shows drain-on-close row', r1.includes('Drain on close'));
+  check('initial: no stealth row',          !r1.includes('Stealth preset'));
   check('initial: no unsaved marker',      !r1.includes('unsaved changes'));
 
   // Simulate a key edit — start editing Port (selected idx 0 is Port)
@@ -162,13 +163,13 @@ header('Config tab — prototype-pollution defence');
 header('Config tab — bool toggle in place (Enter on bool field)');
 {
   let s = ConfigTab.initialState();
-  // Navigate to "Stealth preset" — index 2 in our FIELDS array
+  // Navigate to "Drain on close", index 2 in our FIELDS array
   s = ConfigTab.onKey(s, { name: 'down', ch: '', ctrl: false, shift: false, meta: false });
   s = ConfigTab.onKey(s, { name: 'down', ch: '', ctrl: false, shift: false, meta: false });
   // Press Enter — bool toggles in place, no edit buffer
   const toggled = ConfigTab.onKey(s, { name: 'enter', ch: '', ctrl: false, shift: false, meta: false });
   check('bool toggle: editBuffer null',    toggled.editBuffer === null);
-  check('bool toggle: value flipped',      toggled.config.stealth !== s.config.stealth);
+  check('bool toggle: value flipped',      toggled.config.drainOnClose !== s.config.drainOnClose);
 }
 
 // ─────────────────────────────────────────────────────────────

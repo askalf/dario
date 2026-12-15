@@ -34,6 +34,7 @@ process.env.DARIO_API_KEY = ROOT_KEY;
 process.env.DARIO_ADMIN = '1';
 process.env.DARIO_ADMIN_TOKEN = ADMIN_TOKEN;
 process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
+process.env.DARIO_PACE_MIN_MS = '0'; // deprecated; the explicit option below wins over it
 delete process.env.DARIO_ANALYTICS_TOKEN; delete process.env.DARIO_CODEX_BASE_URL;
 delete process.env.DARIO_KEYS; delete process.env.DARIO_KEYS_PATH;
 delete process.env.DARIO_LEDGER; delete process.env.DARIO_LEDGER_PATH;
@@ -81,6 +82,12 @@ const post = (seat) => fetch(`${BASE}/v1/messages`, {
   body: JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 5, messages: [{ role: 'user', content: `ping ${seat} ${Math.random()}` }] }),
 });
 const pacingOf = (r) => Number(r.headers.get('x-dario-pacing-ms'));
+
+out('=== a deprecated pace env var is named once at startup ===');
+{
+  const lines = log.filter((l) => l.includes('DARIO_PACE_MIN_MS') && l.includes('deprecated'));
+  check('one warning', lines.length === 1, lines.join(' | '));
+}
 
 out('=== different seats, back to back: neither waits for the other ===');
 {

@@ -282,6 +282,9 @@ function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | 
 //   logs) can read it without going through the registry. It's refreshed
 //   after every dispatch-path call that assigns a new id.
 let SESSION_ID: string = randomUUID();
+
+// The pace env deprecation notice is printed once per process.
+let _paceEnvWarned = false;
 const OS_NAME = platform === 'win32' ? 'Windows' : platform === 'darwin' ? 'MacOS' : 'Linux';
 
 // Claude Code device identity — required for Max plan billing classification.
@@ -1277,22 +1280,6 @@ interface ProxyOptions {
   strictTls?: boolean;      // Refuse to start unless under Bun ≥ JA3-verified floor (v3.23, direction #3; #813)
   pacingMinMs?: number;     // Minimum ms between requests (v3.24, direction #6 — default 500)
   pacingJitterMs?: number;  // Max uniform-random jitter added on top of pacingMinMs (v3.24 — default 0)
-  // Behavioral smoothing extension (post-response think time + session-start
-  // jitter). All defaults 0 = off — opt-in. Closes the temporal/behavioral
-  // axis that wire-fidelity work doesn't touch: response-length-correlated
-  // read time and per-session opening latency, both present in real CC
-  // traffic and absent in machine-paced agent loops.
-  thinkTimeBaseMs?: number;       // Constant ms added to every think-time sample
-  thinkTimePerTokenMs?: number;   // Additional ms per output token of the previous response
-  thinkTimeJitterMs?: number;     // Max uniform-random jitter added on top
-  thinkTimeMaxMs?: number;        // Upper bound on think time (default 30000)
-  sessionStartMinMs?: number;     // Floor on session-start delay
-  sessionStartJitterMs?: number;  // Max uniform-random jitter on session-start delay
-  // Single-knob behavioral preset (default off). When set, the resolvers
-  // for pacing / think-time / session-start fall through to non-zero
-  // stealth defaults instead of 0, simulating real-CC inter-arrival
-  // statistics. Explicit per-knob flags and env vars still win.
-  stealth?: boolean;
   drainOnClose?: boolean;   // Keep draining upstream after client disconnects (v3.25, direction #5 — default off)
   /**
    * Finish a streamed answer that dies mid-way from the other subscription
@@ -2876,52 +2863,26 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // in src/pacing.ts so the edge cases are unit-tested without timers.
   const {
     computePacingDelay,
+    deprecatedPaceEnv,
     resolvePacingConfig,
-    computeThinkTimeDelay,
-    resolveThinkTimeConfig,
-    computeSessionStartDelay,
-    resolveSessionStartConfig,
     PacingRegistry,
   } = await import('./pacing.js');
   // The governor's clocks, PER SEAT (v6.9.1, src/pacing.ts PacingRegistry):
-  // when a seat's last request started (the inter-request floor) and when its
-  // last 2xx response completed with how many output tokens (think-time).
+  // when a seat's last request started (the inter-request floor).
   // One clock for the whole proxy used to pace every seat against every
   // other, so a pool moved at one seat's speed. API-key mode is one seat.
   const pacingClocks = new PacingRegistry();
-  // --stealth toggles the behavioral-stealth preset across all three
-  // pacing layers (pace, think-time, session-start). When on, each
-  // resolver's zero-default flips to its stealth preset; explicit flags
-  // and env vars still win.
-  const stealth = Boolean(opts.stealth);
   const pacingCfg = resolvePacingConfig({
     minGapMs: opts.pacingMinMs,
     jitterMs: opts.pacingJitterMs,
-    stealth,
   });
-  const thinkTimeCfg = resolveThinkTimeConfig({
-    baseMs: opts.thinkTimeBaseMs,
-    perTokenMs: opts.thinkTimePerTokenMs,
-    jitterMs: opts.thinkTimeJitterMs,
-    maxMs: opts.thinkTimeMaxMs,
-    stealth,
-  });
-  const sessionStartCfg = resolveSessionStartConfig({
-    minMs: opts.sessionStartMinMs,
-    jitterMs: opts.sessionStartJitterMs,
-    stealth,
-  });
-  const thinkTimeEnabled = thinkTimeCfg.baseMs > 0 || thinkTimeCfg.perTokenMs > 0 || thinkTimeCfg.jitterMs > 0;
-  const sessionStartEnabled = sessionStartCfg.minMs > 0 || sessionStartCfg.jitterMs > 0;
+  const paceEnv = deprecatedPaceEnv(process.env);
+  if (paceEnv.length > 0 && !_paceEnvWarned) {
+    _paceEnvWarned = true;
+    console.warn(`[dario] ${paceEnv.join(', ')}: deprecated, to be removed in the next major release. Any valid pace value from a flag, config.json (500 and 0 by default) or a startProxy option is used instead. Set --pace-min and --pace-jitter, pacing.minMs and pacing.jitterMs in config.json, or pacingMinMs and pacingJitterMs.`);
+  }
   if (verbose) {
-    if (stealth) console.log('[dario] stealth: behavioral-stealth preset active (pace+think+session-start defaults non-zero)');
     console.log(`[dario] pacing: min=${pacingCfg.minGapMs}ms jitter=${pacingCfg.jitterMs}ms (per seat)`);
-    if (thinkTimeEnabled) {
-      console.log(`[dario] think-time: base=${thinkTimeCfg.baseMs}ms perToken=${thinkTimeCfg.perTokenMs}ms jitter=${thinkTimeCfg.jitterMs}ms max=${thinkTimeCfg.maxMs}ms`);
-    }
-    if (sessionStartEnabled) {
-      console.log(`[dario] session-start: min=${sessionStartCfg.minMs}ms jitter=${sessionStartCfg.jitterMs}ms`);
-    }
   }
 
   // Stream-consumption replay (v3.25, direction #5). When on, a client
@@ -7010,33 +6971,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         }
       }
 
-      // Rate governor — prevent inhuman request cadence. See src/pacing.ts
-      // for the pure delay calculators. Three layers, all defaults preserve
-      // v3.37.20 behaviour:
-      //   1. pacingDelay      — floor on inter-request distance (always on,
-      //                         500ms default since v3.24).
-      //   2. thinkTimeDelay   — post-response read-time, proportional to
-      //                         the previous response's output tokens.
-      //                         Opt-in via --think-time-* flags.
-      //   3. sessionStartDelay — one-shot startup latency on the first
-      //                          request of a session (lastResponseTime===0).
-      //                          Opt-in via --session-start-* flags.
-      // We take the max because each layer enforces an independent floor
-      // — waiting longer satisfies all of them, so we never need to sum.
+      // Rate governor: a floor on the distance between two requests to one
+      // seat (500ms by default since v3.24), plus the optional jitter on it.
+      // See src/pacing.ts for the pure delay calculator.
       // The clocks are the selected seat's. A mid-flight failover to a peer
       // (below) does not re-pace on the peer: the retry is the rare path, and
       // holding it for a floor would stack a second wait on a request that
       // has already been refused once.
       const seatClock = pacingClocks.seat(accountKeyNow());
       const nowForPacing = Date.now();
-      const pacingDelay = computePacingDelay(nowForPacing, seatClock.lastRequestTime, pacingCfg);
-      const thinkDelay = thinkTimeEnabled
-        ? computeThinkTimeDelay(nowForPacing, seatClock.lastResponseTime, seatClock.lastResponseTokens, thinkTimeCfg)
-        : 0;
-      const sessionStartDelay = (sessionStartEnabled && seatClock.lastResponseTime === 0 && seatClock.lastRequestTime === 0)
-        ? computeSessionStartDelay(sessionStartCfg)
-        : 0;
-      const totalDelay = Math.max(pacingDelay, thinkDelay, sessionStartDelay);
+      const totalDelay = computePacingDelay(nowForPacing, seatClock.lastRequestTime, pacingCfg);
       if (totalDelay > 0) {
         pacingMs += totalDelay;
         await new Promise(r => setTimeout(r, clampTimerMs(totalDelay)));
@@ -8037,14 +7981,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           if (!upstreamAbort.signal.aborted) upstreamAbort.abort();
         }
         if (guard) await guard.finish(); else res.end();
-        // Stamp the response-completion timestamp + token count so the
-        // next request's think-time delay can model human read time.
-        // Only on 2xx — error responses don't represent content the user
-        // would read, and using their (often zero) output_tokens would
-        // pin think time to baseMs+jitter on the next request needlessly.
-        if (upstream.status >= 200 && upstream.status < 300) {
-          pacingClocks.noteResponse(accountKeyNow(),Date.now(), streamOutputTokens);
-        }
         {
           const rl = poolAccount?.rateLimit ?? parseRateLimits(upstream.headers);
           analytics.record({
@@ -8117,14 +8053,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           bufferedThinkingDrops = thinkingDropsFrom(parsed);
           bufferedUsage = Analytics.parseUsage(parsed);
         } catch { /* malformed body — log without usage */ }
-
-        // Stamp response-completion state for the next request's think-time
-        // delay. Same 2xx-only rule as the streaming path. Falls back to 0
-        // tokens when the body wasn't JSON or had no usage block — base +
-        // jitter still apply but the per-token component is 0.
-        if (upstream.status >= 200 && upstream.status < 300) {
-          pacingClocks.noteResponse(accountKeyNow(),Date.now(), bufferedUsage?.outputTokens ?? 0);
-        }
 
         if (bufferedUsage) {
           try {

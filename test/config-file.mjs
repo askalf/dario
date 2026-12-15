@@ -46,12 +46,12 @@ header('defaultConfig() — shape + values');
   check('host = 127.0.0.1',       d.host === '127.0.0.1');
   check('pacing.minMs = 500',     d.pacing?.minMs === 500);
   check('pacing.jitterMs = 0',    d.pacing?.jitterMs === 0);
-  check('thinkTime.maxMs = 30s',  d.thinkTime?.maxMs === 30_000);
   check('session.idleRotateMs = 15min', d.session?.idleRotateMs === 900_000);
   check('session.maxAgeMs null',  d.session?.maxAgeMs === null);
   check('queue.maxConcurrent null', d.queue?.maxConcurrent === null);
   check('passthroughBetas []',    Array.isArray(d.passthroughBetas) && d.passthroughBetas.length === 0);
-  check('stealth false',          d.stealth === false);
+  check('drainOnClose false',     d.drainOnClose === false);
+  check('no retired timing keys', !('stealth' in d) && !('thinkTime' in d) && !('sessionStart' in d));
   check('model null',             d.model === null);
   check('maxTokens null',         d.maxTokens === null);
 }
@@ -93,13 +93,13 @@ withSandbox((dir) => {
   writeFileSync(path, JSON.stringify({
     version: 1,
     port: 9999,
-    stealth: true,
+    drainOnClose: true,
     pacing: { jitterMs: 250 },  // minMs absent → falls through to default 500
   }));
   const r = loadConfig(path);
   check('source = file',          r.source === 'file');
   check('overridden port',        r.config.port === 9999);
-  check('overridden stealth',     r.config.stealth === true);
+  check('overridden drainOnClose', r.config.drainOnClose === true);
   check('pacing.jitterMs from file', r.config.pacing?.jitterMs === 250);
   check('pacing.minMs from default', r.config.pacing?.minMs === 500);
   check('unrelated default kept', r.config.host === '127.0.0.1');
@@ -113,16 +113,33 @@ withSandbox((dir) => {
     version: 1,
     port: 'not-a-number',          // dropped
     host: 99,                       // dropped (number where string expected)
-    stealth: 'yes',                 // dropped (not boolean)
+    drainOnClose: 'yes',            // dropped (not boolean)
     pacing: { minMs: 250 },         // valid, applied
-    sessionStart: 'invalid',        // dropped (not an object)
+    session: 'invalid',             // dropped (not an object)
   }));
   const r = loadConfig(path);
   check('port falls back to default',  r.config.port === 3456);
   check('host falls back to default',  r.config.host === '127.0.0.1');
-  check('stealth falls back to false', r.config.stealth === false);
+  check('drainOnClose falls back to false', r.config.drainOnClose === false);
   check('pacing.minMs applied',        r.config.pacing?.minMs === 250);
-  check('sessionStart default kept',   r.config.sessionStart?.minMs === 0);
+  check('session default kept',        r.config.session?.idleRotateMs === 900_000);
+});
+
+// ─────────────────────────────────────────────────────────────
+header('loadConfig: retired timing keys are dropped, and kept in raw for the warning');
+withSandbox((dir) => {
+  const path = join(dir, 'config.json');
+  writeFileSync(path, JSON.stringify({
+    version: 1,
+    stealth: true,
+    thinkTime: { baseMs: 800 },
+    sessionStart: { minMs: 1200 },
+  }));
+  const r = loadConfig(path);
+  check('stealth not in config',      !('stealth' in r.config));
+  check('thinkTime not in config',    !('thinkTime' in r.config));
+  check('sessionStart not in config', !('sessionStart' in r.config));
+  check('raw keeps the file as written', r.raw?.stealth === true && r.raw?.thinkTime?.baseMs === 800);
 });
 
 // ─────────────────────────────────────────────────────────────
@@ -149,7 +166,7 @@ withSandbox((dir) => {
   const path = join(dir, 'subdir-that-does-not-exist', 'config.json');
   const cfg = defaultConfig();
   cfg.port = 8765;
-  cfg.stealth = true;
+  cfg.drainOnClose = true;
   cfg.pacing = { minMs: 250, jitterMs: 500 };
   saveConfig(path, cfg);
   check('file created',           existsSync(path));
@@ -161,7 +178,7 @@ withSandbox((dir) => {
   const reloaded = loadConfig(path);
   check('round-trip source file', reloaded.source === 'file');
   check('round-trip port',        reloaded.config.port === 8765);
-  check('round-trip stealth',     reloaded.config.stealth === true);
+  check('round-trip drainOnClose', reloaded.config.drainOnClose === true);
   check('round-trip nested',      reloaded.config.pacing?.jitterMs === 500);
 });
 
@@ -212,16 +229,16 @@ withSandbox((dir) => {
   writeFileSync(path, JSON.stringify({
     version: 1,
     port: 4000,
-    stealth: false,
+    drainOnClose: false,
     pacing: { minMs: 100, jitterMs: 50 },
   }));
   const r = resolveConfig({
     path,
-    envOverrides: { stealth: true, pacing: { jitterMs: 200 } },  // env wins on stealth + jitter
+    envOverrides: { drainOnClose: true, pacing: { jitterMs: 200 } },  // env wins on drainOnClose + jitter
     cliOverrides: { port: 9999 },                                  // cli wins on port
   });
   check('cli wins on port',       r.config.port === 9999);
-  check('env wins on stealth',    r.config.stealth === true);
+  check('env wins on drainOnClose', r.config.drainOnClose === true);
   check('env wins on jitter',     r.config.pacing?.jitterMs === 200);
   check('file wins on minMs',     r.config.pacing?.minMs === 100);
   check('default fills host',     r.config.host === '127.0.0.1');
