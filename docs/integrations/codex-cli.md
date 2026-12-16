@@ -72,7 +72,9 @@ Translated on the Claude pool: `instructions` and `developer` messages
 preserved), `function` tools (and `namespace` groups, flattened),
 `tool_choice` including `required` and a named function,
 `parallel_tool_calls: false`, `max_output_tokens`, `temperature`, `top_p`,
-`reasoning.effort` (as dario's own `model:high` effort spelling). Back out:
+`reasoning.effort` (as dario's own `model:high` effort spelling), `text.format`
+(a strict JSON schema is enforced, anything looser is
+[best effort](../cli-and-endpoints.md)). Back out:
 `message`, `function_call` and `reasoning` items, the full Responses event
 sequence with sequence numbers, usage in OpenAI terms (cached prefix inside
 `input_tokens`, reported again under `cached_tokens`), `incomplete` on
@@ -81,7 +83,7 @@ sequence with sequence numbers, usage in OpenAI terms (cached prefix inside
 Dropped, with a line at `--verbose`: hosted tool types the pool cannot run
 (`web_search`, `file_search`, `mcp`, …), `custom` freeform tools,
 `reasoning` items on the way in (OpenAI's encrypted content — the pool does
-not need it back), `text.format`. `previous_response_id` on the Claude pool is a 400 naming the
+not need it back). `previous_response_id` on the Claude pool is a 400 naming the
 field (dario is stateless there; send the full input each turn, which Codex
 does); on a ChatGPT-subscription model it is forwarded untouched to a backend
 that keeps state, `store` as you sent it or omitted for the backend's default.

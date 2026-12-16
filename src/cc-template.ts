@@ -14,6 +14,7 @@ import {
 } from './live-fingerprint.js';
 import { VALID_EFFORT_VALUES, parseEffortSuffix, type EffortValue } from './effort.js';
 import { buildMetadataUserId } from './body-identity.js';
+import { claudeFormat } from './claude-output-format.js';
 
 // Re-exported so existing importers (scripts/capture-and-bake.mjs, the template
 // invariant tests) keep their import site. The definitions live in
@@ -1955,7 +1956,7 @@ export function buildCCRequest(
   billingTag: string,
   cacheControl: CacheControl,
   identity: { deviceId: string; accountUuid: string; sessionId: string },
-  opts: { preserveTools?: boolean; hybridTools?: boolean; mergeTools?: boolean; noAutoDetect?: boolean; effort?: EffortValue; maxTokens?: number | 'client'; systemPrompt?: string; skipFields?: ReadonlySet<string>; honorClientThinking?: boolean; preserveOutputFormat?: boolean } = {},
+  opts: { preserveTools?: boolean; hybridTools?: boolean; mergeTools?: boolean; noAutoDetect?: boolean; effort?: EffortValue; maxTokens?: number | 'client'; systemPrompt?: string; skipFields?: ReadonlySet<string>; honorClientThinking?: boolean } = {},
 ): { body: Record<string, unknown>; toolMap: Map<string, ToolMapping>; unmappedTools: string[]; carriedAsMcp?: string[]; detectedClient?: string; genuineCC?: boolean } {
 
   const model = clientBody.model as string || 'claude-sonnet-5';
@@ -2437,7 +2438,10 @@ export function buildCCRequest(
   // up-front detector above — reuse it here so we don't reparse the
   // system array a second time per request. Scrub applies at this
   // point so framework identifiers don't leak upstream.
-  let systemText = scrubFrameworkIdentifiers(rawSystemForDetection);
+  // A JSON instruction is added after it: a schema's property names are the
+  // client's data, and the scrub would drop one called `cursor`.
+  const output = claudeFormat((clientBody.output_config as { format?: unknown } | null | undefined)?.format);
+  const systemText = [scrubFrameworkIdentifiers(rawSystemForDetection), output.instruction].filter(Boolean).join('\n\n');
 
   // Also scrub framework identifiers from message content text blocks —
   // clients can leak their product name in user/tool messages too. This uses
@@ -2702,21 +2706,11 @@ export function buildCCRequest(
     }
   }
 
-  // --preserve-output-format: carry the client's `output_config.format`
-  // (Anthropic's native structured-output JSON schema) through to upstream.
-  // dario rebuilds output_config from the CC template (effort only), so a
-  // structured-output client's schema is otherwise dropped and the model
-  // free-runs into prose its strict parser rejects. Unlike the injected
-  // thinking/effort above (gated on !isHaiku because haiku rejects them),
-  // this is the caller's OWN directive — it rides on whatever model the
-  // caller chose, and is independent of skipFields, which opts out dario's
-  // injected fields, not the caller's schema constraint.
-  if (opts.preserveOutputFormat) {
-    const clientOutputConfig = clientBody.output_config as { format?: unknown } | undefined;
-    if (clientOutputConfig?.format !== undefined) {
-      const existing = (ccRequest.output_config as Record<string, unknown> | undefined) ?? {};
-      ccRequest.output_config = { ...existing, format: clientOutputConfig.format };
-    }
+  // The client's own `output_config.format`, the JSON schema its answer has to
+  // follow. Unlike the fields above it is the caller's, not dario's: it rides
+  // on every model, Haiku included, and `skipFields` does not drop it.
+  if (output.format !== undefined) {
+    ccRequest.output_config = { ...(ccRequest.output_config as Record<string, unknown> | undefined), format: output.format };
   }
 
   ccRequest.stream = stream;

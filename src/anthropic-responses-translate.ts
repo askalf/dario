@@ -4,8 +4,10 @@
  * requests. It was developed and live-probe-validated outside this repo, then
  * copied here with no change to any translation logic. The only port edits: the
  * Anthropic-side types and the reasoning-effort thresholds it used to import
- * from a sibling module are inlined below, making this file self-contained.
+ * from a sibling module are inlined below.
  */
+
+import { JSON_MODE } from './claude-output-format.js';
 /**
  * Anthropic Messages ⇄ OpenAI *Responses API* translation.
  *
@@ -737,7 +739,10 @@ export function anthropicToResponsesRequest(
     store: options.store ?? false,
   };
 
-  const instructions = flattenSystem(body.system);
+  // ChatGPT's own JSON mode answers 400 unless the input says JSON, and these
+  // instructions do not count. So JSON mode goes to it as it goes to Claude.
+  const format = body.output_config?.format;
+  const instructions = [flattenSystem(body.system), format?.type === 'json_object' ? JSON_MODE : ''].filter(Boolean).join('\n\n');
   if (instructions.length > 0) out.instructions = instructions;
 
   // The client's name for the hosted web search, once one is declared, so a
@@ -827,7 +832,6 @@ export function anthropicToResponsesRequest(
   // The Responses API requires a name, which Anthropic's format does not have.
   // Not strict, for the reason given at the tools above: Anthropic's schemas
   // may have optional properties, which strict refuses.
-  const format = body.output_config?.format;
   if (format?.type === 'json_schema') {
     out.text = { format: { type: 'json_schema', name: 'response', strict: false, schema: format.schema } };
   }
