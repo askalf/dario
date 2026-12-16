@@ -14,6 +14,12 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.0] - 2026-12-16
+
+- **Fable 5, Fable 5.1, Opus 5, Haiku 5.5 and Sonnet 5.5 requests are built from the system prompts Claude Code sends now.** Claude Code added text to these prompts and later took it out, and dario kept the longer versions. All five lose a paragraph about saved memories. Sonnet 5.5 also loses three more: one on making original work instead of copying a video game or a copyrighted character, one on images of people, and one on doing legitimate work after raising a concern once. dario still makes its usual edits to a prompt before sending it, and one of them keeps the rule to never save a password, token or key. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **Fable 5.2 requests are built from the system prompt Claude Code sends now.** Claude Code 2.1.348 sends Fable 5.2 a shorter prompt: the capture is 6855 characters, and the one dario held was 11176. It has no paragraph naming the model and no "Finishing work" or "Memory, notes and feedback" section. dario still makes its usual edits to the prompt before sending it. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **Structured output reaches a Claude model.** dario dropped `response_format` from a chat request, `text.format` from a `/v1/responses` request, and `output_config.format` from a Messages request unless `--preserve-output-format` was set, so a client that asked for JSON could get prose. A Messages schema now goes to Claude, which enforces it, and so does a chat or Responses schema with `strict: true`. In a chat or Responses request, a schema that leaves out `strict` or sets it to `false`, and JSON mode, become an instruction in the system prompt: that is best effort, so check the answer. Claude answers 400 to an enforced schema it cannot take, such as one with `minimum` or with an object that lacks `additionalProperties: false`; dario used to leave such a schema out. `--preserve-output-format` and `DARIO_PRESERVE_OUTPUT_FORMAT` are gone, and setting them does nothing.
+
 ## [6.30.5] - 2026-12-15
 
 - **Claude Code 2.1.348 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.347.
