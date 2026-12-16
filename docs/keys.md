@@ -54,7 +54,9 @@ dario keys create bob --seat=codex-bob
 A new conversation on the key starts on that ChatGPT seat when the seat lists the
 model, is above the headroom floor, is not cooling after a 429, and its sign-in
 works. Otherwise the pool strategy places it, as for a key with no seat. This also
-holds when a Claude request falls back to a ChatGPT seat.
+holds when a Claude request falls back to a ChatGPT seat. A seat that lists the model
+under the exact name comes before a preferred seat that would serve it by reading the
+end of the name as an effort.
 
 - **A conversation stays where it is.** If the preferred seat declines part way,
   the request moves to another seat and the conversation stays there, also after

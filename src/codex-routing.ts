@@ -89,7 +89,7 @@ export async function resolveCodexRoute(
   const missing = accounts.filter((seat) => !warmAliases.has(seat.alias));
   const settlesRoute = (seat: CodexAccountCredentials, slugs: readonly string[]): boolean => {
     const rank = codexModelRank(model, slugs);
-    return rank === 2 || (rank > 0 && (seat.alias === bound || seat.alias === pinned?.alias || seat.alias === keySeat?.alias));
+    return rank === 2 || (rank > 0 && (seat.alias === bound || seat.alias === pinned?.alias));
   };
   const preferredReady = preferred && warmAliases.has(preferred.alias) && settlesRoute(preferred, cachedCodexCatalog(preferred).slugs);
   if (!preferredReady) {
@@ -153,8 +153,9 @@ export async function resolveCodexRoute(
   }
   const eligible = pin ? [pin] : matching.length > 0 ? matching : seats;
   const ordered = [...eligible].sort((a, b) => Number(b.account.alias === bound) - Number(a.account.alias === bound)
-      || Number(b.account.alias === keySeat?.alias) - Number(a.account.alias === keySeat?.alias)
-      || codexModelRank(model, b.slugs) - codexModelRank(model, a.slugs));
+      || codexModelRank(model, b.slugs) - codexModelRank(model, a.slugs)
+      // After the model fit: a key may allow only the exact name, and a preference must not turn it into another.
+      || Number(b.account.alias === keySeat?.alias) - Number(a.account.alias === keySeat?.alias));
   let unavailable: CodexRoute | undefined;
   let cooling: CodexRoute | undefined;
   for (const seat of ordered) {
