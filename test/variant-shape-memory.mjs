@@ -160,7 +160,13 @@ header('the template watch keeps the counts between runs');
   const code = (name) => (steps[at(name)] ?? '').split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n');
   const [restore, checkAt, openPr, rebake, save] = ['Restore the prompt shape counts', 'Run drift check', 'Check the open rebake PR against live', 'Auto-rebake + open PR', 'Save the prompt shape counts'].map(at);
   check('restored before the check, saved after the bake', restore >= 0 && restore < checkAt && checkAt < rebake && rebake < save);
-  check('saved when a later step failed, and only after a check that worked', /\n        if: \$\{\{ !cancelled\(\) && steps\.check\.outcome == 'success' \}\}\n/.test(steps[save] ?? ''));
+  // With no condition of its own a step runs only when every step before it worked.
+  check('not saved after a check or a bake that failed', save > 0 && !/^ +(if|continue-on-error):/m.test(steps[save]) && ![checkAt, rebake].some((i) => /^ +continue-on-error:/m.test(steps[i])));
+  // Every attempt after the first stops before it captures, so a re-run neither
+  // takes up a count its run ended nor captures what no later run hears of.
+  const refuse = 'Refuse a re-run';
+  check('a re-run stops before anything is captured', at(refuse) === 0 && /\n        if: github\.run_attempt != '1'\n/.test(steps[0]) && /\n          exit 1\n/.test(code(refuse) + '\n')
+    && yml.indexOf('\n    steps:') < yml.indexOf(`- name: ${refuse}`) && yml.indexOf(`- name: ${refuse}`) < yml.indexOf('      - uses: '));
 
   // The keys the steps use in run n, read from the workflow, against a store
   // that finds a key by exact name or prefix, newest first, as the cache does.
@@ -169,9 +175,11 @@ header('the template watch keeps the counts between runs');
   const keyOf = (i) => /\n          key: (.+)/.exec(steps[i] ?? '')?.[1] ?? '';
   const saveKey = (n) => keyOf(save).replace('${{ github.run_number }}', String(n));
   const restoreKey = (n) => keyOf(restore).replace('${{ steps.shape_runs.outputs.previous }}', named.replace('$((GITHUB_RUN_NUMBER - 1))', String(n - 1)));
+  const supervisor = readFileSync(new URL('../.github/workflows/self-healing-supervisor.yml', import.meta.url), 'utf8');
+  check('the supervisor that re-runs failed workflows leaves this one out', supervisor.includes('| select(.path != ".github/workflows/cc-drift-template-watch.yml")'));
   check('the previous run is named before the restore', namer.includes('\n        id: shape_runs\n') && steps.indexOf(namer) < restore);
   check('both keys are read in full', [saveKey(7), restoreKey(8)].every((k) => k !== '' && !k.includes('$')) && saveKey(7) === restoreKey(8), `${saveKey(7)} ${restoreKey(8)}`);
-  check('no older counts are fallen back on', !steps[restore].includes('restore-keys:'));
+  check('no older counts are fallen back on', !steps[restore].includes('restore-keys:') && /\n          rm -f shape-runs\.json\n/.test(namer));
 
   const held = 'the prompt the bundle holds';
   const back = 'the earlier prompt';

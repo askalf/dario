@@ -22,6 +22,8 @@ name: Self-healing supervisor
 #     last green — that's "broke without a commit", which is either
 #     infra rot or a flake we should see, not auto-recover.
 #   - Only matches conclusion=failure (not cancelled, not timed_out).
+#   - SKIP cc-drift-template-watch.yml: it refuses a re-run, and its
+#     next scheduled run does the same work.
 #
 # Cost shape: one cron tick = ~50 API reads (list runs, fetch failed-
 # job logs per candidate). Worst case under a transient storm: ~10
@@ -140,6 +142,7 @@ jobs:
               | select(.conclusion == "failure")
               | select(.run_attempt == 1)
               | select(.name != "Self-healing supervisor")
+              | select(.path != ".github/workflows/cc-drift-template-watch.yml")
               | {id, name, workflow_id, head_branch, head_sha,
                  created_at, html_url}]')"
 

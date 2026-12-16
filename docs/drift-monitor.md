@@ -117,10 +117,11 @@ but one family's capture fails, that family's count stays as it was.
 
 The counts live in `shape-runs.json`, which the workflow keeps in the Actions
 cache and passes as `--shape-runs=FILE`. A run takes them only from the run
-numbered right before it. If that one saved none (its check failed, it was
-still going, or the save was lost), counting starts again, because it may have
-captured another prompt. Without the flag nothing is counted, so a `--check` by
-hand reports a known prompt as no drift.
+numbered right before it. If that one saved none (it failed, it was still going,
+or the save was lost), counting starts again, because it may have captured
+another prompt. A re-run keeps its run number, so the workflow refuses one:
+dispatch it again instead. Without the flag nothing is counted, so a `--check`
+by hand reports a known prompt as no drift.
 
 ### Exit 2 vs exit 3: why the split, and what each needs to merge
 
