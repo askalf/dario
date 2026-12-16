@@ -24,11 +24,12 @@
  * What is dropped, and said so once per process at verbose: hosted tool types
  * the pool cannot run (`web_search`, `file_search`, `mcp`, …), `reasoning`
  * items on the way in (the encrypted content is OpenAI's, and the pool does
- * not need them back), `text.format`, `previous_response_id` (dario is
- * stateless; a 400, not a silent ignore).
+ * not need them back), `previous_response_id` (dario is stateless; a 400, not
+ * a silent ignore).
  */
 
 import type { ServerResponse } from 'node:http';
+import { toClaudeOutputFormat } from './claude-output-format.js';
 import { SseFrameSplitter, type SseFrame } from './midstream.js';
 
 // ---------------------------------------------------------------------------
@@ -235,6 +236,9 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
   if (messages[0].role !== 'user') messages.unshift({ role: 'user', content: [textPart('(continue)')] });
 
   const body: Record<string, unknown> = { model, messages };
+  const output = toClaudeOutputFormat((req.text as { format?: unknown } | null | undefined)?.format);
+  if (output.format) body.output_config = { format: output.format };
+  if (output.instruction) systemParts.push(output.instruction);
   if (systemParts.length > 0) body.system = systemParts.join('\n\n');
   const maxOut = typeof req.max_output_tokens === 'number' && req.max_output_tokens > 0 ? Math.floor(req.max_output_tokens) : DEFAULT_MAX_OUTPUT_TOKENS;
   body.max_tokens = maxOut;
@@ -251,8 +255,6 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
     // Claude path and the codex path alike — see parseEffortSuffix.
     body.model = `${model}:${EFFORTS[effort]}`;
   }
-  const text = req.text as { format?: { type?: string } } | undefined;
-  if (text?.format && text.format.type && text.format.type !== 'text') warnings.push(`text.format ${text.format.type} dropped (structured output is not translated on this route)`);
   return { body, warnings, unsupported };
 }
 

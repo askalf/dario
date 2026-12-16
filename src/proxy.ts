@@ -59,6 +59,7 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
   if (!guard || !guard.outcome || depth > 0) return undefined;
   return { outcome: guard.outcome, ...(guard.continuedBy ? { by: guard.continuedBy } : {}), partialChars: guard.partialChars };
 }
+import { toClaudeOutputFormat } from './claude-output-format.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
@@ -1142,7 +1143,7 @@ const OPENAI_MODEL_MAP: Record<string, string> = {
 };
 
 /** Translate OpenAI chat completion request → Anthropic Messages request. */
-function openaiToAnthropic(body: Record<string, unknown>, modelOverride: string | null): Record<string, unknown> {
+export function openaiToAnthropic(body: Record<string, unknown>, modelOverride: string | null): Record<string, unknown> {
   const messages = body.messages as Array<{ role: string; content: unknown }> | undefined;
   if (!messages) return body;
   const systemMessages = messages.filter(m => m.role === 'system');
@@ -1153,7 +1154,11 @@ function openaiToAnthropic(body: Record<string, unknown>, modelOverride: string 
     messages: nonSystemMessages.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
     max_tokens: body.max_tokens ?? body.max_completion_tokens ?? 8192,
   };
-  if (systemMessages.length > 0) result.system = systemMessages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
+  const output = toClaudeOutputFormat(body.response_format);
+  const system = systemMessages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content));
+  if (output.instruction) system.push(output.instruction);
+  if (system.length > 0) result.system = system.join('\n');
+  if (output.format) result.output_config = { format: output.format };
   if (body.stream) result.stream = true;
   if (body.temperature != null) result.temperature = body.temperature;
   if (body.top_p != null) result.top_p = body.top_p;
@@ -1548,24 +1553,6 @@ interface ProxyOptions {
    * Env: DARIO_CLAUDE_CODE_ONLY=1.
    */
   claudeCodeOnly?: boolean;
-  /**
-   * When set, the client body's `output_config.format` (Anthropic's native
-   * structured-output JSON schema) is carried through to the upstream instead
-   * of being dropped during the CC rebuild. dario rebuilds `output_config`
-   * from the CC template (effort only), so structured-output clients — e.g.
-   * the Vercel AI SDK's `generateObject` — otherwise get unconstrained prose
-   * that fails their strict schema parse.
-   *
-   * Independent of skipFields: that opts out dario's INJECTED fields, while
-   * this preserves the caller's own schema constraint. The constraint is
-   * enforced upstream during decoding, so it holds regardless of the injected
-   * CC identity or thinking shape. Verified on claude-sonnet-4-6 that
-   * subscription (five_hour) routing is unchanged — headers, beta flags,
-   * metadata, and OAuth identity are untouched.
-   *
-   * Env: DARIO_PRESERVE_OUTPUT_FORMAT=1.
-   */
-  preserveOutputFormat?: boolean;
   /**
    * System-prompt mode for the Claude backend. Empirically validated as
    * unfingerprinted by the billing classifier in docs/research/system-prompt-classifier-study.md.
@@ -6940,7 +6927,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 systemPrompt: opts.systemPrompt,
                 skipFields,
                 honorClientThinking: opts.honorClientThinking ?? false,
-                preserveOutputFormat: opts.preserveOutputFormat ?? false,
               },
               );
             } catch (err) {

@@ -32,10 +32,11 @@
 Flags: [commands.md](commands.md), plus `dario --help --all` for the ones it doesn't list yet (`--effort`, `--max-tokens`, `--model-alias`, `--fast-model`, session rotation, concurrency caps, the pacing knobs) · env vars grouped by task, for Docker / k8s / systemd: [configuration.md](configuration.md) · SDK examples: [usage.md](usage.md).
 
 <details>
-<summary><strong>More knobs</strong>: system-prompt modes, client-shape overrides, VPN egress, MCP</summary>
+<summary><strong>More knobs</strong>: system-prompt modes, client-shape overrides, structured output, VPN egress, MCP</summary>
 
 - **Recover output (`--system-prompt=partial`).** Strips Claude Code's tone and verbosity constraints for 1.2-2.8× more output on open-ended work, without changing which pool you bill to. [system-prompt.md](system-prompt.md)
-- **Client-shape overrides.** `--honor-client-thinking` passes a client's own `thinking` block through; `--preserve-output-format` carries a client's `output_config.format` JSON schema through so structured-output SDKs get schema-constrained output. Both off by default.
+- **Client-shape overrides.** `--honor-client-thinking` passes a client's own `thinking` block through. Off by default.
+- **Structured output on Claude models.** A Messages request's `output_config.format` goes to Claude as the client wrote it. A JSON schema with `strict: true`, in a chat request's `response_format` or a `/v1/responses` request's `text.format`, goes there too, and Claude enforces it. Claude answers `400` to a schema it cannot take and names the reason, such as an object without `additionalProperties: false` or a limit like `minimum`. A schema without `strict`, and JSON mode (`json_object`), become an instruction in the system prompt instead: that is best effort, so check the answer. For ChatGPT models see [two-plans.md](two-plans.md).
 - **Runs any agent.** A 64-entry schema-verified `TOOL_MAP` pre-maps Cline, Roo, Kilo, Grok Build (formerly Cursor), Windsurf, Continue, Copilot, OpenHands, OpenClaw and Hermes tool names to Claude Code's native set; MCP tools (`mcp__server__tool`) forward verbatim. Custom schemas: `--preserve-tools` or `--hybrid-tools`. [agent-compat.md](integrations/agent-compat.md)
 - **Model aliases and caps.** `--model-alias=<name=target>` (repeatable) advertises a name of your choosing on `/v1/models` and routes it; `--effort=<low|medium|high|xhigh|ultracode|max|client>` and `--max-tokens=<N|client>` set, or pass through, per-request effort and output caps.
 - **VPN / egress routing.** Route dario's upstream traffic through a VPN without putting the whole host on one. [vpn-routing.md](vpn-routing.md)

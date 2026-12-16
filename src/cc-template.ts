@@ -1955,7 +1955,7 @@ export function buildCCRequest(
   billingTag: string,
   cacheControl: CacheControl,
   identity: { deviceId: string; accountUuid: string; sessionId: string },
-  opts: { preserveTools?: boolean; hybridTools?: boolean; mergeTools?: boolean; noAutoDetect?: boolean; effort?: EffortValue; maxTokens?: number | 'client'; systemPrompt?: string; skipFields?: ReadonlySet<string>; honorClientThinking?: boolean; preserveOutputFormat?: boolean } = {},
+  opts: { preserveTools?: boolean; hybridTools?: boolean; mergeTools?: boolean; noAutoDetect?: boolean; effort?: EffortValue; maxTokens?: number | 'client'; systemPrompt?: string; skipFields?: ReadonlySet<string>; honorClientThinking?: boolean } = {},
 ): { body: Record<string, unknown>; toolMap: Map<string, ToolMapping>; unmappedTools: string[]; carriedAsMcp?: string[]; detectedClient?: string; genuineCC?: boolean } {
 
   const model = clientBody.model as string || 'claude-sonnet-5';
@@ -2702,21 +2702,12 @@ export function buildCCRequest(
     }
   }
 
-  // --preserve-output-format: carry the client's `output_config.format`
-  // (Anthropic's native structured-output JSON schema) through to upstream.
-  // dario rebuilds output_config from the CC template (effort only), so a
-  // structured-output client's schema is otherwise dropped and the model
-  // free-runs into prose its strict parser rejects. Unlike the injected
-  // thinking/effort above (gated on !isHaiku because haiku rejects them),
-  // this is the caller's OWN directive — it rides on whatever model the
-  // caller chose, and is independent of skipFields, which opts out dario's
-  // injected fields, not the caller's schema constraint.
-  if (opts.preserveOutputFormat) {
-    const clientOutputConfig = clientBody.output_config as { format?: unknown } | undefined;
-    if (clientOutputConfig?.format !== undefined) {
-      const existing = (ccRequest.output_config as Record<string, unknown> | undefined) ?? {};
-      ccRequest.output_config = { ...existing, format: clientOutputConfig.format };
-    }
+  // The client's own `output_config.format`, the JSON schema its answer has to
+  // follow. Unlike the fields above it is the caller's, not dario's: it rides
+  // on every model, Haiku included, and `skipFields` does not drop it.
+  const clientFormat = (clientBody.output_config as { format?: unknown } | null | undefined)?.format;
+  if (clientFormat != null) {
+    ccRequest.output_config = { ...(ccRequest.output_config as Record<string, unknown> | undefined), format: clientFormat };
   }
 
   ccRequest.stream = stream;

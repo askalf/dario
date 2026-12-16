@@ -49,6 +49,7 @@
  */
 
 import type { ServerResponse } from 'node:http';
+import { withoutJsonInstruction } from './claude-output-format.js';
 import { upstreamDeadline } from './upstream-deadline.js';
 
 export type WireShape = 'anthropic' | 'openai';
@@ -454,6 +455,12 @@ export function buildResumeBody(
       delete rest.format;
       if (Object.keys(rest).length > 0) body.output_config = rest;
       else delete body.output_config;
+    }
+    // The same for the instruction a /v1/responses request got instead.
+    if (typeof body.system === 'string') {
+      const system = withoutJsonInstruction(body.system);
+      if (system) body.system = system;
+      else delete body.system;
     }
     const notice = resumeNotice(anchorOf(partial));
     if (shape === 'anthropic') {
