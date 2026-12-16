@@ -14,6 +14,20 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.3] - 2026-12-16
+
+- **Claude Code 2.1.349 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.348.
+- **The bundled Fable system prompt is the one captured from Claude Code 2.1.349.** It is 10795 characters; the bundle held a 10496-character one. Requests for Fable models built from the bundled template carry it.
+- **The bundled Fable 5.1 system prompt is the one captured from Claude Code 2.1.349.** It is 12540 characters; the bundle held a 12241-character one. Requests for Fable 5.1 models built from the bundled template carry it.
+- **The bundled Fable 5.2 system prompt is the one captured from Claude Code 2.1.349.** It is 7154 characters; the bundle held a 6855-character one. Requests for Fable 5.2 models built from the bundled template carry it.
+- **The bundled Haiku 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 9293 characters; the bundle held a 8994-character one. Requests for Haiku 5.5 models built from the bundled template carry it.
+- **The bundled Opus 5 system prompt is the one captured from Claude Code 2.1.349.** It is 9881 characters; the bundle held a 9582-character one. Requests for Opus 5 models built from the bundled template carry it.
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 7397 characters; the bundle held a 7098-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 10416 characters; the bundle held a 10117-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+- **The bundled base system prompt is the one captured from Claude Code 2.1.349.** It is 6443 characters; the bundle held a 6144-character one.
+- **The bundled template is labelled Claude Code 2.1.349.** It was labelled 2.1.348. Its `user-agent` value is `claude-cli/2.1.349 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` and `_variantShapeHashes` fields differ** in a way these notes do not break down.
+
 ## [6.31.2] - 2026-12-16
 
 - **A strict JSON schema stays strict when a `/v1/responses` request falls back from Claude to ChatGPT.** It went out with `strict: false`, so ChatGPT was free to answer outside the schema the client had asked to have enforced. It now goes out with `strict: true`, as a chat schema already did. ChatGPT's strict mode does not take every schema Claude does: one with an optional property gets a `400` on that fallback, as it does from a chat request. The structured output paragraph in `docs/cli-and-endpoints.md` now says which schemas Claude enforces (#2122).
