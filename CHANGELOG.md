@@ -16,8 +16,8 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [6.31.1] - 2026-12-16
 
-- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.348.** It is 10117 characters; the bundle held a 6202-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
-- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.348.** The capture in the bundle is 10117 characters; the bundle held a 6202-character one. Requests for Sonnet 5.5 models built from the bundled template use the new capture with dario's usual edits before sending: the exception for messages that are nothing but pasted text is removed, and the rule to never save a password, token or key is added to the memory section. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **`_variantShapeHashes` remembers one more prompt shape for Sonnet 5.5:** the one captured for this release. A later capture of that shape is read as a known shape rather than as drift.
 
 ## [6.31.0] - 2026-12-16
 
