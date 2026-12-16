@@ -27,7 +27,7 @@ import { variantShapeHash, classifyVariantShape, decideVariant, KNOWN_SHAPE_RETU
 import { readShapeRuns, writeShapeRuns, decideVariantInRun } from '../scripts/_shape-runs.mjs';
 
 let pass = 0, fail = 0;
-const check = (name, cond) => { if (cond) { console.log(`  OK ${name}`); pass++; } else { console.log(`  FAIL ${name}`); fail++; } };
+const check = (name, cond, detail) => { if (cond) { console.log(`  OK ${name}`); pass++; } else { console.log(`  FAIL ${name}${detail ? `: ${detail}` : ''}`); fail++; } };
 const header = (n) => console.log(`\n=== ${n} ===`);
 
 header('variantShapeHash is plain full sha256 hex');
@@ -160,10 +160,46 @@ header('the template watch keeps the counts between runs');
   const code = (name) => (steps[at(name)] ?? '').split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n');
   const [restore, checkAt, openPr, rebake, save] = ['Restore the prompt shape counts', 'Run drift check', 'Check the open rebake PR against live', 'Auto-rebake + open PR', 'Save the prompt shape counts'].map(at);
   check('restored before the check, saved after the bake', restore >= 0 && restore < checkAt && checkAt < rebake && rebake < save);
-  const key = (s) => /\bkey: (.+)/.exec(s)?.[1];
-  check('each run saves under a key of its own', key(steps[save]) === key(steps[restore]) && /github\.run_id.*github\.run_attempt/.test(key(steps[save]) ?? ''));
-  const prefix = /restore-keys: (\S+)/.exec(steps[restore] ?? '')?.[1];
-  check('and the restore takes the newest by its prefix', !!prefix && key(steps[save]).startsWith(prefix));
+  check('saved when a later step failed, and only after a check that worked', /\n        if: \$\{\{ !cancelled\(\) && steps\.check\.outcome == 'success' \}\}\n/.test(steps[save] ?? ''));
+
+  // The keys the steps use in run n, read from the workflow, against a store
+  // that finds a key by exact name or prefix, newest first, as the cache does.
+  const namer = steps[at("Name the previous run's prompt shape counts")] ?? '';
+  const named = /echo "previous=([^"]+)" >> "\$GITHUB_OUTPUT"/.exec(namer)?.[1] ?? '';
+  const keyOf = (i) => /\n          key: (.+)/.exec(steps[i] ?? '')?.[1] ?? '';
+  const saveKey = (n) => keyOf(save).replace('${{ github.run_number }}', String(n));
+  const restoreKey = (n) => keyOf(restore).replace('${{ steps.shape_runs.outputs.previous }}', named.replace('$((GITHUB_RUN_NUMBER - 1))', String(n - 1)));
+  check('the previous run is named before the restore', namer.includes('\n        id: shape_runs\n') && steps.indexOf(namer) < restore);
+  check('both keys are read in full', [saveKey(7), restoreKey(8)].every((k) => k !== '' && !k.includes('$')) && saveKey(7) === restoreKey(8), `${saveKey(7)} ${restoreKey(8)}`);
+  check('no older counts are fallen back on', !steps[restore].includes('restore-keys:'));
+
+  const held = 'the prompt the bundle holds';
+  const back = 'the earlier prompt';
+  const watch = (n, store, captured, saved = true) => {
+    const hit = [...store.keys()].reverse().find((k) => k.startsWith(restoreKey(n)));
+    const runs = hit ? JSON.parse(store.get(hit)) : {};
+    const { outcome } = decideVariantInRun(runs, 'fam', { captured, inherited: 'base', previous: held, knownHashes: [held, back].map(variantShapeHash) });
+    if (saved) store.set(saveKey(n), JSON.stringify(runs));
+    return outcome;
+  };
+  const N = KNOWN_SHAPE_RETURN_CAPTURES;
+  const upTo = (n) => { const store = new Map(); for (let i = 1; i <= n; i++) watch(i, store, back); return store; };
+  check('run after run, the count is carried to the end', watch(N, upTo(N - 1), back) === 'returned');
+  {
+    const store = upTo(N - 1);
+    watch(N, store, held, false);
+    check('a lost save of the capture that ended the count does not bring it back', watch(N + 1, store, back) === 'known-alt' && JSON.parse(store.get(saveKey(N + 1))).fam.captures === 1);
+  }
+  {
+    const store = upTo(N - 1);
+    const before = new Map(store);
+    watch(N, store, held);
+    check('a run that starts before the previous one has saved does not bring it back', watch(N + 1, before, back) === 'known-alt');
+  }
+  check('run 12 does not take the counts of run 110 for those of run 11', (() => {
+    const store = new Map([[saveKey(110), JSON.stringify({ fam: { hash: variantShapeHash(back), captures: N } })]]);
+    return watch(12, store, back) === 'known-alt';
+  })());
   check('the check and the bake count in the file that is kept', [code('Run drift check'), code('Auto-rebake + open PR')].every((s) => s.includes('--shape-runs=shape-runs.json'))
     && [restore, save].every((i) => /\bpath: shape-runs\.json/.test(steps[i])));
   check('the check of an open PR does not count', openPr > 0 && !code('Check the open rebake PR against live').includes('--shape-runs'));

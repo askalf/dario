@@ -194,14 +194,20 @@ jobs:
           fi
 
       # How many captures in a row each family's prompt has been a known shape
-      # the bundle does not hold (scripts/_shape-runs.mjs). The newest saved
-      # counts, whichever runner saved them. With none, counting starts again.
+      # the bundle does not hold (scripts/_shape-runs.mjs), whichever runner
+      # counted them. Taken from the run numbered right before this one and
+      # from no older one: a run whose counts were not saved may have ended a
+      # count, and an older file would carry it on. So there is no restore-keys
+      # prefix, and with nothing saved by that run counting starts again.
+      - name: Name the previous run's prompt shape counts
+        id: shape_runs
+        run: echo "previous=watch-run-$((GITHUB_RUN_NUMBER - 1))-prompt-shapes" >> "$GITHUB_OUTPUT"
+
       - name: Restore the prompt shape counts
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: shape-runs.json
-          key: prompt-shape-runs-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: prompt-shape-runs-
+          key: ${{ steps.shape_runs.outputs.previous }}
 
       - name: Run drift check
         id: check
@@ -730,13 +736,14 @@ jobs:
             echo "skipped=false"
           } >> "$GITHUB_OUTPUT"
 
-      # After the bake, so its capture is counted too. Not after a failed step:
-      # the next run then starts from the counts this one started from.
+      # After the bake, so its capture is counted too, and also when that step
+      # failed: what was captured still counts.
       - name: Save the prompt shape counts
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: shape-runs.json
-          key: prompt-shape-runs-${{ github.run_id }}-${{ github.run_attempt }}
+          key: watch-run-${{ github.run_number }}-prompt-shapes
 
       - name: Label-sync + open PR
         # On LABEL-only drift (exit 3): the live capture's wire shape matches

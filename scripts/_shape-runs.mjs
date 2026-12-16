@@ -6,8 +6,9 @@
  * to an earlier prompt for good, only the count of captures in a row tells the
  * two apart, and one capture cannot hold it. The template watch keeps it in a
  * file between runs: `{ "<family>": { "hash": "<sha256>", "captures": 12 } }`,
- * with an entry only for a family whose last capture was such a shape. A lost
- * file starts the count again.
+ * with an entry only for a family whose last capture was such a shape. The file
+ * has to be the one the run right before wrote. Without it the count starts
+ * again: an older file may carry on a count that a later capture ended.
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { decideVariant, variantShapeHash } from '../dist/live-fingerprint.js';

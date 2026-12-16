@@ -112,12 +112,14 @@ Claude Code also takes text out of a prompt again for good, and that goes back
 to a prompt the bundle knows. The watcher tells the two apart by counting
 captures in a row. When 78 in a row (`KNOWN_SHAPE_RETURN_CAPTURES`, about three
 days of runs) are one known prompt, `--check` reports it as drift and the bake
-stores it. A capture of any other prompt ends the count. A failed capture does
-not change it.
+stores it. A capture of any other prompt ends the count. When the check works
+but one family's capture fails, that family's count stays as it was.
 
 The counts live in `shape-runs.json`, which the workflow keeps in the Actions
-cache between runs and passes as `--shape-runs=FILE`. If the cache is lost,
-counting starts again. Without the flag nothing is counted, so a `--check` by
+cache and passes as `--shape-runs=FILE`. A run takes them only from the run
+numbered right before it. If that one saved none (its check failed, it was
+still going, or the save was lost), counting starts again, because it may have
+captured another prompt. Without the flag nothing is counted, so a `--check` by
 hand reports a known prompt as no drift.
 
 ### Exit 2 vs exit 3: why the split, and what each needs to merge
