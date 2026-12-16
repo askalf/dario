@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Structured output on a Claude model. A strict JSON schema reaches
 // `output_config.format`, which Claude enforces; a schema without `strict` and
-// JSON mode become an instruction at the end of the system prompt. Checked as
+// JSON mode become an instruction after the client's system prompt. Checked as
 // functions, then through the proxy against a scripted Claude, on the three
 // routes a client can ask on.
 
-import { toClaudeOutputFormat } from '../dist/claude-output-format.js';
+import { splitJsonInstruction, toClaudeOutputFormat, withJsonInstruction } from '../dist/claude-output-format.js';
 import { buildCCRequest } from '../dist/cc-template.js';
 import { openaiToAnthropic, startProxy } from '../dist/proxy.js';
 import { buildResumeBody } from '../dist/midstream.js';
@@ -45,6 +45,23 @@ for (const [shape, format] of [['chat', chatFormat], ['responses', flatFormat]])
 }
 
 // ─────────────────────────────────────────────────────────────
+header('the instruction stays apart from the client\'s system prompt');
+const JSON_MODE = toClaudeOutputFormat({ type: 'json_object' }).instruction;
+const LOOSE = toClaudeOutputFormat(chatFormat()).instruction;
+const text = (t) => ({ type: 'text', text: t });
+for (const [name, instruction] of [['JSON mode', JSON_MODE], ['a schema', LOOSE]]) {
+  check(`${name}: added after the client's text, then found again`, same(splitJsonInstruction(withJsonInstruction('Be kind.', instruction)), { system: [text('Be kind.')], instruction }));
+  check(`${name}: nothing is left when the client sent no text`, splitJsonInstruction(withJsonInstruction('', instruction)).system === undefined);
+  // A client may quote the same words; only dario's own block is the instruction.
+  for (const system of [`${instruction} Then be kind.`, [text(`${instruction} Then be kind.`)], [text(`Be kind. ${instruction}`)], [text(instruction), text('Be kind.')]]) {
+    check(`${name}: quoted by the client, it is the client's: ${JSON.stringify(system).slice(0, 40)}`, same(splitJsonInstruction(system), { system }), splitJsonInstruction(system));
+  }
+}
+for (const system of [undefined, null, '', 'Be kind.', [], [null], [{ type: 'text' }]]) {
+  check(`${JSON.stringify(system)} has no instruction`, same(splitJsonInstruction(system), { system }));
+}
+
+// ─────────────────────────────────────────────────────────────
 header('chat/completions');
 const chat = (response_format, messages = [{ role: 'user', content: 'hi' }]) =>
   openaiToAnthropic({ model: 'claude-sonnet-5-5', messages, response_format }, null);
@@ -53,9 +70,9 @@ const chat = (response_format, messages = [{ role: 'user', content: 'hi' }]) =>
   check('strict: output_config.format is the schema', same(r.output_config, { format: enforced }), r.output_config);
   check('strict: no system prompt is made up', !('system' in r));
   const loose = chat(chatFormat(), [{ role: 'system', content: 'Be kind.' }, { role: 'user', content: 'hi' }]);
-  check('not strict: the instruction follows the client\'s system prompt', /^Be kind\.\nAnswer with JSON that fits/.test(loose.system), loose.system);
+  check('not strict: the instruction follows the client\'s system prompt', same(loose.system, [text('Be kind.'), text(LOOSE)]), loose.system);
   check('not strict: nothing is enforced', !('output_config' in loose));
-  check('JSON mode without a system prompt: the instruction is the system prompt', /^Answer with one JSON object/.test(chat({ type: 'json_object' }).system));
+  check('JSON mode without a system prompt: the instruction is the system prompt', same(chat({ type: 'json_object' }).system, [text(JSON_MODE)]));
   const none = chat(undefined);
   check('no response_format: neither field', !('system' in none) && !('output_config' in none));
 }
@@ -68,7 +85,7 @@ const responses = (format, extra = {}) => responsesRequestToAnthropic({ model: '
   check('strict: output_config.format is the schema', same(r.body.output_config, { format: enforced }), r.body.output_config);
   check('strict: nothing is reported as dropped', r.warnings.length === 0, r.warnings);
   const json = responses({ type: 'json_object' }, { instructions: 'Be kind.' });
-  check('JSON mode: the instruction follows the client\'s instructions', /^Be kind\.\n\nAnswer with one JSON object/.test(json.body.system), json.body.system);
+  check('JSON mode: the instruction follows the client\'s instructions', same(json.body.system, [text('Be kind.'), text(JSON_MODE)]), json.body.system);
   const none = responses(null, { text: { verbosity: 'low' } });
   check('no format: neither field', !('system' in none.body) && !('output_config' in none.body));
 }
@@ -78,12 +95,12 @@ header('a cut-off JSON answer is resumed without the setting: held to it, the mo
 for (const [name, format] of [['JSON mode', { type: 'json_object' }], ['not strict', flatFormat()], ['strict', flatFormat(true)]]) {
   const resumed = (extra, partial) => buildResumeBody('anthropic', responses(format, extra).body, 'm', partial);
   const kept = resumed({ instructions: 'Be kind.' }, '{"x":');
-  check(`${name}: only the client's instructions are left`, kept.system === 'Be kind.' && !('output_config' in kept), kept);
+  check(`${name}: only the client's instructions are left`, /^("Be kind\."|\[\{"type":"text","text":"Be kind\."\}\])$/.test(JSON.stringify(kept.system)) && !('output_config' in kept), kept);
   check(`${name}: no instructions, no system prompt`, !('system' in resumed({}, '{"x":')));
   const whole = resumed({}, '');
   check(`${name}: an answer that starts over keeps it`, 'system' in whole || 'output_config' in whole, whole);
 }
-check('a system prompt without the instruction is left alone', buildResumeBody('anthropic', { messages: [], system: 'Answer as JSON. ' }, 'm', '{').system === 'Answer as JSON. ');
+check('a system prompt that quotes the instruction is left alone', buildResumeBody('anthropic', { messages: [], system: `${JSON_MODE} Then be kind.` }, 'm', '{').system === `${JSON_MODE} Then be kind.`);
 
 // ─────────────────────────────────────────────────────────────
 header('the Claude Code request keeps the client\'s output_config.format');
@@ -144,6 +161,14 @@ const systemText = (b) => b.system.map((s) => s.text).join('\n');
   const j = await ask('/v1/chat/completions', { messages, response_format: { type: 'json_object' } });
   check('chat, JSON mode: the instruction reaches Claude', systemText(j.up).includes('Answer with one JSON object'));
   check('chat, JSON mode: no format does', !('format' in j.up.output_config));
+  // dario takes other tools' names, `cursor` among them, out of a client's system prompt.
+  const page = { type: 'object', properties: { cursor: { type: 'string' }, items: { type: 'array' } }, required: ['cursor'] };
+  const asked = { role: 'system', content: 'You run inside cursor today.' };
+  const l = await ask('/v1/chat/completions', { messages: [asked, ...messages], response_format: { type: 'json_schema', json_schema: { name: 'page', schema: page } } });
+  check('chat, not strict: the schema reaches Claude whole', systemText(l.up).endsWith(`\n${JSON.stringify(page)}`), systemText(l.up).slice(-200));
+  check('chat, not strict: the client\'s own prompt is still scrubbed', systemText(l.up).includes('You run inside  today.'));
+  const lr = await ask('/v1/responses', { input: 'hi', text: { format: { type: 'json_schema', name: 'page', schema: page } } });
+  check('responses, not strict: the schema reaches Claude whole', systemText(lr.up).endsWith(`\n${JSON.stringify(page)}`), systemText(lr.up).slice(-200));
   const m = await ask('/v1/messages', { messages, max_tokens: 50, output_config: { format: enforced } });
   check('messages: the schema reaches Claude', same(m.up?.output_config?.format, enforced), m.up?.output_config);
   const r = await ask('/v1/responses', { input: 'hi', text: { format: flatFormat(true) } });

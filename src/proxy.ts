@@ -59,7 +59,7 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
   if (!guard || !guard.outcome || depth > 0) return undefined;
   return { outcome: guard.outcome, ...(guard.continuedBy ? { by: guard.continuedBy } : {}), partialChars: guard.partialChars };
 }
-import { toClaudeOutputFormat } from './claude-output-format.js';
+import { toClaudeOutputFormat, withJsonInstruction } from './claude-output-format.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
@@ -1155,9 +1155,9 @@ export function openaiToAnthropic(body: Record<string, unknown>, modelOverride: 
     max_tokens: body.max_tokens ?? body.max_completion_tokens ?? 8192,
   };
   const output = toClaudeOutputFormat(body.response_format);
-  const system = systemMessages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content));
-  if (output.instruction) system.push(output.instruction);
-  if (system.length > 0) result.system = system.join('\n');
+  const system = systemMessages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
+  if (output.instruction) result.system = withJsonInstruction(system, output.instruction);
+  else if (systemMessages.length > 0) result.system = system;
   if (output.format) result.output_config = { format: output.format };
   if (body.stream) result.stream = true;
   if (body.temperature != null) result.temperature = body.temperature;

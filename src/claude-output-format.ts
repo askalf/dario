@@ -2,7 +2,7 @@
 export interface ClaudeOutputFormat {
   /** For `output_config.format`, which Claude enforces. */
   format?: Record<string, unknown>;
-  /** For the end of the system prompt, which Claude follows as best it can. */
+  /** For `withJsonInstruction`: Claude follows it as best it can. */
   instruction?: string;
 }
 
@@ -34,8 +34,26 @@ export function toClaudeOutputFormat(format: unknown): ClaudeOutputFormat {
   return { instruction: FIT_SCHEMA + JSON.stringify(schema ?? {}) };
 }
 
-/** A system prompt without the instruction above at its end. */
-export function withoutJsonInstruction(system: string): string {
-  const at = Math.max(system.lastIndexOf(JSON_MODE), system.lastIndexOf(FIT_SCHEMA));
-  return at < 0 ? system : system.slice(0, at).trimEnd();
+/**
+ * A system prompt with the instruction above after the client's own text, in a
+ * block of its own: `splitJsonInstruction` then finds it without guessing where
+ * the client's text ends.
+ */
+export function withJsonInstruction(clientText: string, instruction: string): Array<{ type: string; text: string }> {
+  const block = { type: 'text', text: instruction };
+  return clientText ? [{ type: 'text', text: clientText }, block] : [block];
+}
+
+/** The two apart again. `system` is what the client sent, undefined if it sent none. */
+export function splitJsonInstruction(system: unknown): { system: unknown; instruction?: string } {
+  const last: unknown = Array.isArray(system) ? system[system.length - 1]?.text : undefined;
+  if (typeof last !== 'string' || !isJsonInstruction(last)) return { system };
+  const rest = (system as unknown[]).slice(0, -1);
+  return { system: rest.length > 0 ? rest : undefined, instruction: last };
+}
+
+function isJsonInstruction(text: string): boolean {
+  if (text === JSON_MODE) return true;
+  if (!text.startsWith(FIT_SCHEMA)) return false;
+  try { JSON.parse(text.slice(FIT_SCHEMA.length)); return true; } catch { return false; }
 }

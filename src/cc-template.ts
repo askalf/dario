@@ -14,6 +14,7 @@ import {
 } from './live-fingerprint.js';
 import { VALID_EFFORT_VALUES, parseEffortSuffix, type EffortValue } from './effort.js';
 import { buildMetadataUserId } from './body-identity.js';
+import { splitJsonInstruction } from './claude-output-format.js';
 
 // Re-exported so existing importers (scripts/capture-and-bake.mjs, the template
 // invariant tests) keep their import site. The definitions live in
@@ -2109,7 +2110,8 @@ export function buildCCRequest(
   // full CC fingerprint restored (tools array included) even when their
   // client is Cline/Kilo/Roo can opt out. They keep explicit control via
   // --preserve-tools per session. dario#40 (ringge's fingerprint concern).
-  const rawSystemForDetection = extractSystemText(clientBody);
+  const { system: clientSystem, instruction: jsonInstruction } = splitJsonInstruction(clientBody.system);
+  const rawSystemForDetection = extractSystemText({ system: clientSystem });
   const detectedClient = opts.noAutoDetect
     ? undefined
     : (detectTextToolClient(rawSystemForDetection)
@@ -2437,7 +2439,9 @@ export function buildCCRequest(
   // up-front detector above — reuse it here so we don't reparse the
   // system array a second time per request. Scrub applies at this
   // point so framework identifiers don't leak upstream.
-  let systemText = scrubFrameworkIdentifiers(rawSystemForDetection);
+  // The JSON instruction is added after it: a schema's property names are the
+  // client's data, and the scrub would drop one called `cursor`.
+  const systemText = [scrubFrameworkIdentifiers(rawSystemForDetection), jsonInstruction].filter(Boolean).join('\n\n');
 
   // Also scrub framework identifiers from message content text blocks —
   // clients can leak their product name in user/tool messages too. This uses

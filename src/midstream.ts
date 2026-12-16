@@ -49,7 +49,7 @@
  */
 
 import type { ServerResponse } from 'node:http';
-import { withoutJsonInstruction } from './claude-output-format.js';
+import { splitJsonInstruction } from './claude-output-format.js';
 import { upstreamDeadline } from './upstream-deadline.js';
 
 export type WireShape = 'anthropic' | 'openai';
@@ -457,11 +457,9 @@ export function buildResumeBody(
       else delete body.output_config;
     }
     // The same for the instruction a /v1/responses request got instead.
-    if (typeof body.system === 'string') {
-      const system = withoutJsonInstruction(body.system);
-      if (system) body.system = system;
-      else delete body.system;
-    }
+    const { system } = splitJsonInstruction(body.system);
+    if (system === undefined) delete body.system;
+    else body.system = system;
     const notice = resumeNotice(anchorOf(partial));
     if (shape === 'anthropic') {
       messages.push({ role: 'assistant', content: [{ type: 'text', text: partial }] });
