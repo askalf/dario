@@ -240,19 +240,37 @@ header('a model version within a family: its own prompt, else the family\'s');
   if (loaded['fable-5-2']) {
     const named = namedModel(loaded['fable-5-2']);
     check('the Fable 5.2 variant names no other model', named === undefined || named === 'Claude Fable 5.2', named);
-
-    // The longer Fable 5.2 prompt this one replaced. The bake never goes back to it, since it is a known shape.
-    // The replacement is not pinned: a bake that captures a new shape moves it.
-    const REPLACED = '1a981e0cea94cc8e2103bb3d2cc78c14adaa58d8d5f7ace4e103206453eae04e';
-    // From the bundle file: a template loaded from a live capture does not carry the known shapes.
-    const bundle = JSON.parse(readFileSync(new URL('../src/cc-template-data.json', import.meta.url), 'utf8'));
-    check('the replaced Fable 5.2 prompt is a known shape', bundle._variantShapeHashes['fable-5-2'].includes(REPLACED));
-    check('the Fable 5.2 variant is not the replaced prompt', variantShapeHash(loaded['fable-5-2']) !== REPLACED);
-    const sent = buildCCRequest({ model: 'claude-fable-5-2', messages: [{ role: 'user', content: 'hi' }], stream: false },
-      'billing', { type: 'ephemeral' }, { deviceId: 'D', accountUuid: 'A', sessionId: 'S' }).body.system[2].text;
-    check('a Fable 5.2 request is built from that variant, with the outbound edits', sent === outboundSystemPrompt(loaded['fable-5-2']));
   }
   if (loaded['fable-5-1']) check('the Fable 5.1 variant names Fable 5.1', loaded['fable-5-1'].includes('Claude Fable 5.1'));
+}
+
+// ─────────────────────────────────────────────────────────────
+header('the longer prompts Claude Code stopped sending are not the ones held');
+{
+  // The bake keeps the prompt it holds when a capture is a known shape, so the
+  // template watch would not report one of these being back in the bundle.
+  // The prompts held now are not pinned: a bake that captures a new shape moves them.
+  const REPLACED = {
+    'fable-5-2': '1a981e0cea94cc8e2103bb3d2cc78c14adaa58d8d5f7ace4e103206453eae04e',
+    'fable-5-1': '499f56c0c65fd8da84c48534118a203537df1026ab1008d5ec16749063eada3d',
+    fable: '44dad6aaf43ef8ad2eb45416c06de85154257c222286e9aeef0ef9af3cb93738',
+    'opus-5': '35fc908bfff1c1195af3eb6b82dd08b7bfaad681e5a2bb0db214dcaa933a15c6',
+    'sonnet-5-5': '846a05ca4f1abf5b79267e7a7cef71a424f8350bbe6868ca3eab67758a4d4150',
+    'haiku-5-5': 'eb6247d34c2c5c67ee205b17bfa6b7e606c7b72bd511da2728d0656dd190597e',
+  };
+  // From the bundle file: a template loaded from a live capture does not carry the known shapes.
+  const bundle = JSON.parse(readFileSync(new URL('../src/cc-template-data.json', import.meta.url), 'utf8'));
+  const loaded = promptVariantsOf(CC_TEMPLATE);
+  for (const [key, hash] of Object.entries(REPLACED)) {
+    const held = loaded[key];
+    if (!held) continue; // a version within a family may hold none; the checks above cover a required one
+    check(`${key}: the replaced prompt is a known shape`, bundle._variantShapeHashes[key].includes(hash));
+    check(`${key}: the prompt held is not the replaced one`, variantShapeHash(held) !== hash);
+    const { captureModel: model } = VARIANT_FAMILIES.find((f) => f.key === key);
+    const sent = buildCCRequest({ model, messages: [{ role: 'user', content: 'hi' }], stream: false },
+      'billing', { type: 'ephemeral' }, { deviceId: 'D', accountUuid: 'A', sessionId: 'S' }).body.system[2].text;
+    check(`${key}: a request is built from the prompt held, with the outbound edits`, sent === outboundSystemPrompt(held));
+  }
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);
