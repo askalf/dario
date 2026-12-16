@@ -59,7 +59,7 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
   if (!guard || !guard.outcome || depth > 0) return undefined;
   return { outcome: guard.outcome, ...(guard.continuedBy ? { by: guard.continuedBy } : {}), partialChars: guard.partialChars };
 }
-import { toClaudeOutputFormat, withJsonInstruction } from './claude-output-format.js';
+import { applyClaudeFormat, toOutputFormat } from './claude-output-format.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
@@ -1154,11 +1154,9 @@ export function openaiToAnthropic(body: Record<string, unknown>, modelOverride: 
     messages: nonSystemMessages.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
     max_tokens: body.max_tokens ?? body.max_completion_tokens ?? 8192,
   };
-  const output = toClaudeOutputFormat(body.response_format);
-  const system = systemMessages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
-  if (output.instruction) result.system = withJsonInstruction(system, output.instruction);
-  else if (systemMessages.length > 0) result.system = system;
-  if (output.format) result.output_config = { format: output.format };
+  if (systemMessages.length > 0) result.system = systemMessages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
+  const format = toOutputFormat(body.response_format);
+  if (format) result.output_config = { format };
   if (body.stream) result.stream = true;
   if (body.temperature != null) result.temperature = body.temperature;
   if (body.top_p != null) result.top_p = body.top_p;
@@ -6768,6 +6766,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // The credits target, whatever the translation left: a chat body with no messages comes
           // back from openaiToAnthropic as it was, client model and all.
           r.model = stripContext1mTag(target.model);
+          applyClaudeFormat(r);
           const effort = requestEffort ?? pinnedEffort ?? keyDefaultEffort;
           if (effort) {
             const oc = (r.output_config && typeof r.output_config === 'object' && !Array.isArray(r.output_config))
@@ -6830,6 +6829,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           forwardsThinking = !isCountTokens && (passthrough || isGenuineCCClient(r)) && historyCarriesThinking(r.messages);
+          // No template below to do it.
+          if (passthrough && !isCountTokens) applyClaudeFormat(r);
           // In passthrough mode, skip all Claude-specific injection — OAuth swap only.
           // count_tokens also forwards thin (see resolveProxyTarget) — the endpoint
           // counts the CLIENT's own prompt, so template injection would distort it.

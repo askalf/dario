@@ -29,7 +29,7 @@
  */
 
 import type { ServerResponse } from 'node:http';
-import { toClaudeOutputFormat, withJsonInstruction } from './claude-output-format.js';
+import { toOutputFormat } from './claude-output-format.js';
 import { SseFrameSplitter, type SseFrame } from './midstream.js';
 
 // ---------------------------------------------------------------------------
@@ -236,11 +236,9 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
   if (messages[0].role !== 'user') messages.unshift({ role: 'user', content: [textPart('(continue)')] });
 
   const body: Record<string, unknown> = { model, messages };
-  const output = toClaudeOutputFormat((req.text as { format?: unknown } | null | undefined)?.format);
-  if (output.format) body.output_config = { format: output.format };
-  const system = systemParts.join('\n\n');
-  if (output.instruction) body.system = withJsonInstruction(system, output.instruction);
-  else if (systemParts.length > 0) body.system = system;
+  if (systemParts.length > 0) body.system = systemParts.join('\n\n');
+  const format = toOutputFormat((req.text as { format?: unknown } | null | undefined)?.format);
+  if (format) body.output_config = { format };
   const maxOut = typeof req.max_output_tokens === 'number' && req.max_output_tokens > 0 ? Math.floor(req.max_output_tokens) : DEFAULT_MAX_OUTPUT_TOKENS;
   body.max_tokens = maxOut;
   if (req.stream === true) body.stream = true;

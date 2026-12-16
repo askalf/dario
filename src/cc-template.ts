@@ -14,7 +14,7 @@ import {
 } from './live-fingerprint.js';
 import { VALID_EFFORT_VALUES, parseEffortSuffix, type EffortValue } from './effort.js';
 import { buildMetadataUserId } from './body-identity.js';
-import { splitJsonInstruction } from './claude-output-format.js';
+import { claudeFormat } from './claude-output-format.js';
 
 // Re-exported so existing importers (scripts/capture-and-bake.mjs, the template
 // invariant tests) keep their import site. The definitions live in
@@ -2110,8 +2110,7 @@ export function buildCCRequest(
   // full CC fingerprint restored (tools array included) even when their
   // client is Cline/Kilo/Roo can opt out. They keep explicit control via
   // --preserve-tools per session. dario#40 (ringge's fingerprint concern).
-  const { system: clientSystem, instruction: jsonInstruction } = splitJsonInstruction(clientBody.system);
-  const rawSystemForDetection = extractSystemText({ system: clientSystem });
+  const rawSystemForDetection = extractSystemText(clientBody);
   const detectedClient = opts.noAutoDetect
     ? undefined
     : (detectTextToolClient(rawSystemForDetection)
@@ -2439,9 +2438,10 @@ export function buildCCRequest(
   // up-front detector above — reuse it here so we don't reparse the
   // system array a second time per request. Scrub applies at this
   // point so framework identifiers don't leak upstream.
-  // The JSON instruction is added after it: a schema's property names are the
+  // A JSON instruction is added after it: a schema's property names are the
   // client's data, and the scrub would drop one called `cursor`.
-  const systemText = [scrubFrameworkIdentifiers(rawSystemForDetection), jsonInstruction].filter(Boolean).join('\n\n');
+  const output = claudeFormat((clientBody.output_config as { format?: unknown } | null | undefined)?.format);
+  const systemText = [scrubFrameworkIdentifiers(rawSystemForDetection), output.instruction].filter(Boolean).join('\n\n');
 
   // Also scrub framework identifiers from message content text blocks —
   // clients can leak their product name in user/tool messages too. This uses
@@ -2709,9 +2709,8 @@ export function buildCCRequest(
   // The client's own `output_config.format`, the JSON schema its answer has to
   // follow. Unlike the fields above it is the caller's, not dario's: it rides
   // on every model, Haiku included, and `skipFields` does not drop it.
-  const clientFormat = (clientBody.output_config as { format?: unknown } | null | undefined)?.format;
-  if (clientFormat != null) {
-    ccRequest.output_config = { ...(ccRequest.output_config as Record<string, unknown> | undefined), format: clientFormat };
+  if (output.format !== undefined) {
+    ccRequest.output_config = { ...(ccRequest.output_config as Record<string, unknown> | undefined), format: output.format };
   }
 
   ccRequest.stream = stream;

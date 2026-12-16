@@ -1,59 +1,56 @@
-/** What an OpenAI-shape structured output setting becomes on a Claude request. */
-export interface ClaudeOutputFormat {
-  /** For `output_config.format`, which Claude enforces. */
-  format?: Record<string, unknown>;
-  /** For `withJsonInstruction`: Claude follows it as best it can. */
-  instruction?: string;
-}
+// Structured output on a Claude model. A request's format travels in
+// `output_config.format`, whichever route it came in on, and becomes text only
+// as the request goes out: the client's system prompt is never searched for it,
+// and a resume that drops the field drops all of it.
 
 const ONLY_JSON = 'and nothing else: no code fence, no text before or after it.';
-const JSON_MODE = `Answer with one JSON object ${ONLY_JSON}`;
+/** JSON mode for a model that has none. */
+export const JSON_MODE = `Answer with one JSON object ${ONLY_JSON}`;
 /** The schema follows on a line of its own. */
 const FIT_SCHEMA = `Answer with JSON that fits this JSON schema, ${ONLY_JSON}\n`;
 
 /**
- * Translate `response_format` (chat/completions) or `text.format` (Responses).
- *
- * Claude enforces a JSON schema, but answers 400 to one that leaves an object
- * open to other properties or limits a number or a length. A client that sets
- * `strict` asks for enforcement and gets it, with that 400 if its schema does
- * not fit. Without `strict` a schema is best effort and often breaks those
- * rules, so it goes as an instruction; so does JSON mode, which Claude does not
- * have. Plain text is the default and adds nothing. Any other type goes as it
- * is, for upstream to reject. Pure; exported for tests.
+ * `response_format` (chat/completions) or `text.format` (Responses) as the
+ * `output_config.format` of a Messages request. Best effort is marked with
+ * `strict: false`, also where the client left `strict` out. Plain text is the
+ * default and is undefined here. Any other type stays as it is, for upstream to
+ * reject. Pure; exported for tests.
  */
-export function toClaudeOutputFormat(format: unknown): ClaudeOutputFormat {
-  if (format === null || typeof format !== 'object') return {};
+export function toOutputFormat(format: unknown): Record<string, unknown> | undefined {
+  if (format === null || typeof format !== 'object') return undefined;
   const f = format as { type?: unknown; json_schema?: Record<string, unknown> | null };
-  if (f.type === undefined || f.type === 'text') return {};
-  if (f.type === 'json_object') return { instruction: JSON_MODE };
-  if (f.type !== 'json_schema') return { format: { ...f } };
+  if (f.type === undefined || f.type === 'text') return undefined;
+  if (f.type !== 'json_schema') return { ...f };
   // chat/completions nests the schema under `json_schema`; Responses does not.
   const { schema, strict } = (f.json_schema ?? f) as { schema?: unknown; strict?: unknown };
-  if (strict === true) return { format: { type: 'json_schema', schema } };
-  return { instruction: FIT_SCHEMA + JSON.stringify(schema ?? {}) };
+  return strict === true ? { type: 'json_schema', schema } : { type: 'json_schema', strict: false, schema };
 }
 
 /**
- * A system prompt with the instruction above after the client's own text, in a
- * block of its own: `splitJsonInstruction` then finds it without guessing where
- * the client's text ends.
+ * What Claude gets for an `output_config.format`: the format itself, which it
+ * enforces, or an instruction for the end of the system prompt, which it
+ * follows as best it can.
+ *
+ * Claude answers 400 to a schema that leaves an object open to other properties
+ * or limits a number or a length. A client that asked for enforcement gets that
+ * 400. A best effort schema often breaks those rules, so it goes as an
+ * instruction; so does JSON mode, which Claude does not have.
  */
-export function withJsonInstruction(clientText: string, instruction: string): Array<{ type: string; text: string }> {
-  const block = { type: 'text', text: instruction };
-  return clientText ? [{ type: 'text', text: clientText }, block] : [block];
+export function claudeFormat(format: unknown): { format?: unknown; instruction?: string } {
+  if (format === null || format === undefined) return {};
+  const f = format as { type?: unknown; strict?: unknown; schema?: unknown };
+  if (f.type === 'json_object') return { instruction: JSON_MODE };
+  if (f.type === 'json_schema' && f.strict === false) return { instruction: FIT_SCHEMA + JSON.stringify(f.schema ?? {}) };
+  return { format };
 }
 
-/** The two apart again. `system` is what the client sent, undefined if it sent none. */
-export function splitJsonInstruction(system: unknown): { system: unknown; instruction?: string } {
-  const last: unknown = Array.isArray(system) ? system[system.length - 1]?.text : undefined;
-  if (typeof last !== 'string' || !isJsonInstruction(last)) return { system };
-  const rest = (system as unknown[]).slice(0, -1);
-  return { system: rest.length > 0 ? rest : undefined, instruction: last };
-}
-
-function isJsonInstruction(text: string): boolean {
-  if (text === JSON_MODE) return true;
-  if (!text.startsWith(FIT_SCHEMA)) return false;
-  try { JSON.parse(text.slice(FIT_SCHEMA.length)); return true; } catch { return false; }
+/** The same for a Messages body that goes out without the Claude Code template. Changes it in place. */
+export function applyClaudeFormat(body: Record<string, unknown>): void {
+  const { format, ...rest } = (body.output_config ?? {}) as Record<string, unknown>;
+  const { instruction } = claudeFormat(format);
+  if (instruction === undefined) return;
+  if (Object.keys(rest).length > 0) body.output_config = rest;
+  else delete body.output_config;
+  if (Array.isArray(body.system)) body.system = [...body.system as unknown[], { type: 'text', text: instruction }];
+  else body.system = body.system ? `${body.system as string}\n\n${instruction}` : instruction;
 }
