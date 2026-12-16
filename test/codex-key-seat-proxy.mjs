@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+// A named key's preferred ChatGPT seat (dario#2098), through the proxy. A
+// local stub plays the ChatGPT backend for three seats and the strategy order
+// is alpha, bravo, charlie. Bob's key prefers bravo. Nothing leaves the machine.
+import { createServer } from 'node:http';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { freePort } from './helpers/free-port.mjs';
+import { isolateProxyEnv, refuseOutboundFetch } from './helpers/offline-proxy.mjs';
+
+isolateProxyEnv();
+
+let pass = 0, fail = 0;
+const check = (name, cond, detail) => {
+  if (cond) { console.log(`  OK ${name}`); pass++; }
+  else { console.log(`  FAIL ${name}${detail !== undefined ? ' :: ' + detail : ''}`); fail++; }
+};
+const header = (n) => console.log(`\n=== ${n} ===`);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const CODEX_PORT = await freePort();
+const PROXY_PORT = await freePort();
+const MODEL = 'gpt-target';
+const ROOT_KEY = 'root-secret-for-the-test';
+const CATALOGS = { alpha: [MODEL, 'gpt-alpha-only'], bravo: [MODEL], charlie: [MODEL] };
+const SEATS = Object.keys(CATALOGS);
+
+const state = { seen: [], decline: null, claudePlan: [] };
+const codexStub = createServer((req, res) => {
+  const alias = /codex-at-([a-z]+)/.exec(req.headers.authorization ?? '')?.[1] ?? null;
+  const json = (status, body, headers = {}) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
+    res.end(JSON.stringify(body));
+  };
+  if (req.url.startsWith('/oauth/token')) return json(400, { error: 'invalid_grant' });
+  if (req.url.startsWith('/models')) return json(200, { models: CATALOGS[alias].map((slug) => ({ slug, visibility: 'list' })) });
+  if (!req.url.startsWith('/responses')) return res.writeHead(404).end();
+  req.resume();
+  req.on('end', () => {
+    state.seen.push(alias);
+    if (state.decline === alias) return json(429, { error: { message: 'Rate limit', type: 'rate_limit_error' } }, { 'retry-after': '20' });
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
+    res.end('data: {"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":1,"output_tokens":1}}}\n\n');
+  });
+});
+await new Promise((r) => codexStub.listen(CODEX_PORT, '127.0.0.1', r));
+
+const tmpHome = await mkdtemp(join(tmpdir(), 'dario-key-seat-'));
+process.env.HOME = tmpHome;
+process.env.USERPROFILE = tmpHome;
+process.env.DARIO_API_KEY = ROOT_KEY;
+process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${CODEX_PORT}`;
+process.env.DARIO_CODEX_TOKEN_URL = `http://127.0.0.1:${CODEX_PORT}/oauth/token`;
+
+const LATER = Date.now() + 6 * 3_600_000;
+await mkdir(join(tmpHome, '.dario', 'accounts'), { recursive: true });
+await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify({
+  alias: 'main', accessToken: 'claude-at', refreshToken: 'claude-rt',
+  expiresAt: LATER, scopes: ['user:inference'], deviceId: 'dev-1', accountUuid: 'uuid-1',
+}));
+const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
+await mkdir(seatsDir, { recursive: true });
+const grantedAt = Date.now() - 86_400_000;
+const writeSeat = (alias, expiresAt = LATER) => writeFile(join(seatsDir, `${alias}.json`), JSON.stringify({
+  alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt, grantedAt,
+  idToken: `x.${Buffer.from(JSON.stringify({ sub: `user-${alias}`, 'https://api.openai.com/auth': { chatgpt_account_id: `acct-${alias}` } })).toString('base64url')}.y`,
+}));
+for (const alias of SEATS) await writeSeat(alias);
+
+const outbound = refuseOutboundFetch();
+const { startProxy } = await import('../dist/proxy.js');
+const accounts = await import('../dist/codex-accounts.js');
+const backend = await import('../dist/codex-backend.js');
+const usage = await import('../dist/codex-usage.js');
+const { KeyStore, createKey } = await import('../dist/keys.js');
+
+const store = new KeyStore(join(tmpHome, '.dario', 'keys.json'));
+const mint = (name, opts) => store.mutate((file) => createKey(file, name, { ...opts, now: Date.now() })).secret;
+const ALICE = mint('alice', { seat: 'alpha' });
+const BOB = mint('bob', { seat: 'bravo' });
+const PLAIN = mint('plain', {});
+const GHOST = mint('ghost', { seat: 'main' });   // a Claude seat's alias, no ChatGPT seat has it
+
+const sse = (type, obj) => `event: ${type}\ndata: ${JSON.stringify({ type, ...obj })}\n\n`;
+const dyingClaudeStream = () => new ReadableStream({
+  async start(c) {
+    const put = (s) => c.enqueue(new TextEncoder().encode(s));
+    put(sse('message_start', { message: { id: 'msg_claude', type: 'message', role: 'assistant', model: 'claude-sonnet-5', content: [], stop_reason: null, usage: { input_tokens: 12, output_tokens: 1 } } }));
+    put(sse('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }));
+    for (let i = 0; i < 20; i++) { put(sse('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'part of an answer ' } })); await sleep(2); }
+    await sleep(20);   // error() discards what is still queued: let the reader drain first
+    c.error(new Error('read ECONNRESET'));
+  },
+});
+const anthropicFetch = async (url) => {
+  const json = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+  if (String(url).includes('/client/presence')) return json(200, {});
+  if (String(url).includes('/v1/models')) return json(200, { data: [{ id: 'claude-sonnet-5', type: 'model' }] });
+  const mode = state.claudePlan.shift();
+  if (mode === 'die') return new Response(dyingClaudeStream(), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  if (mode === 'spent') {
+    return json(429, { type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }, {
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 300),
+    });
+  }
+  return json(502, { type: 'error', error: { type: 'api_error', message: 'down' } });
+};
+
+await startProxy({
+  port: PROXY_PORT, host: '127.0.0.1', verbose: false,
+  passthrough: false, noLiveCapture: true, fetchImpl: anthropicFetch, poolFallbackModel: MODEL,
+});
+
+const headroom = (alias, usedPercent) => usage.recordCodexUsage(alias, {
+  primary: { usedPercent, windowMinutes: 7 * 24 * 60, resetAt: Date.now() + 5 * 864e5 },
+  secondary: null, limitReached: null, observedAt: Date.now(), source: 'headers',
+});
+headroom('alpha', 10);
+headroom('bravo', 40);
+headroom('charlie', 50);
+for (const alias of SEATS) await backend.getCodexModelSlugs(await accounts.loadCodexAccount(alias));
+
+const opening = () => `conversation ${Math.random()}`;
+/** Which seats a request reached, in order, with its status when it was not a 200. */
+const ask = async (key, text = opening(), { model = MODEL, path = 'chat/completions', extra = {} } = {}) => {
+  state.seen.length = 0;
+  const r = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model, ...(path === 'responses' ? { input: text } : { max_tokens: 64, messages: [{ role: 'user', content: text }] }), ...extra }),
+  });
+  await r.text().catch(() => '');
+  return `${r.status === 200 ? '' : `${r.status} `}${state.seen.join(',')}`;
+};
+const is = async (name, want, got) => { const g = await got; check(name, g === want, `got "${g}", want "${want}"`); };
+
+header('a new conversation starts on the seat its key prefers');
+{
+  await is("alice's goes to alpha", 'alpha', ask(ALICE));
+  await is("bob's goes to bravo, though the order leads with alpha", 'bravo', ask(BOB));
+  await is('on the Messages endpoint', 'bravo', ask(BOB, opening(), { path: 'messages' }));
+  await is('and on the Responses endpoint', 'bravo', ask(BOB, opening(), { path: 'responses', extra: { stream: true, store: false } }));
+  await is('a key with no seat follows the order', 'alpha', ask(PLAIN));
+  await is('so does the root key', 'alpha', ask(ROOT_KEY));
+  await is('and a key whose seat is no ChatGPT seat', 'alpha', ask(GHOST));
+}
+
+header('two keys that open with the same words keep their own seats');
+{
+  const text = opening();
+  await is("alice's conversation", 'alpha', ask(ALICE, text));
+  await is("bob's", 'bravo', ask(BOB, text));
+  await is("alice's next turn", 'alpha', ask(ALICE, text));
+}
+
+header('load does not move a request off the preferred seat');
+{
+  const text = opening();
+  await ask(BOB, text);
+  for (let i = 0; i < 5; i++) accounts.codexInFlightStart('bravo');
+  await is('a new conversation', 'bravo', ask(BOB));
+  await is('a turn of one already there, past the borrowing threshold', 'bravo', ask(BOB, text));
+  for (let i = 0; i < 5; i++) accounts.codexInFlightEnd('bravo');
+}
+
+header('a preferred seat that cannot serve gives way, and the conversation then stays where it went');
+{
+  const text = opening();
+  state.decline = 'bravo';
+  await is('a 429 from it is retried on another seat in the same request', 'bravo,alpha', ask(BOB, text));
+  state.decline = null;
+  await is('while it cools, a new conversation follows the order', 'alpha', ask(BOB));
+  accounts.clearCodexDecline('bravo');
+  await is('once it is back, the moved conversation stays on its seat', 'alpha', ask(BOB, text));
+  await is('and a new one starts on the preferred seat again', 'bravo', ask(BOB));
+
+  headroom('bravo', 99);
+  await is('under the headroom floor it is passed over', 'alpha', ask(BOB));
+  headroom('bravo', 40);
+
+  await is('so it is for a model it does not list', 'alpha', ask(BOB, opening(), { model: 'gpt-alpha-only' }));
+
+  await writeSeat('bravo', Date.now() - 60_000);
+  await is('and when its sign-in cannot be refreshed', 'alpha', ask(BOB));
+  await is('also while the next refresh is waited for', 'alpha', ask(BOB));
+  await writeSeat('bravo');
+}
+
+header('a DARIO_CODEX_ACCOUNT pin wins over the preference');
+{
+  process.env.DARIO_CODEX_ACCOUNT = 'charlie';
+  await is('the pinned seat serves', 'charlie', ask(BOB));
+  delete process.env.DARIO_CODEX_ACCOUNT;
+}
+
+header('a Claude request that ends on a ChatGPT seat ends on the preferred one');
+{
+  const messages = { model: 'claude-sonnet-5', path: 'messages', extra: { stream: true } };
+  // Claude drops the stream part way and refuses the resume, so a replay dario
+  // sends itself, on the root key, finishes the answer.
+  state.claudePlan = ['die', 'refuse'];
+  await is('a stream that died part way', 'bravo', ask(BOB, opening(), messages));
+  check('the stream died and the same-model resume was refused', state.claudePlan.length === 0, state.claudePlan.join());
+  // Last: it parks the only Claude seat.
+  state.claudePlan = ['spent'];
+  await is('a request a spent Claude pool turned away', 'bravo', ask(BOB, opening(), messages));
+  await is('a key with no seat follows the order there too', 'alpha', ask(PLAIN, opening(), messages));
+  accounts.noteCodexDecline('bravo', 60_000);
+  await is('with the preferred seat cooling, another seat serves it', 'alpha', ask(BOB, opening(), messages));
+  accounts.clearCodexDecline('bravo');
+  await writeSeat('bravo', Date.now() - 60_000);
+  await ask(BOB);   // dario finds that the sign-in cannot be refreshed
+  await is('and with its sign-in refused, too', 'alpha', ask(BOB, opening(), messages));
+}
+
+await backend._codexBackgroundListReadsSettled();
+check('every request went to the local stub', outbound.length === 0, outbound.join(', '));
+codexStub.close();
+await rm(tmpHome, { recursive: true, force: true });
+console.log(`\n${pass} pass, ${fail} fail`);
+process.exit(fail === 0 ? 0 : 1);

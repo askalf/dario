@@ -2602,8 +2602,9 @@ export const FULL_HELP = `
                              authenticates are attributed to NAME in
                              /analytics, the ledger and the log, next to
                              the root DARIO_API_KEY which keeps working.
-                             --seat prefers a pool seat when it has
-                             headroom (normal routing otherwise); --models
+                             --seat prefers a pool seat, Claude or
+                             ChatGPT, when it has headroom (normal
+                             routing otherwise); --models
                              refuses any other model with 403 before
                              anything goes upstream; --expires refuses the
                              key after 30d / 12h / 2w / an ISO date. The

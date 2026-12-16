@@ -874,6 +874,20 @@ function codexSeatAboveFloor(seat: CodexAccountCredentials, now: number): boolea
 }
 
 /**
+ * The seat a named key prefers (`dario keys create --seat`), when it can take a request now: stored,
+ * not cooling, above the headroom floor, and not waiting to retry a refresh it needs. Null otherwise,
+ * and the request is then placed like any other. A preference, not a pin.
+ */
+export function codexKeySeat(seats: readonly CodexAccountCredentials[], alias: string | undefined): CodexAccountCredentials | null {
+  const seat = alias ? seats.find((s) => s.alias === alias) : undefined;
+  if (!seat) return null;
+  const now = Date.now();
+  const { cooldownRemainingMs, refreshRetryInMs } = codexSeatStatus(seat.alias, now, seat);
+  if (cooldownRemainingMs > 0 || (refreshRetryInMs > 0 && codexAccountNeedsRefresh(seat))) return null;
+  return codexSeatAboveFloor(seat, now) ? seat : null;
+}
+
+/**
  * Rank eligible stand-ins in strategy order. A temporary seat still has to
  * be less busy after the new turn's pending assignment is counted.
  */
@@ -1031,20 +1045,22 @@ export function commitCodexRoute(
  *      pin is an instruction, so it is honoured even while cooling; the caller
  *      asked for that seat and gets its answer, 429 included.
  *   2. the seat this conversation is already bound to, unless it is cooling.
- *   3. the first seat that is not cooling, in orderCodexSeats' order (the pool
+ *   3. the seat the request's named key prefers (`keySeat`), while codexKeySeat
+ *      says it can serve.
+ *   4. the first seat that is not cooling, in orderCodexSeats' order (the pool
  *      strategy over each seat's utilisation; alphabetical when there are no
  *      readings, so a fresh process is deterministic).
- *   4. null when every seat is cooling. The caller answers from that rather
+ *   5. null when every seat is cooling. The caller answers from that rather
  *      than spending a request that can only 429 again.
  */
 export async function selectCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null },
+  opts?: { stickyKey?: string | null; keySeat?: string },
 ): Promise<CodexAccountCredentials | null> {
   return (await pickCodexAccount(preferredAlias, opts))?.account ?? null;
 }
 
-/** selectCodexAccount's seat, and whether it came from step 3: a new conversation placed by the order. */
+/** selectCodexAccount's seat, and whether this pick placed a new conversation (steps 3 and 4). */
 export interface CodexPick {
   account: CodexAccountCredentials;
   fromOrder: boolean;
@@ -1056,7 +1072,7 @@ export interface CodexPick {
 /** selectCodexAccount, also saying which step gave the seat. */
 export async function pickCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null },
+  opts?: { stickyKey?: string | null; keySeat?: string },
 ): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
@@ -1081,25 +1097,25 @@ export async function pickCodexAccount(
     }
   }
 
-  const free = newConversationCodexSeat(byAlias);
+  const free = codexKeySeat(all, opts?.keySeat) ?? newConversationCodexSeat(byAlias);
   if (!free) return null;
   const binding = key ? bindCodexSticky(key, free.alias, false) : null;
   return { account: free, fromOrder: true, binding, stickyRevision: binding };
 }
 
-/** Step 3 of selectCodexAccount: the first seat in orderCodexSeats' order that is not cooling. */
+/** Step 4 of selectCodexAccount: the first seat in orderCodexSeats' order that is not cooling. */
 function newConversationCodexSeat<T extends { alias: string; idToken?: string; grantedAt?: number }>(seats: readonly T[], now: number = Date.now()): T | null {
   return orderCodexSeats(seats, now).find((c) => !codexCooldowns.isCooled(c.alias)) ?? null;
 }
 
 /**
  * The seat a new conversation with no pin would be given now, without giving
- * it: selectCodexAccount's steps 1 and 3 (the DARIO_CODEX_ACCOUNT pin when it
+ * it: selectCodexAccount's steps 1 and 4 (the DARIO_CODEX_ACCOUNT pin when it
  * names one of `seats`, else the first seat in the strategy's order that is
  * not cooling), with no binding made and no hold placed. Null when every seat
  * is cooling or `seats` is empty. It picks from the seats the caller already
  * loaded, so a listing and its lead come from one read of the store. A named
- * key's pin and a conversation's binding belong to a request, so they are not
+ * key's preferred seat and a conversation's binding belong to a request, so they are not
  * here; nor is the load sharing a request's claim may apply under the
  * headroom strategies. For GET /usage.
  */
