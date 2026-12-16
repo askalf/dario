@@ -13,13 +13,18 @@
  *
  * The fix: `_variantShapeHashes` records every distinct shape ever observed
  * per family. classifyVariantShape() calls a re-served known arm 'known-alt'
- * (not drift; the bake keeps its canonical), and only a never-seen shape is
- * 'new' (real drift, worth a rebake). This file pins the classifier, the
- * hash identity, and the seeded bundle's invariants.
+ * (not drift; the bake keeps its canonical), and a never-seen shape is 'new'
+ * (real drift, worth a rebake). A known shape replaces the canonical only after
+ * KNOWN_SHAPE_RETURN_CAPTURES captures of it in a row: Claude Code has gone
+ * back to it. This file pins the classifier, the hash identity, the count and
+ * the seeded bundle's invariants.
  */
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { variantShapeHash, classifyVariantShape, decideVariant } from '../dist/live-fingerprint.js';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { variantShapeHash, classifyVariantShape, decideVariant, KNOWN_SHAPE_RETURN_CAPTURES } from '../dist/live-fingerprint.js';
+import { readShapeRuns, writeShapeRuns, decideVariantInRun } from '../scripts/_shape-runs.mjs';
 
 let pass = 0, fail = 0;
 const check = (name, cond) => { if (cond) { console.log(`  OK ${name}`); pass++; } else { console.log(`  FAIL ${name}`); fail++; } };
@@ -101,10 +106,75 @@ header('decideVariant: what the bake stores for one family');
   check('within: holding its own, a never-seen shape replaces it', same(sub({ captured: armC, previous: armA, knownHashes: [h(armA)] }), { outcome: 'fresh', store: armC }));
 }
 
+header('a known shape captured long enough in a row replaces the held variant');
+{
+  const N = KNOWN_SHAPE_RETURN_CAPTURES;
+  const longer = 'the prompt with a paragraph Claude Code added';
+  const shorter = 'the prompt without it';
+  const other = 'a third known shape';
+  const unseen = 'a shape never served until now';
+  const base = 'the shared base prompt';
+  const h = variantShapeHash;
+  const known = [longer, shorter, other].map(h);
+  // One capture after another, with `longer` held throughout.
+  const feed = (runs, captures) => captures.map((captured) =>
+    decideVariantInRun(runs, 'fam', { captured, inherited: base, previous: longer, knownHashes: known }));
+  const times = (n, text) => Array(n).fill(text);
+  const outcomes = (list) => [...new Set(list.map((d) => d.outcome))].join(',');
+
+  const runs = {};
+  const before = feed(runs, times(N - 1, shorter));
+  check('one capture short of the count, the held variant stays', outcomes(before) === 'known-alt' && before.every((d) => d.store === longer));
+  check('the count is kept per family with the shape', JSON.stringify(runs) === JSON.stringify({ fam: { hash: h(shorter), captures: N - 1 } }));
+  const [due] = feed(runs, [shorter]);
+  check('the capture that completes the count replaces it', due.outcome === 'returned' && due.store === shorter);
+  check('and so does the next, the bake that follows the check', feed(runs, [shorter])[0].outcome === 'returned');
+
+  const turns = {};
+  const alternating = feed(turns, Array.from({ length: 4 * N }, (_, i) => (i % 2 ? longer : shorter)));
+  check('two arms served in turn never replace it', alternating.every((d) => d.store === longer));
+  for (const [what, text] of [['the held variant', longer], ['another known shape', other], ['a never-seen shape', unseen], ['the base prompt', base]]) {
+    const r = {};
+    const after = feed(r, [...times(N - 1, shorter), text, ...times(N - 1, shorter)]);
+    check(`one capture of ${what} starts the count again`, !after.some((d) => d.outcome === 'returned') && r.fam.captures === N - 1);
+  }
+  const two = {};
+  feed(two, times(3, shorter));
+  decideVariantInRun(two, 'else', { captured: other, inherited: base, previous: longer, knownHashes: known });
+  check('families are counted apart', two.fam.captures === 3 && two.else.captures === 1);
+  check('with nothing counted, a known shape never replaces it', outcomes(feed(undefined, times(2 * N, shorter))) === 'known-alt');
+
+  const dir = mkdtempSync(join(tmpdir(), 'shape-runs-'));
+  const file = join(dir, 'shape-runs.json');
+  check('no file reads as no counts', JSON.stringify(readShapeRuns(file)) === '{}');
+  writeShapeRuns(file, two);
+  check('the counts come back from the file', JSON.stringify(readShapeRuns(file)) === JSON.stringify(two));
+  rmSync(dir, { recursive: true, force: true });
+}
+
+header('the template watch keeps the counts between runs');
+{
+  const yml = readFileSync(new URL('../.github/workflows/cc-drift-template-watch.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const steps = yml.split('\n      - name: ').slice(1);
+  const at = (name) => steps.findIndex((s) => s.startsWith(name + '\n'));
+  const code = (name) => (steps[at(name)] ?? '').split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n');
+  const [restore, checkAt, openPr, rebake, save] = ['Restore the prompt shape counts', 'Run drift check', 'Check the open rebake PR against live', 'Auto-rebake + open PR', 'Save the prompt shape counts'].map(at);
+  check('restored before the check, saved after the bake', restore >= 0 && restore < checkAt && checkAt < rebake && rebake < save);
+  const key = (s) => /\bkey: (.+)/.exec(s)?.[1];
+  check('each run saves under a key of its own', key(steps[save]) === key(steps[restore]) && /github\.run_id.*github\.run_attempt/.test(key(steps[save]) ?? ''));
+  const prefix = /restore-keys: (\S+)/.exec(steps[restore] ?? '')?.[1];
+  check('and the restore takes the newest by its prefix', !!prefix && key(steps[save]).startsWith(prefix));
+  check('the check and the bake count in the file that is kept', [code('Run drift check'), code('Auto-rebake + open PR')].every((s) => s.includes('--shape-runs=shape-runs.json'))
+    && [restore, save].every((i) => /\bpath: shape-runs\.json/.test(steps[i])));
+  check('the check of an open PR does not count', openPr > 0 && !code('Check the open rebake PR against live').includes('--shape-runs'));
+}
+
 header('the bake script wires the classifier, not a strict !==');
 {
   const bake = readFileSync(new URL('../scripts/capture-and-bake.mjs', import.meta.url), 'utf8');
-  check('bake loop decides on the captured arm with the shape memory', /decideVariant\(\{\s*captured: vScrubbed\.system_prompt,[\s\S]{0,200}knownHashes: prevMemory\[key\]/.test(bake));
+  check('a returned shape is drift in check mode', /variantOutcomes\[k\] !== 'returned' && classifyVariantShape/.test(bake));
+  check('the counts are written back', /writeShapeRuns\(SHAPE_RUNS_FILE, shapeRuns\)/.test(bake));
+  check('bake loop decides on the captured arm with the shape memory', /decideVariantInRun\(shapeRuns, key, \{\s*captured: vScrubbed\.system_prompt,[\s\S]{0,200}knownHashes: prevMemory\[key\]/.test(bake));
   check('the bake stores what was decided', /variants\[key\] = decision\.store;/.test(bake));
   check('the outgoing bundle carries the unioned memory', /scrubbed\._variantShapeHashes = memory;/.test(bake));
   check('check mode logs known arms as not-drift', /known A\/B arm[\s\S]{0,200}not drift/.test(bake));

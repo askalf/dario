@@ -193,6 +193,16 @@ jobs:
             echo "::warning::canonical $CANON missing (is the canonical dario down?); proceeding as-is"
           fi
 
+      # How many captures in a row each family's prompt has been a known shape
+      # the bundle does not hold (scripts/_shape-runs.mjs). The newest saved
+      # counts, whichever runner saved them. With none, counting starts again.
+      - name: Restore the prompt shape counts
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: shape-runs.json
+          key: prompt-shape-runs-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: prompt-shape-runs-
+
       - name: Run drift check
         id: check
         # Exit codes from capture-and-bake.mjs --check:
@@ -220,7 +230,7 @@ jobs:
         # docs/drift-monitor.md.
         run: |
           set +e
-          node scripts/capture-and-bake.mjs --check 2> drift-output.txt
+          node scripts/capture-and-bake.mjs --check --shape-runs=shape-runs.json 2> drift-output.txt
           code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
 
@@ -258,7 +268,8 @@ jobs:
         # without a version change, so an open rebake PR can stop matching
         # live. One older than STALE_AFTER_HOURS is checked against live with
         # its own bundle as the baseline, so that a prompt shape the bundle
-        # already knows as an A/B arm is not read as drift.
+        # already knows as an A/B arm is not read as drift. The shape counts are
+        # about master's bundle, so these checks neither read nor add to them.
         #
         # A PR is closed only when two captures in a row report drift and
         # neither is the dario#881 residue: a single capture can be an A/B arm
@@ -447,8 +458,10 @@ jobs:
             exit 0
           fi
 
-          # Run the real bake. Writes src/cc-template-data.json.
-          node scripts/capture-and-bake.mjs
+          # Run the real bake. Writes src/cc-template-data.json. Its capture
+          # counts like the check's, so a prompt the check found to have
+          # returned is stored only when this capture is that prompt too.
+          node scripts/capture-and-bake.mjs --shape-runs=shape-runs.json
 
           # dario#881 tripwire, second read. The bake above is a SEPARATE live
           # capture from the --check one, and the anomaly is intermittent, so
@@ -716,6 +729,14 @@ jobs:
             echo "pr_number=$pr_number"
             echo "skipped=false"
           } >> "$GITHUB_OUTPUT"
+
+      # After the bake, so its capture is counted too. Not after a failed step:
+      # the next run then starts from the counts this one started from.
+      - name: Save the prompt shape counts
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: shape-runs.json
+          key: prompt-shape-runs-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Label-sync + open PR
         # On LABEL-only drift (exit 3): the live capture's wire shape matches
