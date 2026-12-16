@@ -147,7 +147,7 @@ export interface AnthropicRequest {
   stream?: boolean;
   thinking?: AnthropicThinkingConfig;
   metadata?: { user_id?: string | null };
-  output_config?: { format?: { type?: string; schema?: unknown } | null };
+  output_config?: { format?: { type?: string; strict?: boolean; schema?: unknown } | null };
 }
 
 export type AnthropicStopReason =
@@ -830,10 +830,12 @@ export function anthropicToResponsesRequest(
   }
 
   // The Responses API requires a name, which Anthropic's format does not have.
-  // Not strict, for the reason given at the tools above: Anthropic's schemas
-  // may have optional properties, which strict refuses.
+  // Strict only where the format says so, which is a client that asked for it in
+  // the Responses API's own words. Anthropic's format does not say, and is not
+  // strict for the reason given at the tools above: its schemas may have
+  // optional properties, which strict refuses.
   if (format?.type === 'json_schema') {
-    out.text = { format: { type: 'json_schema', name: 'response', strict: false, schema: format.schema } };
+    out.text = { format: { type: 'json_schema', name: 'response', strict: format.strict === true, schema: format.schema } };
   }
 
   if (body.stream === true) out.stream = true;

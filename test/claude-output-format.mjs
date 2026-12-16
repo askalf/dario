@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Structured output on a Claude model. A strict JSON schema reaches
-// `output_config.format`, which Claude enforces; a schema without `strict` and
+// `output_config.format`, which Claude enforces; a chat or Responses schema without `strict` and
 // JSON mode become an instruction after the client's system prompt. Checked as
 // functions, then through the proxy against a scripted Claude, on the three
 // routes a client can ask on.
@@ -29,8 +29,9 @@ const flatFormat = (strict) => ({ type: 'json_schema', name: 'thing', schema, ..
 // ─────────────────────────────────────────────────────────────
 header('what each setting becomes');
 const bestEffort = { type: 'json_schema', strict: false, schema };
+const strictSchema = { type: 'json_schema', strict: true, schema };
 for (const [shape, format] of [['chat', chatFormat], ['responses', flatFormat]]) {
-  check(`${shape}: a strict schema is the schema alone`, same(toOutputFormat(format(true)), enforced), toOutputFormat(format(true)));
+  check(`${shape}: a strict schema says so`, same(toOutputFormat(format(true)), strictSchema), toOutputFormat(format(true)));
   for (const strict of [false, undefined, null]) {
     check(`${shape}: strict ${strict} is best effort`, same(toOutputFormat(format(strict)), bestEffort), toOutputFormat(format(strict)));
   }
@@ -46,6 +47,7 @@ check('a schema format without its schema does not throw', toOutputFormat({ type
 const { instruction: JSON_MODE } = claudeFormat({ type: 'json_object' });
 const { instruction: LOOSE } = claudeFormat(bestEffort);
 check('Claude enforces a schema', same(claudeFormat(enforced), { format: enforced }));
+check('a strict schema goes to Claude without `strict`', same(claudeFormat(strictSchema), { format: enforced }), claudeFormat(strictSchema));
 check('a best effort schema is an instruction that holds it', same(Object.keys(claudeFormat(bestEffort)), ['instruction']) && LOOSE.endsWith(`\n${JSON.stringify(schema)}`), LOOSE);
 check('JSON mode is an instruction', same(Object.keys(claudeFormat({ type: 'json_object' })), ['instruction']) && /one JSON object/.test(JSON_MODE), JSON_MODE);
 check('no format is nothing', same([claudeFormat(undefined), claudeFormat(null)], [{}, {}]));
@@ -63,7 +65,7 @@ for (const [system, want] of [
   check(`${JSON.stringify(system)}: the instruction follows it, the effort stays`, same(r.system, want) && same(r.output_config, { effort: 'low' }), r);
 }
 check('an output_config that held only the format is gone', !('output_config' in thin({ output_config: { format: bestEffort } })));
-for (const body of [{ system: 'Be kind.', output_config: { format: enforced } }, { system: 'Be kind.' }, { output_config: null }]) {
+for (const body of [{ system: 'Be kind.', output_config: { format: enforced, effort: 'low' } }, { system: 'Be kind.' }, { output_config: null }]) {
   check(`${JSON.stringify(body).slice(0, 50)} is left alone`, same(thin(body), body), thin(body));
 }
 
@@ -74,11 +76,11 @@ const chat = (response_format, messages = [{ role: 'user', content: 'hi' }]) =>
 const responses = (format, extra = {}) => responsesRequestToAnthropic({ model: 'claude-sonnet-5-5', input: 'hi', ...(format ? { text: { format } } : {}), ...extra });
 {
   const kind = [{ role: 'system', content: 'Be kind.' }, { role: 'user', content: 'hi' }];
-  check('chat: the format is the request\'s output_config.format', same(chat(chatFormat(true)).output_config, { format: enforced }));
+  check('chat: the format is the request\'s output_config.format', same(chat(chatFormat(true)).output_config, { format: strictSchema }));
   check('chat: the client\'s system prompt is untouched', chat(chatFormat(), kind).system === 'Be kind.' && !('system' in chat({ type: 'json_object' })));
   check('chat: no response_format, no output_config', !('output_config' in chat(undefined)));
   const r = responses(flatFormat(true));
-  check('responses: the format is the request\'s output_config.format', same(r.body.output_config, { format: enforced }));
+  check('responses: the format is the request\'s output_config.format', same(r.body.output_config, { format: strictSchema }));
   check('responses: nothing is reported as dropped', r.warnings.length === 0, r.warnings);
   const json = responses({ type: 'json_object' }, { instructions: 'Be kind.' });
   check('responses: the client\'s instructions are untouched', json.body.system === 'Be kind.' && !('system' in responses({ type: 'json_object' }).body));
@@ -100,6 +102,7 @@ for (const [name, format] of [['JSON mode', { type: 'json_object' }], ['not stri
 header('the same request on a ChatGPT model');
 const onGpt = (format, extra) => anthropicToResponsesRequest(responses(format, extra).body, 'gpt-6.1-terra');
 check('a best effort schema is the backend\'s own', same(onGpt(flatFormat()).text, { format: { type: 'json_schema', name: 'response', strict: false, schema } }), onGpt(flatFormat()).text);
+check('a strict schema is still strict', same(onGpt(flatFormat(true)).text, { format: { type: 'json_schema', name: 'response', strict: true, schema } }), onGpt(flatFormat(true)).text);
 check('JSON mode is the instruction', onGpt({ type: 'json_object' }, { instructions: 'Be kind.' }).instructions === `Be kind.\n\n${JSON_MODE}` && !('text' in onGpt({ type: 'json_object' })));
 check('no format adds no instruction', onGpt(null, { instructions: 'Be kind.' }).instructions === 'Be kind.');
 
@@ -176,6 +179,10 @@ const systemText = (b) => b.system.map((s) => s.text).join('\n');
   check('messages: the schema reaches Claude', same(m.up?.output_config?.format, enforced), m.up?.output_config);
   const r = await ask('/v1/responses', { input: 'hi', text: { format: flatFormat(true) } });
   check('responses, strict: the schema reaches Claude', same(r.up?.output_config?.format, enforced), r.up?.output_config);
+  for (const [route, body] of [['/v1/chat/completions', { messages, response_format: chatFormat(true) }], ['/v1/responses', { input: 'hi', text: { format: flatFormat(true) } }]]) {
+    const ps = await ask(route, body, PASS_BASE);
+    check(`--passthrough, ${route}, strict: the schema reaches Claude without \`strict\``, same(ps.up?.output_config?.format, enforced), ps.up?.output_config);
+  }
   const pj = await ask('/v1/chat/completions', { messages: [asked, ...messages], response_format: { type: 'json_object' } }, PASS_BASE);
   check('--passthrough, chat, JSON mode: the instruction follows the client\'s own prompt', pj.up?.system === `${asked.content}\n\n${JSON_MODE}` && !('output_config' in pj.up), pj.up);
   const pr = await ask('/v1/responses', { input: 'hi', text: { format: { type: 'json_schema', name: 'page', schema: page } } }, PASS_BASE);
