@@ -183,10 +183,12 @@ export async function resolveCodexRoute(
         }
         continue;
       }
+      const onKeySeat = seat.account.alias === keySeat?.alias;
+      // The seat can have dropped below the floor while the lists and the sign-in were read. Route again then.
+      if (onKeySeat && seat.account.alias !== bound && !codexKeySeat([current], current.alias)) return null;
       return {
         ...route, seat: loaded, creds: current, retryAfterMs: remaining || undefined,
-        fromOrder: !pin && seat.account.alias !== bound,
-        onKeySeat: seat.account.alias === keySeat?.alias,
+        fromOrder: !pin && seat.account.alias !== bound, onKeySeat,
       };
     }
     unavailable ??= { ...route, seat, unavailable: loaded.unavailable };

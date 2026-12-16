@@ -53,10 +53,9 @@ dario keys create bob --seat=codex-bob
 
 A new conversation on the key starts on that ChatGPT seat when the seat lists the
 model, is above the headroom floor, is not cooling after a 429, and its sign-in
-works. Otherwise the pool strategy places it, as for a key with no seat. This also
-holds when a Claude request falls back to a ChatGPT seat. A seat that lists the model
-under the exact name comes before a preferred seat that would serve it by reading the
-end of the name as an effort.
+works. Otherwise the pool strategy places it, as for a key with no seat. A seat that
+lists the model under the exact name comes before a preferred seat that would serve it
+by reading the end of the name as an effort.
 
 - **A conversation stays where it is.** If the preferred seat declines part way,
   the request moves to another seat and the conversation stays there, also after
@@ -65,6 +64,8 @@ end of the name as an effort.
 - **Load does not move it.** While a request is on the preferred seat, dario does
   not hand it to a less busy one.
 - **It reserves nothing.** Other keys can still be placed on that seat.
+- **Claude requests are not included.** When one ends on a ChatGPT seat, through the
+  pool fallback or because its stream died, the pool strategy picks that seat.
 - **A pin wins.** With `DARIO_CODEX_ACCOUNT` set to a stored seat, every key uses that seat.
 
 ## Default effort

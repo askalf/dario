@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A named key's preferred ChatGPT seat (dario#2098), through the proxy. A
-// local stub plays the ChatGPT backend for five seats and the strategy order
-// is alpha, bravo, charlie, delta, echo. Bob's key prefers bravo. Nothing leaves the machine.
+// local stub plays the ChatGPT backend for three seats and the strategy order
+// is alpha, bravo, charlie. Bob's key prefers bravo. Nothing leaves the machine.
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -24,14 +24,14 @@ const PROXY_PORT = await freePort();
 const MODEL = 'gpt-target';
 const ROOT_KEY = 'root-secret-for-the-test';
 // alpha lists a name that ends in an effort word; bravo and charlie list only its base, and the same models
-// as each other, so load may move a request between them. delta and echo do not list the fallback model.
+// as each other, so load may move a request between them.
 const CATALOGS = {
-  alpha: [MODEL, 'gpt-alpha-only', 'gpt-literal-high', 'gpt-shared'],
-  bravo: [MODEL, 'gpt-literal'], charlie: [MODEL, 'gpt-literal'], delta: ['gpt-shared'], echo: ['gpt-shared'],
+  alpha: [MODEL, 'gpt-alpha-only', 'gpt-literal-high'],
+  bravo: [MODEL, 'gpt-literal'], charlie: [MODEL, 'gpt-literal'],
 };
 const SEATS = Object.keys(CATALOGS);
 
-const state = { seen: [], models: [], decline: null, claudePlan: [], onTurnedAway: null, slowList: null };
+const state = { seen: [], models: [], decline: null, die: null, claudePlan: [], slowList: null };
 const codexStub = createServer((req, res) => {
   const alias = /codex-at-([a-z]+)/.exec(req.headers.authorization ?? '')?.[1] ?? null;
   const json = (status, body, headers = {}) => {
@@ -51,6 +51,11 @@ const codexStub = createServer((req, res) => {
     state.models.push(JSON.parse(raw).model);
     if (state.decline === alias) return json(429, { error: { message: 'Rate limit', type: 'rate_limit_error' } }, { 'retry-after': '20' });
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (state.die === alias) {
+      state.die = null;
+      for (let i = 0; i < 20; i++) res.write('data: {"type":"response.output_text.delta","delta":"part of an answer "}\n\n');
+      return setTimeout(() => res.destroy(), 50);
+    }
     res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
     res.end('data: {"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":1,"output_tokens":1}}}\n\n');
   });
@@ -91,7 +96,6 @@ const mint = (name, opts) => store.mutate((file) => createKey(file, name, { ...o
 const ALICE = mint('alice', { seat: 'alpha' });
 const BOB = mint('bob', { seat: 'bravo' });
 const PLAIN = mint('plain', {});
-const DANA = mint('dana', { seat: 'delta' });
 const EXACT = mint('exact', { seat: 'bravo', models: ['gpt-literal-high'] });
 const BOTH = mint('both', { seat: 'bravo', models: [MODEL, 'gpt-literal-high'] });
 const GHOST = mint('ghost', { seat: 'main' });   // a Claude seat's alias, no ChatGPT seat has it
@@ -113,7 +117,6 @@ const anthropicFetch = async (url) => {
   if (String(url).includes('/v1/models')) return json(200, { data: [{ id: 'claude-sonnet-5', type: 'model' }] });
   const mode = state.claudePlan.shift();
   if (mode === 'die') return new Response(dyingClaudeStream(), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  await state.onTurnedAway?.();
   if (mode === 'spent') {
     return json(429, { type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }, {
       'anthropic-ratelimit-unified-status': 'rejected',
@@ -135,8 +138,6 @@ const headroom = (alias, usedPercent) => usage.recordCodexUsage(alias, {
 headroom('alpha', 10);
 headroom('bravo', 40);
 headroom('charlie', 50);
-headroom('delta', 60);
-headroom('echo', 90);
 for (const alias of SEATS) await backend.getCodexModelSlugs(await accounts.loadCodexAccount(alias));
 
 const opening = () => `conversation ${Math.random()}`;
@@ -152,21 +153,6 @@ const ask = async (key, text = opening(), { model = MODEL, path = 'chat/completi
   await r.text().catch(() => '');
   return `${r.status === 200 ? '' : `${r.status} `}${state.seen.join(',')}`;
 };
-/**
- * When Claude turns the next request away, give alpha a new sign-in, so that the fallback has to read its
- * list, and have echo take the lead just before that list arrives. Not sooner: the request itself read
- * every list when it came in.
- */
-let signIns = 1;
-const echoLeadsWhileAlphaIsRead = () => {
-  state.onTurnedAway = async () => {
-    state.onTurnedAway = null;
-    signIns += 1;
-    await writeSeat('alpha', LATER, grantedAt + signIns * 1000);
-    state.slowList = { alias: 'alpha', then: () => { headroom('echo', 1); leadChanges += 1; } };
-  };
-};
-let leadChanges = 0;
 const is = async (name, want, got) => { const g = await got; check(name, g === want, `got "${g}", want "${want}"`); };
 
 header('a new conversation starts on the seat its key prefers');
@@ -218,13 +204,39 @@ header('a preferred seat that cannot serve gives way, and the conversation then 
   await writeSeat('bravo', Date.now() - 60_000);
   await is('and when its sign-in cannot be refreshed', 'alpha', ask(BOB));
   await is('also while the next refresh is waited for', 'alpha', ask(BOB));
-  await writeSeat('bravo');
+  await writeSeat('bravo', LATER, grantedAt + 1000);   // a new sign-in: its model list is not read yet
+  let dropped = false;
+  state.slowList = { alias: 'bravo', then: () => { headroom('bravo', 99); dropped = true; } };
+  await is('and when it drops under the floor while its list is read', 'alpha', ask(BOB));
+  check('it did drop meanwhile', dropped);
+  headroom('bravo', 40);
+  await is('back above the floor it is preferred again', 'bravo', ask(BOB));
+}
+
+header('a ChatGPT stream that died is resumed where the conversation is');
+{
+  // The resume goes through dario's own front door, on the root key.
+  const text = opening();
+  state.die = 'bravo';
+  await is('on the preferred seat', 'bravo,bravo', ask(BOB, text, { extra: { stream: true } }));
+  check('the stream did die', state.die === null);
+  await is('and the next turn is there too', 'bravo', ask(BOB, text));
+}
+
+header('a key whose seat is a Claude seat shares its conversations as before');
+{
+  const text = opening();
+  await is('it starts by the order', 'alpha', ask(GHOST, text));
+  headroom('alpha', 45);
+  await is('and another key finds the conversation there', 'alpha', ask(PLAIN, text));
+  headroom('alpha', 10);
 }
 
 header('the preference does not change the model a key asked for');
 {
   await is('a name only another seat lists exactly goes to that seat', 'alpha', ask(EXACT, opening(), { model: 'gpt-literal-high' }));
   check('under the name the key allows', state.models.join() === 'gpt-literal-high', state.models.join());
+  await is('also for a key that allows every model', 'alpha', ask(BOB, opening(), { model: 'gpt-literal-high' }));
   const text = opening();
   await is('a conversation the key has on its preferred seat', 'bravo', ask(BOTH, text));
   await is('goes to the other seat for that name too', 'alpha', ask(BOTH, text, { model: 'gpt-literal-high' }));
@@ -260,63 +272,19 @@ header('a DARIO_CODEX_ACCOUNT pin wins over the preference');
   delete process.env.DARIO_CODEX_ACCOUNT;
 }
 
-header('a Claude request that ends on a ChatGPT seat ends on the preferred one');
+header('a Claude request that ends on a ChatGPT seat follows the order, whatever the key prefers');
 {
   const messages = { model: 'claude-sonnet-5', path: 'messages', extra: { stream: true } };
-  // Claude drops the stream part way and refuses the resume, so a replay dario
-  // sends itself, on the root key, finishes the answer.
+  const text = opening();
+  await is("a ChatGPT conversation of bob's", 'bravo', ask(BOB, text));
+  // Claude drops the stream part way and refuses the resume, so a ChatGPT seat finishes the answer.
   state.claudePlan = ['die', 'refuse'];
-  await is('a stream that died part way', 'bravo', ask(BOB, opening(), messages));
+  await is('a stream that died part way', 'alpha', ask(BOB, text, messages));
   check('the stream died and the same-model resume was refused', state.claudePlan.length === 0, state.claudePlan.join());
-  // delta lists no model of the chain, so the order picks, and the seat that served is the one that is bound.
-  const resumed = opening();
-  state.claudePlan = ['die', 'refuse'];
-  await is('a died stream whose preferred seat lists no fallback model is finished by the order', 'alpha', ask(DANA, resumed, messages));
-  headroom('alpha', 45);
-  await is('and the conversation stays there when the order changes', 'alpha', ask(DANA, resumed));
-  headroom('alpha', 10);
-  const onDelta = opening();
-  await is('a conversation that is on delta already', 'delta', ask(DANA, onDelta, { model: 'gpt-shared' }));
-  state.claudePlan = ['die', 'refuse'];
-  await is('has its died stream finished by the order too', 'alpha', ask(DANA, onDelta, messages));
-  await is('and is on the seat that finished it from then on', 'alpha', ask(DANA, onDelta, { model: 'gpt-shared' }));
-  const raced = opening();
-  echoLeadsWhileAlphaIsRead();
-  state.claudePlan = ['die', 'refuse'];
-  await is('a seat that takes the lead while a list is read is asked as well', 'alpha', ask(DANA, raced, messages));
-  check('the lead did change meanwhile', leadChanges === 1);
-  await is('and the conversation is on the seat that finished the stream', 'alpha', ask(DANA, raced, { model: 'gpt-shared' }));
-  headroom('echo', 90);
   // Last: it parks the only Claude seat.
-  const racedAgain = opening();
-  echoLeadsWhileAlphaIsRead();
   state.claudePlan = ['spent'];
-  await is('a seat that takes the lead while a list is read is asked as well', 'alpha', ask(DANA, racedAgain, messages));
-  check('the lead did change meanwhile', leadChanges === 2);
-  await is('and the conversation is on the seat that served', 'alpha', ask(DANA, racedAgain, { model: 'gpt-shared' }));
-  headroom('echo', 90);
-  await is('a request a spent Claude pool turned away', 'bravo', ask(BOB, opening(), messages));
-  await is('a key with no seat follows the order there too', 'alpha', ask(PLAIN, opening(), messages));
-  const turned = opening();
-  await is('a preferred seat that lists no fallback model is not picked', 'alpha', ask(DANA, turned, messages));
-  headroom('alpha', 45);
-  await is('and the next turn stays on the seat that served', 'alpha', ask(DANA, turned, messages));
-  headroom('alpha', 10);
-  headroom('alpha', 70);
-  const elsewhere = opening();
-  await is("a conversation of bob's on a seat he does not prefer", 'delta', ask(BOB, elsewhere, { model: 'gpt-shared' }));
-  headroom('alpha', 10);
-  await is('falls back to the one he does when it lists no fallback model', 'bravo', ask(BOB, elsewhere, messages));
-  const moved = opening();
-  await is('a conversation that is on delta already', 'delta', ask(DANA, moved, { model: 'gpt-shared' }));
-  await is('falls back to a seat that lists a fallback model', 'alpha', ask(DANA, moved, messages));
-  await is('and is on that seat from then on', 'alpha', ask(DANA, moved, { model: 'gpt-shared' }));
-  accounts.noteCodexDecline('bravo', 60_000);
-  await is('with the preferred seat cooling, another seat serves it', 'alpha', ask(BOB, opening(), messages));
-  accounts.clearCodexDecline('bravo');
-  await writeSeat('bravo', Date.now() - 60_000);
-  await ask(BOB);   // dario finds that the sign-in cannot be refreshed
-  await is('and with its sign-in refused, too', 'alpha', ask(BOB, opening(), messages));
+  await is('a request a spent Claude pool turned away', 'alpha', ask(BOB, text, messages));
+  await is('and the ChatGPT conversation stays on its seat', 'bravo', ask(BOB, text));
 }
 
 await backend._codexBackgroundListReadsSettled();

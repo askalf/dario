@@ -252,7 +252,7 @@ function codexStickyKeyForBody(body: Buffer): string | null {
  */
 const storedThreadRequests = new WeakSet<IncomingMessage>();
 
-/** The seat each request's named key prefers; a replay of it carries the same one (KEY_SEAT_HEADER). */
+/** The seat each request's named key prefers; the resume of a ChatGPT stream carries the same one (KEY_SEAT_HEADER). */
 const keySeats = new WeakMap<IncomingMessage, string>();
 
 function responsesBodyFitsTemporarySeat(body: Record<string, unknown>): boolean {
@@ -264,28 +264,21 @@ function responsesBodyFitsTemporarySeat(body: Record<string, unknown>): boolean 
  * The key a request's ChatGPT seat binding is kept under, from the key of its
  * opening. Every pick and rebind of one request goes through this (the direct
  * route, the pool-exhausted fallback, the mid-stream continuation target), so
- * they all read and move the same binding. Requests whose key prefers a seat
- * have bindings apart from everyone else's, per preferred alias: two keys that
- * prefer the same seat share theirs.
+ * they all read and move the same binding.
  */
 function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | null {
-  if (!openingKey) return openingKey;
-  const own = storedThreadRequests.has(req) ? `stored:${openingKey}` : openingKey;
-  const seat = keySeats.get(req);
-  return seat ? `seat:${seat}:${own}` : own;
+  return openingKey && storedThreadRequests.has(req) ? `stored:${openingKey}` : openingKey;
 }
 
 /**
- * For a request whose named key prefers a ChatGPT seat: whether a seat can serve one of these
- * fallback models, for the pick to ask of each candidate. The pick binds the conversation, and a
- * seat that lists none of them would hold the binding while another one answers.
+ * The key a request for a ChatGPT model keeps its seat binding under. Requests whose named key prefers
+ * a ChatGPT seat have bindings apart from everyone else's, per preferred alias: two keys that prefer the
+ * same seat share theirs. A Claude request that ends on a ChatGPT seat takes no preference and reads
+ * codexKeyFor's binding.
  */
-function servesFallback(req: IncomingMessage, models: readonly string[], allows?: ModelAllows) {
-  if (!keySeats.has(req)) return undefined;
-  return async (seat: CodexAccountCredentials): Promise<boolean> => {
-    const slugs = await getFreshCodexAccount(seat).then(getCodexModelSlugs).catch(() => []);
-    return pickCodexFallback(models, slugs, allows) !== null;
-  };
+function codexRouteKeyFor(req: IncomingMessage, openingKey: string | null, keySeat: string | undefined): string | null {
+  const own = codexKeyFor(req, openingKey);
+  return own && keySeat ? `seat:${keySeat}:${own}` : own;
 }
 
 // Session ID behavior:
@@ -628,8 +621,8 @@ export const STORED_THREAD_LEG_HEADER = 'x-dario-stored-thread-leg';
  */
 export const KEY_MODELS_HEADER = 'x-dario-key-models';
 /**
- * Set on the requests dario sends back through its own front door: the seat the client's named key
- * prefers. The hop authenticates with the root key, and without it the replay would miss the
+ * Set on the request that resumes a ChatGPT stream through dario's own front door: the seat the client's
+ * named key prefers. The hop authenticates with the root key, and without it the resume would miss the
  * conversation's ChatGPT binding. The value starts with a secret this process made up, so one a
  * client sends is ignored: it could otherwise move the conversations of a key it does not hold.
  */
@@ -3453,9 +3446,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // that reaches the subscription twice lands on the same seat both times,
     // so the second turn reads the prefix the first one paid to create.
     const stickyKey = codexKeyFor(req, codexStickyKeyForBody(body));
-    const pick = await pickCodexAccount(undefined, {
-      stickyKey, keySeat: keySeats.get(req), serves: servesFallback(req, fallbackModels, allows),
-    }).catch(() => null);
+    const pick = await pickCodexAccount(undefined, { stickyKey }).catch(() => null);
     if (!pick) return false;
     const stored = pick.account;
     let seat: CodexAccountCredentials | null;
@@ -5000,8 +4991,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         if (typeof c === 'string' && c.length > 0) h[CONSUMER_HEADER] = c;
         // The hop authenticates with the root key; the client's key's allowlist goes with it.
         if (policyModels) h[KEY_MODELS_HEADER] = encodeKeyModelsHeader(policyModels);
-        const keySeat = keySeats.get(req);
-        if (keySeat) h[KEY_SEAT_HEADER] = `${KEY_SEAT_PREFIX}${keySeat}`;
         return h;
       };
       /**
@@ -5135,10 +5124,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // The CLIENT's bytes rather than the rewritten `body`: a resume is the
         // same conversation as the request that died mid-stream, so it must
         // hash to the same key and land on the seat that conversation holds.
-        const stickyKey = codexKeyFor(req, codexStickyKeyForBody(clientBodyBytes));
-        const stored = await selectCodexAccount(undefined, {
-          stickyKey, keySeat: keySeats.get(req), serves: servesFallback(req, models, fallbackAllows),
-        }).catch(() => null);
+        const stored = await selectCodexAccount(undefined, { stickyKey: codexKeyFor(req, codexStickyKeyForBody(clientBodyBytes)) }).catch(() => null);
         if (!stored) return null;
         let creds: CodexAccountCredentials;
         try { creds = await getFreshCodexAccount(stored); } catch { return null; }
@@ -5887,7 +5873,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // The resume of such a request's stream is one too (STORED_THREAD_LEG_HEADER).
           const resumesStoredThread = requestDepth > 0 && req.headers[STORED_THREAD_LEG_HEADER] !== undefined;
           if (mayJoinStoredThread || resumesStoredThread) storedThreadRequests.add(req);
-          const codexStickyKey = codexKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null);
+          // The seat the request's named key prefers, when it is a ChatGPT seat's alias: a key can name a Claude seat.
+          const keySeatAlias = keySeats.get(req);
+          const codexKeySeatAlias = keySeatAlias && (await listCodexAccountAliases()).includes(keySeatAlias) ? keySeatAlias : undefined;
+          const codexStickyKey = codexRouteKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null, codexKeySeatAlias);
           const requestedModel = codexRequestModel || rawModel;
           const listedCodexModels = (seat: CodexAccountCredentials): readonly string[] | null => {
             const catalog = cachedCodexCatalog(seat);
@@ -5922,7 +5911,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           } else if (rawModel && acceptsCodex && await hasAnyCodexAccount()) {
             for (let attempt = 0; attempt < CODEX_ROUTE_ATTEMPTS; attempt++) {
-              const route = await resolveCodexRoute(requestedModel, codexStickyKey, forcedProvider === 'codex', keySeats.get(req), fallbackAllows);
+              const route = await resolveCodexRoute(requestedModel, codexStickyKey, forcedProvider === 'codex', codexKeySeatAlias, fallbackAllows);
               if (route && (!route.creds || route.pinned || route.bound === codexStickyAliasFor(codexStickyKey))) {
                 codexRoute = route;
                 break;
@@ -6171,7 +6160,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   resume: {
                     clientBody: parseClientBody,
                     loopbackBase,
-                    loopbackHeaders: loopbackHeaders(),
+                    loopbackHeaders: { ...loopbackHeaders(), ...(codexKeySeatAlias ? { [KEY_SEAT_HEADER]: `${KEY_SEAT_PREFIX}${codexKeySeatAlias}` } : {}) },
                     resolveTarget: async (hop) => hop === 1 ? sameModelTarget() : claudeContinuation,
                     onBeforeResume: releaseQueueSlot,
                     timeoutMs: upstreamTimeoutMs,

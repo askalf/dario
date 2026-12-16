@@ -874,17 +874,13 @@ function codexSeatAboveFloor(seat: CodexAccountCredentials, now: number): boolea
 }
 
 /**
- * The seat a named key prefers (`dario keys create --seat`), when it can take a request now: stored,
- * not cooling, above the headroom floor, and not waiting to retry a refresh it needs. Null otherwise,
- * and the request is then placed like any other. A preference, not a pin.
+ * The seat a named key prefers (`dario keys create --seat`), while it is stored and above the headroom
+ * floor. Null otherwise, and the request is then placed like any other. A preference, not a pin: the
+ * route still passes over the seat while it cools or its sign-in does not work.
  */
 export function codexKeySeat(seats: readonly CodexAccountCredentials[], alias: string | undefined): CodexAccountCredentials | null {
   const seat = alias ? seats.find((s) => s.alias === alias) : undefined;
-  if (!seat) return null;
-  const now = Date.now();
-  const { cooldownRemainingMs, refreshRetryInMs } = codexSeatStatus(seat.alias, now, seat);
-  if (cooldownRemainingMs > 0 || (refreshRetryInMs > 0 && codexAccountNeedsRefresh(seat))) return null;
-  return codexSeatAboveFloor(seat, now) ? seat : null;
+  return seat && codexSeatAboveFloor(seat, Date.now()) ? seat : null;
 }
 
 /**
@@ -1045,28 +1041,20 @@ export function commitCodexRoute(
  *      pin is an instruction, so it is honoured even while cooling; the caller
  *      asked for that seat and gets its answer, 429 included.
  *   2. the seat this conversation is already bound to, unless it is cooling.
- *   3. the seat the request's named key prefers (`keySeat`), while codexKeySeat
- *      says it can serve.
- *   4. the first seat that is not cooling, in orderCodexSeats' order (the pool
+ *   3. the first seat that is not cooling, in orderCodexSeats' order (the pool
  *      strategy over each seat's utilisation; alphabetical when there are no
  *      readings, so a fresh process is deterministic).
- *   5. null when every seat is cooling. The caller answers from that rather
+ *   4. null when every seat is cooling. The caller answers from that rather
  *      than spending a request that can only 429 again.
- *
- * With `serves`, steps 2 to 4 pass over a seat it answers false for. Each
- * candidate is asked before anything is bound, so the conversation is bound to
- * a seat that serves. An answer can take a read of the seat's model list, and
- * the order or a cool-down can change meanwhile, so the pick is made again
- * after each one and returns a seat only once that seat has been asked.
  */
 export async function selectCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null; keySeat?: string; serves?: (seat: CodexAccountCredentials) => Promise<boolean> },
+  opts?: { stickyKey?: string | null },
 ): Promise<CodexAccountCredentials | null> {
   return (await pickCodexAccount(preferredAlias, opts))?.account ?? null;
 }
 
-/** selectCodexAccount's seat, and whether this pick placed a new conversation (steps 3 and 4). */
+/** selectCodexAccount's seat, and whether it came from step 3: a new conversation placed by the order. */
 export interface CodexPick {
   account: CodexAccountCredentials;
   fromOrder: boolean;
@@ -1078,7 +1066,7 @@ export interface CodexPick {
 /** selectCodexAccount, also saying which step gave the seat. */
 export async function pickCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null; keySeat?: string; serves?: (seat: CodexAccountCredentials) => Promise<boolean> },
+  opts?: { stickyKey?: string | null },
 ): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
@@ -1087,45 +1075,41 @@ export async function pickCodexAccount(
   }
   const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
-  let seats = [...all].sort((a, b) => a.alias.localeCompare(b.alias));
+  const byAlias = [...all].sort((a, b) => a.alias.localeCompare(b.alias));
 
   const key = opts?.stickyKey ?? null;
-  const asked = new Set<string>();
-  for (;;) {
-    const bound = key ? codexSticky.get(key) : undefined;
-    const usable = bound !== undefined && !codexCooldowns.isCooled(bound.alias);
-    const hit = usable ? seats.find((c) => c.alias === bound.alias) : undefined;
-    const seat = hit ?? codexKeySeat(seats, opts?.keySeat) ?? newConversationCodexSeat(seats);
-    if (seat && opts?.serves && !asked.has(seat.alias)) {
-      if (await opts.serves(seat)) asked.add(seat.alias);
-      else seats = seats.filter((c) => c.alias !== seat.alias);
-      continue;
+  if (key) {
+    const bound = codexSticky.get(key);
+    if (bound && !codexCooldowns.isCooled(bound.alias)) {
+      const hit = byAlias.find((c) => c.alias === bound.alias);
+      // A second request now relies on the binding, so it stays where it is.
+      bound.shared = true;
+      // A binding to a seat that has since been removed falls through to a
+      // fresh pick rather than failing the request.
+      if (hit) return { account: hit, fromOrder: false, binding: null, stickyRevision: bound.revision };
+      codexSticky.delete(key);
     }
-    // A second request now relies on the binding, so it stays where it is.
-    if (usable) bound.shared = true;
-    if (hit) return { account: hit, fromOrder: false, binding: null, stickyRevision: bound!.revision };
-    // A binding to a seat that has since been removed falls through to a
-    // fresh pick rather than failing the request.
-    if (key && usable && !all.some((c) => c.alias === bound.alias)) codexSticky.delete(key);
-    if (!seat) return null;
-    const binding = key ? bindCodexSticky(key, seat.alias, false) : null;
-    return { account: seat, fromOrder: true, binding, stickyRevision: binding };
   }
+
+  const free = newConversationCodexSeat(byAlias);
+  if (!free) return null;
+  const binding = key ? bindCodexSticky(key, free.alias, false) : null;
+  return { account: free, fromOrder: true, binding, stickyRevision: binding };
 }
 
-/** Step 4 of selectCodexAccount: the first seat in orderCodexSeats' order that is not cooling. */
+/** Step 3 of selectCodexAccount: the first seat in orderCodexSeats' order that is not cooling. */
 function newConversationCodexSeat<T extends { alias: string; idToken?: string; grantedAt?: number }>(seats: readonly T[], now: number = Date.now()): T | null {
   return orderCodexSeats(seats, now).find((c) => !codexCooldowns.isCooled(c.alias)) ?? null;
 }
 
 /**
  * The seat a new conversation with no pin would be given now, without giving
- * it: selectCodexAccount's steps 1 and 4 (the DARIO_CODEX_ACCOUNT pin when it
+ * it: selectCodexAccount's steps 1 and 3 (the DARIO_CODEX_ACCOUNT pin when it
  * names one of `seats`, else the first seat in the strategy's order that is
  * not cooling), with no binding made and no hold placed. Null when every seat
  * is cooling or `seats` is empty. It picks from the seats the caller already
  * loaded, so a listing and its lead come from one read of the store. A named
- * key's preferred seat and a conversation's binding belong to a request, so they are not
+ * key's pin and a conversation's binding belong to a request, so they are not
  * here; nor is the load sharing a request's claim may apply under the
  * headroom strategies. For GET /usage.
  */
