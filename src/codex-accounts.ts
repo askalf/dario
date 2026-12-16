@@ -1053,12 +1053,15 @@ export function commitCodexRoute(
  *   5. null when every seat is cooling. The caller answers from that rather
  *      than spending a request that can only 429 again.
  *
- * Steps 2 to 4 pass over the seats in `without`, as if they were not stored:
- * a conversation bound to one is bound to the seat picked instead.
+ * With `serves`, steps 2 to 4 pass over a seat it answers false for. Each
+ * candidate is asked before anything is bound, so the conversation is bound to
+ * a seat that serves. An answer can take a read of the seat's model list, and
+ * the order or a cool-down can change meanwhile, so the pick is made again
+ * after each one and returns a seat only once that seat has been asked.
  */
 export async function selectCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null; keySeat?: string; without?: ReadonlySet<string> },
+  opts?: { stickyKey?: string | null; keySeat?: string; serves?: (seat: CodexAccountCredentials) => Promise<boolean> },
 ): Promise<CodexAccountCredentials | null> {
   return (await pickCodexAccount(preferredAlias, opts))?.account ?? null;
 }
@@ -1075,35 +1078,39 @@ export interface CodexPick {
 /** selectCodexAccount, also saying which step gave the seat. */
 export async function pickCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null; keySeat?: string; without?: ReadonlySet<string> },
+  opts?: { stickyKey?: string | null; keySeat?: string; serves?: (seat: CodexAccountCredentials) => Promise<boolean> },
 ): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
     const one = await loadCodexAccount(alias);
     if (one) return { account: one, fromOrder: false, binding: null, stickyRevision: null };
   }
-  const all = (await loadAllCodexAccounts()).filter((a) => !opts?.without?.has(a.alias));
+  const all = await loadAllCodexAccounts();
   if (all.length === 0) return null;
-  const byAlias = [...all].sort((a, b) => a.alias.localeCompare(b.alias));
+  let seats = [...all].sort((a, b) => a.alias.localeCompare(b.alias));
 
   const key = opts?.stickyKey ?? null;
-  if (key) {
-    const bound = codexSticky.get(key);
-    if (bound && !codexCooldowns.isCooled(bound.alias)) {
-      const hit = byAlias.find((c) => c.alias === bound.alias);
-      // A second request now relies on the binding, so it stays where it is.
-      bound.shared = true;
-      // A binding to a seat that has since been removed falls through to a
-      // fresh pick rather than failing the request.
-      if (hit) return { account: hit, fromOrder: false, binding: null, stickyRevision: bound.revision };
-      codexSticky.delete(key);
+  const asked = new Set<string>();
+  for (;;) {
+    const bound = key ? codexSticky.get(key) : undefined;
+    const usable = bound !== undefined && !codexCooldowns.isCooled(bound.alias);
+    const hit = usable ? seats.find((c) => c.alias === bound.alias) : undefined;
+    const seat = hit ?? codexKeySeat(seats, opts?.keySeat) ?? newConversationCodexSeat(seats);
+    if (seat && opts?.serves && !asked.has(seat.alias)) {
+      if (await opts.serves(seat)) asked.add(seat.alias);
+      else seats = seats.filter((c) => c.alias !== seat.alias);
+      continue;
     }
+    // A second request now relies on the binding, so it stays where it is.
+    if (usable) bound.shared = true;
+    if (hit) return { account: hit, fromOrder: false, binding: null, stickyRevision: bound!.revision };
+    // A binding to a seat that has since been removed falls through to a
+    // fresh pick rather than failing the request.
+    if (key && usable && !all.some((c) => c.alias === bound.alias)) codexSticky.delete(key);
+    if (!seat) return null;
+    const binding = key ? bindCodexSticky(key, seat.alias, false) : null;
+    return { account: seat, fromOrder: true, binding, stickyRevision: binding };
   }
-
-  const free = codexKeySeat(all, opts?.keySeat) ?? newConversationCodexSeat(byAlias);
-  if (!free) return null;
-  const binding = key ? bindCodexSticky(key, free.alias, false) : null;
-  return { account: free, fromOrder: true, binding, stickyRevision: binding };
 }
 
 /** Step 4 of selectCodexAccount: the first seat in orderCodexSeats' order that is not cooling. */

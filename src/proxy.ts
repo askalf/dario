@@ -63,7 +63,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, codexOverflowThreshold, hasAnyCodexAccount, codexKeySeat, orderCodexSeats, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, loadCodexRouteLogin, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, codexOverflowThreshold, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, loadCodexRouteLogin, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   previewCodexSeat,
   setCodexRouting, validateCodexRetrySeat,
@@ -276,28 +276,16 @@ function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | 
 }
 
 /**
- * For a request whose named key prefers a ChatGPT seat: the seats a fallback pick has to pass over
- * because they can serve none of `models`. Asked before the pick, because the pick binds the
- * conversation, and a seat that lists none of them would hold the binding while another one
- * answers. It walks the pick's own order (the bound seat, the preferred one, the strategy's) and
- * stops at the first seat that can serve.
+ * For a request whose named key prefers a ChatGPT seat: whether a seat can serve one of these
+ * fallback models, for the pick to ask of each candidate. The pick binds the conversation, and a
+ * seat that lists none of them would hold the binding while another one answers.
  */
-async function seatsWithoutFallback(
-  req: IncomingMessage, stickyKey: string | null, models: readonly string[], allows?: ModelAllows,
-): Promise<ReadonlySet<string>> {
-  const without = new Set<string>();
-  const alias = keySeats.get(req);
-  if (!alias) return without;
-  const all = await loadAllCodexAccounts();
-  const bound = codexStickyAliasFor(stickyKey);
-  const inOrder = [all.find((seat) => seat.alias === bound), codexKeySeat(all, alias), ...orderCodexSeats(all)];
-  for (const seat of inOrder) {
-    if (!seat || without.has(seat.alias) || codexCooldownRemainingMs(seat.alias) > 0) continue;
+function servesFallback(req: IncomingMessage, models: readonly string[], allows?: ModelAllows) {
+  if (!keySeats.has(req)) return undefined;
+  return async (seat: CodexAccountCredentials): Promise<boolean> => {
     const slugs = await getFreshCodexAccount(seat).then(getCodexModelSlugs).catch(() => []);
-    if (pickCodexFallback(models, slugs, allows)) break;
-    without.add(seat.alias);
-  }
-  return without;
+    return pickCodexFallback(models, slugs, allows) !== null;
+  };
 }
 
 // Session ID behavior:
@@ -3465,8 +3453,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // that reaches the subscription twice lands on the same seat both times,
     // so the second turn reads the prefix the first one paid to create.
     const stickyKey = codexKeyFor(req, codexStickyKeyForBody(body));
-    const without = await seatsWithoutFallback(req, stickyKey, fallbackModels, allows).catch(() => undefined);
-    const pick = await pickCodexAccount(undefined, { stickyKey, keySeat: keySeats.get(req), without }).catch(() => null);
+    const pick = await pickCodexAccount(undefined, {
+      stickyKey, keySeat: keySeats.get(req), serves: servesFallback(req, fallbackModels, allows),
+    }).catch(() => null);
     if (!pick) return false;
     const stored = pick.account;
     let seat: CodexAccountCredentials | null;
@@ -5147,8 +5136,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // same conversation as the request that died mid-stream, so it must
         // hash to the same key and land on the seat that conversation holds.
         const stickyKey = codexKeyFor(req, codexStickyKeyForBody(clientBodyBytes));
-        const without = await seatsWithoutFallback(req, stickyKey, models, fallbackAllows).catch(() => undefined);
-        const stored = await selectCodexAccount(undefined, { stickyKey, keySeat: keySeats.get(req), without }).catch(() => null);
+        const stored = await selectCodexAccount(undefined, {
+          stickyKey, keySeat: keySeats.get(req), serves: servesFallback(req, models, fallbackAllows),
+        }).catch(() => null);
         if (!stored) return null;
         let creds: CodexAccountCredentials;
         try { creds = await getFreshCodexAccount(stored); } catch { return null; }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A named key's preferred ChatGPT seat (dario#2098), through the proxy. A
-// local stub plays the ChatGPT backend for four seats and the strategy order
-// is alpha, bravo, charlie, delta. Bob's key prefers bravo. Nothing leaves the machine.
+// local stub plays the ChatGPT backend for five seats and the strategy order
+// is alpha, bravo, charlie, delta, echo. Bob's key prefers bravo. Nothing leaves the machine.
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -24,14 +24,14 @@ const PROXY_PORT = await freePort();
 const MODEL = 'gpt-target';
 const ROOT_KEY = 'root-secret-for-the-test';
 // alpha lists a name that ends in an effort word; bravo and charlie list only its base, and the same models
-// as each other, so load may move a request between them. delta does not list the fallback model.
+// as each other, so load may move a request between them. delta and echo do not list the fallback model.
 const CATALOGS = {
   alpha: [MODEL, 'gpt-alpha-only', 'gpt-literal-high', 'gpt-shared'],
-  bravo: [MODEL, 'gpt-literal'], charlie: [MODEL, 'gpt-literal'], delta: ['gpt-shared'],
+  bravo: [MODEL, 'gpt-literal'], charlie: [MODEL, 'gpt-literal'], delta: ['gpt-shared'], echo: ['gpt-shared'],
 };
 const SEATS = Object.keys(CATALOGS);
 
-const state = { seen: [], models: [], decline: null, claudePlan: [] };
+const state = { seen: [], models: [], decline: null, claudePlan: [], onTurnedAway: null, slowList: null };
 const codexStub = createServer((req, res) => {
   const alias = /codex-at-([a-z]+)/.exec(req.headers.authorization ?? '')?.[1] ?? null;
   const json = (status, body, headers = {}) => {
@@ -39,7 +39,10 @@ const codexStub = createServer((req, res) => {
     res.end(JSON.stringify(body));
   };
   if (req.url.startsWith('/oauth/token')) return json(400, { error: 'invalid_grant' });
-  if (req.url.startsWith('/models')) return json(200, { models: CATALOGS[alias].map((slug) => ({ slug, visibility: 'list' })) });
+  if (req.url.startsWith('/models')) {
+    const list = () => json(200, { models: CATALOGS[alias].map((slug) => ({ slug, visibility: 'list' })) });
+    return alias === state.slowList?.alias ? setTimeout(() => { state.slowList.then(); state.slowList = null; list(); }, 300) : list();
+  }
   if (!req.url.startsWith('/responses')) return res.writeHead(404).end();
   let raw = '';
   req.on('data', (c) => { raw += c; });
@@ -110,6 +113,7 @@ const anthropicFetch = async (url) => {
   if (String(url).includes('/v1/models')) return json(200, { data: [{ id: 'claude-sonnet-5', type: 'model' }] });
   const mode = state.claudePlan.shift();
   if (mode === 'die') return new Response(dyingClaudeStream(), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  await state.onTurnedAway?.();
   if (mode === 'spent') {
     return json(429, { type: 'error', error: { type: 'rate_limit_error', message: 'Error' } }, {
       'anthropic-ratelimit-unified-status': 'rejected',
@@ -132,6 +136,7 @@ headroom('alpha', 10);
 headroom('bravo', 40);
 headroom('charlie', 50);
 headroom('delta', 60);
+headroom('echo', 90);
 for (const alias of SEATS) await backend.getCodexModelSlugs(await accounts.loadCodexAccount(alias));
 
 const opening = () => `conversation ${Math.random()}`;
@@ -147,6 +152,21 @@ const ask = async (key, text = opening(), { model = MODEL, path = 'chat/completi
   await r.text().catch(() => '');
   return `${r.status === 200 ? '' : `${r.status} `}${state.seen.join(',')}`;
 };
+/**
+ * When Claude turns the next request away, give alpha a new sign-in, so that the fallback has to read its
+ * list, and have echo take the lead just before that list arrives. Not sooner: the request itself read
+ * every list when it came in.
+ */
+let signIns = 1;
+const echoLeadsWhileAlphaIsRead = () => {
+  state.onTurnedAway = async () => {
+    state.onTurnedAway = null;
+    signIns += 1;
+    await writeSeat('alpha', LATER, grantedAt + signIns * 1000);
+    state.slowList = { alias: 'alpha', then: () => { headroom('echo', 1); leadChanges += 1; } };
+  };
+};
+let leadChanges = 0;
 const is = async (name, want, got) => { const g = await got; check(name, g === want, `got "${g}", want "${want}"`); };
 
 header('a new conversation starts on the seat its key prefers');
@@ -260,8 +280,21 @@ header('a Claude request that ends on a ChatGPT seat ends on the preferred one')
   state.claudePlan = ['die', 'refuse'];
   await is('has its died stream finished by the order too', 'alpha', ask(DANA, onDelta, messages));
   await is('and is on the seat that finished it from then on', 'alpha', ask(DANA, onDelta, { model: 'gpt-shared' }));
+  const raced = opening();
+  echoLeadsWhileAlphaIsRead();
+  state.claudePlan = ['die', 'refuse'];
+  await is('a seat that takes the lead while a list is read is asked as well', 'alpha', ask(DANA, raced, messages));
+  check('the lead did change meanwhile', leadChanges === 1);
+  await is('and the conversation is on the seat that finished the stream', 'alpha', ask(DANA, raced, { model: 'gpt-shared' }));
+  headroom('echo', 90);
   // Last: it parks the only Claude seat.
+  const racedAgain = opening();
+  echoLeadsWhileAlphaIsRead();
   state.claudePlan = ['spent'];
+  await is('a seat that takes the lead while a list is read is asked as well', 'alpha', ask(DANA, racedAgain, messages));
+  check('the lead did change meanwhile', leadChanges === 2);
+  await is('and the conversation is on the seat that served', 'alpha', ask(DANA, racedAgain, { model: 'gpt-shared' }));
+  headroom('echo', 90);
   await is('a request a spent Claude pool turned away', 'bravo', ask(BOB, opening(), messages));
   await is('a key with no seat follows the order there too', 'alpha', ask(PLAIN, opening(), messages));
   const turned = opening();
