@@ -23,8 +23,12 @@ const CODEX_PORT = await freePort();
 const PROXY_PORT = await freePort();
 const MODEL = 'gpt-target';
 const ROOT_KEY = 'root-secret-for-the-test';
-// alpha lists a name that ends in an effort word; bravo lists only its base. delta lists nothing the others do.
-const CATALOGS = { alpha: [MODEL, 'gpt-alpha-only', 'gpt-literal-high'], bravo: [MODEL, 'gpt-literal'], charlie: [MODEL], delta: ['gpt-delta-only'] };
+// alpha lists a name that ends in an effort word; bravo and charlie list only its base, and the same models
+// as each other, so load may move a request between them. delta does not list the fallback model.
+const CATALOGS = {
+  alpha: [MODEL, 'gpt-alpha-only', 'gpt-literal-high', 'gpt-shared'],
+  bravo: [MODEL, 'gpt-literal'], charlie: [MODEL, 'gpt-literal'], delta: ['gpt-shared'],
+};
 const SEATS = Object.keys(CATALOGS);
 
 const state = { seen: [], models: [], decline: null, claudePlan: [] };
@@ -66,8 +70,8 @@ await writeFile(join(tmpHome, '.dario', 'accounts', 'main.json'), JSON.stringify
 const seatsDir = join(tmpHome, '.dario', 'codex-accounts');
 await mkdir(seatsDir, { recursive: true });
 const grantedAt = Date.now() - 86_400_000;
-const writeSeat = (alias, expiresAt = LATER) => writeFile(join(seatsDir, `${alias}.json`), JSON.stringify({
-  alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt, grantedAt,
+const writeSeat = (alias, expiresAt = LATER, granted = grantedAt) => writeFile(join(seatsDir, `${alias}.json`), JSON.stringify({
+  alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt, grantedAt: granted,
   idToken: `x.${Buffer.from(JSON.stringify({ sub: `user-${alias}`, 'https://api.openai.com/auth': { chatgpt_account_id: `acct-${alias}` } })).toString('base64url')}.y`,
 }));
 for (const alias of SEATS) await writeSeat(alias);
@@ -86,6 +90,7 @@ const BOB = mint('bob', { seat: 'bravo' });
 const PLAIN = mint('plain', {});
 const DANA = mint('dana', { seat: 'delta' });
 const EXACT = mint('exact', { seat: 'bravo', models: ['gpt-literal-high'] });
+const BOTH = mint('both', { seat: 'bravo', models: [MODEL, 'gpt-literal-high'] });
 const GHOST = mint('ghost', { seat: 'main' });   // a Claude seat's alias, no ChatGPT seat has it
 
 const sse = (type, obj) => `event: ${type}\ndata: ${JSON.stringify({ type, ...obj })}\n\n`;
@@ -200,6 +205,15 @@ header('the preference does not change the model a key asked for');
 {
   await is('a name only another seat lists exactly goes to that seat', 'alpha', ask(EXACT, opening(), { model: 'gpt-literal-high' }));
   check('under the name the key allows', state.models.join() === 'gpt-literal-high', state.models.join());
+  const text = opening();
+  await is('a conversation the key has on its preferred seat', 'bravo', ask(BOTH, text));
+  await is('goes to the other seat for that name too', 'alpha', ask(BOTH, text, { model: 'gpt-literal-high' }));
+  check('again under the name the key allows', state.models.join() === 'gpt-literal-high', state.models.join());
+  const cold = opening();
+  await ask(BOTH, cold);
+  await writeSeat('alpha', LATER, grantedAt + 1000);   // a new sign-in: its model list is not read yet
+  await is('also while the list of that seat is still to be read', 'alpha', ask(BOTH, cold, { model: 'gpt-literal-high' }));
+  headroom('alpha', 10);
   await is('a name no seat lists exactly is read as base and effort on the preferred seat', 'bravo', ask(BOB, opening(), { model: 'gpt-literal:low' }));
 }
 
@@ -241,6 +255,11 @@ header('a Claude request that ends on a ChatGPT seat ends on the preferred one')
   headroom('alpha', 45);
   await is('and the conversation stays there when the order changes', 'alpha', ask(DANA, resumed));
   headroom('alpha', 10);
+  const onDelta = opening();
+  await is('a conversation that is on delta already', 'delta', ask(DANA, onDelta, { model: 'gpt-shared' }));
+  state.claudePlan = ['die', 'refuse'];
+  await is('has its died stream finished by the order too', 'alpha', ask(DANA, onDelta, messages));
+  await is('and is on the seat that finished it from then on', 'alpha', ask(DANA, onDelta, { model: 'gpt-shared' }));
   // Last: it parks the only Claude seat.
   state.claudePlan = ['spent'];
   await is('a request a spent Claude pool turned away', 'bravo', ask(BOB, opening(), messages));
@@ -250,6 +269,15 @@ header('a Claude request that ends on a ChatGPT seat ends on the preferred one')
   headroom('alpha', 45);
   await is('and the next turn stays on the seat that served', 'alpha', ask(DANA, turned, messages));
   headroom('alpha', 10);
+  headroom('alpha', 70);
+  const elsewhere = opening();
+  await is("a conversation of bob's on a seat he does not prefer", 'delta', ask(BOB, elsewhere, { model: 'gpt-shared' }));
+  headroom('alpha', 10);
+  await is('falls back to the one he does when it lists no fallback model', 'bravo', ask(BOB, elsewhere, messages));
+  const moved = opening();
+  await is('a conversation that is on delta already', 'delta', ask(DANA, moved, { model: 'gpt-shared' }));
+  await is('falls back to a seat that lists a fallback model', 'alpha', ask(DANA, moved, messages));
+  await is('and is on that seat from then on', 'alpha', ask(DANA, moved, { model: 'gpt-shared' }));
   accounts.noteCodexDecline('bravo', 60_000);
   await is('with the preferred seat cooling, another seat serves it', 'alpha', ask(BOB, opening(), messages));
   accounts.clearCodexDecline('bravo');

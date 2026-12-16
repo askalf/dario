@@ -3,6 +3,7 @@ import {
   listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, loadCodexRouteLogin, orderCodexSeats, type CodexAccountCredentials,
 } from './codex-accounts.js';
 import { cachedCodexCatalog, carryCodexCatalog, getCodexModelSlugs, isCodexModel, prewarmCodexCatalog } from './codex-backend.js';
+import type { ModelAllows } from './claude-model.js';
 import { sameCodexLogin } from './codex-identity.js';
 import { parseEffortSuffix } from './effort.js';
 
@@ -78,7 +79,11 @@ export async function resolveCodexRoute(
   stickyKey: string | null,
   explicit: boolean,
   keySeatAlias?: string,
+  allows?: ModelAllows,
 ): Promise<CodexRoute | null> {
+  // How well a seat fits, with a seat that would be sent a name the key does not allow as no fit.
+  const allowedRank = (slugs: readonly string[]): number =>
+    !allows || allows(codexWireModel(model, slugs).model) ? codexModelRank(model, slugs) : 0;
   const accounts = orderCodexSeats(await loadAllCodexAccounts());
   const bound = codexStickyAliasFor(stickyKey);
   const pinned = accounts.find(({ alias }) => alias === process.env.DARIO_CODEX_ACCOUNT);
@@ -88,7 +93,7 @@ export async function resolveCodexRoute(
     ?? keySeat ?? accounts.find(({ alias }) => !codexCooldownRemainingMs(alias));
   const missing = accounts.filter((seat) => !warmAliases.has(seat.alias));
   const settlesRoute = (seat: CodexAccountCredentials, slugs: readonly string[]): boolean => {
-    const rank = codexModelRank(model, slugs);
+    const rank = allowedRank(slugs);
     return rank === 2 || (rank > 0 && (seat.alias === bound || seat.alias === pinned?.alias));
   };
   const preferredReady = preferred && warmAliases.has(preferred.alias) && settlesRoute(preferred, cachedCodexCatalog(preferred).slugs);
@@ -151,10 +156,10 @@ export async function resolveCodexRoute(
     const { known } = cachedCodexCatalog(current);
     return { ...route, seat: pin, pinNoFit: known, ownershipUnknown: !known };
   }
-  const eligible = pin ? [pin] : matching.length > 0 ? matching : seats;
+  const allowed = matching.filter(({ slugs }) => allowedRank(slugs) > 0);
+  const eligible = pin ? [pin] : allowed.length > 0 ? allowed : matching.length > 0 ? matching : seats;
   const ordered = [...eligible].sort((a, b) => Number(b.account.alias === bound) - Number(a.account.alias === bound)
       || codexModelRank(model, b.slugs) - codexModelRank(model, a.slugs)
-      // After the model fit: a key may allow only the exact name, and a preference must not turn it into another.
       || Number(b.account.alias === keySeat?.alias) - Number(a.account.alias === keySeat?.alias));
   let unavailable: CodexRoute | undefined;
   let cooling: CodexRoute | undefined;

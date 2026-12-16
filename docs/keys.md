@@ -60,7 +60,8 @@ end of the name as an effort.
 
 - **A conversation stays where it is.** If the preferred seat declines part way,
   the request moves to another seat and the conversation stays there, also after
-  the preferred seat is back. New conversations start on the preferred seat again.
+  the preferred seat is back. It also moves, and stays, when its seat cannot serve the
+  model it asks for next. New conversations start on the preferred seat again.
 - **Load does not move it.** While a request is on the preferred seat, dario does
   not hand it to a less busy one.
 - **It reserves nothing.** Other keys can still be placed on that seat.

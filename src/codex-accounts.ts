@@ -1052,10 +1052,13 @@ export function commitCodexRoute(
  *      readings, so a fresh process is deterministic).
  *   5. null when every seat is cooling. The caller answers from that rather
  *      than spending a request that can only 429 again.
+ *
+ * Steps 2 to 4 pass over the seats in `without`, as if they were not stored:
+ * a conversation bound to one is bound to the seat picked instead.
  */
 export async function selectCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null; keySeat?: string },
+  opts?: { stickyKey?: string | null; keySeat?: string; without?: ReadonlySet<string> },
 ): Promise<CodexAccountCredentials | null> {
   return (await pickCodexAccount(preferredAlias, opts))?.account ?? null;
 }
@@ -1072,14 +1075,14 @@ export interface CodexPick {
 /** selectCodexAccount, also saying which step gave the seat. */
 export async function pickCodexAccount(
   preferredAlias?: string,
-  opts?: { stickyKey?: string | null; keySeat?: string },
+  opts?: { stickyKey?: string | null; keySeat?: string; without?: ReadonlySet<string> },
 ): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
     const one = await loadCodexAccount(alias);
     if (one) return { account: one, fromOrder: false, binding: null, stickyRevision: null };
   }
-  const all = await loadAllCodexAccounts();
+  const all = (await loadAllCodexAccounts()).filter((a) => !opts?.without?.has(a.alias));
   if (all.length === 0) return null;
   const byAlias = [...all].sort((a, b) => a.alias.localeCompare(b.alias));
 
