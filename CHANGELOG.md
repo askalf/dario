@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.1] - 2026-12-16
+
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.348.** It is 10117 characters; the bundle held a 6202-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+
 ## [6.31.0] - 2026-12-16
 
 - **Fable 5, Fable 5.1, Opus 5, Haiku 5.5 and Sonnet 5.5 requests are built from the system prompts Claude Code sends now.** Claude Code added text to these prompts and later took it out, and dario kept the longer versions. All five lose a paragraph about saved memories. Sonnet 5.5 also loses three more: one on making original work instead of copying a video game or a copyrighted character, one on images of people, and one on doing legitimate work after raising a concern once. dario still makes its usual edits to a prompt before sending it, and one of them keeps the rule to never save a password, token or key. Requests from Claude Code itself keep the prompt they arrive with, as before.
