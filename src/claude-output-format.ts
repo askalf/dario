@@ -11,9 +11,10 @@ const FIT_SCHEMA = `Answer with JSON that fits this JSON schema, ${ONLY_JSON}\n`
 
 /**
  * `response_format` (chat/completions) or `text.format` (Responses) as the
- * `output_config.format` of a Messages request. Best effort is marked with
- * `strict: false`, also where the client left `strict` out. Plain text is the
- * default and is undefined here. Any other type stays as it is, for upstream to
+ * `output_config.format` of a Messages request. `strict` is always stated, false
+ * where the client left it out, and is for dario to read: Claude's format has no
+ * such field, and ChatGPT's has (a request may fall back there). Plain text is
+ * the default and is undefined here. Any other type stays as it is, for upstream to
  * reject. Pure; exported for tests.
  */
 export function toOutputFormat(format: unknown): Record<string, unknown> | undefined {
@@ -23,7 +24,7 @@ export function toOutputFormat(format: unknown): Record<string, unknown> | undef
   if (f.type !== 'json_schema') return { ...f };
   // chat/completions nests the schema under `json_schema`; Responses does not.
   const { schema, strict } = (f.json_schema ?? f) as { schema?: unknown; strict?: unknown };
-  return strict === true ? { type: 'json_schema', schema } : { type: 'json_schema', strict: false, schema };
+  return { type: 'json_schema', strict: strict === true, schema };
 }
 
 /**
@@ -41,13 +42,17 @@ export function claudeFormat(format: unknown): { format?: unknown; instruction?:
   const f = format as { type?: unknown; strict?: unknown; schema?: unknown };
   if (f.type === 'json_object') return { instruction: JSON_MODE };
   if (f.type === 'json_schema' && f.strict === false) return { instruction: FIT_SCHEMA + JSON.stringify(f.schema ?? {}) };
-  return { format };
+  if (f.type !== 'json_schema' || f.strict !== true) return { format };
+  const enforced = { ...f };
+  delete enforced.strict;
+  return { format: enforced };
 }
 
 /** The same for a Messages body that goes out without the Claude Code template. Changes it in place. */
 export function applyClaudeFormat(body: Record<string, unknown>): void {
-  const { format, ...rest } = (body.output_config ?? {}) as Record<string, unknown>;
-  const { instruction } = claudeFormat(format);
+  const { format: asked, ...rest } = (body.output_config ?? {}) as Record<string, unknown>;
+  const { format, instruction } = claudeFormat(asked);
+  if (format !== undefined) body.output_config = { ...(body.output_config as Record<string, unknown>), format };
   if (instruction === undefined) return;
   if (Object.keys(rest).length > 0) body.output_config = rest;
   else delete body.output_config;
