@@ -64,15 +64,80 @@ async function ensureDir(): Promise<void> {
   await mkdir(CODEX_ACCOUNTS_DIR, { recursive: true, mode: 0o700 });
 }
 
-export async function listCodexAccountAliases(): Promise<string[]> {
+/**
+ * A paused seat (dario#2101) is a seat file with an empty `<alias>.paused` beside it. The mark is
+ * a file so that it outlives a restart and a running proxy sees another process set or lift it:
+ * the directory is read for every pick. The credentials are never touched.
+ */
+const PAUSED_SUFFIX = '.paused';
+
+function pausedMarkPath(seatPath: string): string {
+  return seatPath.slice(0, -'.json'.length) + PAUSED_SUFFIX;
+}
+
+let pausedAtLastRead: ReadonlySet<string> = new Set();
+let onSeatResumed: (() => void) | null = null;
+
+/** Called when a read of the directory finds a seat, paused at the read before it, no longer paused. */
+export function setCodexSeatResumedHook(hook: (() => void) | null): void {
+  onSeatResumed = hook;
+}
+
+async function readSeatDir(): Promise<{ aliases: string[]; paused: ReadonlySet<string> }> {
   try {
     await ensureDir();
     const entries = await readdir(CODEX_ACCOUNTS_DIR);
     // Only the trailing `.json`: an alias may itself hold `.json` (`work.json-prod`).
-    return entries.filter(f => f.endsWith('.json')).map(f => f.slice(0, -'.json'.length));
+    const aliases = entries.filter(f => f.endsWith('.json')).map(f => f.slice(0, -'.json'.length));
+    const marks = new Set(entries.filter(f => f.endsWith(PAUSED_SUFFIX)).map(f => f.slice(0, -PAUSED_SUFFIX.length)));
+    const paused = new Set(aliases.filter(a => marks.has(a)));
+    const resumed = aliases.some(a => pausedAtLastRead.has(a) && !paused.has(a));
+    pausedAtLastRead = paused;
+    if (resumed) onSeatResumed?.();
+    return { aliases, paused };
   } catch {
-    return [];
+    return { aliases: [], paused: new Set() };
   }
+}
+
+/** Every stored seat, paused ones included: for listings and for what manages a seat. */
+export async function listCodexAccountAliases(): Promise<string[]> {
+  return (await readSeatDir()).aliases;
+}
+
+/** The stored seats a request may be sent to: all but the paused ones. */
+export async function listActiveCodexAliases(): Promise<string[]> {
+  const { aliases, paused } = await readSeatDir();
+  return aliases.filter(a => !paused.has(a));
+}
+
+/** The aliases of the stored seats that are paused. */
+export async function pausedCodexSeats(): Promise<ReadonlySet<string>> {
+  return (await readSeatDir()).paused;
+}
+
+export type CodexPauseResult =
+  | { found: false; listedAs?: string }
+  | { found: true; changed: boolean };
+
+/**
+ * Pause a stored seat, or resume it. `changed` is false when it already was as asked. The alias
+ * must be the seat's name as it is listed, as for a sign-in again (completeAddCodexAccount).
+ * Inside the alias's write chain, so a mark is not left behind by a removal running beside it.
+ */
+export async function setCodexSeatPaused(alias: string, pause: boolean): Promise<CodexPauseResult> {
+  const path = safeAliasPath(alias);
+  if (!path) return { found: false };
+  return lockedCodexWrite(alias, path, async () => {
+    const { aliases, paused } = await readSeatDir();
+    if (!aliases.includes(alias)) {
+      return { found: false, listedAs: aliases.find(a => a.toLowerCase() === alias.toLowerCase()) };
+    }
+    if (paused.has(alias) === pause) return { found: true, changed: false };
+    if (pause) await durableWriteFile(pausedMarkPath(path), '', 0o600);
+    else await unlink(pausedMarkPath(path));
+    return { found: true, changed: true };
+  });
 }
 
 /**
@@ -89,15 +154,17 @@ export async function listCodexAccountAliases(): Promise<string[]> {
  * handful of files — but an idle proxy still shouldn't hit the filesystem on
  * every request, so the NEGATIVE answer is cached briefly. The positive one
  * isn't cached: the caller goes on to read the credentials anyway, and a
- * `codex remove` has to take effect immediately.
+ * `codex remove` has to take effect immediately. Nor is the negative one while
+ * a seat is paused, since a resume has to as well.
  */
 const CODEX_PRESENCE_NEGATIVE_TTL_MS = 30_000;
 let codexAbsentUntil = 0;
 
 export async function hasAnyCodexAccount(nowMs: number = Date.now()): Promise<boolean> {
   if (nowMs < codexAbsentUntil) return false;
-  const present = (await listCodexAccountAliases()).length > 0;
-  codexAbsentUntil = present ? 0 : nowMs + CODEX_PRESENCE_NEGATIVE_TTL_MS;
+  const { aliases, paused } = await readSeatDir();
+  const present = aliases.length > paused.size;
+  codexAbsentUntil = present || paused.size > 0 ? 0 : nowMs + CODEX_PRESENCE_NEGATIVE_TTL_MS;
   return present;
 }
 
@@ -125,10 +192,19 @@ export async function loadCodexAccount(alias: string): Promise<CodexAccountCrede
   }
 }
 
-export async function loadAllCodexAccounts(): Promise<CodexAccountCredentials[]> {
-  const aliases = await listCodexAccountAliases();
+async function loadSeats(aliases: readonly string[]): Promise<CodexAccountCredentials[]> {
   const loaded = await Promise.all(aliases.map(a => loadCodexAccount(a)));
   return loaded.filter((a): a is CodexAccountCredentials => a !== null);
+}
+
+/** Every stored seat, paused ones included. A pick uses loadActiveCodexAccounts. */
+export async function loadAllCodexAccounts(): Promise<CodexAccountCredentials[]> {
+  return loadSeats(await listCodexAccountAliases());
+}
+
+/** The seats a request may be sent to. */
+export async function loadActiveCodexAccounts(): Promise<CodexAccountCredentials[]> {
+  return loadSeats(await listActiveCodexAliases());
 }
 
 // One write at a time per alias: a refresh, a login, a removal and the shared
@@ -193,6 +269,7 @@ export async function removeCodexAccount(alias: string): Promise<boolean> {
   return lockedCodexWrite(alias, path, async () => {
     try {
       await unlink(path);
+      await unlink(pausedMarkPath(path)).catch(() => { /* it was not paused */ });
       localCodexRemovals.set(alias, Date.now());
       refreshFailures.delete(alias);
       return true;
@@ -242,6 +319,7 @@ export async function removeSharedCodexAccount(alias: string, removedAt: number)
     if (!current || grantedAfter(current, removedAt)) return false;
     try {
       await unlink(path);
+      await unlink(pausedMarkPath(path)).catch(() => { /* it was not paused */ });
       refreshFailures.delete(alias);
       return true;
     } catch {
@@ -527,7 +605,7 @@ function storedSince(creds: Pick<CodexAccountCredentials, 'expiresAt' | 'granted
   return credentialsAreNewer(creds, failed);
 }
 
-export type CodexSeatStatus = 'ok' | 'cooling' | 'refresh-failed';
+export type CodexSeatStatus = 'ok' | 'cooling' | 'refresh-failed' | 'paused';
 
 export interface CodexSeatState {
   /** What the proxy knows of this seat right now. */
@@ -553,14 +631,17 @@ export interface CodexSeatState {
  * `stored` is the seat as it is on disk now, when the caller has it. A failure
  * remembered against older credentials is over then, and is forgotten here, so
  * a seat signed in again by another process reads `ok` before its next request.
+ *
+ * `paused` comes from the caller, for a listing (pausedCodexSeats). It is the status whatever
+ * else is known of the seat, and the other fields still say that.
  */
-export function codexSeatStatus(alias: string, now: number = Date.now(), stored?: Pick<CodexAccountCredentials, 'expiresAt' | 'grantedAt'>): CodexSeatState {
+export function codexSeatStatus(alias: string, now: number = Date.now(), stored?: Pick<CodexAccountCredentials, 'expiresAt' | 'grantedAt'>, paused = false): CodexSeatState {
   const remembered = refreshFailures.get(alias);
   if (remembered && stored && storedSince(stored, remembered)) noteRefreshRecovered(alias, 'newer credentials are stored for it');
   const failed = refreshFailures.get(alias);
   const lastRefreshError = getCodexRefreshFailure(alias);
   const cooldownRemainingMs = codexCooldownRemainingMs(alias);
-  const status: CodexSeatStatus = lastRefreshError ? 'refresh-failed' : cooldownRemainingMs > 0 ? 'cooling' : 'ok';
+  const status: CodexSeatStatus = paused ? 'paused' : lastRefreshError ? 'refresh-failed' : cooldownRemainingMs > 0 ? 'cooling' : 'ok';
   return { status, cooldownRemainingMs, lastRefreshError, refreshRetryInMs: failed ? Math.max(0, failed.retryAt - now) : 0 };
 }
 
@@ -1039,7 +1120,8 @@ export function commitCodexRoute(
  * Order, most specific first:
  *   1. an explicitly named alias (`x-dario-account`, DARIO_CODEX_ACCOUNT) — a
  *      pin is an instruction, so it is honoured even while cooling; the caller
- *      asked for that seat and gets its answer, 429 included.
+ *      asked for that seat and gets its answer, 429 included. A pin on a paused
+ *      seat is passed over, like one on a seat that is not stored.
  *   2. the seat this conversation is already bound to, unless it is cooling.
  *   3. the first seat that is not cooling, in orderCodexSeats' order (the pool
  *      strategy over each seat's utilisation; alphabetical when there are no
@@ -1070,10 +1152,10 @@ export async function pickCodexAccount(
 ): Promise<CodexPick | null> {
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
-    const one = await loadCodexAccount(alias);
+    const one = (await pausedCodexSeats()).has(alias) ? null : await loadCodexAccount(alias);
     if (one) return { account: one, fromOrder: false, binding: null, stickyRevision: null };
   }
-  const all = await loadAllCodexAccounts();
+  const all = await loadActiveCodexAccounts();
   if (all.length === 0) return null;
   const byAlias = [...all].sort((a, b) => a.alias.localeCompare(b.alias));
 
@@ -1084,8 +1166,8 @@ export async function pickCodexAccount(
       const hit = byAlias.find((c) => c.alias === bound.alias);
       // A second request now relies on the binding, so it stays where it is.
       bound.shared = true;
-      // A binding to a seat that has since been removed falls through to a
-      // fresh pick rather than failing the request.
+      // A binding to a seat that has since been removed or paused falls through
+      // to a fresh pick rather than failing the request.
       if (hit) return { account: hit, fromOrder: false, binding: null, stickyRevision: bound.revision };
       codexSticky.delete(key);
     }
@@ -1193,7 +1275,7 @@ export async function claimCodexSeat(
 
   let chosen = routed;
   if (canChoose(Date.now())) {
-    const all = await loadAllCodexAccounts();
+    const all = await loadActiveCodexAccounts();
     const now = Date.now();
     if (canChoose(now)) {
       const askable = orderCodexSeats(all, now).filter((c) => !codexCooldowns.isCooled(c.alias));
@@ -1241,7 +1323,7 @@ export async function claimCodexSeat(
  * (canAttempt) and defer or answer 429 when it is cooling.
  */
 export async function soonestCodexSeat(): Promise<CodexAccountCredentials | null> {
-  const all = await loadAllCodexAccounts();
+  const all = await loadActiveCodexAccounts();
   if (all.length === 0) return null;
   return [...all].sort((a, b) =>
     codexCooldowns.remainingMs(a.alias) - codexCooldowns.remainingMs(b.alias) || a.alias.localeCompare(b.alias))[0];
@@ -1267,7 +1349,7 @@ export async function soonestCodexSeat(): Promise<CodexAccountCredentials | null
 export async function selectCodexAccountExcluding(
   tried: ReadonlySet<string>,
 ): Promise<CodexAccountCredentials | null> {
-  const all = await loadAllCodexAccounts();
+  const all = await loadActiveCodexAccounts();
   if (all.length === 0) return null;
   return orderCodexSeats(all)
     .find((c) => !tried.has(c.alias) && !codexCooldowns.isCooled(c.alias)) ?? null;
@@ -1299,12 +1381,12 @@ export function allAliasesCooled(aliases: readonly string[]): boolean {
 }
 
 export async function allCodexAccountsCooled(): Promise<boolean> {
-  return allAliasesCooled(await listCodexAccountAliases());
+  return allAliasesCooled(await listActiveCodexAliases());
 }
 
 /** Longest remaining cool-down across every seat, for a `retry-after`. */
 export async function codexPoolRetryAfterMs(): Promise<number> {
-  const aliases = await listCodexAccountAliases();
+  const aliases = await listActiveCodexAliases();
   return aliases.reduce((max, a) => Math.max(max, codexCooldowns.remainingMs(a)), 0);
 }
 

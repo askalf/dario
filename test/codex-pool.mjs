@@ -44,6 +44,8 @@ const {
   selectCodexAccount, noteCodexDecline, clearCodexDecline,
   codexCooldownRemainingMs, codexStickyAliasFor,
   allCodexAccountsCooled, codexPoolRetryAfterMs, _resetCodexPoolForTest,
+  setCodexSeatPaused, setCodexSeatResumedHook, pausedCodexSeats, listCodexAccountAliases, selectCodexAccountExcluding, soonestCodexSeat,
+  hasAnyCodexAccount, codexSeatStatus, removeCodexAccount, loadCodexAccount,
 } = await import('../dist/codex-accounts.js');
 
 let pass = 0, fail = 0;
@@ -153,6 +155,44 @@ header('cool-down bookkeeping');
   check('a decline with no retry-after still cools', codexCooldownRemainingMs('alpha') > 0);
   check('the test seam really clears state',
     (_resetCodexPoolForTest(), codexCooldownRemainingMs('alpha') === 0));
+}
+
+header('a paused seat is left out of every pick until it is resumed (dario#2101)');
+{
+  _resetCodexPoolForTest();
+  const key = 'conversation-on-alpha';
+  check('a conversation starts on alpha', aliasOf(await selectCodexAccount(undefined, { stickyKey: key })) === 'alpha');
+  const stored = JSON.stringify(await loadCodexAccount('alpha'));
+  const first = await setCodexSeatPaused('alpha', true);
+  check('pausing it changes it', first.found && first.changed === true, first);
+  check('pausing it again does not', (await setCodexSeatPaused('alpha', true)).changed === false);
+  check('a name that is not stored is not found', (await setCodexSeatPaused('nobody', true)).found === false);
+  const spelled = await setCodexSeatPaused('ALPHA', true);
+  check('another spelling is not the seat, and says how it is listed', spelled.found === false && spelled.listedAs === 'alpha', spelled);
+  check('it is still listed, with the sign-in it had',
+    (await listCodexAccountAliases()).includes('alpha') && JSON.stringify(await loadCodexAccount('alpha')) === stored);
+  check('its status is paused', codexSeatStatus('alpha', Date.now(), undefined, (await pausedCodexSeats()).has('alpha')).status === 'paused');
+  check('a new conversation goes elsewhere', aliasOf(await selectCodexAccount()) === 'bravo');
+  check('and so does the one that was on it', aliasOf(await selectCodexAccount(undefined, { stickyKey: key })) === 'bravo');
+  check('a pin on it is passed over', aliasOf(await selectCodexAccount('alpha')) === 'bravo');
+  check('failover does not offer it', aliasOf(await selectCodexAccountExcluding(new Set(['bravo', 'charlie']))) === null);
+  noteCodexDecline('bravo', 60_000); noteCodexDecline('charlie', 30_000);
+  check('with the rest cooling, every seat in use is cooling', await allCodexAccountsCooled() === true);
+  check('and the one back soonest is not the paused one', aliasOf(await soonestCodexSeat()) === 'charlie');
+  let resumes = 0;
+  setCodexSeatResumedHook(() => { resumes += 1; });
+  check('resuming it changes it', (await setCodexSeatPaused('alpha', false)).changed === true);
+  check('it serves at once', aliasOf(await selectCodexAccount()) === 'alpha');
+  check('and the resume was reported once', resumes === 1, resumes);
+  setCodexSeatResumedHook(null);
+  _resetCodexPoolForTest();
+  for (const a of ['alpha', 'bravo', 'charlie']) await setCodexSeatPaused(a, true);
+  check('with every seat paused there is no seat to ask', await hasAnyCodexAccount() === false && aliasOf(await selectCodexAccount()) === null);
+  await setCodexSeatPaused('bravo', false);
+  check('and a resume is seen by the next request', await hasAnyCodexAccount() === true);
+  await removeCodexAccount('alpha');
+  await seat('alpha');
+  check('a seat removed while paused and stored again is in use', !(await pausedCodexSeats()).has('alpha'));
 }
 
 await rm(sandbox, { recursive: true, force: true });

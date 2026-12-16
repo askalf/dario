@@ -163,7 +163,7 @@ console.log('\n=== every codex forward shares the safe decline handler ===');
     count(proxySrc, 'allCodexAccountsCooled().then') + ' found');
 
   // Exactly one same-tick decision, because there is exactly one handler.
-  const decisions = count(proxySrc, 'listCodexAccountAliases().then((aliases)');
+  const decisions = count(proxySrc, 'listActiveCodexAliases().then((aliases)');
   check('the decision is made in exactly one place', decisions === 1, decisions + ' found');
 
   const defined = count(proxySrc, 'const codexOnDecline =');

@@ -47,6 +47,19 @@ When a ChatGPT seat returns a Responses ID, dario remembers the last 2,000 IDs i
                          usage: 6% of 7d, resets in 6d 22h — 94% headroom (from its last answer)
 ```
 
+### Pausing a ChatGPT seat
+
+```bash
+dario codex pause <alias>
+dario codex resume <alias>
+```
+
+A paused seat gets no new request: not for a new conversation, not for one that was on it, not on failover, and not through `DARIO_CODEX_ACCOUNT`. A request already being served finishes. The seat's sign-in, alias and usage history stay, and the pause holds until you resume it, also after a restart. A running proxy sees both commands on its next request, and the admin API has the same two ([admin-api.md](admin-api.md)). `dario codex list`, `GET /codex`, `GET /usage` and the dashboard show the seat as `paused`.
+
+- A conversation that moves off a paused seat stays where it went. A follow-up by `previous_response_id` cannot move, so it is refused until the seat is resumed.
+- A model that only paused seats list, or any GPT model while every seat is paused, is answered `503` with the names of the paused seats. It does not go on to an OpenAI API backend, which would bill it, unless the request names that backend with an `openai:` prefix.
+- dario renews a ChatGPT sign-in when a request needs it, so a paused seat's is renewed by the first request after you resume it.
+
 Earlier releases placed ChatGPT conversations fill-first in alias order with cool-down eviction only, on the belief that the backend reported nothing before a 429, so a second seat served nothing until the first one declined.
 
 `--pool-strategy=fill-first` concentrates new conversations on one seat until it drains, for primary/backup setups; `--pool-strategy=expiring-first` fills in order of each seat's 7-day reset, soonest first, so capacity that expires soonest is spent first. `--pool-headroom-floor=5%` (env `DARIO_POOL_HEADROOM_FLOOR`, config `pool.headroomFloor`) moves the line at which a seat counts as drained: a sticky session rebinds off it and new conversations skip it once its headroom is at or below the floor, so a seat that answers with API errors in its last percent is left alone before the 429, not at it. Setting the floor explicitly makes it a hard stop; the implicit 2% default remains a routing preference and still serves the least-drained seat when it is the only choice. A hard-parked pool answers 429 locally with `retry-after` at the earliest known reset; a reading with no reset stays probeable so stale utilization cannot park a seat forever. Refresh tokens expire about 28 days after the original grant regardless of rotation, so every seat's grant age is tracked and surfaced in `dario accounts list`, `dario doctor` and `GET /accounts` before it becomes a silent outage. Provision over HTTP with the headless [admin API](admin-api.md); pin one request to one seat with `dario accounts check <alias>` (admin API required: `DARIO_ADMIN=1` and a `DARIO_ADMIN_TOKEN`). Internals and the live `/accounts` + `/analytics` endpoints: [multi-account-pool.md](multi-account-pool.md); covered end-to-end by [`test/pool-e2e.mjs`](../test/pool-e2e.mjs).

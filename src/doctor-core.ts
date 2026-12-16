@@ -1461,13 +1461,13 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
   // ---- Failover readiness (v6.0.0) — see failoverReadiness() for the why.
   try {
     const { loadConfig } = await import('./config-file.js');
-    const { listCodexAccountAliases } = await import('./codex-accounts.js');
+    const { listActiveCodexAliases } = await import('./codex-accounts.js');
     const { listBackends } = await import('./openai-backend.js');
 
     const cfg = loadConfig().config;
     const raw = (process.env.DARIO_POOL_FALLBACK ?? cfg.poolFallback?.model ?? '').trim();
     const chain = raw.split(',').map((m) => m.trim()).filter(Boolean);
-    const codexAliases = await listCodexAccountAliases().catch(() => [] as string[]);
+    const codexAliases = await listActiveCodexAliases().catch(() => [] as string[]);
     const backends = await listBackends().catch(() => [] as { name: string }[]);
 
     const verdict = failoverReadiness({
