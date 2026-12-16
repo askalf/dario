@@ -113,7 +113,9 @@ to a prompt the bundle knows. The watcher tells the two apart by counting
 captures in a row. When 78 in a row (`KNOWN_SHAPE_RETURN_CAPTURES`, about three
 days of runs) are one known prompt, `--check` reports it as drift and the bake
 stores it. A capture of any other prompt ends the count. When the check works
-but one family's capture fails, that family's count stays as it was.
+but one family's capture fails, that family's count stays as it was. While a
+rebake PR has been open for two hours or more, each run also checks that PR's
+bundle. Those captures are not counted, so such a run empties every count.
 
 The counts live in `shape-runs.json`, which the workflow keeps in the Actions
 cache and passes as `--shape-runs=FILE`. A run takes them only from the run

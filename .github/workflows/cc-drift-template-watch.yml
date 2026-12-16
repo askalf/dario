@@ -287,8 +287,9 @@ jobs:
         # without a version change, so an open rebake PR can stop matching
         # live. One older than STALE_AFTER_HOURS is checked against live with
         # its own bundle as the baseline, so that a prompt shape the bundle
-        # already knows as an A/B arm is not read as drift. The shape counts are
-        # about master's bundle, so these checks neither read nor add to them.
+        # already knows as an A/B arm is not read as drift. These checks count
+        # no prompt shapes, and what they capture can be a prompt that ends a
+        # count, so the counts are emptied when they run.
         #
         # A PR is closed only when two captures in a row report drift and
         # neither is the dario#881 residue: a single capture can be an A/B arm
@@ -333,6 +334,7 @@ jobs:
           pr_checks=()
           residue=false
           if [ "$age_hours" -ge "$STALE_AFTER_HOURS" ]; then
+            echo '{}' > shape-runs.json
             # The check reads the bundle from the working tree, so the PR's
             # bundle is put there for the duration and master's is put back on
             # any exit. The first check's summary belongs to the drift issue,
