@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.2] - 2026-12-16
+
+- **A strict JSON schema stays strict when a `/v1/responses` request falls back from Claude to ChatGPT.** It went out with `strict: false`, so ChatGPT was free to answer outside the schema the client had asked to have enforced. It now goes out with `strict: true`, as a chat schema already did. ChatGPT's strict mode does not take every schema Claude does: one with an optional property gets a `400` on that fallback, as it does from a chat request. The structured output paragraph in `docs/cli-and-endpoints.md` now says which schemas Claude enforces (#2122).
+
 ## [6.31.1] - 2026-12-16
 
 - **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.348.** The capture in the bundle is 10117 characters; the bundle held a 6202-character one. Requests for Sonnet 5.5 models built from the bundled template use the new capture with dario's usual edits before sending: the exception for messages that are nothing but pasted text is removed, and the rule to never save a password, token or key is added to the memory section. Requests from Claude Code itself keep the prompt they arrive with, as before.
