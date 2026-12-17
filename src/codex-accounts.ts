@@ -28,8 +28,8 @@ import {
 import { credentialsAreNewer, grantedAfter } from './accounts.js';
 import { durableWriteFile } from './durable-write.js';
 import { withAccountLock } from './account-lock.js';
-import { ProviderCooldowns } from './provider-cooldown.js';
-import { codexAboveHeadroomFloor, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
+import { DEFAULT_COOLDOWN_MS, ProviderCooldowns } from './provider-cooldown.js';
+import { codexAboveHeadroomFloor, codexFloorHoldMs, codexHeadroom, codexLongWindowResetAt } from './codex-usage.js';
 import { codexAccountKey, codexGrantKey, codexHasGrantTime, compareCodexIdentity, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
 import { DEFAULT_POOL_HEADROOM_FLOOR, resolvePoolStrategy, type PoolHeadroomFloors, type PoolStrategy } from './pool.js';
 
@@ -202,12 +202,18 @@ export function _resetCodexPresenceCacheForTest(): void {
   resetCodexPresenceCache();
 }
 
+// The login last read for each alias, so a check that has only the alias (a hard floor's hold) reads
+// that login's usage and not one an earlier login left.
+const loadedGrants = new Map<string, string>();
+
 export async function loadCodexAccount(alias: string): Promise<CodexAccountCredentials | null> {
   const path = safeAliasPath(alias);
   if (!path) return null;
   try {
     const raw = await readFile(path, 'utf-8');
-    return JSON.parse(raw) as CodexAccountCredentials;
+    const creds = JSON.parse(raw) as CodexAccountCredentials;
+    loadedGrants.set(alias, codexGrantKey(creds));
+    return creds;
   } catch {
     return null;
   }
@@ -878,6 +884,8 @@ interface CodexRouting {
   strategy: PoolStrategy;
   floor: number;
   overrides?: Partial<PoolHeadroomFloors>;
+  /** A seat at or under its floor is held as if cooling until its window resets (DARIO_POOL_HEADROOM_FLOOR_HARD). */
+  hardFloor?: boolean;
 }
 
 let codexRouting: CodexRouting | null = null;
@@ -927,6 +935,34 @@ function codexStrategySharesLoad(): boolean {
   return strategy !== 'fill-first' && strategy !== 'expiring-first';
 }
 let codexCooldowns = new ProviderCooldowns();
+
+/**
+ * With a hard floor, how long a seat at or under its floor is held as if it were cooling: until the windows
+ * holding it reset, on the usage of the login last read for it. 0 otherwise.
+ */
+function codexFloorHold(alias: string, now: number = Date.now()): number {
+  const routing = currentCodexRouting();
+  if (!routing.hardFloor) return 0;
+  return codexFloorHoldMs(alias, now, routing.floor, routing.overrides ?? {}, loadedGrants.get(alias), DEFAULT_COOLDOWN_MS);
+}
+
+/** Whether a pick skips the seat: inside a cool-down after a decline, or held at a hard floor. */
+function codexSeatCooled(alias: string): boolean {
+  return codexCooldowns.isCooled(alias) || codexFloorHold(alias) > 0;
+}
+
+/** Ms until the seat is askable again: its cool-down or its hold at a hard floor, whichever ends later. */
+function codexSeatWaitMs(alias: string): number {
+  return Math.max(codexCooldowns.remainingMs(alias), codexFloorHold(alias));
+}
+
+/**
+ * Whether a hard floor holds the seat now. A pinned or sole seat that is cooling is still asked, to learn
+ * when it is back; one held at the floor is not, since its reading already says.
+ */
+export function codexSeatHeldAtFloor(alias: string): boolean {
+  return codexFloorHold(alias) > 0;
+}
 
 /** Requests being forwarded to each seat right now. */
 const codexInFlight = new Map<string, number>();
@@ -989,7 +1025,7 @@ function codexSeatAboveFloor(seat: CodexAccountCredentials, now: number): boolea
  */
 export function codexKeySeat(seats: readonly CodexAccountCredentials[], alias: string | undefined): CodexAccountCredentials | null {
   const seat = alias ? seats.find((s) => s.alias === alias) : undefined;
-  return seat && !codexCooldowns.isCooled(seat.alias) && codexSeatAboveFloor(seat, Date.now()) ? seat : null;
+  return seat && !codexSeatCooled(seat.alias) && codexSeatAboveFloor(seat, Date.now()) ? seat : null;
 }
 
 /**
@@ -1074,7 +1110,7 @@ export function clearCodexDecline(alias: string): void {
 
 /** Ms until `alias` is askable again; 0 when it is askable now. */
 export function codexCooldownRemainingMs(alias: string): number {
-  return codexCooldowns.remainingMs(alias);
+  return codexSeatWaitMs(alias);
 }
 
 /** Test seam — forget every cool-down and binding. */
@@ -1182,7 +1218,7 @@ export async function pickCodexAccount(
   const alias = preferredAlias || process.env.DARIO_CODEX_ACCOUNT;
   if (alias) {
     const one = (await pausedCodexSeats()).has(alias) ? null : await loadCodexAccount(alias);
-    if (one) return { account: one, fromOrder: false, binding: null, stickyRevision: null };
+    if (one && !codexSeatHeldAtFloor(alias)) return { account: one, fromOrder: false, binding: null, stickyRevision: null };
   }
   const all = await loadActiveCodexAccounts();
   if (all.length === 0) return null;
@@ -1191,7 +1227,7 @@ export async function pickCodexAccount(
   const key = opts?.stickyKey ?? null;
   if (key) {
     const bound = codexSticky.get(key);
-    if (bound && !codexCooldowns.isCooled(bound.alias)) {
+    if (bound && !codexSeatCooled(bound.alias)) {
       const hit = byAlias.find((c) => c.alias === bound.alias);
       // A second request now relies on the binding, so it stays where it is.
       bound.shared = true;
@@ -1210,7 +1246,7 @@ export async function pickCodexAccount(
 
 /** Step 3 of selectCodexAccount: the first seat in orderCodexSeats' order that is not cooling. */
 function newConversationCodexSeat<T extends { alias: string; idToken?: string; grantedAt?: number }>(seats: readonly T[], now: number = Date.now()): T | null {
-  return orderCodexSeats(seats, now).find((c) => !codexCooldowns.isCooled(c.alias)) ?? null;
+  return orderCodexSeats(seats, now).find((c) => !codexSeatCooled(c.alias)) ?? null;
 }
 
 /**
@@ -1298,7 +1334,7 @@ export async function claimCodexSeat(
     && threshold > 0 && key !== null && codexSticky.get(key)?.alias === routed.alias
     && codexSeatLoad(routed.alias, now) >= threshold;
   const canChoose = (now: number): boolean => {
-    if (!opts?.standsIn || !codexStrategySharesLoad() || codexCooldowns.isCooled(routed.alias)) return false;
+    if (!opts?.standsIn || !codexStrategySharesLoad() || codexSeatCooled(routed.alias)) return false;
     return overflow ? canBorrow(now) : ownsBinding() && codexSeatLoad(routed.alias, now) > 0;
   };
 
@@ -1307,7 +1343,7 @@ export async function claimCodexSeat(
     const all = await loadActiveCodexAccounts();
     const now = Date.now();
     if (canChoose(now)) {
-      const askable = orderCodexSeats(all, now).filter((c) => !codexCooldowns.isCooled(c.alias));
+      const askable = orderCodexSeats(all, now).filter((c) => !codexSeatCooled(c.alias));
       chosen = leastBusyCodexSeat(routed, askable, standsIn, now, overflow);
     }
   }
@@ -1321,7 +1357,7 @@ export async function claimCodexSeat(
       if (claim.account.alias === routed.alias) return true;
       const now = Date.now();
       // A reading taken while the seat's credentials were loading may have put it under the floor.
-      if (codexCooldowns.isCooled(claim.account.alias) || !codexSeatAboveFloor(loaded, now)) return false;
+      if (codexSeatCooled(claim.account.alias) || !codexSeatAboveFloor(loaded, now)) return false;
       if (overflow) {
         // The hold may have lapsed while the credentials loaded. Placed again, it counts this turn once.
         drop();
@@ -1355,7 +1391,7 @@ export async function soonestCodexSeat(): Promise<CodexAccountCredentials | null
   const all = await loadActiveCodexAccounts();
   if (all.length === 0) return null;
   return [...all].sort((a, b) =>
-    codexCooldowns.remainingMs(a.alias) - codexCooldowns.remainingMs(b.alias) || a.alias.localeCompare(b.alias))[0];
+    codexSeatWaitMs(a.alias) - codexSeatWaitMs(b.alias) || a.alias.localeCompare(b.alias))[0];
 }
 
 /**
@@ -1381,7 +1417,7 @@ export async function selectCodexAccountExcluding(
   const all = await loadActiveCodexAccounts();
   if (all.length === 0) return null;
   return orderCodexSeats(all)
-    .find((c) => !tried.has(c.alias) && !codexCooldowns.isCooled(c.alias)) ?? null;
+    .find((c) => !tried.has(c.alias) && !codexSeatCooled(c.alias)) ?? null;
 }
 /** Every seat is cooling — the fail-fast condition, for the caller's message. */
 /**
@@ -1406,7 +1442,7 @@ export async function selectCodexAccountExcluding(
  * window is not cooling, so "all cooled" is false on the next decline anyway.
  */
 export function allAliasesCooled(aliases: readonly string[]): boolean {
-  return aliases.length > 0 && aliases.every((a) => codexCooldowns.isCooled(a));
+  return aliases.length > 0 && aliases.every((a) => codexSeatCooled(a));
 }
 
 export async function allCodexAccountsCooled(): Promise<boolean> {
@@ -1416,7 +1452,7 @@ export async function allCodexAccountsCooled(): Promise<boolean> {
 /** Longest remaining cool-down across every seat, for a `retry-after`. */
 export async function codexPoolRetryAfterMs(): Promise<number> {
   const aliases = await listActiveCodexAliases();
-  return aliases.reduce((max, a) => Math.max(max, codexCooldowns.remainingMs(a)), 0);
+  return aliases.reduce((max, a) => Math.max(max, codexSeatWaitMs(a)), 0);
 }
 
 /**

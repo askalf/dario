@@ -1413,6 +1413,12 @@ interface ProxyOptions {
   /** Overrides the shared floor for the weekly window and its per-model buckets. */
   poolHeadroomFloor7d?: string | number;
   /**
+   * ChatGPT seats stop at the floor too (dario#2100): a seat at or under it is held as if it were
+   * cooling, a conversation bound to it included, until the windows holding it reset. Sourced from
+   * `--pool-headroom-floor-hard` / `DARIO_POOL_HEADROOM_FLOOR_HARD` / config `pool.headroomFloorHard`.
+   */
+  poolHeadroomFloorHard?: boolean;
+  /**
    * Share rate-limit readings and sticky bindings with other instances
    * through the refresh-lock service (pool-sync.ts). Needs
    * `DARIO_REFRESH_LOCK_URL` / `DARIO_REFRESH_LOCK_TOKEN`. Off by default.
@@ -2438,7 +2444,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   console.log(`  Pool strategy: ${describePoolStrategy(poolStrategy, pool.headroomFloor, pool.headroomFloors)}`);
   // ChatGPT seats: same strategy and floor. Each seat is read from
   // /wham/usage (no model call) at most once per DARIO_CODEX_USAGE_POLL_MS.
-  setCodexRouting({ strategy: poolStrategy, floor: pool.headroomFloor, overrides });
+  setCodexRouting({ strategy: poolStrategy, floor: pool.headroomFloor, overrides, hardFloor: opts.poolHeadroomFloorHard === true });
+  if (opts.poolHeadroomFloorHard === true) {
+    console.log('[dario] ChatGPT seats stop at the headroom floor: a seat at or under it is held as if cooling until its window resets.');
+  }
   const codexUsagePollMs = resolveCodexUsagePollMs(process.env['DARIO_CODEX_USAGE_POLL_MS']);
   let codexUsageTimer: NodeJS.Timeout | null = null;
   if (codexUsagePollMs > 0) {
