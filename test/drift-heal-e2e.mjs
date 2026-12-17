@@ -60,7 +60,7 @@ check('the Heal step reads Redline\'s runs, steps over held versions and checks 
 const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=master', ...a],
   { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 // The release scripts the step runs from each branch, and the plan it copies out of master.
-const SCRIPTS = ['renumber-release-version.mjs', 'resolve-release-conflicts.mjs', 'fold-unreleased.mjs', 'changelog-fragments.mjs', 'version-advances.sh', '_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-heal-plan.mjs'];
+const SCRIPTS = ['renumber-release-version.mjs', 'resolve-release-conflicts.mjs', 'fold-unreleased.mjs', 'changelog-fragments.mjs', 'check-changelog.mjs', 'notes-to-fold.mjs', 'version-advances.sh', '_drift-patch-helpers.mjs', '_cc-release.mjs', 'drift-heal-plan.mjs'];
 const fixtures = [];
 process.on('exit', () => { for (const d of fixtures) rmSync(d, { recursive: true, force: true }); });
 
@@ -225,6 +225,87 @@ console.log('\n=== an entry the fold refuses leaves the PR for a human, unpushed
   // The fold's own reason goes to stderr, which this harness prints after stdout.
   check('A is refused with the fold\'s reason and its branch is not pushed',
     /REFUSED: the notes merged since drafting could not be folded/.test(section(r.out, 11)) && /fold-unreleased: .*\n\s*changelog\.d\/contrib\.md: line 2 is blank/.test(r.out) && tipOf(fx, 'bot/cc-drift-a') === a, r.out);
+}
+
+console.log('\n=== an up-to-date PR whose release would leave notes behind ===');
+{
+  const contrib = '- **Contribution.** Merged after A was drafted.\n';
+  const entry = (fx, name = 'contrib.md', text = contrib) => commitOnMaster(fx, `a contribution with ${name}`, () => {
+    mkdirSync(join(fx.work, 'changelog.d'), { recursive: true });
+    writeFileSync(join(fx.work, 'changelog.d', 'README.md'), '# guide\n');
+    writeFileSync(join(fx.work, 'changelog.d', name), text);
+  });
+  // What the merge sweep does to an approved PR that is behind: master merged in, nothing folded.
+  const sweep = (fx, name) => {
+    git(fx.work, 'checkout', '-q', name);
+    git(fx.work, 'merge', '-q', '--no-ff', '--no-edit', 'master');
+    git(fx.work, 'push', '-q', 'origin', name);
+    const tip = git(fx.work, 'rev-parse', 'HEAD');
+    git(fx.work, 'checkout', '-q', 'master');
+    return tip;
+  };
+  const entriesOf = (fx, b) => git(fx.top, '--git-dir', fx.origin, 'ls-tree', '--name-only', `refs/heads/${b}`, 'changelog.d/');
+  const parentOf = (fx, b) => git(fx.top, '--git-dir', fx.origin, 'rev-parse', `refs/heads/${b}^`);
+
+  const fx = fixture();
+  draft(fx, 'bot/cc-drift-a', fx.old, '1.0.5', 'change a');
+  entry(fx);
+  const a = sweep(fx, 'bot/cc-drift-a');
+  // B is drafted as the drafters do, the waiting entry folded away: nothing left to fold.
+  git(fx.work, 'rm', '-q', 'changelog.d/contrib.md');
+  git(fx.work, 'commit', '-q', '-m', 'local: folded');
+  const b = draft(fx, 'bot/template-label-b', 'master', '1.0.6', 'change b');
+  git(fx.work, 'reset', '-q', '--hard', 'origin/master');
+  draft(fx, 'bot/cc-drift-d', fx.old, '1.0.7', 'change d');
+  const d = sweep(fx, 'bot/cc-drift-d');
+  const r = heal(fx, {
+    prs: [pr(11, 'bot/cc-drift-a', a, 'BLOCKED'), pr(12, 'bot/template-label-b', b, 'CLEAN'), pr(13, 'bot/cc-drift-d', d, 'DRAFT', { isDraft: true }), pr(14, 'feature/by-hand', 'f'.repeat(40), 'BLOCKED')],
+    runs: [],
+  });
+  const log = changelogOf(fx, 'bot/cc-drift-a');
+  check('A is picked for its notes and healed, alone', r.status === 0 && /#11 is up to date but its release would leave notes behind: changelog\.d\/contrib\.md/.test(r.out) && /Stuck drift-bot PRs: 1\n/.test(r.out) && /healed=1 refused=0 skipped=0/.test(r.out), r.out);
+  check('the entry sits in A\'s release, Unreleased is empty, the file is gone and the guide kept',
+    /## \[Unreleased\]\n\n## \[1\.0\.5\][^\n]*\n\n- \*\*Contribution\.\*\* Merged after A was drafted\./.test(log) && entriesOf(fx, 'bot/cc-drift-a') === 'changelog.d/README.md', log.slice(0, 300));
+  check('A keeps its version, and the fold is one commit on top of the head that was read', versionOf(fx, 'bot/cc-drift-a') === '1.0.5' && parentOf(fx, 'bot/cc-drift-a') === a);
+  check('B, with nothing left to fold, and the draft keep their heads', tipOf(fx, 'bot/template-label-b') === b && tipOf(fx, 'bot/cc-drift-d') === d && !/#1[234] /.test(r.out), r.out);
+  const again = heal(fx, { prs: [pr(11, 'bot/cc-drift-a', tipOf(fx, 'bot/cc-drift-a'), 'BLOCKED')], runs: [] });
+  check('the next run finds nothing to do on A', again.status === 0 && /Stuck drift-bot PRs: 0\nNothing to do\./.test(again.out), again.out);
+
+  const fx2 = fixture();
+  draft(fx2, 'bot/cc-drift-a', fx2.old, '1.0.5', 'change a');
+  entry(fx2);
+  const a2 = sweep(fx2, 'bot/cc-drift-a');
+  const r2 = heal(fx2, { prs: [pr(11, 'bot/cc-drift-a', a2, 'BLOCKED')], runs: [{ workflow: 'redline.yml', id: 1, event: 'pull_request', status: 'in_progress', display_title: 'chore(drift): change a', head_sha: a2 }] });
+  check('a review running at its head holds it, as any other', r2.status === 0 && tipOf(fx2, 'bot/cc-drift-a') === a2 && /SKIPPED: Redline is at work on this head/.test(section(r2.out, 11)), r2.out);
+
+  const fx3 = fixture();
+  releaseMaster(fx3, '1.0.5');
+  entry(fx3);
+  // At the version master released, with master's own 1.0.5 on top of its changelog.
+  git(fx3.work, 'checkout', '-q', '-b', 'bot/cc-drift-same', 'master');
+  writeFileSync(join(fx3.work, 'same.txt'), 'same\n');
+  git(fx3.work, 'add', '-A');
+  git(fx3.work, 'commit', '-q', '-m', 'chore(drift): same version');
+  git(fx3.work, 'push', '-q', 'origin', 'bot/cc-drift-same');
+  const same = git(fx3.work, 'rev-parse', 'HEAD');
+  git(fx3.work, 'checkout', '-q', 'master');
+  const r3 = heal(fx3, { prs: [pr(11, 'bot/cc-drift-same', same, 'BLOCKED')], runs: [] });
+  check('a PR at the version master released is not picked: the fold would write into master\'s release', r3.status === 0 && tipOf(fx3, 'bot/cc-drift-same') === same && /Nothing to do\./.test(r3.out), r3.out);
+
+  const fx4 = fixture();
+  draft(fx4, 'bot/cc-drift-a', fx4.old, '1.0.5', 'change a');
+  entry(fx4);
+  const a4 = sweep(fx4, 'bot/cc-drift-a');
+  draft(fx4, 'bot/cc-drift-c', 'master', '1.0.6', 'change c');
+  git(fx4.work, 'checkout', '-q', 'bot/cc-drift-c');
+  git(fx4.work, 'rm', '-q', 'CHANGELOG.md');
+  git(fx4.work, 'commit', '-q', '-m', 'no changelog');
+  git(fx4.work, 'push', '-q', 'origin', 'bot/cc-drift-c');
+  const c4 = git(fx4.work, 'rev-parse', 'HEAD');
+  git(fx4.work, 'checkout', '-q', 'master');
+  const r4 = heal(fx4, { prs: [pr(12, 'bot/cc-drift-c', c4, 'BLOCKED'), pr(11, 'bot/cc-drift-a', a4, 'BLOCKED')], runs: [] });
+  check('a PR whose changelog cannot be read is named and left as it was, and A is still healed',
+    r4.status === 0 && /#12: its notes could not be read; the next run reads them again/.test(r4.out) && tipOf(fx4, 'bot/cc-drift-c') === c4 && /HEALED/.test(section(r4.out, 11)), r4.out);
 }
 
 console.log('\n=== an older queued review behind 100 newer ones is still found ===');
