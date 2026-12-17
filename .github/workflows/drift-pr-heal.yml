@@ -143,8 +143,10 @@ jobs:
                             or startswith("bot/template-rebake-"))]' <<< "$all")
           # The PRs in neither state below whose release would leave notes behind: the
           # fold in the loop is what clears them. Read with master's scripts, before
-          # any candidate branch is checked out. One that cannot be read is left to the
-          # next run and holds up no other.
+          # any candidate branch is checked out. One whose notes cannot be read is not
+          # picked in this run, and the others still are. The plan below is stricter: it
+          # reads every open drift PR, and heals none of them when a branch cannot be
+          # fetched, has moved since the list was read, or holds no x.y.z version.
           with_notes='[]'
           current=$(jq -c '[.[]
                    | select(.isDraft == false)
