@@ -16,6 +16,8 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [6.31.5] - 2026-12-17
 
+- **The bundled system prompts follow Claude Code back to an earlier version.** When Claude Code added text to a model's prompt and later took it out, the drift watcher kept the longer prompt, because it treats every prompt it has seen before as one of two served in turn. It now counts captures in a row, and once the earlier prompt is the only one captured for about three days, it re-bakes onto it. Prompts served in turn still do not trigger a release.
+
 - **Claude Code 2.1.351 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.350.
 - **The bundled template is labelled Claude Code 2.1.351.** It was labelled 2.1.350. Its `user-agent` value is `claude-cli/2.1.351 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.349, the release `dario doctor` and proxy startup name when they use the bundle.
 
