@@ -13,7 +13,7 @@
  * own (codex-account-sync.ts). The only thing that shares with accounts.ts is
  * how two records order: credentialsAreNewer and grantedAfter.
  */
-import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
+import { access, readFile, mkdir, readdir, unlink } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -73,6 +73,26 @@ const PAUSED_SUFFIX = '.paused';
 
 function pausedMarkPath(seatPath: string): string {
   return seatPath.slice(0, -'.json'.length) + PAUSED_SUFFIX;
+}
+
+/**
+ * Whether the seat is paused now. Asked again just before a request goes to the seat, since a
+ * pause can land between the pick and the send.
+ */
+export async function isCodexSeatPaused(alias: string): Promise<boolean> {
+  const path = safeAliasPath(alias);
+  if (!path) return false;
+  return access(pausedMarkPath(path)).then(() => true, () => false);
+}
+
+/**
+ * Remove a seat's pause mark before the seat itself: a mark left behind would pause the next
+ * login stored under the alias. Only a mark that is not there is fine; any other failure throws.
+ */
+async function unlinkPausedMark(seatPath: string): Promise<void> {
+  await unlink(pausedMarkPath(seatPath)).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'ENOENT') throw err;
+  });
 }
 
 let pausedAtLastRead: ReadonlySet<string> = new Set();
@@ -268,8 +288,8 @@ export async function removeCodexAccount(alias: string): Promise<boolean> {
   if (!path) return false;
   return lockedCodexWrite(alias, path, async () => {
     try {
+      await unlinkPausedMark(path);
       await unlink(path);
-      await unlink(pausedMarkPath(path)).catch(() => { /* it was not paused */ });
       localCodexRemovals.set(alias, Date.now());
       refreshFailures.delete(alias);
       return true;
@@ -318,8 +338,8 @@ export async function removeSharedCodexAccount(alias: string, removedAt: number)
     const current = await loadCodexAccount(alias);
     if (!current || grantedAfter(current, removedAt)) return false;
     try {
+      await unlinkPausedMark(path);
       await unlink(path);
-      await unlink(pausedMarkPath(path)).catch(() => { /* it was not paused */ });
       refreshFailures.delete(alias);
       return true;
     } catch {
@@ -1020,6 +1040,7 @@ function usableCodexRetrySeat(seat: CodexAccountCredentials | null): seat is Cod
 }
 
 export async function validateCodexRetrySeat(selected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
+  if (await isCodexSeatPaused(selected.alias)) return null;
   const current = await loadCodexAccount(selected.alias);
   if (!usableCodexRetrySeat(current) || !sameCodexLogin(selected, current)) return null;
   const state = codexSeatStatus(current.alias, Date.now(), current);

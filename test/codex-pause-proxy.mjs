@@ -30,7 +30,7 @@ const ADMIN = 'admin-secret-for-the-test';
 const CATALOGS = { alpha: [MODEL, 'gpt-alpha-only'], bravo: [MODEL], charlie: [MODEL] };
 const SEATS = Object.keys(CATALOGS);
 
-const state = { seen: [], api: 0, decline: new Set(), n: 0 };
+const state = { seen: [], api: 0, decline: new Set(), n: 0, hold: null };
 const codexStub = createServer((req, res) => {
   const alias = /codex-at-([a-z]+)/.exec(req.headers.authorization ?? '')?.[1] ?? null;
   const json = (status, body, headers = {}) => {
@@ -42,6 +42,12 @@ const codexStub = createServer((req, res) => {
   req.resume();
   req.on('end', () => {
     state.seen.push(alias);
+    if (state.hold?.alias === alias) {
+      const hold = state.hold;
+      state.hold = null;
+      hold.arrived();
+      return hold.released.then(() => json(429, { error: { message: 'Rate limit', type: 'rate_limit_error' } }, { 'retry-after': '20' }));
+    }
     if (state.decline.has(alias)) return json(429, { error: { message: 'Rate limit', type: 'rate_limit_error' } }, { 'retry-after': '20' });
     const id = `resp_${alias}_${++state.n}`;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -178,15 +184,14 @@ header('a paused seat is left out everywhere a seat is picked');
   await is('a Claude request a spent pool turned away', 'bravo', ask(opening(), { model: 'claude-sonnet-5', path: 'messages' }));
   process.env.DARIO_CODEX_ACCOUNT = 'alpha';
   await is('a pin on it is passed over', 'bravo', ask());
-  const preview = (await get('/usage')).lead?.codex ?? null;
+  const preview = (await get('/usage')).summary?.codex?.lead;
   delete process.env.DARIO_CODEX_ACCOUNT;
-  check('GET /usage does not name it as the lead', preview !== 'alpha', String(preview));
+  check('GET /usage does not name it as the lead', preview === 'bravo', String(preview));
   await is('a follow-up of a thread it holds is refused', '400', ask('next', { path: 'responses', extra: { previous_response_id: threadId } }));
-  check('saying that the seat is paused', /is paused/.test(last.text), last.text);
+  check('naming the seat and the command that resumes it', /seat alpha, .* is paused/.test(last.text) && /dario codex resume alpha`/.test(last.text), last.text);
   const api = state.api;
-  await is('a model only it lists is refused', '503', ask(opening(), { model: 'gpt-alpha-only' }));
-  check('naming it, and the command that resumes it', /Paused: alpha\b/.test(last.text) && /dario codex resume/.test(last.text), last.text);
-  check('and is not sent to the paid API', state.api === api, `${state.api - api} requests`);
+  await is('a model only it lists goes where it would without the seat', '', ask(opening(), { model: 'gpt-alpha-only' }));
+  check('which here is the API backend', state.api === api + 1, `${state.api - api} requests`);
 }
 
 header('where it is shown');
@@ -211,6 +216,22 @@ header('resuming it');
   await is('the thread it holds goes on', 'alpha', ask('next', { path: 'responses', extra: { previous_response_id: threadId } }));
   const again = await cli('codex', 'resume', 'alpha');
   check('resuming it again says so', again.code === 0 && /not paused/.test(again.out), again.out);
+}
+
+header('a seat paused while a request waits on another is not sent it');
+{
+  const hold = {};
+  hold.reached = new Promise((r) => { hold.arrived = r; });
+  hold.released = new Promise((r) => { hold.release = r; });
+  state.hold = { alias: 'alpha', ...hold };
+  const pending = ask();
+  await hold.reached;
+  const p = await admin('bravo', 'pause');
+  check('bravo, the next seat in line, is paused while alpha answers', p.status === 200 && p.body.changed === true, JSON.stringify(p));
+  hold.release();
+  await is('the retry after alpha\'s 429 skips it', 'alpha,charlie', pending);
+  await admin('bravo', 'resume');
+  accounts.clearCodexDecline('alpha');
 }
 
 header('a resumed seat is used while every other seat is limited');
@@ -241,13 +262,9 @@ header('every seat paused');
 {
   for (const a of ['bravo', 'charlie']) await admin(a, 'pause');
   const api = state.api;
-  await is('a GPT request is refused', '503', ask());
-  check('naming the paused seats', /Paused: alpha, bravo, charlie\./.test(last.text), last.text);
-  await is('also for a model no seat is known to list', '503', ask(opening(), { model: 'gpt-unheard-of' }));
-  check('and nothing went to the paid API', state.api === api, `${state.api - api} requests`);
-  await is('a model that is asked of the API by name still goes there', '', ask(opening(), { model: `openai:${MODEL}` }));
-  check('once', state.api === api + 1, `${state.api - api} requests`);
-    await admin('charlie', 'resume');
+  await is('a GPT request goes where it would with no seat stored', '', ask());
+  check('which here is the API backend', state.api === api + 1, `${state.api - api} requests`);
+  await admin('charlie', 'resume');
   await is('resuming one serves the next request', 'charlie', ask());
 }
 
@@ -259,6 +276,12 @@ header('removing a paused seat takes the mark with it');
   check('and its mark', !(await readdir(seatsDir)).includes('alpha.paused'), (await readdir(seatsDir)).join());
   await writeSeat('alpha');
   await is('a seat stored under the name again is in use', 'alpha', ask());
+  // A mark that cannot be removed (here a directory) fails the removal and leaves the seat.
+  await mkdir(join(seatsDir, 'charlie.paused'));
+  const stuck = await cli('codex', 'remove', 'charlie');
+  check('a mark that cannot be removed fails the removal', stuck.code === 1, stuck.out);
+  check('and leaves the seat stored', (await readdir(seatsDir)).includes('charlie.json'));
+  await rm(join(seatsDir, 'charlie.paused'), { recursive: true });
 }
 
 await backend._codexBackgroundListReadsSettled();

@@ -1,5 +1,5 @@
 import {
-  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexKeySeat, codexStickyAliasFor, CodexCredentialsUnavailableError,
+  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexKeySeat, codexStickyAliasFor, CodexCredentialsUnavailableError, isCodexSeatPaused,
   listActiveCodexAliases, loadActiveCodexAccounts, loadCodexAccount, loadCodexRouteLogin, orderCodexSeats, type CodexAccountCredentials,
 } from './codex-accounts.js';
 import { cachedCodexCatalog, carryCodexCatalog, getCodexModelSlugs, isCodexModel, prewarmCodexCatalog } from './codex-backend.js';
@@ -59,6 +59,7 @@ async function discoverCatalog(account: CodexAccountCredentials): Promise<Catalo
 }
 
 export async function currentCodexDispatchCredentials(expected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
+  if (await isCodexSeatPaused(expected.alias)) return null;
   const current = await loadCodexAccount(expected.alias);
   return current && sameCodexLogin(expected, current) && !codexAccountNeedsRefresh(current) ? current : null;
 }

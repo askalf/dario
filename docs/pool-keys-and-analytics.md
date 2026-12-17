@@ -54,10 +54,11 @@ dario codex pause <alias>
 dario codex resume <alias>
 ```
 
-A paused seat gets no new request: not for a new conversation, not for one that was on it, not on failover, and not through `DARIO_CODEX_ACCOUNT`. A request already being served finishes. The seat's sign-in, alias and usage history stay, and the pause holds until you resume it, also after a restart. A running proxy sees both commands on its next request, and the admin API has the same two ([admin-api.md](admin-api.md)). `dario codex list`, `GET /codex`, `GET /usage` and the dashboard show the seat as `paused`.
+A paused seat gets no new request: not for a new conversation, not for one that was on it, not on failover, and not through `DARIO_CODEX_ACCOUNT`. A request already being served finishes, and one picked for the seat just before the pause is not sent to it. The seat's sign-in, alias and usage history stay, and the pause holds until you resume it, also after a restart. A running proxy sees both commands on its next request, and the admin API has the same two ([admin-api.md](admin-api.md)). `dario codex list`, `GET /codex`, `GET /usage` and the dashboard show the seat as `paused`.
 
 - A conversation that moves off a paused seat stays where it went. A follow-up by `previous_response_id` cannot move, so it is refused until the seat is resumed.
-- A model that only paused seats list, or any GPT model while every seat is paused, is answered `503` with the names of the paused seats. It does not go on to an OpenAI API backend, which would bill it, unless the request names that backend with an `openai:` prefix.
+- When a request is routed, a paused seat counts as not stored. A model that only paused seats list, or any GPT model while every seat is paused, goes where it would go with those seats removed: to an OpenAI API backend if one is configured, which bills it.
+- dario still reads a paused seat's usage now and then (a read of its limits, no model call), so its numbers stay current.
 - dario renews a ChatGPT sign-in when a request needs it, so a paused seat's is renewed by the first request after you resume it.
 
 Earlier releases placed ChatGPT conversations fill-first in alias order with cool-down eviction only, on the belief that the backend reported nothing before a 429, so a second seat served nothing until the first one declined.

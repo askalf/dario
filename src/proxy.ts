@@ -64,7 +64,7 @@ import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequest
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
-import { listCodexAccountAliases, listActiveCodexAliases, pausedCodexSeats, setCodexSeatResumedHook, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, codexOverflowThreshold, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, loadCodexRouteLogin, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
+import { listCodexAccountAliases, listActiveCodexAliases, pausedCodexSeats, isCodexSeatPaused, setCodexSeatResumedHook, loadCodexAccount, loadAllCodexAccounts, codexAccountNeedsRefresh, codexOverflowThreshold, hasAnyCodexAccount, selectCodexAccount, selectCodexAccountExcluding, pickCodexAccount, loadCodexRouteLogin, codexStickyAliasFor, commitCodexRoute, claimCodexSeat, type CodexSeatClaim, soonestCodexSeat, rebindCodexStickyIfUnchanged, getFreshCodexAccount, noteCodexDecline, clearCodexDecline, noteCodexSeatServed, codexCooldownRemainingMs, allCodexAccountsCooled, allAliasesCooled, codexPoolRetryAfterMs, CodexCredentialsUnavailableError, type CodexAccountCredentials, resetCodexPresenceCache,
   codexSeatStatus,
   previewCodexSeat,
   setCodexRouting, validateCodexRetrySeat,
@@ -3530,6 +3530,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         seat = current;
         console.log(`[dario] retrying codex fallback on ${seat.alias} (started on ${initialAlias})`);
       }
+      // Asked again here because a pause can land between the pick and the send.
+      if (initialAlias === undefined && await isCodexSeatPaused(seat.alias)) { seat = peer; continue; }
       firstAttemptAlias ??= seat.alias;
       const priorDecline = decline;
       let retryAuthUnavailable = false;
@@ -5876,7 +5878,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           let lookupMessage = issuer?.identity.verified
             ? 'The ChatGPT login that issued this previous_response_id is unavailable. Send the full input instead.'
             : 'The ChatGPT login for this previous_response_id is unknown. Send the full input or configure DARIO_CODEX_ACCOUNT to name the issuing seat.';
-          const pausedMessage = 'The ChatGPT seat for this previous_response_id is paused. Resume it with `dario codex resume`, or send the full input instead.';
+          const pausedMessage = (alias: string) => `The ChatGPT seat ${alias}, which holds this previous_response_id, is paused. Resume it with \`dario codex resume ${alias}\`, or send the full input instead.`;
           const pausedSeats = acceptsCodex ? await pausedCodexSeats() : new Set<string>();
           let codexScope: CodexAccountCredentials | null = null;
           let codexRouteModels: readonly string[] = [];
@@ -5886,7 +5888,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           if (issuer?.identity.verified) {
             stored = await loadCodexAccount(issuer.alias);
             if (!stored || !matchesCodexResponseIssuer(issuer, stored) || pausedSeats.has(issuer.alias)) {
-              refusePreviousResponse(stored && pausedSeats.has(issuer.alias) ? pausedMessage : lookupMessage);
+              refusePreviousResponse(stored && pausedSeats.has(issuer.alias) ? pausedMessage(issuer.alias) : lookupMessage);
               return;
             }
             codexScope = stored;
@@ -5896,7 +5898,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             codexRouteModels = configured.flatMap((seat) => seat ? listedCodexModels(seat) ?? [] : []);
             const pin = process.env.DARIO_CODEX_ACCOUNT || (aliases.length === 1 ? aliases[0] : null);
             const scoped = pin && (!issuer || issuer.alias === pin) ? await loadCodexAccount(pin) : null;
-            if (scoped && pausedSeats.has(scoped.alias)) lookupMessage = pausedMessage;
+            if (scoped && pausedSeats.has(scoped.alias)) lookupMessage = pausedMessage(scoped.alias);
             else if (scoped && scoped.alias === pin && (!issuer || matchesCodexResponseIssuer(issuer, scoped))) stored = codexScope = scoped;
             if (!stored && codexRouteModels.length === 0 && forcedProvider !== 'codex') {
               stored = (await pickCodexAccount())?.account ?? await soonestCodexSeat();
@@ -6002,26 +6004,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             poolFallbackModel: requestPoolFallbackModel,
             poolSize: pool.size,
           });
-          // A GPT model only a paused seat would serve is refused, not passed on: the OpenAI API
-          // backend would bill it, and the Claude pool does not list it. The seats' lists are not
-          // read while they are paused, so with every seat paused the model's name decides.
-          if (rawModel && !scopedFollowUp && decision.provider !== 'codex' && pausedSeats.size > 0
-            && !(forcedProvider === null && /^claude-/i.test(requestedModel))) {
-            const owners = (await loadAllCodexAccounts()).filter((seat) => pausedSeats.has(seat.alias));
-            const listed = owners.filter((seat) => codexModelRank(requestedModel, cachedCodexCatalog(seat).slugs) > 0);
-            const named = listed.length > 0 ? listed
-              : codexRoute === null && (forcedProvider === 'codex' || isOpenAIModel(requestedModel)) ? owners : [];
-            if (named.length > 0) {
-              requestCount++;
-              const message = `No ChatGPT seat in use serves "${requestedModel}". Paused: ${named.map((seat) => seat.alias).join(', ')}. Resume one with \`dario codex resume <alias>\`.`;
-              if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) refused: ${message}`);
-              res.writeHead(503, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-              res.end(JSON.stringify(isOpenAI || isResponses
-                ? { error: { type: 'upstream_unavailable', message } }
-                : { type: 'error', error: { type: 'api_error', message } }));
-              return;
-            }
-          }
           if (decision.provider !== 'claude' && heldFrom(decision.provider === 'codex' ? 'a ChatGPT seat' : 'the openai-compatible backend')) return;
           if (scopedFollowUp && decision.provider === 'codex') {
             if (!codexScope) {
