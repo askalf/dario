@@ -29,7 +29,7 @@ on its next request, no restart.
 
 | Option | Effect |
 |---|---|
-| `--seat=<alias>` | The pool seat this key's traffic prefers. Taken whenever that seat is eligible right now; when it is parked on a 429, cooling down after an auth failure, or missing, the request routes like any other. A preference, not a pin: in-flight failover is unchanged, and the sticky binding follows the key so a conversation stays on the developer's own subscription. |
+| `--seat=<alias>` | The pool seat this key's traffic prefers: the Claude seat with that alias, the ChatGPT seat with it, or both when each pool has one. On Claude it is taken whenever that seat is eligible right now; when it is parked on a 429, cooling down after an auth failure, or missing, the request routes like any other. A preference, not a pin: in-flight failover is unchanged, and the sticky binding follows the key so a conversation stays on the developer's own subscription. On ChatGPT it decides where a new conversation starts; see **A preferred ChatGPT seat**. |
 | `--models=a,b,prefix*` | An allowlist. A request for any other model is refused with `403`, in the request's own wire shape, before anything goes upstream. It also holds for a fallback: dario never serves the key's request as a model the list leaves out, on any fallback path (the pool fallback chain either way, the credits rung, the openai-compat backend, a mid-stream continuation, the family fallback). A candidate is judged as the model that would go upstream (after the server's `--model` / `--fast-model` override, and without the `[1m]` label wherever dispatch strips it), and the body a fallback sends is checked once more at each send: every pass of the Claude and credits dispatch, the ChatGPT and openai-compat routes, and the ChatGPT and openai-compat fallbacks. The requests dario sends back through its own front door for a continuation or a family fallback carry the key's list with them. With no allowed substitute the request gets what it would get with no fallback configured, usually the upstream's `429`. Entries are exact ids or patterns where `*` stands for any run of characters (`prefix*`, `gpt-*-astra*`), case-insensitive. |
 | `--expires=30d` | Refused after this, like a revoked key. `12h`, `2w`, or an ISO date. |
 | `--budget=$5/day` | A daily cap on the API-equivalent price of the key's traffic. See **Budgets**. |
@@ -43,6 +43,31 @@ on its next request, no restart.
 `dario keys rotate <name>` prints a new secret under the same name, seat,
 models and expiry, and the old secret stops at once; `dario keys remove
 <name>` forgets it.
+
+## A preferred ChatGPT seat
+
+```bash
+dario keys create alice --seat=codex-alice
+dario keys create bob --seat=codex-bob
+```
+
+A new conversation on the key starts on that ChatGPT seat when the seat lists the
+model, is above the headroom floor, is not cooling after a 429, and its sign-in
+works. Otherwise the pool strategy places it, as for a key with no seat. A seat that
+lists the model under the exact name comes before a preferred seat that would serve it
+by reading the end of the name as an effort.
+
+- **A conversation stays where it is.** If the preferred seat declines part way,
+  the request moves to another seat and the conversation stays there, also after
+  the preferred seat is back. It also moves, and stays, when its seat cannot serve the
+  model it asks for next. New conversations start on the preferred seat again. Adding or
+  removing the preferred seat does not move a conversation that is on another one.
+- **Load does not move it.** While a request is on the preferred seat, dario does
+  not hand it to a less busy one.
+- **It reserves nothing.** Other keys can still be placed on that seat.
+- **Claude requests are not included.** When one ends on a ChatGPT seat, through the
+  pool fallback or because its stream died, the pool strategy picks that seat.
+- **A pin wins.** With `DARIO_CODEX_ACCOUNT` set to a stored seat, every key uses that seat.
 
 ## Default effort
 

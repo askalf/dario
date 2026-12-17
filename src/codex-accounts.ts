@@ -874,6 +874,16 @@ function codexSeatAboveFloor(seat: CodexAccountCredentials, now: number): boolea
 }
 
 /**
+ * The seat a named key prefers (`dario keys create --seat`), while it is stored, not cooling and above
+ * the headroom floor. Null otherwise, and the request is then placed like any other. A preference, not a
+ * pin: the route still passes over the seat when its sign-in does not work.
+ */
+export function codexKeySeat(seats: readonly CodexAccountCredentials[], alias: string | undefined): CodexAccountCredentials | null {
+  const seat = alias ? seats.find((s) => s.alias === alias) : undefined;
+  return seat && !codexCooldowns.isCooled(seat.alias) && codexSeatAboveFloor(seat, Date.now()) ? seat : null;
+}
+
+/**
  * Rank eligible stand-ins in strategy order. A temporary seat still has to
  * be less busy after the new turn's pending assignment is counted.
  */

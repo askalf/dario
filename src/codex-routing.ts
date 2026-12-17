@@ -1,8 +1,9 @@
 import {
-  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexStickyAliasFor, CodexCredentialsUnavailableError,
+  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexKeySeat, codexStickyAliasFor, CodexCredentialsUnavailableError,
   listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, loadCodexRouteLogin, orderCodexSeats, type CodexAccountCredentials,
 } from './codex-accounts.js';
 import { cachedCodexCatalog, carryCodexCatalog, getCodexModelSlugs, isCodexModel, prewarmCodexCatalog } from './codex-backend.js';
+import type { ModelAllows } from './claude-model.js';
 import { sameCodexLogin } from './codex-identity.js';
 import { parseEffortSuffix } from './effort.js';
 
@@ -28,6 +29,8 @@ export interface CodexRoute {
   fromOrder: boolean;
   bound: string | null;
   pinned: boolean;
+  /** The seat is the one the request's named key prefers, so load does not move the request off it. */
+  onKeySeat: boolean;
   sole: boolean;
   warmAliases: ReadonlySet<string>;
 }
@@ -75,46 +78,60 @@ export async function resolveCodexRoute(
   model: string,
   stickyKey: string | null,
   explicit: boolean,
+  keySeatAlias?: string,
+  allows?: ModelAllows,
 ): Promise<CodexRoute | null> {
+  // How well a seat fits, with a seat that would be sent a name the key does not allow as no fit.
+  const allowedRank = (slugs: readonly string[]): number =>
+    !allows || allows(codexWireModel(model, slugs).model) ? codexModelRank(model, slugs) : 0;
   const accounts = orderCodexSeats(await loadAllCodexAccounts());
   const bound = codexStickyAliasFor(stickyKey);
   const pinned = accounts.find(({ alias }) => alias === process.env.DARIO_CODEX_ACCOUNT);
   const warmAliases = new Set(accounts.filter((seat) => cachedCodexCatalog(seat).current).map(({ alias }) => alias));
-  const preferred = pinned ?? accounts.find(({ alias }) => alias === bound && !codexCooldownRemainingMs(alias))
-    ?? accounts.find(({ alias }) => !codexCooldownRemainingMs(alias));
+  const keySeat = pinned ? null : codexKeySeat(accounts, keySeatAlias);
   const missing = accounts.filter((seat) => !warmAliases.has(seat.alias));
   const settlesRoute = (seat: CodexAccountCredentials, slugs: readonly string[]): boolean => {
-    const rank = codexModelRank(model, slugs);
+    const rank = allowedRank(slugs);
     return rank === 2 || (rank > 0 && (seat.alias === bound || seat.alias === pinned?.alias));
   };
-  const preferredReady = preferred && warmAliases.has(preferred.alias) && settlesRoute(preferred, cachedCodexCatalog(preferred).slugs);
-  if (!preferredReady) {
-    for (const seat of missing) {
-      if (seat.alias !== preferred?.alias) prewarmCodexCatalog(seat);
+  const usual = pinned ?? accounts.find(({ alias }) => alias === bound && !codexCooldownRemainingMs(alias))
+    ?? accounts.find(({ alias }) => !codexCooldownRemainingMs(alias));
+  // The seats that can settle the route with no other seat's list: the preferred one, unless the conversation
+  // has a seat, then the usual one. A preference therefore waits for no list but the preferred seat's own.
+  const leads = [...new Set([usual?.alias === bound ? null : keySeat, usual])].filter((seat) => seat != null);
+  const read = new Map<string, CatalogSeat>();
+  let settled = false;
+  for (const lead of leads) {
+    if (!warmAliases.has(lead.alias) || !settlesRoute(lead, cachedCodexCatalog(lead).slugs)) {
+      for (const seat of missing) {
+        if (seat.alias !== lead.alias) prewarmCodexCatalog(seat);
+      }
     }
+    const listed = await discoverCatalog(lead);
+    const settles = settlesRoute(listed.account, listed.slugs) && !codexCooldownRemainingMs(lead.alias);
+    const seat = settles ? await loadCredentials(listed) : listed;
+    if (seat.changed) return null;
+    read.set(lead.alias, seat);
+    settled = settles && seat.loaded !== undefined && !codexCooldownRemainingMs(lead.alias);
+    if (settled) break;
   }
-  const primary = preferred && await discoverCatalog(preferred);
-  const ready = primary && settlesRoute(primary.account, primary.slugs) && !codexCooldownRemainingMs(primary.account.alias)
-    ? await loadCredentials(primary)
-    : undefined;
-  if (ready?.changed || primary?.changed) return null;
-  const others = accounts.filter((seat) => seat.alias !== preferred?.alias);
+  const primary = usual && read.get(usual.alias);
+  const others = accounts.filter((seat) => !read.has(seat.alias));
   let peers: CatalogSeat[];
-  if (ready?.loaded && !codexCooldownRemainingMs(ready.account.alias)) {
+  if (settled) {
     for (const seat of missing) {
-      if (seat.alias !== preferred?.alias) prewarmCodexCatalog(seat);
+      if (!read.has(seat.alias)) prewarmCodexCatalog(seat);
     }
     peers = others.map((account) => ({ account, slugs: cachedCodexCatalog(account).slugs }));
   } else {
     peers = await Promise.all(others.map(discoverCatalog));
   }
   if (peers.some((seat) => seat.changed)) return null;
-  const byAlias = new Map(peers.map((seat) => [seat.account.alias, seat]));
-  if (primary) byAlias.set(primary.account.alias, ready ?? primary);
+  const byAlias = new Map([...peers, ...read.values()].map((seat) => [seat.account.alias, seat]));
   const seats = accounts.map(({ alias }) => byAlias.get(alias)!);
   const catalog = [...new Set(seats.flatMap(({ slugs }) => slugs))];
   const owned = seats.length > 0 && (explicit || codexModelRank(model, catalog) > 0);
-  const route = { owned, catalog, bound, warmAliases, pinned: pinned !== undefined, sole: accounts.length === 1, fromOrder: false };
+  const route = { owned, catalog, bound, warmAliases, pinned: pinned !== undefined, onKeySeat: false, sole: accounts.length === 1, fromOrder: false };
   if (!owned) {
     const aliases = await listCodexAccountAliases();
     const reread = await Promise.all(aliases.map((alias) => loadCodexAccount(alias)));
@@ -147,9 +164,13 @@ export async function resolveCodexRoute(
     const { known } = cachedCodexCatalog(current);
     return { ...route, seat: pin, pinNoFit: known, ownershipUnknown: !known };
   }
-  const eligible = pin ? [pin] : matching.length > 0 ? matching : seats;
+  const allowed = matching.filter(({ slugs }) => allowedRank(slugs) > 0);
+  const eligible = pin ? [pin] : allowed.length > 0 ? allowed : matching.length > 0 ? matching : seats;
+  // A preferred seat that does not fit the model has no say.
+  const favoured = allowed.some(({ account }) => account.alias === keySeat?.alias) ? keySeat?.alias : undefined;
   const ordered = [...eligible].sort((a, b) => Number(b.account.alias === bound) - Number(a.account.alias === bound)
-      || codexModelRank(model, b.slugs) - codexModelRank(model, a.slugs));
+      || codexModelRank(model, b.slugs) - codexModelRank(model, a.slugs)
+      || Number(b.account.alias === favoured) - Number(a.account.alias === favoured));
   let unavailable: CodexRoute | undefined;
   let cooling: CodexRoute | undefined;
   for (const seat of ordered) {
@@ -172,9 +193,12 @@ export async function resolveCodexRoute(
         }
         continue;
       }
+      const onKeySeat = seat.account.alias === favoured;
+      // The seat can have dropped below the floor while the lists and the sign-in were read. Route again then.
+      if (onKeySeat && seat.account.alias !== bound && !codexKeySeat([current], current.alias)) return null;
       return {
         ...route, seat: loaded, creds: current, retryAfterMs: remaining || undefined,
-        fromOrder: !pin && seat.account.alias !== bound,
+        fromOrder: !pin && seat.account.alias !== bound, onKeySeat,
       };
     }
     unavailable ??= { ...route, seat, unavailable: loaded.unavailable };

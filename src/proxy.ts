@@ -253,6 +253,9 @@ function codexStickyKeyForBody(body: Buffer): string | null {
  */
 const storedThreadRequests = new WeakSet<IncomingMessage>();
 
+/** The seat each request's named key prefers; the resume of a ChatGPT stream carries the same one (KEY_SEAT_HEADER). */
+const keySeats = new WeakMap<IncomingMessage, string>();
+
 function responsesBodyFitsTemporarySeat(body: Record<string, unknown>): boolean {
   return responsesBodyFitsApiFallback(body)
     && !(Array.isArray(body.include) && body.include.includes('reasoning.encrypted_content'));
@@ -266,6 +269,18 @@ function responsesBodyFitsTemporarySeat(body: Record<string, unknown>): boolean 
  */
 function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | null {
   return openingKey && storedThreadRequests.has(req) ? `stored:${openingKey}` : openingKey;
+}
+
+/**
+ * The key a request for a ChatGPT model keeps its seat binding under. Requests whose named key prefers
+ * a seat have bindings apart from everyone else's, per preferred alias: two keys that prefer the same
+ * seat share theirs. Whether a ChatGPT seat has that alias right now does not matter, so adding or
+ * removing one moves no conversation that is on another seat. A Claude request that ends on a ChatGPT seat takes no preference
+ * and reads codexKeyFor's binding.
+ */
+function codexRouteKeyFor(req: IncomingMessage, openingKey: string | null, keySeat: string | undefined): string | null {
+  const own = codexKeyFor(req, openingKey);
+  return own && keySeat ? `seat:${keySeat}:${own}` : own;
 }
 
 // Session ID behavior:
@@ -607,6 +622,23 @@ export const STORED_THREAD_LEG_HEADER = 'x-dario-stored-thread-leg';
  * client that sends it only limits its own fallbacks.
  */
 export const KEY_MODELS_HEADER = 'x-dario-key-models';
+/**
+ * Set on the request that resumes a ChatGPT stream through dario's own front door: the seat the client's
+ * named key prefers. The hop authenticates with the root key, and without it the resume would miss the
+ * conversation's ChatGPT binding. The value starts with a secret this process made up, so one a
+ * client sends is ignored: it could otherwise move the conversations of a key it does not hold.
+ */
+export const KEY_SEAT_HEADER = 'x-dario-key-seat';
+const KEY_SEAT_PREFIX = `${randomBytes(32).toString('base64url')}.`;
+
+/** The seat a replay of this process carries; undefined for a value anyone else sent. */
+function carriedKeySeat(value: string | string[] | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const given = Buffer.from(value);
+  const want = Buffer.from(KEY_SEAT_PREFIX);
+  if (given.length <= want.length || !timingSafeEqual(given.subarray(0, want.length), want)) return undefined;
+  return value.slice(KEY_SEAT_PREFIX.length);
+}
 
 /** The `model` of a JSON request body, '' when there is none or the body is not JSON. */
 function wireModelOf(body: Buffer): string {
@@ -4015,6 +4047,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       res.end(ERR_UNAUTH);
       return;
     }
+    const keySeat = requestAuth.key ? requestAuth.key.seat : carriedKeySeat(req.headers[KEY_SEAT_HEADER]);
+    if (keySeat) keySeats.set(req, keySeat);
 
     // Status endpoint
     if (urlPath === '/status') {
@@ -5825,7 +5859,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // The resume of such a request's stream is one too (STORED_THREAD_LEG_HEADER).
           const resumesStoredThread = requestDepth > 0 && req.headers[STORED_THREAD_LEG_HEADER] !== undefined;
           if (mayJoinStoredThread || resumesStoredThread) storedThreadRequests.add(req);
-          const codexStickyKey = codexKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null);
+          const keySeatAlias = keySeats.get(req);
+          const codexStickyKey = codexRouteKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null, keySeatAlias);
           const requestedModel = codexRequestModel || rawModel;
           const listedCodexModels = (seat: CodexAccountCredentials): readonly string[] | null => {
             const catalog = cachedCodexCatalog(seat);
@@ -5860,7 +5895,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           } else if (rawModel && acceptsCodex && await hasAnyCodexAccount()) {
             for (let attempt = 0; attempt < CODEX_ROUTE_ATTEMPTS; attempt++) {
-              const route = await resolveCodexRoute(requestedModel, codexStickyKey, forcedProvider === 'codex');
+              const route = await resolveCodexRoute(requestedModel, codexStickyKey, forcedProvider === 'codex', keySeatAlias, fallbackAllows);
               if (route && (!route.creds || route.pinned || route.bound === codexStickyAliasFor(codexStickyKey))) {
                 codexRoute = route;
                 break;
@@ -6109,7 +6144,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   resume: {
                     clientBody: parseClientBody,
                     loopbackBase,
-                    loopbackHeaders: loopbackHeaders(),
+                    loopbackHeaders: { ...loopbackHeaders(), ...(keySeatAlias ? { [KEY_SEAT_HEADER]: `${KEY_SEAT_PREFIX}${keySeatAlias}` } : {}) },
                     resolveTarget: async (hop) => hop === 1 ? sameModelTarget() : claudeContinuation,
                     onBeforeResume: releaseQueueSlot,
                     timeoutMs: upstreamTimeoutMs,
@@ -6165,6 +6200,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               // goes to the least busy seat whose own list is that same list.
               // A request that may belong to a stored thread is left where its
               // pick put it, and so is the resume of one (storedThreadRequests).
+              // So is a request on the seat its named key prefers.
               const warmAliases = codexRoute?.warmAliases;
               const routed = codexCreds;
               // The conversation was on this seat before the request: it keeps
@@ -6176,7 +6212,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 stickyKey: codexStickyKey,
                 binding: placed.binding,
                 overflowThreshold: allowOverflow ? codexTemporarySeatThreshold : undefined,
-                standsIn: warmAliases && (codexRoute?.fromOrder || allowOverflow) && !storedThreadRequests.has(req)
+                standsIn: warmAliases && !codexRoute?.onKeySeat && (codexRoute?.fromOrder || allowOverflow) && !storedThreadRequests.has(req)
                   ? (seat) => warmAliases.has(seat.alias) && codexSeatHasSameModels(seat, destinationModels)
                     && (!allowOverflow || codexSeatHasSameModels(routed, destinationModels))
                   : undefined,
