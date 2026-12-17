@@ -41,7 +41,10 @@ const codexStub = createServer((req, res) => {
   if (req.url.startsWith('/oauth/token')) return json(400, { error: 'invalid_grant' });
   if (req.url.startsWith('/models')) {
     const list = () => json(200, { models: CATALOGS[alias].map((slug) => ({ slug, visibility: 'list' })) });
-    return alias === state.slowList?.alias ? setTimeout(() => { state.slowList.then(); state.slowList = null; list(); }, 300) : list();
+    if (alias !== state.slowList?.alias) return list();
+    const { before } = state.slowList;
+    state.slowList = null;
+    return void before().then(list);
   }
   if (!req.url.startsWith('/responses')) return res.writeHead(404).end();
   let raw = '';
@@ -206,7 +209,7 @@ header('a preferred seat that cannot serve gives way, and the conversation then 
   await is('also while the next refresh is waited for', 'alpha', ask(BOB));
   await writeSeat('bravo', LATER, grantedAt + 1000);   // a new sign-in: its model list is not read yet
   let dropped = false;
-  state.slowList = { alias: 'bravo', then: () => { headroom('bravo', 99); dropped = true; } };
+  state.slowList = { alias: 'bravo', before: async () => { headroom('bravo', 99); dropped = true; } };
   await is('and when it drops under the floor while its list is read', 'alpha', ask(BOB));
   check('it did drop meanwhile', dropped);
   headroom('bravo', 40);
@@ -256,21 +259,40 @@ header('a preferred seat that does not fit the model changes nothing');
     ask(BOB, opening(), { model: 'codex:gpt-unlisted' }));
   for (let i = 0; i < 5; i++) accounts.codexInFlightEnd('bravo');
   headroom('bravo', 40);
-  // Another seat's list is slow. The request must be answered by alpha before that list is.
-  let charlie = 1;
-  const before = async (name, model) => {
-    await writeSeat('charlie', LATER, grantedAt + 1000 * charlie++);
-    headroom('charlie', 50);
-    let read = false;
-    state.slowList = { alias: 'charlie', then: () => { read = true; } };
-    await is(name, 'alpha', ask(BOB, opening(), { model }));
-    check('without waiting for the list of a third seat', !read);
+  // A list is held back until alpha has answered: a request that waits for it is seen as one that does.
+  let signIns = 4;
+  const unread = async (alias) => { await writeSeat(alias, LATER, grantedAt + 1000 * signIns++); headroom(alias, alias === 'bravo' ? 40 : 50); };
+  const noWait = async (name, model, alias = 'charlie') => {
+    await unread(alias);
+    let release;
+    const held = new Promise((r) => { release = r; });
+    state.slowList = { alias, before: () => held };
+    const got = ask(BOB, opening(), { model });
+    const waited = await Promise.race([got.then(() => false), sleep(5000).then(() => true)]);
+    release();
+    await is(name, 'alpha', got);
+    check(`without waiting for ${alias}'s list`, !waited);
     await backend._codexBackgroundListReadsSettled();
   };
-  await before('a model it does not list', 'gpt-alpha-only');
+  await noWait('a model it does not list', 'gpt-alpha-only');
+  await noWait('one it would serve by base and effort only', 'gpt-literal-high');
+  await unread('bravo');
+  await noWait('a model its list turns out not to name', 'gpt-alpha-only');
   accounts.noteCodexDecline('bravo', 20_000);
-  await before('while it cools', MODEL);
+  await noWait('while it cools', MODEL);
+  await noWait('nor for its own list then', MODEL, 'bravo');
   accounts.clearCodexDecline('bravo');
+  await writeSeat('bravo', Date.now() - 60_000, grantedAt + 3000);
+  await noWait('when its sign-in cannot be refreshed', MODEL);
+  await unread('bravo');
+  const text = opening();
+  state.decline = 'bravo';
+  await ask(BOB, text);
+  state.decline = null;
+  accounts.clearCodexDecline('bravo');
+  await writeSeat('alpha', LATER, grantedAt + 500);
+  headroom('alpha', 10);
+  await is('a conversation stays on its seat while the list of that seat is still to be read', 'alpha', ask(BOB, text));
 }
 
 header('the preference does not change the model a key asked for');
