@@ -46,6 +46,7 @@ const CODEX_PORT = await freePort();
 const PROXY_ANTHROPIC_PORT = await freePort();
 const PROXY_OPENAI_PORT = await freePort();
 const PROXY_NOSERVE_PORT = await freePort();
+const PROXY_RESPONSES_PORT = await freePort();
 
 // A slug the ChatGPT backend "lists" for this account. Deliberately NOT a name
 // isOpenAIModel would recognise on its own — the failover target must come
@@ -60,6 +61,7 @@ const UNLISTED_SLUG = 'gpt-nobody-lists-this';
 // forwardToCodex translates back into whichever shape the client asked in.
 // ---------------------------------------------------------------------------
 const codexSeen = { models: 0, responses: 0, lastBody: null };
+let refuseSchema = false;
 const codexStub = createServer((req, res) => {
   if (req.url.startsWith('/models')) {
     codexSeen.models++;
@@ -73,6 +75,11 @@ const codexStub = createServer((req, res) => {
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       codexSeen.lastBody = Buffer.concat(chunks).toString();
+      if (refuseSchema) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid schema', type: 'invalid_request_error' } }));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write('data: {"type":"response.created","response":{"id":"resp_1"}}\n\n');
       res.write('data: {"type":"response.output_text.delta","delta":"hi from codex"}\n\n');
@@ -150,16 +157,19 @@ const makeFetch = (calls) => async (url) => {
 const anthropicShapeCalls = { total: 0 };
 const openaiShapeCalls = { total: 0 };
 const noserveCalls = { total: 0 };
+const responsesShapeCalls = { total: 0 };
 
 const common = { host: '127.0.0.1', passthrough: false, verbose: false, noLiveCapture: true };
 await startProxy({ ...common, port: PROXY_ANTHROPIC_PORT, poolFallbackModel: LISTED_SLUG, fetchImpl: makeFetch(anthropicShapeCalls) });
 await startProxy({ ...common, port: PROXY_OPENAI_PORT, poolFallbackModel: LISTED_SLUG, fetchImpl: makeFetch(openaiShapeCalls) });
 await startProxy({ ...common, port: PROXY_NOSERVE_PORT, poolFallbackModel: UNLISTED_SLUG, fetchImpl: makeFetch(noserveCalls) });
+await startProxy({ ...common, port: PROXY_RESPONSES_PORT, poolFallbackModel: LISTED_SLUG, fetchImpl: makeFetch(responsesShapeCalls) });
 
 const BASE_ANTHROPIC = `http://127.0.0.1:${PROXY_ANTHROPIC_PORT}`;
 const BASE_OPENAI = `http://127.0.0.1:${PROXY_OPENAI_PORT}`;
 const BASE_NOSERVE = `http://127.0.0.1:${PROXY_NOSERVE_PORT}`;
-for (const base of [BASE_ANTHROPIC, BASE_OPENAI, BASE_NOSERVE]) {
+const BASE_RESPONSES = `http://127.0.0.1:${PROXY_RESPONSES_PORT}`;
+for (const base of [BASE_ANTHROPIC, BASE_OPENAI, BASE_NOSERVE, BASE_RESPONSES]) {
   for (let i = 0; i < 50; i++) {
     try { await fetch(`${base}/health`); break; } catch { await sleep(100); }
   }
@@ -221,6 +231,29 @@ header('THE BUG: OpenAI shape, 429 mid-flight, no peer');
   const an = await (await fetch(`${BASE_OPENAI}/analytics`)).json();
   check('/analytics has the codex seat row on the OpenAI shape too',
     !!an.perAccount?.live && !!an.perModel?.[LISTED_SLUG], JSON.stringify(Object.keys(an.perAccount || {})));
+}
+
+header('Responses shape: a JSON schema keeps its own strict setting on the subscription');
+{
+  const schema = { type: 'object', additionalProperties: false, properties: { x: { type: 'string' } }, required: ['x'] };
+  const responses = (strict) => fetch(`${BASE_RESPONSES}/v1/responses`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-sonnet-5', input: 'ping', text: { format: { type: 'json_schema', name: 'thing', schema, ...strict } } }),
+  });
+  const sent = () => JSON.stringify(JSON.parse(codexSeen.lastBody ?? '{}').text?.format);
+  const want = (strict) => JSON.stringify({ type: 'json_schema', name: 'response', strict, schema });
+  const res = await responses({ strict: true });
+  check('the request reached the Claude upstream first', responsesShapeCalls.total === 1, `calls=${responsesShapeCalls.total}`);
+  check('the subscription served it', res.status === 200 && (await res.text()).includes('hi from codex'), String(res.status));
+  check('strict: true is still strict', sent() === want(true), sent());
+  await (await responses({})).text();
+  check('no strict is not strict', sent() === want(false), sent());
+  refuseSchema = true;
+  const refused = await responses({ strict: true });
+  await refused.text();
+  check('a schema the subscription refuses is a 400 to the client', refused.status === 400, String(refused.status));
+  refuseSchema = false;
 }
 
 header('nothing can serve → the honest enriched 429 still surfaces');

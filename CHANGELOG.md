@@ -14,6 +14,47 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.5] - 2026-12-17
+
+- **The bundled system prompts follow Claude Code back to an earlier version.** When Claude Code added text to a model's prompt and later took it out, the drift watcher kept the longer prompt, because it treats every prompt it has seen before as one of two served in turn. It now counts captures in a row, and once the earlier prompt is the only one captured for about three days, it re-bakes onto it. Prompts served in turn still do not trigger a release.
+
+- **Claude Code 2.1.351 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.350.
+- **The bundled template is labelled Claude Code 2.1.351.** It was labelled 2.1.350. Its `user-agent` value is `claude-cli/2.1.351 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.349, the release `dario doctor` and proxy startup name when they use the bundle.
+
+## [6.31.4] - 2026-12-16
+
+- **Claude Code 2.1.350 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.349.
+- **The bundled template is labelled Claude Code 2.1.350.** It was labelled 2.1.349. Its `user-agent` value is `claude-cli/2.1.350 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.349, the release `dario doctor` and proxy startup name when they use the bundle.
+
+## [6.31.3] - 2026-12-16
+
+- **Claude Code 2.1.349 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.348.
+- **The bundled Fable system prompt is the one captured from Claude Code 2.1.349.** It is 10795 characters; the bundle held a 10496-character one. Requests for Fable models built from the bundled template carry it.
+- **The bundled Fable 5.1 system prompt is the one captured from Claude Code 2.1.349.** It is 12540 characters; the bundle held a 12241-character one. Requests for Fable 5.1 models built from the bundled template carry it.
+- **The bundled Fable 5.2 system prompt is the one captured from Claude Code 2.1.349.** It is 7154 characters; the bundle held a 6855-character one. Requests for Fable 5.2 models built from the bundled template carry it.
+- **The bundled Haiku 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 9293 characters; the bundle held a 8994-character one. Requests for Haiku 5.5 models built from the bundled template carry it.
+- **The bundled Opus 5 system prompt is the one captured from Claude Code 2.1.349.** It is 9881 characters; the bundle held a 9582-character one. Requests for Opus 5 models built from the bundled template carry it.
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 7397 characters; the bundle held a 7098-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 10416 characters; the bundle held a 10117-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+- **The bundled base system prompt is the one captured from Claude Code 2.1.349.** It is 6443 characters; the bundle held a 6144-character one.
+- **The bundled template is labelled Claude Code 2.1.349.** It was labelled 2.1.348. Its `user-agent` value is `claude-cli/2.1.349 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` and `_variantShapeHashes` fields differ** in a way these notes do not break down.
+
+## [6.31.2] - 2026-12-16
+
+- **A strict JSON schema stays strict when a `/v1/responses` request falls back from Claude to ChatGPT.** It went out with `strict: false`, so ChatGPT was free to answer outside the schema the client had asked to have enforced. It now goes out with `strict: true`, as a chat schema already did. ChatGPT's strict mode does not take every schema Claude does: one with an optional property gets a `400` on that fallback, as it does from a chat request. The structured output paragraph in `docs/cli-and-endpoints.md` now says which schemas Claude enforces (#2122).
+
+## [6.31.1] - 2026-12-16
+
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.348.** The capture in the bundle is 10117 characters; the bundle held a 6202-character one. Requests for Sonnet 5.5 models built from the bundled template use the new capture with dario's usual edits before sending: the exception for messages that are nothing but pasted text is removed, and the rule to never save a password, token or key is added to the memory section. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **`_variantShapeHashes` remembers one more prompt shape for Sonnet 5.5:** the one captured for this release. A later capture of that shape is read as a known shape rather than as drift.
+
+## [6.31.0] - 2026-12-16
+
+- **Fable 5, Fable 5.1, Opus 5, Haiku 5.5 and Sonnet 5.5 requests are built from the system prompts Claude Code sends now.** Claude Code added text to these prompts and later took it out, and dario kept the longer versions. All five lose a paragraph about saved memories. Sonnet 5.5 also loses three more: one on making original work instead of copying a video game or a copyrighted character, one on images of people, and one on doing legitimate work after raising a concern once. dario still makes its usual edits to a prompt before sending it, and one of them keeps the rule to never save a password, token or key. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **Fable 5.2 requests are built from the system prompt Claude Code sends now.** Claude Code 2.1.348 sends Fable 5.2 a shorter prompt: the capture is 6855 characters, and the one dario held was 11176. It has no paragraph naming the model and no "Finishing work" or "Memory, notes and feedback" section. dario still makes its usual edits to the prompt before sending it. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **Structured output reaches a Claude model.** dario dropped `response_format` from a chat request, `text.format` from a `/v1/responses` request, and `output_config.format` from a Messages request unless `--preserve-output-format` was set, so a client that asked for JSON could get prose. A Messages schema now goes to Claude, which enforces it, and so does a chat or Responses schema with `strict: true`. In a chat or Responses request, a schema that leaves out `strict` or sets it to `false`, and JSON mode, become an instruction in the system prompt: that is best effort, so check the answer. Claude answers 400 to an enforced schema it cannot take, such as one with `minimum` or with an object that lacks `additionalProperties: false`; dario used to leave such a schema out. `--preserve-output-format` and `DARIO_PRESERVE_OUTPUT_FORMAT` are gone, and setting them does nothing.
+
 ## [6.30.5] - 2026-12-15
 
 - **Claude Code 2.1.348 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.347.

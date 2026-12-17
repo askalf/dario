@@ -3,9 +3,8 @@
 // model-specific system prompt than the shared base. dario must inject Fable's
 // prompt for Fable requests and the base for everything else.
 
-import { readFileSync } from 'node:fs';
 import { buildCCRequest, systemPromptForModel, resolveSystemPrompt, CC_SYSTEM_PROMPT, CC_SYSTEM_PROMPT_FABLE, CC_SYSTEM_PROMPT_OPUS5, CC_SYSTEM_PROMPT_SONNET5, CC_TEMPLATE, outboundSystemPrompt } from '../dist/cc-template.js';
-import { VARIANT_FAMILIES, missingVariantFamilies, promptVariantsOf, variantFor, variantShapeHash } from '../dist/live-fingerprint.js';
+import { VARIANT_FAMILIES, missingVariantFamilies, promptVariantsOf, variantFor } from '../dist/live-fingerprint.js';
 
 let pass = 0, fail = 0;
 function check(name, cond, detail) {
@@ -240,19 +239,21 @@ header('a model version within a family: its own prompt, else the family\'s');
   if (loaded['fable-5-2']) {
     const named = namedModel(loaded['fable-5-2']);
     check('the Fable 5.2 variant names no other model', named === undefined || named === 'Claude Fable 5.2', named);
-
-    // The longer Fable 5.2 prompt this one replaced. The bake never goes back to it, since it is a known shape.
-    // The replacement is not pinned: a bake that captures a new shape moves it.
-    const REPLACED = '1a981e0cea94cc8e2103bb3d2cc78c14adaa58d8d5f7ace4e103206453eae04e';
-    // From the bundle file: a template loaded from a live capture does not carry the known shapes.
-    const bundle = JSON.parse(readFileSync(new URL('../src/cc-template-data.json', import.meta.url), 'utf8'));
-    check('the replaced Fable 5.2 prompt is a known shape', bundle._variantShapeHashes['fable-5-2'].includes(REPLACED));
-    check('the Fable 5.2 variant is not the replaced prompt', variantShapeHash(loaded['fable-5-2']) !== REPLACED);
-    const sent = buildCCRequest({ model: 'claude-fable-5-2', messages: [{ role: 'user', content: 'hi' }], stream: false },
-      'billing', { type: 'ephemeral' }, { deviceId: 'D', accountUuid: 'A', sessionId: 'S' }).body.system[2].text;
-    check('a Fable 5.2 request is built from that variant, with the outbound edits', sent === outboundSystemPrompt(loaded['fable-5-2']));
   }
   if (loaded['fable-5-1']) check('the Fable 5.1 variant names Fable 5.1', loaded['fable-5-1'].includes('Claude Fable 5.1'));
+}
+
+// ─────────────────────────────────────────────────────────────
+header('a request is built from the prompt held, with the outbound edits');
+{
+  const loaded = promptVariantsOf(CC_TEMPLATE);
+  for (const { key, captureModel: model } of VARIANT_FAMILIES) {
+    const held = loaded[key];
+    if (!held) continue; // a version within a family may hold none; the checks above cover a required one
+    const sent = buildCCRequest({ model, messages: [{ role: 'user', content: 'hi' }], stream: false },
+      'billing', { type: 'ephemeral' }, { deviceId: 'D', accountUuid: 'A', sessionId: 'S' }).body.system[2].text;
+    check(key, sent === outboundSystemPrompt(held));
+  }
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);

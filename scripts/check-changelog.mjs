@@ -152,6 +152,18 @@ export function diffFrom(base, head) {
   try { return git(['merge-base', base, head]).trim() || base; } catch { return base; }
 }
 
+/** How many lines of notes sit under `## [Unreleased]`, `### ` headings apart. */
+export function unreleasedLines(text) {
+  let pending = 0;
+  let current = null;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trimEnd();
+    if (HEADING.test(line)) { current = line.trim(); continue; }
+    if (current !== null && UNRELEASED.test(current) && line.trim() !== '' && !/^### /.test(line)) pending++;
+  }
+  return pending;
+}
+
 /**
  * What stops a version-bump PR's release notes from being whole, as
  * human-readable lines; empty when they are. The bump is the release and its
@@ -166,14 +178,8 @@ export function diffFrom(base, head) {
 export function releaseNoteProblems(headText, version, waiting = []) {
   const problems = [];
   const sections = sectionsOf(headText);
-  let pending = 0;
+  const pending = unreleasedLines(headText);
   let own = null;
-  let current = null;
-  for (const raw of headText.split(/\r?\n/)) {
-    const line = raw.trimEnd();
-    if (HEADING.test(line)) { current = line.trim(); continue; }
-    if (current !== null && UNRELEASED.test(current) && line.trim() !== '' && !/^### /.test(line)) pending++;
-  }
   for (const [h, bullets] of sections) {
     if (RELEASE.test(h) && h.startsWith(`## [${version}]`)) { own = bullets; break; }
   }
@@ -195,7 +201,7 @@ const REGULAR = /^100(?:644|755)$/;
  * The entry files in changelog.d/ at a commit, by name: regular files with an
  * entry's name. Read with -z, so git quotes no name.
  */
-function fragmentsAt(sha) {
+export function fragmentsAt(sha) {
   let out;
   try { out = execFileSync('git', ['ls-tree', '-z', `${sha}:${FRAGMENT_DIR}`], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return []; }
   const names = [];
