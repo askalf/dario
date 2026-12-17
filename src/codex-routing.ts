@@ -1,5 +1,5 @@
 import {
-  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexKeySeat, codexStickyAliasFor, CodexCredentialsUnavailableError, isCodexSeatPaused,
+  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexKeySeat, codexStickyAliasFor, CodexCredentialsUnavailableError, codexSeatHeldAtFloor, isCodexSeatPaused,
   listActiveCodexAliases, loadActiveCodexAccounts, loadCodexAccount, loadCodexRouteLogin, orderCodexSeats, type CodexAccountCredentials,
 } from './codex-accounts.js';
 import { cachedCodexCatalog, carryCodexCatalog, getCodexModelSlugs, isCodexModel, prewarmCodexCatalog } from './codex-backend.js';
@@ -87,7 +87,11 @@ export async function resolveCodexRoute(
     !allows || allows(codexWireModel(model, slugs).model) ? codexModelRank(model, slugs) : 0;
   const accounts = orderCodexSeats(await loadActiveCodexAccounts());
   const bound = codexStickyAliasFor(stickyKey);
-  const pinned = accounts.find(({ alias }) => alias === process.env.DARIO_CODEX_ACCOUNT);
+  // A pin held at a hard floor is passed over like a paused one, and the pool serves.
+  const pinned = accounts.find(({ alias }) => alias === process.env.DARIO_CODEX_ACCOUNT && !codexSeatHeldAtFloor(alias));
+  // The pin can reach its floor while the lists and sign-ins below are read. The route is made again then,
+  // without the pin, so the pool serves.
+  const pinHeld = (): boolean => pinned !== undefined && codexSeatHeldAtFloor(pinned.alias);
   const warmAliases = new Set(accounts.filter((seat) => cachedCodexCatalog(seat).current).map(({ alias }) => alias));
   const keySeat = pinned ? null : codexKeySeat(accounts, keySeatAlias);
   const missing = accounts.filter((seat) => !warmAliases.has(seat.alias));
@@ -157,11 +161,12 @@ export async function resolveCodexRoute(
     };
   }
 
+  if (pinHeld()) return null;
   const pin = pinned && byAlias.get(pinned.alias);
   const matching = seats.filter(({ slugs }) => codexModelRank(model, slugs) > 0);
   if (pin && codexModelRank(model, pin.slugs) === 0 && matching.length > 0) {
     const current = await loadCodexAccount(pin.account.alias);
-    if (!current || !sameCodexLogin(pin.account, current)) return null;
+    if (!current || !sameCodexLogin(pin.account, current) || pinHeld()) return null;
     const { known } = cachedCodexCatalog(current);
     return { ...route, seat: pin, pinNoFit: known, ownershipUnknown: !known };
   }
@@ -174,9 +179,11 @@ export async function resolveCodexRoute(
       || Number(b.account.alias === favoured) - Number(a.account.alias === favoured));
   let unavailable: CodexRoute | undefined;
   let cooling: CodexRoute | undefined;
+  // A pinned or sole seat is asked while it cools, to learn when it is back; one held at a hard floor is not.
+  const probes = (alias: string): boolean => (route.pinned || route.sole) && !codexSeatHeldAtFloor(alias);
   for (const seat of ordered) {
     const retryAfterMs = codexCooldownRemainingMs(seat.account.alias);
-    if (retryAfterMs > 0 && !route.pinned && !route.sole) {
+    if (retryAfterMs > 0 && !probes(seat.account.alias)) {
       if (!cooling?.retryAfterMs || retryAfterMs < cooling.retryAfterMs) {
         cooling = { ...route, seat, retryAfterMs };
       }
@@ -186,9 +193,9 @@ export async function resolveCodexRoute(
     if (loaded.changed) return null;
     if (loaded.loaded) {
       const current = await currentCodexDispatchCredentials(loaded.loaded);
-      if (!current) return null;
+      if (!current || pinHeld()) return null;
       const remaining = codexCooldownRemainingMs(seat.account.alias);
-      if (remaining > 0 && !route.pinned && !route.sole) {
+      if (remaining > 0 && !probes(seat.account.alias)) {
         if (!cooling?.retryAfterMs || remaining < cooling.retryAfterMs) {
           cooling = { ...route, seat: loaded, retryAfterMs: remaining };
         }

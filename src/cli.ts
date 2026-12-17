@@ -611,6 +611,11 @@ async function proxy() {
   }
   const poolHeadroomFloor5h = overrides.fiveHour;
   const poolHeadroomFloor7d = overrides.sevenDay;
+  // --pool-headroom-floor-hard / DARIO_POOL_HEADROOM_FLOOR_HARD: ChatGPT seats stop at the floor too (dario#2100). Flag > env > file.
+  const poolHeadroomFloorHard = args.includes('--pool-headroom-floor-hard')
+    || parseBooleanEnv(process.env['DARIO_POOL_HEADROOM_FLOOR_HARD'])
+    || fileCfg.pool?.headroomFloorHard
+    || undefined;
 
   // --pool-shared-state — share rate-limit readings and sticky bindings with
   // the other instances through the refresh-lock service (docs/multi-instance.md).
@@ -869,7 +874,7 @@ async function proxy() {
     process.exit(1);
   }
 
-  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, claudeCodeOnly, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
+  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolHeadroomFloorHard, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, claudeCodeOnly, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
 }
 
 /**
@@ -3007,6 +3012,15 @@ export const FULL_HELP = `
                              DARIO_POOL_HEADROOM_FLOOR_7D.
                              Config: pool.headroomFloor5h and
                              pool.headroomFloor7d.
+    --pool-headroom-floor-hard
+                             ChatGPT seats stop at the floor too: a seat
+                             at or under it is held as if cooling, a
+                             conversation already on it included, until
+                             its window resets. With every seat held, a
+                             GPT request is handled as when every seat
+                             is cooling.
+                             Env: DARIO_POOL_HEADROOM_FLOOR_HARD=1;
+                             config: pool.headroomFloorHard.
     --pool-fallback=<model>  When every pool seat is drained or cooling,
                              serve the request as <model> from whichever
                              provider can, instead of surfacing the
