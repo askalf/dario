@@ -13,6 +13,7 @@
  *   node scripts/capture-and-bake.mjs --check      # capture + diff; exit 2 on shape drift, 3 on label-only drift, 0 on full match
  *   node scripts/capture-and-bake.mjs --allow-older-cc  # bypass the stale-binary guard (deliberate downgrade bake)
  *   node scripts/capture-and-bake.mjs --allow-missing-variant  # bypass the lock-step gate (ship a family with NO variant)
+ *   node scripts/capture-and-bake.mjs --shape-runs=FILE        # count captures in a row of a known prompt shape in FILE (scripts/_shape-runs.mjs)
  *
  * The --check mode is non-destructive: it captures + scrubs but does not
  * write to disk. Useful from a scheduled cron (see docs/drift-monitor.md)
@@ -51,12 +52,13 @@ import { writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { captureLiveTemplateAsync, findInstalledCC, promptVariantsOf, TEMPLATE_BASE_MODEL, VARIANT_FAMILIES, unclassifiedToolDrops, variantShapeHash, classifyVariantShape, decideVariant } from '../dist/live-fingerprint.js';
+import { captureLiveTemplateAsync, findInstalledCC, promptVariantsOf, TEMPLATE_BASE_MODEL, VARIANT_FAMILIES, unclassifiedToolDrops, variantShapeHash, classifyVariantShape } from '../dist/live-fingerprint.js';
 import { scrubTemplate, findUserPathHits } from '../dist/scrub-template.js';
 import { PLATFORM_ONLY_TOOLS, INTERACTIVE_ONLY_TOOLS, CONFIG_SCOPED_TOOLS, DEFERRED_TOOLS } from '../dist/cc-template.js';
 import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, labelSyncTarget, bakeReleaseCheck, replayLabelRefusal, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
 import { stampBundleProvenance } from './_drift-patch-helpers.mjs';
 import { isRelease } from './_cc-release.mjs';
+import { readShapeRuns, writeShapeRuns, decideVariantInRun } from './_shape-runs.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -66,6 +68,7 @@ const CHECK_MODE = process.argv.includes('--check');
 const ALLOW_OLDER_CC = process.argv.includes('--allow-older-cc');
 const ALLOW_NON_LINUX = process.argv.includes('--allow-non-linux-bake');
 const ALLOW_MISSING_VARIANT = process.argv.includes('--allow-missing-variant');
+const SHAPE_RUNS_FILE = process.argv.find((a) => a.startsWith('--shape-runs='))?.slice('--shape-runs='.length);
 
 function log(msg) {
   console.error(`[bake] ${msg}`);
@@ -372,15 +375,19 @@ const prevMemory = prev._variantShapeHashes ?? {};
 const variants = {};
 // Per-family outcome, consumed by the lock-step gate below: 'fresh'
 // (captured, stored), 'known-alt' (captured a known A/B arm, the previous
-// variant stays), 'inherited' (captured, and it is what the family's models
-// get with no variant of their own: the base, or the wider family's variant
-// for a family within one), 'kept' (capture failed, previous bundle's variant
+// variant stays), 'returned' (captured a known shape for long enough in a row,
+// so it replaces the previous variant), 'inherited' (captured, and it is what
+// the family's models get with no variant of their own: the base, or the wider
+// family's variant for a family within one), 'kept' (capture failed, previous bundle's variant
 // retained), 'missing' (capture failed AND there is no previous variant to
 // keep), 'unmeasured' (the same for a family within another or one that may
 // share the base, whose models keep getting the wider family's variant or
 // the base).
 const variantOutcomes = {};
 const capturedArmHashes = {};   // key -> sha256 of the arm THIS run captured (for the shape memory)
+// Without --shape-runs nothing is counted, and a known shape never replaces
+// the held one: a bake by hand, or a check of an open rebake PR's bundle.
+const shapeRuns = SHAPE_RUNS_FILE ? readShapeRuns(SHAPE_RUNS_FILE) : undefined;
 // A family within another is decided against the variant the wider family
 // ends this bake with, so the wider families are captured first.
 const captureOrder = [...VARIANT_MODELS.filter((v) => !v.within), ...VARIANT_MODELS.filter((v) => v.within)];
@@ -402,6 +409,7 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
     if (!vScrubbed.system_prompt || vScrubbed.system_prompt === inherited) {
       log(`${key}-variant matches ${inheritedName} — no separate variant stored.`);
       variantOutcomes[key] = 'inherited';
+      if (shapeRuns) delete shapeRuns[key];
       continue;
     }
     const vResidual = findUserPathHits(vScrubbed.system_prompt);
@@ -414,8 +422,9 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
     // for the same model at the same CC version, per request. Re-baking onto
     // whichever arm this capture's dice rolled is what produced four rebakes
     // in 25h flip-flopping fable between the SAME two byte-stable shapes. A
-    // captured shape already in the known set keeps the previous canonical —
-    // the bundle only moves when CC serves a shape it has never served before.
+    // captured shape already in the known set keeps the previous canonical, so
+    // the bundle moves when CC serves a shape it has never served before, or
+    // when a known one is all that has been captured for a while (shapeRuns).
     // For a family within another, the wider family's known shapes count too:
     // a capture that is one of them is the wider family's prompt.
     const widerHashes = within
@@ -425,7 +434,7 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
         ...(capturedArmHashes[within] ? [capturedArmHashes[within]] : []),
       ])]
       : undefined;
-    const decision = decideVariant({
+    const decision = decideVariantInRun(shapeRuns, key, {
       captured: vScrubbed.system_prompt,
       inherited,
       previous: prevVariants[key],
@@ -440,7 +449,11 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
     variants[key] = decision.store;
     capturedArmHashes[key] = variantShapeHash(vScrubbed.system_prompt);
     if (decision.outcome === 'known-alt') {
-      log(`${key} system-prompt variant: captured a KNOWN A/B arm (${vScrubbed.system_prompt.length} chars) — keeping canonical (${prevVariants[key].length} chars).`);
+      log(`${key} system-prompt variant: captured a KNOWN A/B arm (${vScrubbed.system_prompt.length} chars), keeping canonical (${prevVariants[key].length} chars).${shapeRuns ? ` In a row: ${shapeRuns[key].captures}.` : ''}`);
+      continue;
+    }
+    if (decision.outcome === 'returned') {
+      log(`${key} system-prompt variant: captured a known shape (${variants[key].length} chars) ${shapeRuns[key].captures} times in a row, so it replaces the held one (${prevVariants[key].length} chars).`);
       continue;
     }
     log(`${key} system-prompt variant: ${inheritedName} ${inherited.length} → ${key} ${variants[key].length} chars`);
@@ -449,6 +462,8 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
     keepPrevious();
   }
 }
+
+if (shapeRuns) writeShapeRuns(SHAPE_RUNS_FILE, shapeRuns);
 
 // ── Lock-step gate (dario#lock-step) ─────────────────────────────────
 // A family whose capture failed with no previous variant to keep must not
@@ -520,9 +535,10 @@ if (CHECK_MODE) {
   // but matches a KNOWN previously-served shape is Anthropic's per-request
   // A/B, not drift. Only a never-seen shape counts. (In --check the sticky
   // bake-path logic above has already folded known arms back to canonical, so
-  // anything still differing here is either new or a retirement.)
+  // anything still differing here is new, a known shape that has returned, or
+  // a retirement.)
   const knownAltDiffs = changedKeys.filter((k) =>
-    (newVariants[k] ?? '') !== '' && classifyVariantShape(newVariants[k], prevVariants[k], (prev._variantShapeHashes ?? {})[k]) === 'known-alt');
+    (newVariants[k] ?? '') !== '' && variantOutcomes[k] !== 'returned' && classifyVariantShape(newVariants[k], prevVariants[k], (prev._variantShapeHashes ?? {})[k]) === 'known-alt');
   for (const k of knownAltDiffs) {
     log(`check: ${k} variant capture is a known A/B arm (${(newVariants[k] ?? '').length} chars vs baked ${(prevVariants[k] ?? '').length}) — not drift.`);
   }
