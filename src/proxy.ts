@@ -272,9 +272,10 @@ function codexKeyFor(req: IncomingMessage, openingKey: string | null): string | 
 
 /**
  * The key a request for a ChatGPT model keeps its seat binding under. Requests whose named key prefers
- * a ChatGPT seat have bindings apart from everyone else's, per preferred alias: two keys that prefer the
- * same seat share theirs. A Claude request that ends on a ChatGPT seat takes no preference and reads
- * codexKeyFor's binding.
+ * a seat have bindings apart from everyone else's, per preferred alias: two keys that prefer the same
+ * seat share theirs. Whether a ChatGPT seat has that alias right now does not matter, so adding or
+ * removing one moves no conversation that is on another seat. A Claude request that ends on a ChatGPT seat takes no preference
+ * and reads codexKeyFor's binding.
  */
 function codexRouteKeyFor(req: IncomingMessage, openingKey: string | null, keySeat: string | undefined): string | null {
   const own = codexKeyFor(req, openingKey);
@@ -5873,10 +5874,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // The resume of such a request's stream is one too (STORED_THREAD_LEG_HEADER).
           const resumesStoredThread = requestDepth > 0 && req.headers[STORED_THREAD_LEG_HEADER] !== undefined;
           if (mayJoinStoredThread || resumesStoredThread) storedThreadRequests.add(req);
-          // The seat the request's named key prefers, when it is a ChatGPT seat's alias: a key can name a Claude seat.
           const keySeatAlias = keySeats.get(req);
-          const codexKeySeatAlias = keySeatAlias && (await listCodexAccountAliases()).includes(keySeatAlias) ? keySeatAlias : undefined;
-          const codexStickyKey = codexRouteKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null, codexKeySeatAlias);
+          const codexStickyKey = codexRouteKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null, keySeatAlias);
           const requestedModel = codexRequestModel || rawModel;
           const listedCodexModels = (seat: CodexAccountCredentials): readonly string[] | null => {
             const catalog = cachedCodexCatalog(seat);
@@ -5911,7 +5910,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           } else if (rawModel && acceptsCodex && await hasAnyCodexAccount()) {
             for (let attempt = 0; attempt < CODEX_ROUTE_ATTEMPTS; attempt++) {
-              const route = await resolveCodexRoute(requestedModel, codexStickyKey, forcedProvider === 'codex', codexKeySeatAlias, fallbackAllows);
+              const route = await resolveCodexRoute(requestedModel, codexStickyKey, forcedProvider === 'codex', keySeatAlias, fallbackAllows);
               if (route && (!route.creds || route.pinned || route.bound === codexStickyAliasFor(codexStickyKey))) {
                 codexRoute = route;
                 break;
@@ -6160,7 +6159,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                   resume: {
                     clientBody: parseClientBody,
                     loopbackBase,
-                    loopbackHeaders: { ...loopbackHeaders(), ...(codexKeySeatAlias ? { [KEY_SEAT_HEADER]: `${KEY_SEAT_PREFIX}${codexKeySeatAlias}` } : {}) },
+                    loopbackHeaders: { ...loopbackHeaders(), ...(keySeatAlias ? { [KEY_SEAT_HEADER]: `${KEY_SEAT_PREFIX}${keySeatAlias}` } : {}) },
                     resolveTarget: async (hop) => hop === 1 ? sameModelTarget() : claudeContinuation,
                     onBeforeResume: releaseQueueSlot,
                     timeoutMs: upstreamTimeoutMs,

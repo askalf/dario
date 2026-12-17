@@ -874,13 +874,13 @@ function codexSeatAboveFloor(seat: CodexAccountCredentials, now: number): boolea
 }
 
 /**
- * The seat a named key prefers (`dario keys create --seat`), while it is stored and above the headroom
- * floor. Null otherwise, and the request is then placed like any other. A preference, not a pin: the
- * route still passes over the seat while it cools or its sign-in does not work.
+ * The seat a named key prefers (`dario keys create --seat`), while it is stored, not cooling and above
+ * the headroom floor. Null otherwise, and the request is then placed like any other. A preference, not a
+ * pin: the route still passes over the seat when its sign-in does not work.
  */
 export function codexKeySeat(seats: readonly CodexAccountCredentials[], alias: string | undefined): CodexAccountCredentials | null {
   const seat = alias ? seats.find((s) => s.alias === alias) : undefined;
-  return seat && codexSeatAboveFloor(seat, Date.now()) ? seat : null;
+  return seat && !codexCooldowns.isCooled(seat.alias) && codexSeatAboveFloor(seat, Date.now()) ? seat : null;
 }
 
 /**

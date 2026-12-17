@@ -3,7 +3,7 @@
 // local stub plays the ChatGPT backend for three seats and the strategy order
 // is alpha, bravo, charlie. Bob's key prefers bravo. Nothing leaves the machine.
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
@@ -223,13 +223,54 @@ header('a ChatGPT stream that died is resumed where the conversation is');
   await is('and the next turn is there too', 'bravo', ask(BOB, text));
 }
 
-header('a key whose seat is a Claude seat shares its conversations as before');
+header('adding or removing the preferred seat moves no conversation that is on another one');
 {
   const text = opening();
-  await is('it starts by the order', 'alpha', ask(GHOST, text));
-  headroom('alpha', 45);
-  await is('and another key finds the conversation there', 'alpha', ask(PLAIN, text));
+  state.decline = 'bravo';
+  await is('one that moved off it', 'bravo,alpha', ask(BOB, text));
+  state.decline = null;
+  accounts.clearCodexDecline('bravo');
+  await unlink(join(seatsDir, 'bravo.json'));
+  headroom('alpha', 60);   // the order now leads with charlie
+  await is('a new conversation without it follows the order', 'charlie', ask(BOB));
+  await is('the one that moved stays where it went', 'alpha', ask(BOB, text));
+  const started = opening();
+  await is('one that starts while no seat has the alias', 'charlie', ask(BOB, started));
+  await writeSeat('bravo', LATER, grantedAt + 2000);
+  headroom('bravo', 40);
+  await is('stays too once one has', 'charlie', ask(BOB, started));
+  await is('a new one starts on it', 'bravo', ask(BOB));
   headroom('alpha', 10);
+}
+
+header('a preferred seat that does not fit the model changes nothing');
+{
+  // No seat lists this name, so nothing says the preferred login has it: the codex: prefix sends it by the order.
+  await is('a name no seat lists yet', 'alpha', ask(BOB, opening(), { model: 'codex:gpt-unlisted' }));
+  await writeSeat('bravo', LATER, grantedAt + 3000);   // a new sign-in: its model list is not read yet
+  headroom('bravo', 40);
+  await is('also when its list is still to be read', 'alpha', ask(BOB, opening(), { model: 'codex:gpt-unlisted' }));
+  for (let i = 0; i < 5; i++) accounts.codexInFlightStart('bravo');
+  headroom('bravo', 5);    // the order leads with it, and load still counts
+  await is('when the order leads with it, load still moves the request', await ask(PLAIN, opening(), { model: 'codex:gpt-unlisted' }),
+    ask(BOB, opening(), { model: 'codex:gpt-unlisted' }));
+  for (let i = 0; i < 5; i++) accounts.codexInFlightEnd('bravo');
+  headroom('bravo', 40);
+  // Another seat's list is slow. The request must be answered by alpha before that list is.
+  let charlie = 1;
+  const before = async (name, model) => {
+    await writeSeat('charlie', LATER, grantedAt + 1000 * charlie++);
+    headroom('charlie', 50);
+    let read = false;
+    state.slowList = { alias: 'charlie', then: () => { read = true; } };
+    await is(name, 'alpha', ask(BOB, opening(), { model }));
+    check('without waiting for the list of a third seat', !read);
+    await backend._codexBackgroundListReadsSettled();
+  };
+  await before('a model it does not list', 'gpt-alpha-only');
+  accounts.noteCodexDecline('bravo', 20_000);
+  await before('while it cools', MODEL);
+  accounts.clearCodexDecline('bravo');
 }
 
 header('the preference does not change the model a key asked for');

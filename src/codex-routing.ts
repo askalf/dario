@@ -88,7 +88,9 @@ export async function resolveCodexRoute(
   const bound = codexStickyAliasFor(stickyKey);
   const pinned = accounts.find(({ alias }) => alias === process.env.DARIO_CODEX_ACCOUNT);
   const warmAliases = new Set(accounts.filter((seat) => cachedCodexCatalog(seat).current).map(({ alias }) => alias));
-  const keySeat = pinned ? null : codexKeySeat(accounts, keySeatAlias);
+  // A preferred seat whose current list does not fit the model is no preference, and nothing is waited for on its account.
+  const wanted = pinned ? null : codexKeySeat(accounts, keySeatAlias);
+  const keySeat = wanted && warmAliases.has(wanted.alias) && allowedRank(cachedCodexCatalog(wanted).slugs) === 0 ? null : wanted;
   const preferred = pinned ?? accounts.find(({ alias }) => alias === bound && !codexCooldownRemainingMs(alias))
     ?? keySeat ?? accounts.find(({ alias }) => !codexCooldownRemainingMs(alias));
   const missing = accounts.filter((seat) => !warmAliases.has(seat.alias));
@@ -158,9 +160,11 @@ export async function resolveCodexRoute(
   }
   const allowed = matching.filter(({ slugs }) => allowedRank(slugs) > 0);
   const eligible = pin ? [pin] : allowed.length > 0 ? allowed : matching.length > 0 ? matching : seats;
+  // The list of a preferred seat may have been read just now, so whether it fits is decided here.
+  const favoured = allowed.some(({ account }) => account.alias === keySeat?.alias) ? keySeat?.alias : undefined;
   const ordered = [...eligible].sort((a, b) => Number(b.account.alias === bound) - Number(a.account.alias === bound)
       || codexModelRank(model, b.slugs) - codexModelRank(model, a.slugs)
-      || Number(b.account.alias === keySeat?.alias) - Number(a.account.alias === keySeat?.alias));
+      || Number(b.account.alias === favoured) - Number(a.account.alias === favoured));
   let unavailable: CodexRoute | undefined;
   let cooling: CodexRoute | undefined;
   for (const seat of ordered) {
@@ -183,7 +187,7 @@ export async function resolveCodexRoute(
         }
         continue;
       }
-      const onKeySeat = seat.account.alias === keySeat?.alias;
+      const onKeySeat = seat.account.alias === favoured;
       // The seat can have dropped below the floor while the lists and the sign-in were read. Route again then.
       if (onKeySeat && seat.account.alias !== bound && !codexKeySeat([current], current.alias)) return null;
       return {
