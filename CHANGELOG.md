@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.5] - 2026-12-17
+
+- **Claude Code 2.1.351 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.350.
+- **The bundled template is labelled Claude Code 2.1.351.** It was labelled 2.1.350. Its `user-agent` value is `claude-cli/2.1.351 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.349, the release `dario doctor` and proxy startup name when they use the bundle.
+
 ## [6.31.4] - 2026-12-16
 
 - **Claude Code 2.1.350 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.349.
