@@ -14,6 +14,13 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.6] - 2026-12-17
+
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.351.** It is 6768 characters; the bundle held a 7397-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+
+- **A named key can prefer a ChatGPT seat.** `dario keys create alice --seat=codex-alice` starts that key's new ChatGPT conversations on the seat with that alias while it can serve them, and on another seat otherwise. A Claude request that falls back to a ChatGPT seat is placed by the pool strategy, as before. Until now `--seat` was read for Claude seats only. A conversation stays on the seat it is on, and load does not move a request off the preferred seat. An existing key whose `--seat` is also the alias of a ChatGPT seat now prefers that seat too. See [named keys](https://github.com/askalf/dario/blob/master/docs/keys.md#a-preferred-chatgpt-seat) (#2098).
+
 ## [6.31.5] - 2026-12-17
 
 - **The bundled system prompts follow Claude Code back to an earlier version.** When Claude Code added text to a model's prompt and later took it out, the drift watcher kept the longer prompt, because it treats every prompt it has seen before as one of two served in turn. It now counts captures in a row, and once the earlier prompt is the only one captured for about three days, it re-bakes onto it. Prompts served in turn still do not trigger a release.
