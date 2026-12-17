@@ -287,12 +287,12 @@ header('a preferred seat that does not fit the model changes nothing');
   await unread('bravo');
   const text = opening();
   state.decline = 'bravo';
-  await ask(BOB, text);
+  await is('a conversation that a 429 moved', 'bravo,alpha', ask(BOB, text));
   state.decline = null;
   accounts.clearCodexDecline('bravo');
   await writeSeat('alpha', LATER, grantedAt + 500);
   headroom('alpha', 10);
-  await is('a conversation stays on its seat while the list of that seat is still to be read', 'alpha', ask(BOB, text));
+  await is('stays on its seat while the list of that seat is still to be read', 'alpha', ask(BOB, text));
 }
 
 header('the preference does not change the model a key asked for');

@@ -68,6 +68,8 @@ by reading the end of the name as an effort.
 - **Claude requests are not included.** When one ends on a ChatGPT seat, through the
   pool fallback or because its stream died, the pool strategy picks that seat.
 - **A pin wins.** With `DARIO_CODEX_ACCOUNT` set to a stored seat, every key uses that seat.
+  A `previous_response_id` follow-up still goes to the login that issued the response.
+- **A paused seat is passed over**, pinned or preferred ([pausing a ChatGPT seat](pool-keys-and-analytics.md#pausing-a-chatgpt-seat)).
 
 ## Default effort
 
