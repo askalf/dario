@@ -14,6 +14,13 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.7] - 2026-12-17
+
+- **Claude Code 2.1.352 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.351.
+- **The bundled `ReportFindings` and `ScheduleWakeup` tool definitions changed.** With the capture from Claude Code 2.1.352: `ReportFindings` (input schema) and `ScheduleWakeup` (input schema).
+- **The bundled template is labelled Claude Code 2.1.352.** It was labelled 2.1.351. Its `user-agent` value is `claude-cli/2.1.352 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
 ## [6.31.6] - 2026-12-17
 
 - **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.351.** It is 6768 characters; the bundle held a 7397-character one. Requests for Opus 5.5 models built from the bundled template carry it.
