@@ -30,18 +30,35 @@ const ADMIN = 'admin-secret-for-the-test';
 const CATALOGS = { alpha: [MODEL, 'gpt-alpha-only'], bravo: [MODEL], charlie: [MODEL] };
 const SEATS = Object.keys(CATALOGS);
 
-const state = { seen: [], api: 0, decline: new Set(), n: 0, hold: null };
+const state = { seen: [], api: 0, decline: new Set(), n: 0, hold: null, unauth: null, holdToken: null };
+const idTokenFor = (alias) => `x.${Buffer.from(JSON.stringify({ sub: `user-${alias}`, 'https://api.openai.com/auth': { chatgpt_account_id: `acct-${alias}` } })).toString('base64url')}.y`;
 const codexStub = createServer((req, res) => {
   const alias = /codex-at-([a-z]+)/.exec(req.headers.authorization ?? '')?.[1] ?? null;
   const json = (status, body, headers = {}) => {
     res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
     res.end(JSON.stringify(body));
   };
+  if (req.url.startsWith('/oauth/token')) {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', async () => {
+      const hold = state.holdToken;
+      if (hold) { state.holdToken = null; hold.arrived(); await hold.released; }
+      const who = /codex-rt-([a-z]+)/.exec(raw)?.[1] ?? 'unknown';
+      const n = ++state.n;
+      json(200, { access_token: `codex-at-${who}-r${n}`, refresh_token: `codex-rt-${who}-r${n}`, id_token: idTokenFor(who), expires_in: 21600 });
+    });
+    return;
+  }
   if (req.url.startsWith('/models')) return json(200, { models: CATALOGS[alias].map((slug) => ({ slug, visibility: 'list' })) });
   if (!req.url.startsWith('/responses')) return res.writeHead(404).end();
   req.resume();
   req.on('end', () => {
     state.seen.push(alias);
+    if (state.unauth === alias) {
+      state.unauth = null;
+      return json(401, { error: { message: 'Your authentication token has expired.', type: 'invalid_request_error' } });
+    }
     if (state.hold?.alias === alias) {
       const hold = state.hold;
       state.hold = null;
@@ -92,7 +109,7 @@ const grantedAt = Date.now() - 86_400_000;
 const seatFile = (alias) => join(seatsDir, `${alias}.json`);
 const writeSeat = (alias) => writeFile(seatFile(alias), JSON.stringify({
   alias, accessToken: `codex-at-${alias}`, refreshToken: `codex-rt-${alias}`, expiresAt: LATER, grantedAt,
-  idToken: `x.${Buffer.from(JSON.stringify({ sub: `user-${alias}`, 'https://api.openai.com/auth': { chatgpt_account_id: `acct-${alias}` } })).toString('base64url')}.y`,
+  idToken: idTokenFor(alias),
 }));
 for (const alias of SEATS) await writeSeat(alias);
 
@@ -234,6 +251,25 @@ header('a seat paused while a request waits on another is not sent it');
   accounts.clearCodexDecline('alpha');
 }
 
+header('a seat paused while its sign-in is refreshed is not sent the retry');
+{
+  const hold = {};
+  hold.reached = new Promise((r) => { hold.arrived = r; });
+  hold.released = new Promise((r) => { hold.release = r; });
+  state.unauth = 'alpha';
+  state.holdToken = hold;
+  const pending = ask('next', { path: 'responses', extra: { previous_response_id: threadId } });
+  await hold.reached;
+  const p = await admin('alpha', 'pause');
+  check('alpha is paused while its refresh is out', p.status === 200 && p.body.changed === true, JSON.stringify(p));
+  hold.release();
+  const got = await pending;
+  check('the follow-up reached alpha once, before the pause, and not again', got.endsWith(' alpha') && !got.startsWith('200'), got);
+  check('and the answer says the seat is paused', /seat alpha is paused/.test(last.text), last.text);
+  await admin('alpha', 'resume');
+  accounts.clearCodexDecline('alpha');
+}
+
 header('a resumed seat is used while every other seat is limited');
 {
   await admin('alpha', 'pause');
@@ -282,6 +318,14 @@ header('removing a paused seat takes the mark with it');
   check('a mark that cannot be removed fails the removal', stuck.code === 1, stuck.out);
   check('and leaves the seat stored', (await readdir(seatsDir)).includes('charlie.json'));
   await rm(join(seatsDir, 'charlie.paused'), { recursive: true });
+  // A login file that cannot be moved aside (here a directory is in the way) fails the removal of
+  // a paused seat, and the seat stays paused.
+  await admin('charlie', 'pause');
+  await mkdir(join(seatsDir, 'charlie.json.removing', 'x'), { recursive: true });
+  const held = await cli('codex', 'remove', 'charlie');
+  check('a login file that cannot be moved aside fails the removal', held.code === 1, held.out);
+  check('and the seat stays paused', (await statuses()).charlie === 'paused', JSON.stringify(await statuses()));
+  await rm(join(seatsDir, 'charlie.json.removing'), { recursive: true });
 }
 
 await backend._codexBackgroundListReadsSettled();

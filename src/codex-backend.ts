@@ -47,7 +47,7 @@ import { parseRetryAfterMs } from './provider-cooldown.js';
 import type { MidstreamGuard } from './midstream.js';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { noteCodexUsageHeaders, parseCodexUsageEndpoint, recordCodexUsage, codexUsageFor, readCodexUsageBody, recordCodexResetCredits, codexResetCreditsFor, forgetCodexUsage, forgetCodexLogin, forgetCodexAccount, codexUsageGeneration, usageHeadroom, codexRoomSeenSince, codexWatchReadings, codexUnwatchReadings, noteCodexRoom, codexLimitKey, codexReadTicket, codexReadEpoch, type CodexUsage } from './codex-usage.js';
-import { loadCodexAccount, loadCodexRouteLogin } from './codex-accounts.js';
+import { isCodexSeatPaused, loadCodexAccount, loadCodexRouteLogin } from './codex-accounts.js';
 import { extractChatGPTAccountId, codexGrantKey, codexAccountKey, codexHasGrantTime, extractChatGPTSubject, sameCodexLogin } from './codex-identity.js';
 import { codexPreviousResponseError, type CodexIssuerCheck } from './codex-response-issuer.js';
 export { extractChatGPTAccountId, codexGrantKey, codexAccountKey };
@@ -1708,6 +1708,20 @@ export async function refreshAfterCodexAuthFailure(
   }
 }
 
+/**
+ * A pause can land at any point before a request goes out, a retry after a refreshed sign-in
+ * included. Asked at the one place each attempt is sent: a paused seat is sent nothing and is
+ * answered as if it had declined, so the caller moves the request on or, for a follow-up that
+ * cannot move, says why.
+ */
+async function pausedSeatAnswer(alias: string): Promise<Response | null> {
+  if (!(await isCodexSeatPaused(alias))) return null;
+  const message = `The ChatGPT seat ${alias} is paused. Resume it with \`dario codex resume ${alias}\`.`;
+  return new Response(JSON.stringify({ error: { type: 'upstream_unavailable', message } }), {
+    status: 503, headers: { 'content-type': 'application/json' },
+  });
+}
+
 async function codexRouteAuthStop(
   expected: CodexAccountCredentials,
 ): Promise<{ status: number; message: string; headers?: Record<string, string> } | null> {
@@ -1771,6 +1785,8 @@ async function forwardResponsesToCodexUntracked(
   // `who` is the login this attempt is sent with: a retry after a forced refresh may be another login (the
   // seat replaced meanwhile), and what its answer shows is that login's, not the first attempt's.
   const timedFetch = async (input: Parameters<typeof fetch>[0], init: RequestInit, who: CodexAccountCredentials): Promise<Response> => {
+    const paused = await pausedSeatAnswer(who.alias);
+    if (paused) return paused;
     if (!fetchStartedAt) fetchStartedAt = Date.now();
     sentWith = { expiresAt: who.expiresAt, grantedAt: who.grantedAt, at: Date.now() };
     // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat
@@ -2052,6 +2068,8 @@ async function forwardToCodexUntracked(
   // `who` is the login this attempt is sent with: a retry after a forced refresh may be another login (the
   // seat replaced meanwhile), and what its answer shows is that login's, not the first attempt's.
   const timedFetch = async (input: Parameters<typeof fetch>[0], init: RequestInit, who: CodexAccountCredentials): Promise<Response> => {
+    const paused = await pausedSeatAnswer(who.alias);
+    if (paused) return paused;
     if (!fetchStartedAt) fetchStartedAt = Date.now();
     sentWith = { expiresAt: who.expiresAt, grantedAt: who.grantedAt, at: Date.now() };
     // Taken as the request is sent, for the login that sends it: a reset or a removal that forgets the seat

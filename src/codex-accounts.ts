@@ -13,7 +13,7 @@
  * own (codex-account-sync.ts). The only thing that shares with accounts.ts is
  * how two records order: credentialsAreNewer and grantedAfter.
  */
-import { access, readFile, mkdir, readdir, unlink } from 'node:fs/promises';
+import { access, readFile, mkdir, readdir, rename, unlink } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -93,6 +93,23 @@ async function unlinkPausedMark(seatPath: string): Promise<void> {
   await unlink(pausedMarkPath(seatPath)).catch((err: NodeJS.ErrnoException) => {
     if (err.code !== 'ENOENT') throw err;
   });
+}
+
+/**
+ * Remove a seat file and its pause mark. The file is moved out of the seat names first (a name
+ * that does not end in `.json` is not a seat), so a paused seat stays paused until it is gone;
+ * if the mark cannot be removed, the file is moved back and the seat is as it was.
+ */
+async function removeSeatFiles(seatPath: string): Promise<void> {
+  const staged = `${seatPath}.removing`;
+  await rename(seatPath, staged);
+  try {
+    await unlinkPausedMark(seatPath);
+  } catch (err) {
+    await rename(staged, seatPath);
+    throw err;
+  }
+  await unlink(staged);
 }
 
 let pausedAtLastRead: ReadonlySet<string> = new Set();
@@ -288,8 +305,7 @@ export async function removeCodexAccount(alias: string): Promise<boolean> {
   if (!path) return false;
   return lockedCodexWrite(alias, path, async () => {
     try {
-      await unlinkPausedMark(path);
-      await unlink(path);
+      await removeSeatFiles(path);
       localCodexRemovals.set(alias, Date.now());
       refreshFailures.delete(alias);
       return true;
@@ -338,8 +354,7 @@ export async function removeSharedCodexAccount(alias: string, removedAt: number)
     const current = await loadCodexAccount(alias);
     if (!current || grantedAfter(current, removedAt)) return false;
     try {
-      await unlinkPausedMark(path);
-      await unlink(path);
+      await removeSeatFiles(path);
       refreshFailures.delete(alias);
       return true;
     } catch {
