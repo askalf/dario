@@ -93,6 +93,8 @@ import {
   removeCodexAccount,
   loadAllCodexAccounts,
   listCodexAccountAliases,
+  pausedCodexSeats,
+  setCodexSeatPaused,
   codexAccountNeedsRefresh,
   codexSeatStatus,
   parseCodexManualPaste,
@@ -225,7 +227,7 @@ export interface AdminCodexAccountRecord extends CodexSeatState {
 }
 
 export interface AdminAuditEvent {
-  action: 'login_start' | 'login_complete' | 'account_remove' | 'reset_credit_consume' | 'auth_reject' | 'rate_limited'
+  action: 'login_start' | 'login_complete' | 'account_remove' | 'account_pause' | 'account_resume' | 'reset_credit_consume' | 'auth_reject' | 'rate_limited'
     | 'key_create' | 'key_revoke' | 'key_rotate' | 'key_budget' | 'key_effort';
   /** Which engine's credentials the event touched; absent means Claude, the only engine before codex joined (dario#1009). */
   engine?: 'codex';
@@ -314,6 +316,7 @@ const MAX_PENDING = 64; // backstop against unbounded growth (distinct aliases)
 const ACCOUNTS_PREFIX = '/admin/accounts/';
 const CODEX_ACCOUNTS_PREFIX = '/admin/codex/accounts/';
 const RESET_CREDIT_SUFFIX = '/reset-credit';
+const CODEX_PAUSE_ROUTE = /^\/admin\/codex\/accounts\/([^/]+)\/(pause|resume)$/;
 const KEYS_PREFIX = '/admin/keys/';
 /**
  * `consecutiveAuthFailures` floor for `/admin/login/start-needed` to treat an
@@ -669,8 +672,9 @@ async function doCompleteCodexLogin(
 
 async function listCodexAccountRecords(snapshot?: Awaited<ReturnType<typeof loadAllCodexAccounts>>): Promise<AdminCodexAccountRecord[]> {
   const all = snapshot ?? await loadAllCodexAccounts();
+  const paused = await pausedCodexSeats();
   return all
-    .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias, Date.now(), a), usage: codexUsageView(a.alias, Date.now(), codexGrantKey(a)) }))
+    .map((a) => ({ alias: a.alias, expiresAt: a.expiresAt, needsRefresh: codexAccountNeedsRefresh(a), ...codexSeatStatus(a.alias, Date.now(), a, paused.has(a.alias)), usage: codexUsageView(a.alias, Date.now(), codexGrantKey(a)) }))
     .sort((x, y) => x.alias.localeCompare(y.alias));
 }
 
@@ -762,6 +766,7 @@ export async function handleAdminRequest(
   const isCodexResetCredit =
     urlPath.startsWith(CODEX_ACCOUNTS_PREFIX) && urlPath.endsWith(RESET_CREDIT_SUFFIX)
     && urlPath.length > CODEX_ACCOUNTS_PREFIX.length + RESET_CREDIT_SUFFIX.length;
+  const codexPause = CODEX_PAUSE_ROUTE.exec(urlPath);
   const isCodexAccountDelete =
     !isCodexResetCredit && method === 'DELETE' && urlPath.startsWith(CODEX_ACCOUNTS_PREFIX) && urlPath.length > CODEX_ACCOUNTS_PREFIX.length;
   // Named keys (dario#1318): `/admin/keys`, `/admin/keys/<name>`,
@@ -788,6 +793,7 @@ export async function handleAdminRequest(
     urlPath === '/admin/codex/accounts' ||
     isCodexAccountDelete ||
     isCodexResetCredit ||
+    codexPause !== null ||
     isAccountDelete ||
     isKeyRotate ||
     isKeyBudget ||
@@ -820,7 +826,7 @@ export async function handleAdminRequest(
   // blanket pre-parse token here would let a single HTTP request move N
   // accounts' credentials for the price of one throttle token.
   const isMutation = urlPath === '/admin/login/start' || isAccountDelete
-    || urlPath === '/admin/codex/login/start' || isCodexAccountDelete || (isCodexResetCredit && method === 'POST')
+    || urlPath === '/admin/codex/login/start' || isCodexAccountDelete || ((isCodexResetCredit || codexPause !== null) && method === 'POST')
     || (urlPath === '/admin/keys' && method === 'POST') || isKeyRotate || isKeyBudget || isKeyEffortRoute || isKeyRevoke;
   if (isMutation) {
     const wait = deps.rateLimit?.('mutation') ?? 0;
@@ -955,6 +961,21 @@ export async function handleAdminRequest(
       // The login key the outcome carries (it names the upstream account) is internal: it is not answered.
       const { grant: _grant, ...shown } = outcome as typeof outcome & { grant?: string };
       send(res, status, { alias, ...shown, usage: codexUsageView(alias, Date.now(), codexGrantKey(account)) });
+      return true;
+    }
+    // POST /admin/codex/accounts/<alias>/pause and /resume (dario#2101)
+    if (codexPause) {
+      if (method !== 'POST') { send(res, 405, { error: 'Method not allowed (use POST)' }); return true; }
+      let alias: string;
+      try { alias = decodeURIComponent(codexPause[1]!); }
+      catch { send(res, 400, { error: 'malformed alias' }); return true; }
+      const pause = codexPause[2] === 'pause';
+      const result = await setCodexSeatPaused(alias, pause);
+      const status = result.found ? 200 : 404;
+      deps.audit?.({ action: pause ? 'account_pause' : 'account_resume', ok: result.found, status, alias, remote, engine: 'codex' });
+      send(res, status, result.found
+        ? { alias, paused: pause, changed: result.changed }
+        : { error: `no codex account "${alias}"${result.listedAs ? `: it is listed as "${result.listedAs}"` : ''}` });
       return true;
     }
     // DELETE /admin/codex/accounts/<alias>

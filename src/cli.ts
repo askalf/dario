@@ -60,7 +60,7 @@ import { grantAge, describeGrantAge } from './refresh-grant.js';
 import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS, isLoginSeatAlias } from './accounts.js';
 import { removeAccountEverywhere, type SharedRemovalResult } from './account-sync.js';
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, CodexReauthUnconfirmedError, compareCodexIdentity, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
+import { listCodexAccountAliases, pausedCodexSeats, setCodexSeatPaused, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, CodexReauthUnconfirmedError, compareCodexIdentity, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
 import { describeCodexWindow, type CodexUsageView } from './codex-usage.js';
 import { listGrokAccountAliases, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias } from './grok-accounts.js';
 import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
@@ -1513,7 +1513,7 @@ export interface LiveCodexSeat {
   alias: string;
   expiresInMs: number;
   requestCount: number;
-  status: 'ok' | 'cooling' | 'refresh-failed';
+  status: 'ok' | 'cooling' | 'refresh-failed' | 'paused';
   cooldownRemainingMs: number;
   lastRefreshError: { at: number; status: number; message: string } | null;
   /** Absent from a proxy older than this field. */
@@ -1533,7 +1533,10 @@ export function formatLiveCodexListing(accounts: readonly LiveCodexSeat[], port:
     const mins = Math.floor(Math.max(0, a.expiresInMs) / 60000);
     const expiry = a.expiresInMs > 0 ? `${mins}m` : 'expired';
     let state: string;
-    if (a.status === 'refresh-failed') {
+    if (a.status === 'paused') {
+      const why = a.lastRefreshError ? '; its last token refresh was refused' : '';
+      state = `paused: gets no request until dario codex resume ${a.alias}${why}`;
+    } else if (a.status === 'refresh-failed') {
       const e = a.lastRefreshError;
       const retry = a.refreshRetryInMs === undefined ? '' : a.refreshRetryInMs > 0 ? `, next try in ${Math.ceil(a.refreshRetryInMs / 1000)}s` : ', may try again now';
       state = `refresh-failed (${e ? `${e.status}: ${e.message}` : 'token endpoint refused'}${retry}) — sign it in again: dario codex add ${a.alias} --force-reauth`;
@@ -1981,6 +1984,7 @@ async function codex() {
       return;
     }
     const loaded = await loadAllCodexAccounts();
+    const paused = await pausedCodexSeats();
     const now = Date.now();
     console.log(`  ${aliases.length} account${aliases.length === 1 ? '' : 's'}`);
     console.log('');
@@ -1988,7 +1992,7 @@ async function codex() {
       const msLeft = Math.max(0, a.expiresAt - now);
       const mins = Math.floor(msLeft / 60000);
       const expiry = msLeft > 0 ? `${mins}m` : 'expired';
-      console.log(`    ${a.alias.padEnd(20)} token expires in ${expiry}`);
+      console.log(`    ${a.alias.padEnd(20)} token expires in ${expiry}${paused.has(a.alias) ? ', paused' : ''}`);
     }
     console.log('');
     console.log('  (what the proxy will do with each seat — cooling, refresh refused — is `dario codex list --live` on a running proxy)');
@@ -2123,8 +2127,31 @@ async function codex() {
     return;
   }
 
+  if (sub === 'pause' || sub === 'resume') {
+    const alias = args[2];
+    if (!alias) {
+      console.error('');
+      console.error(`  Usage: dario codex ${sub} <alias>`);
+      console.error('');
+      process.exit(1);
+    }
+    const result = await setCodexSeatPaused(alias, sub === 'pause');
+    if (!result.found) {
+      console.error(`[dario] No Codex account "${alias}" found.${result.listedAs ? ` It is listed as "${result.listedAs}".` : ''}`);
+      process.exit(1);
+    }
+    if (!result.changed) {
+      console.log(`[dario] Codex account "${alias}" is ${sub === 'pause' ? 'already paused' : 'not paused'}.`);
+    } else if (sub === 'pause') {
+      console.log(`[dario] Codex account "${alias}" paused. It gets no new request until \`dario codex resume ${alias}\`; its sign-in is kept.`);
+    } else {
+      console.log(`[dario] Codex account "${alias}" resumed. A running proxy uses it again from the next request.`);
+    }
+    return;
+  }
+
   console.error(`[dario] Unknown codex subcommand: ${sub}`);
-  console.error('Usage: dario codex [list|add <alias>|remove <alias>]');
+  console.error('Usage: dario codex [list|add <alias>|remove <alias>|pause <alias>|resume <alias>]');
   process.exit(1);
 }
 
@@ -2622,6 +2649,10 @@ export const FULL_HELP = `
                              completed sign-in to the same ChatGPT account.
                              A running proxy uses it on the next request.
     dario codex remove NAME  Remove a ChatGPT-subscription account.
+    dario codex pause NAME   Send the seat no request until it is resumed. Its
+                             sign-in is kept, and the pause outlives a restart.
+    dario codex resume NAME  Use a paused seat again. A running proxy sees
+                             both on its next request.
     dario add altman [NAME]  Attach a ChatGPT subscription — the same thing
                              as 'dario codex add', named by whose plan it is.
                              'dario add amodei' attaches a Claude account.

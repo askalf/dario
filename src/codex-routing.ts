@@ -1,6 +1,6 @@
 import {
-  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexKeySeat, codexStickyAliasFor, CodexCredentialsUnavailableError,
-  listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, loadCodexRouteLogin, orderCodexSeats, type CodexAccountCredentials,
+  codexAccountNeedsRefresh, codexCooldownRemainingMs, codexKeySeat, codexStickyAliasFor, CodexCredentialsUnavailableError, isCodexSeatPaused,
+  listActiveCodexAliases, loadActiveCodexAccounts, loadCodexAccount, loadCodexRouteLogin, orderCodexSeats, type CodexAccountCredentials,
 } from './codex-accounts.js';
 import { cachedCodexCatalog, carryCodexCatalog, getCodexModelSlugs, isCodexModel, prewarmCodexCatalog } from './codex-backend.js';
 import type { ModelAllows } from './claude-model.js';
@@ -59,6 +59,7 @@ async function discoverCatalog(account: CodexAccountCredentials): Promise<Catalo
 }
 
 export async function currentCodexDispatchCredentials(expected: CodexAccountCredentials): Promise<CodexAccountCredentials | null> {
+  if (await isCodexSeatPaused(expected.alias)) return null;
   const current = await loadCodexAccount(expected.alias);
   return current && sameCodexLogin(expected, current) && !codexAccountNeedsRefresh(current) ? current : null;
 }
@@ -84,7 +85,7 @@ export async function resolveCodexRoute(
   // How well a seat fits, with a seat that would be sent a name the key does not allow as no fit.
   const allowedRank = (slugs: readonly string[]): number =>
     !allows || allows(codexWireModel(model, slugs).model) ? codexModelRank(model, slugs) : 0;
-  const accounts = orderCodexSeats(await loadAllCodexAccounts());
+  const accounts = orderCodexSeats(await loadActiveCodexAccounts());
   const bound = codexStickyAliasFor(stickyKey);
   const pinned = accounts.find(({ alias }) => alias === process.env.DARIO_CODEX_ACCOUNT);
   const warmAliases = new Set(accounts.filter((seat) => cachedCodexCatalog(seat).current).map(({ alias }) => alias));
@@ -133,7 +134,7 @@ export async function resolveCodexRoute(
   const owned = seats.length > 0 && (explicit || codexModelRank(model, catalog) > 0);
   const route = { owned, catalog, bound, warmAliases, pinned: pinned !== undefined, onKeySeat: false, sole: accounts.length === 1, fromOrder: false };
   if (!owned) {
-    const aliases = await listCodexAccountAliases();
+    const aliases = await listActiveCodexAliases();
     const reread = await Promise.all(aliases.map((alias) => loadCodexAccount(alias)));
     const current = reread.filter((account) => account !== null);
     const snapshot = new Map(seats.map(({ account }) => [account.alias, account]));

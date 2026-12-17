@@ -10,7 +10,7 @@
 | `dario accounts list` / `add` / `remove` / `check <alias>` | Pool management; `add <alias> --force-reauth` signs a seat in again in place; `check` sends one pinned request per model through the running proxy (admin API on) |
 | `dario keys create <name>` / `list` / `revoke` / `rotate` | One credential per tool or script: attributed by key, optional preferred seat and model allowlist, hashes on disk ([keys.md](keys.md)) |
 | `dario backend list` / `add` / `remove` | OpenAI-compatible API-key backends |
-| `dario codex list` / `add` / `remove` | ChatGPT accounts (the long form of `dario add altman`); `add <alias> --force-reauth` signs a seat in again in place |
+| `dario codex list` / `add` / `remove` / `pause` / `resume` | ChatGPT accounts (the long form of `dario add altman`); `add <alias> --force-reauth` signs a seat in again in place; `pause <alias>` sends a seat no request until `resume <alias>` ([pausing a ChatGPT seat](pool-keys-and-analytics.md#pausing-a-chatgpt-seat)) |
 | `dario add grok [NAME]` · `dario grok list` / `remove` | A Grok subscription, served on `/v1/chat/completions` ([grok.md](grok.md)) |
 | `dario add antigravity [NAME] --accept-risk` · `dario antigravity list` / `remove` | An Antigravity account, against Google's terms; without `--accept-risk` the command prints the warning and stops ([antigravity.md](antigravity.md)) |
 | `dario usage` · `dario compare` · `dario config` · `dario status` | Lifetime API-equivalent spend + burn rate for the last hour (`--card` writes the share card, `--by-key` splits it per key, `--statusline` prints each provider's lead seat, with its windows and pace, as one line) · read the shadow-compare log · effective config, redacted · token health |
