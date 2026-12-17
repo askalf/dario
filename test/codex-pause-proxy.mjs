@@ -264,7 +264,7 @@ header('a seat paused while its sign-in is refreshed is not sent the retry');
   check('alpha is paused while its refresh is out', p.status === 200 && p.body.changed === true, JSON.stringify(p));
   hold.release();
   const got = await pending;
-  check('the follow-up reached alpha once, before the pause, and not again', got.endsWith(' alpha') && !got.startsWith('200'), got);
+  check('the follow-up reached alpha once, before the pause, and is answered 503', got === '503 alpha', got);
   check('and the answer says the seat is paused', /seat alpha is paused/.test(last.text), last.text);
   await admin('alpha', 'resume');
   accounts.clearCodexDecline('alpha');
@@ -312,20 +312,19 @@ header('removing a paused seat takes the mark with it');
   check('and its mark', !(await readdir(seatsDir)).includes('alpha.paused'), (await readdir(seatsDir)).join());
   await writeSeat('alpha');
   await is('a seat stored under the name again is in use', 'alpha', ask());
-  // A mark that cannot be removed (here a directory) fails the removal and leaves the seat.
-  await mkdir(join(seatsDir, 'charlie.paused'));
-  const stuck = await cli('codex', 'remove', 'charlie');
-  check('a mark that cannot be removed fails the removal', stuck.code === 1, stuck.out);
-  check('and leaves the seat stored', (await readdir(seatsDir)).includes('charlie.json'));
-  await rm(join(seatsDir, 'charlie.paused'), { recursive: true });
-  // A login file that cannot be moved aside (here a directory is in the way) fails the removal of
-  // a paused seat, and the seat stays paused.
-  await admin('charlie', 'pause');
-  await mkdir(join(seatsDir, 'charlie.json.removing', 'x'), { recursive: true });
-  const held = await cli('codex', 'remove', 'charlie');
-  check('a login file that cannot be moved aside fails the removal', held.code === 1, held.out);
-  check('and the seat stays paused', (await statuses()).charlie === 'paused', JSON.stringify(await statuses()));
-  await rm(join(seatsDir, 'charlie.json.removing'), { recursive: true });
+}
+
+header('a mark left behind does not pause the next login under the name');
+{
+  await writeFile(join(seatsDir, 'delta.paused'), '');
+  const creds = JSON.parse(await readFile(seatFile('charlie'), 'utf8'));
+  await accounts.saveCodexAccount({ ...creds, alias: 'delta' });
+  check('the mark is cleared as the login is stored', !(await readdir(seatsDir)).includes('delta.paused'), (await readdir(seatsDir)).join());
+  check('and the seat is in use', (await statuses()).delta === 'ok', JSON.stringify(await statuses()));
+  const again = await cli('codex', 'pause', 'delta');
+  check('a seat that is stored already keeps its pause when its login is written again', again.code === 0
+    && (await accounts.saveCodexAccount({ ...creds, alias: 'delta' }), (await statuses()).delta === 'paused'), JSON.stringify(await statuses()));
+  check('and it can be removed', (await cli('codex', 'remove', 'delta')).code === 0);
 }
 
 await backend._codexBackgroundListReadsSettled();

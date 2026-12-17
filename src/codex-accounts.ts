@@ -13,7 +13,7 @@
  * own (codex-account-sync.ts). The only thing that shares with accounts.ts is
  * how two records order: credentialsAreNewer and grantedAfter.
  */
-import { access, readFile, mkdir, readdir, rename, unlink } from 'node:fs/promises';
+import { access, readFile, mkdir, readdir, unlink } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -86,30 +86,14 @@ export async function isCodexSeatPaused(alias: string): Promise<boolean> {
 }
 
 /**
- * Remove a seat's pause mark before the seat itself: a mark left behind would pause the next
- * login stored under the alias. Only a mark that is not there is fine; any other failure throws.
+ * A pause belongs to the login it was set on. A seat file is removed before its mark, so a removal
+ * that fails leaves the seat paused; a mark that outlives its seat is cleared when a login is next
+ * stored under the alias with no file there (writeCodexFile), so that login does not start paused.
  */
 async function unlinkPausedMark(seatPath: string): Promise<void> {
   await unlink(pausedMarkPath(seatPath)).catch((err: NodeJS.ErrnoException) => {
     if (err.code !== 'ENOENT') throw err;
   });
-}
-
-/**
- * Remove a seat file and its pause mark. The file is moved out of the seat names first (a name
- * that does not end in `.json` is not a seat), so a paused seat stays paused until it is gone;
- * if the mark cannot be removed, the file is moved back and the seat is as it was.
- */
-async function removeSeatFiles(seatPath: string): Promise<void> {
-  const staged = `${seatPath}.removing`;
-  await rename(seatPath, staged);
-  try {
-    await unlinkPausedMark(seatPath);
-  } catch (err) {
-    await rename(staged, seatPath);
-    throw err;
-  }
-  await unlink(staged);
 }
 
 let pausedAtLastRead: ReadonlySet<string> = new Set();
@@ -277,6 +261,8 @@ function lockedCodexWrite<T>(alias: string, path: string, fn: () => Promise<T>):
 
 async function writeCodexFile(path: string, creds: CodexAccountCredentials): Promise<void> {
   await ensureDir();
+  // A new seat under this alias: a pause left by a removed one is not its own.
+  if (!(await access(path).then(() => true, () => false))) await unlinkPausedMark(path);
   await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
   // An account stored in THIS process (`dario codex add` in a running admin
   // path, the shared registry, or a test) must not be hidden by a negative
@@ -305,7 +291,8 @@ export async function removeCodexAccount(alias: string): Promise<boolean> {
   if (!path) return false;
   return lockedCodexWrite(alias, path, async () => {
     try {
-      await removeSeatFiles(path);
+      await unlink(path);
+      await unlinkPausedMark(path).catch(() => { /* cleared when a login is next stored here */ });
       localCodexRemovals.set(alias, Date.now());
       refreshFailures.delete(alias);
       return true;
@@ -354,7 +341,8 @@ export async function removeSharedCodexAccount(alias: string, removedAt: number)
     const current = await loadCodexAccount(alias);
     if (!current || grantedAfter(current, removedAt)) return false;
     try {
-      await removeSeatFiles(path);
+      await unlink(path);
+      await unlinkPausedMark(path).catch(() => { /* cleared when a login is next stored here */ });
       refreshFailures.delete(alias);
       return true;
     } catch {
