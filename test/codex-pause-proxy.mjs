@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +16,7 @@ import { isolateProxyEnv, refuseOutboundFetch } from './helpers/offline-proxy.mj
 isolateProxyEnv();
 
 let pass = 0, fail = 0;
+const require = createRequire(import.meta.url);
 const check = (name, cond, detail) => {
   if (cond) { console.log(`  OK ${name}`); pass++; }
   else { console.log(`  FAIL ${name}${detail !== undefined ? ' :: ' + detail : ''}`); fail++; }
@@ -325,6 +327,20 @@ header('a mark left behind does not pause the next login under the name');
   check('a seat that is stored already keeps its pause when its login is written again', again.code === 0
     && (await accounts.saveCodexAccount({ ...creds, alias: 'delta' }), (await statuses()).delta === 'paused'), JSON.stringify(await statuses()));
   check('and it can be removed', (await cli('codex', 'remove', 'delta')).code === 0);
+  // A paused seat whose file lookup fails for a reason other than "not there" (an EIO).
+  await cli('codex', 'pause', 'charlie');
+  const fsp = require('node:fs/promises');
+  const realAccess = fsp.access;
+  fsp.access = (p, ...rest) => String(p).endsWith('charlie.json')
+    ? Promise.reject(Object.assign(new Error('i/o error'), { code: 'EIO' }))
+    : realAccess(p, ...rest);
+  syncBuiltinESMExports();
+  const failed = await accounts.saveCodexAccount(creds).then(() => null, (err) => err.code);
+  fsp.access = realAccess;
+  syncBuiltinESMExports();
+  check('a login rewrite whose lookup fails stops', failed === 'EIO', String(failed));
+  check('and the seat keeps its pause', (await statuses()).charlie === 'paused', JSON.stringify(await statuses()));
+  await cli('codex', 'resume', 'charlie');
 }
 
 await backend._codexBackgroundListReadsSettled();

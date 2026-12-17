@@ -261,8 +261,13 @@ function lockedCodexWrite<T>(alias: string, path: string, fn: () => Promise<T>):
 
 async function writeCodexFile(path: string, creds: CodexAccountCredentials): Promise<void> {
   await ensureDir();
-  // A new seat under this alias: a pause left by a removed one is not its own.
-  if (!(await access(path).then(() => true, () => false))) await unlinkPausedMark(path);
+  // A new seat under this alias: a pause left by a removed one is not its own. Only a file that is
+  // not there makes it new; any other failed lookup stops the write with the pause kept.
+  const stored = await access(path).then(() => true, (err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  });
+  if (!stored) await unlinkPausedMark(path);
   await durableWriteFile(path, JSON.stringify(creds, null, 2), 0o600);
   // An account stored in THIS process (`dario codex add` in a running admin
   // path, the shared registry, or a test) must not be hidden by a negative
