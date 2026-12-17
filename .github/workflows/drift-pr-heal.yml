@@ -22,6 +22,12 @@ name: Drift PR heal (conflict + version collision)
 # rule that already exists, renumber above the tip, and push. The PR then arms
 # and releases through the normal path.
 #
+# It also clears a PR that is neither stale nor in conflict but has notes left to
+# fold. The merge sweep merges master into an approved PR that is only behind,
+# and the notes master gained since the PR was drafted come with it. The PR is a
+# release, so check-changelog.mjs fails it until they are in its section, and no
+# merge state shows that (scripts/notes-to-fold.mjs).
+#
 # SCOPE. Drift-bot branches only. It pushes to branches, so it must never be
 # able to touch a human's PR, and the branch-prefix filter is the only thing
 # standing between those two facts — keep it in step with auto-merge-sweep.yml.
@@ -135,11 +141,35 @@ jobs:
                    | select(.headRefName | startswith("bot/cc-drift-")
                             or startswith("bot/template-label-")
                             or startswith("bot/template-rebake-"))]' <<< "$all")
+          # The PRs in neither state below whose release would leave notes behind: the
+          # fold in the loop is what clears them. Read with master's scripts, before
+          # any candidate branch is checked out. One that cannot be read is left to the
+          # next run and holds up no other.
+          with_notes='[]'
+          current=$(jq -c '[.[]
+                   | select(.isDraft == false)
+                   | select(.mergeStateStatus != "DIRTY" and .mergeStateStatus != "BEHIND")]' <<< "$drift")
+          for j in $(seq 0 $(( $(jq 'length' <<< "$current") - 1 ))); do
+            n=$(jq -r ".[$j].number" <<< "$current")
+            h=$(jq -r ".[$j].headRefName" <<< "$current")
+            oid=$(jq -r ".[$j].headRefOid" <<< "$current")
+            b=$(jq -r ".[$j].baseRefName" <<< "$current")
+            if ! git fetch -q origin "+refs/heads/$h:refs/remotes/origin/$h" "+refs/heads/$b:refs/remotes/origin/$b" \
+               || ! left=$(node scripts/notes-to-fold.mjs "refs/remotes/origin/$b" "$oid"); then
+              echo "#$n: its notes could not be read; the next run reads them again"
+              continue
+            fi
+            if [ -n "$left" ]; then
+              echo "#$n is up to date but its release would leave notes behind: $left"
+              with_notes=$(jq -c --argjson n "$n" '. + [$n]' <<< "$with_notes")
+            fi
+          done
           # DIRTY = conflicting, BEHIND = base moved under a strict up-to-date
           # policy. Both are states no other job clears.
-          candidates=$(jq -c '[.[]
+          candidates=$(jq -c --argjson notes "$with_notes" '[.[]
                    | select(.isDraft == false)
-                   | select(.mergeStateStatus == "DIRTY" or .mergeStateStatus == "BEHIND")]' <<< "$drift")
+                   | select(.mergeStateStatus == "DIRTY" or .mergeStateStatus == "BEHIND"
+                            or (.number as $n | any($notes[]; . == $n)))]' <<< "$drift")
 
           count=$(printf '%s' "$candidates" | jq 'length')
           echo "Stuck drift-bot PRs: $count"

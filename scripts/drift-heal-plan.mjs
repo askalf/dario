@@ -23,8 +23,8 @@
 // a drift PR opened after the workflow's last read of the PR list, and a drift branch pushed or
 // moved after its last read of origin, in the moments before the push. Redline then drops that
 // review and reads the new head, one round later. A sibling that took the pushed version keeps it
-// until one of the two becomes a candidate again (conflicting or behind its base), when a later run
-// renumbers it; while both stay up to date, the version gate refuses to arm the second.
+// until one of the two becomes a candidate again (conflicting, behind its base or with notes left to
+// fold), when a later run renumbers it; while both stay up to date, the version gate refuses to arm the second.
 //
 // CLI. The workflow copies this file and _drift-patch-helpers.mjs out of the checkout before its
 // loop, since each candidate branch is checked out in turn and may predate them.
