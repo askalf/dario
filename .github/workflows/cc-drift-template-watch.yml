@@ -90,6 +90,16 @@ jobs:
     runs-on: [self-hosted, dario-build]
     timeout-minutes: 15
     steps:
+      # A re-run keeps its run number, and the prompt shape counts below go from
+      # one run number to the next. A re-run would take up a count that a later
+      # capture has ended, and what it captured itself would reach no later run.
+      # A new run does the same work.
+      - name: Refuse a re-run
+        if: github.run_attempt != '1'
+        run: |
+          echo "::error title=not re-run::dispatch this workflow again instead of re-running it: its prompt shape counts follow the run number, which a re-run keeps"
+          exit 1
+
       - uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
 
       - name: Set up Node
@@ -193,6 +203,25 @@ jobs:
             echo "::warning::canonical $CANON missing (is the canonical dario down?); proceeding as-is"
           fi
 
+      # How many captures in a row each family's prompt has been a known shape
+      # the bundle does not hold (scripts/_shape-runs.mjs), whichever runner
+      # counted them. Taken from the run numbered right before this one and
+      # from no older one: a run whose counts were not saved may have ended a
+      # count, and an older file would carry it on. So there is no restore-keys
+      # prefix, a file left in the runner's workspace is removed, and with
+      # nothing saved by that run counting starts again.
+      - name: Name the previous run's prompt shape counts
+        id: shape_runs
+        run: |
+          rm -f shape-runs.json
+          echo "previous=watch-run-$((GITHUB_RUN_NUMBER - 1))-prompt-shapes" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the prompt shape counts
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: shape-runs.json
+          key: ${{ steps.shape_runs.outputs.previous }}
+
       - name: Run drift check
         id: check
         # Exit codes from capture-and-bake.mjs --check:
@@ -220,7 +249,7 @@ jobs:
         # docs/drift-monitor.md.
         run: |
           set +e
-          node scripts/capture-and-bake.mjs --check 2> drift-output.txt
+          node scripts/capture-and-bake.mjs --check --shape-runs=shape-runs.json 2> drift-output.txt
           code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
 
@@ -258,7 +287,9 @@ jobs:
         # without a version change, so an open rebake PR can stop matching
         # live. One older than STALE_AFTER_HOURS is checked against live with
         # its own bundle as the baseline, so that a prompt shape the bundle
-        # already knows as an A/B arm is not read as drift.
+        # already knows as an A/B arm is not read as drift. These checks count
+        # no prompt shapes, and what they capture can be a prompt that ends a
+        # count, so the counts are emptied when they run.
         #
         # A PR is closed only when two captures in a row report drift and
         # neither is the dario#881 residue: a single capture can be an A/B arm
@@ -303,6 +334,7 @@ jobs:
           pr_checks=()
           residue=false
           if [ "$age_hours" -ge "$STALE_AFTER_HOURS" ]; then
+            echo '{}' > shape-runs.json
             # The check reads the bundle from the working tree, so the PR's
             # bundle is put there for the duration and master's is put back on
             # any exit. The first check's summary belongs to the drift issue,
@@ -447,8 +479,10 @@ jobs:
             exit 0
           fi
 
-          # Run the real bake. Writes src/cc-template-data.json.
-          node scripts/capture-and-bake.mjs
+          # Run the real bake. Writes src/cc-template-data.json. Its capture
+          # counts like the check's, so a prompt the check found to have
+          # returned is stored only when this capture is that prompt too.
+          node scripts/capture-and-bake.mjs --shape-runs=shape-runs.json
 
           # dario#881 tripwire, second read. The bake above is a SEPARATE live
           # capture from the --check one, and the anomaly is intermittent, so
@@ -716,6 +750,15 @@ jobs:
             echo "pr_number=$pr_number"
             echo "skipped=false"
           } >> "$GITHUB_OUTPUT"
+
+      # After the bake, so its capture is counted too. Only when every step so
+      # far worked: a bake that died may have captured a prompt that ends a
+      # count and not written it down. The next run then counts from nothing.
+      - name: Save the prompt shape counts
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: shape-runs.json
+          key: watch-run-${{ github.run_number }}-prompt-shapes
 
       - name: Label-sync + open PR
         # On LABEL-only drift (exit 3): the live capture's wire shape matches

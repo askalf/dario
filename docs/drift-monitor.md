@@ -73,6 +73,8 @@ string, `_version` / `_supportedMaxTested` labels). It flags **shape** drift in:
   describe the capture)
 - **anthropic_beta** header values added or removed
 - **system_prompt** content (any character delta)
+- a model family's own system prompt, with the exception described under
+  [Prompts seen before](#prompts-seen-before)
 - **body_field_order** (top-level JSON key order)
 - **header_order**
 - **agent_identity** content
@@ -98,6 +100,30 @@ That exact sequence reached the ship gate on 2026-07-02 (PR #632: runner CC at
 `_version` and exits 1 with an update-the-runner message when the binary is
 older. A *deliberate* downgrade bake (an upstream CC release gets pulled and
 the bundle must go backward) bypasses it with `--allow-older-cc`.
+
+### Prompts seen before
+
+Claude Code can serve one model two prompts in turn. Re-baking onto whichever
+one a capture happened to get would cut a release on every swap, so the bundle
+remembers every prompt it has seen per family (`_variantShapeHashes`), and a
+capture of one it knows but does not hold is not drift.
+
+Claude Code also takes text out of a prompt again for good, and that goes back
+to a prompt the bundle knows. The watcher tells the two apart by counting
+captures in a row. When 78 in a row (`KNOWN_SHAPE_RETURN_CAPTURES`, about three
+days of runs) are one known prompt, `--check` reports it as drift and the bake
+stores it. A capture of any other prompt ends the count. When the check works
+but one family's capture fails, that family's count stays as it was. While a
+rebake PR has been open for two hours or more, each run also checks that PR's
+bundle. Those captures are not counted, so such a run empties every count.
+
+The counts live in `shape-runs.json`, which the workflow keeps in the Actions
+cache and passes as `--shape-runs=FILE`. A run takes them only from the run
+numbered right before it. If that one saved none (it failed, it was still going,
+or the save was lost), counting starts again, because it may have captured
+another prompt. A re-run keeps its run number, so the workflow refuses one:
+dispatch it again instead. Without the flag nothing is counted, so a `--check`
+by hand reports a known prompt as no drift.
 
 ### Exit 2 vs exit 3: why the split, and what each needs to merge
 

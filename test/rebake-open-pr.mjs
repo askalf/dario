@@ -119,6 +119,8 @@ const forks = (hoursAgo) => ({ number: 40, headRefName: PR_BRANCH, url: 'https:/
 
 let n = 0;
 const MASTER_LABEL = '2.1.300\n';
+// The prompt shape counts as the check against master left them.
+const COUNTS = '{"fable":{"hash":"aa","captures":40}}\n';
 /**
  * Run the step in a fresh clone of origin, with what the check against master
  * left behind: its drift summary, and its label target when it exited 3, which
@@ -135,6 +137,7 @@ function runStep({ prs = [], codes = '', residue = '', signal = '', masterCheck 
   for (const f of ['rebake-pr-action.mjs', 'drift-report.mjs', '_cc-release.mjs']) copyFileSync(join(REPO, 'scripts', f), join(work, 'scripts', f));
   writeFileSync(join(work, 'drift-summary.md'), 'MASTER SUMMARY\n');
   if (masterCheck === '3') writeFileSync(join(work, 'label-target.txt'), MASTER_LABEL);
+  writeFileSync(join(work, 'shape-runs.json'), COUNTS);
   writeFileSync(join(stub, 'step.sh'), SCRIPT);
   const output = join(stub, 'output');
   writeFileSync(output, '');
@@ -171,6 +174,7 @@ function runStep({ prs = [], codes = '', residue = '', signal = '', masterCheck 
     bundle: read('src/cc-template-data.json'),
     summary: read('drift-summary.md'),
     label: read('label-target.txt'),
+    counts: read('shape-runs.json'),
     left: ['pr-bundle.json', 'drift-summary.keep', 'label-target.keep'].filter((f) => existsSync(join(work, f))),
     clean: git(work, 'status', '--porcelain', '--', 'src').trim() === '',
   };
@@ -267,6 +271,24 @@ header('the label target of the check against master');
   check('the same when live matched master', clean.label === null && restored(clean), JSON.stringify({ label: clean.label, left: clean.left }));
   const cancelled = runStep({ prs: [ours(5)], codes: '3', signal: '1', masterCheck: '3' });
   check('master\'s target is back when the step is ended during that check', cancelled.status !== 0 && cancelled.label === MASTER_LABEL && restored(cancelled), `${cancelled.status} ${JSON.stringify({ label: cancelled.label, left: cancelled.left })}`);
+}
+
+// What a check of the PR's bundle captured is not counted, and it can be a
+// prompt that ends a count.
+header('the prompt shape counts');
+{
+  for (const [what, opts, times] of [
+    ['a PR that matches live', { codes: '0' }, 1],
+    ['a PR that has drifted', { codes: '2,2' }, 2],
+    ['a check of the PR that could not run', { codes: '1' }, 1],
+  ]) {
+    const r = runStep({ prs: [ours(5)], ...opts });
+    check(`emptied after ${what}`, sawPrBundle(r, times) && r.counts === '{}\n', JSON.stringify(r.counts));
+  }
+  const young = runStep({ prs: [ours(Number(STALE_AFTER_HOURS) - 1)] });
+  check('kept when the PR is too young to be checked', young.captures.length === 0 && young.counts === COUNTS, JSON.stringify(young.counts));
+  const none = runStep({});
+  check('kept with no open rebake PR', none.captures.length === 0 && none.counts === COUNTS, JSON.stringify(none.counts));
 }
 
 header('the step ended by a signal while it checks the PR');
