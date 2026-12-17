@@ -6425,7 +6425,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               }
               if (!takeCodexApiFallbackSlot()) {
                 console.log(`[dario] #${codexReq} every codex seat declined and the API fallback's ${codexApiFallbackCap()} requests for today are spent`);
-                writeAllProvidersRateLimited(['codex']);
+                writeAllProvidersRateLimited(['codex'], codexCooling);
                 return;
               }
               console.log(`[dario] #${codexReq} every codex seat declined -> ${apiFallback.alias} (${apiKeySeatBase(apiFallback)}) as ${rawModel}, ${codexApiFallbackUsedToday()} of ${codexApiFallbackCap()} today`);

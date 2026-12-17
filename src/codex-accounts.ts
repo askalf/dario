@@ -1265,7 +1265,8 @@ export function previewCodexSeat<T extends { alias: string; idToken?: string; gr
   now: number = Date.now(),
 ): string | null {
   const pinned = process.env.DARIO_CODEX_ACCOUNT;
-  if (pinned && seats.some((c) => c.alias === pinned)) return pinned;
+  // A pin held at a hard floor is passed over, as a pick passes over it.
+  if (pinned && seats.some((c) => c.alias === pinned) && !codexSeatHeldAtFloor(pinned)) return pinned;
   return newConversationCodexSeat(seats, now)?.alias ?? null;
 }
 
@@ -1442,7 +1443,9 @@ export async function selectCodexAccountExcluding(
  * window is not cooling, so "all cooled" is false on the next decline anyway.
  */
 export function allAliasesCooled(aliases: readonly string[]): boolean {
-  return aliases.length > 0 && aliases.every((a) => codexSeatCooled(a));
+  // Declines only. A seat held at a hard floor does not count: the provider cool-down this decides is cleared
+  // by a seat serving, not by a reset or a reading, so a hold here would keep a seat back after its floor lifts.
+  return aliases.length > 0 && aliases.every((a) => codexCooldowns.isCooled(a));
 }
 
 export async function allCodexAccountsCooled(): Promise<boolean> {

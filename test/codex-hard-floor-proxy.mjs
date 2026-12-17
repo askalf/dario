@@ -27,7 +27,8 @@ const MODEL = 'gpt-target';
 const KEY = 'root-secret-for-the-test';
 const SEATS = ['alpha', 'bravo', 'charlie'];
 
-const state = { seen: [], n: 0 };
+// decline: seats that answer 429. onModels: called with the seat whose model list is read.
+const state = { seen: [], n: 0, decline: new Set(), onModels: null };
 const idTokenFor = (alias) => `x.${Buffer.from(JSON.stringify({ sub: `user-${alias}`, 'https://api.openai.com/auth': { chatgpt_account_id: `acct-${alias}` } })).toString('base64url')}.y`;
 const codexStub = createServer((req, res) => {
   const alias = /codex-at-([a-z]+)/.exec(req.headers.authorization ?? '')?.[1] ?? null;
@@ -35,11 +36,18 @@ const codexStub = createServer((req, res) => {
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(body));
   };
-  if (req.url.startsWith('/models')) return json(200, { models: [{ slug: MODEL, visibility: 'list' }] });
+  if (req.url.startsWith('/models')) {
+    state.onModels?.(alias);
+    return json(200, { models: [{ slug: MODEL, visibility: 'list' }] });
+  }
   if (!req.url.startsWith('/responses')) return res.writeHead(404).end();
   req.resume();
   req.on('end', () => {
     state.seen.push(alias);
+    if (state.decline.has(alias)) {
+      res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '600' });
+      return res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'usage limit reached' } }));
+    }
     const id = `resp_${alias}_${++state.n}`;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     res.write(`data: ${JSON.stringify({ type: 'response.created', response: { id } })}\n\n`);
@@ -208,8 +216,8 @@ header('with every seat held nothing is sent');
 
 header('a held seat is back once its reading is above the floor');
 {
-  reading('alpha', 50, { resetAt: Date.now() - 1000 });
-  await is('a window that has reset frees it', 'alpha', ask());
+  reading('alpha', 95, { resetAt: Date.now() - 1000 });
+  await is('a window that has reset frees it, its last reading still under the floor', 'alpha', ask());
   await is('and a conversation that left it can come back', 'alpha', ask(bound));
 }
 
@@ -236,6 +244,46 @@ header('a sole seat held at the floor is not asked');
   for (const alias of ['bravo', 'charlie', 'delta']) check(`${alias} is paused`, (await cli('codex', 'pause', alias)).code === 0);
   await is('the only seat is not sent the request', '429', ask());
   for (const alias of ['bravo', 'charlie', 'delta']) await cli('codex', 'resume', alias);
+}
+
+header('a pin that reaches its floor while its route is made is passed over');
+{
+  reading('alpha', 20);
+  // A seat whose model list is not read yet: the route reads it, and the stub puts the seat at its floor then.
+  await writeFile(join(seatsDir, 'echo.json'), JSON.stringify({
+    alias: 'echo', accessToken: 'codex-at-echo', refreshToken: 'codex-rt-echo', expiresAt: LATER, grantedAt,
+    idToken: idTokenFor('echo'),
+  }));
+  let listed = false;
+  state.onModels = (alias) => { if (alias === 'echo') { listed = true; reading('echo', 95); } };
+  process.env.DARIO_CODEX_ACCOUNT = 'echo';
+  const got = await ask();
+  state.onModels = null;
+  check('the pin\'s list was read while its route was made', listed);
+  check('the pool serves instead', last.status === 200 && got !== '' && !got.includes('echo'), got);
+  const lead = async () => (await (await fetch(`${base}/usage`, { headers: auth })).json()).summary?.codex?.lead;
+  const held = await lead();
+  check('the usage report does not name the held pin as the lead', held !== 'echo' && held != null, String(held));
+  process.env.DARIO_CODEX_ACCOUNT = 'alpha';
+  const open = await lead();
+  check('a pin that is not held still leads', open === 'alpha', String(open));
+  delete process.env.DARIO_CODEX_ACCOUNT;
+  await rm(join(seatsDir, 'echo.json'));
+}
+
+header('a seat that declines while the others are held does not cool the whole pool');
+{
+  reading('alpha', 20);
+  reading('charlie', 95);
+  reading('delta', 95);
+  state.decline.add('alpha');
+  await is('the 429 goes back to the client', '429 alpha', ask());
+  // The decline is filed just after the answer; a later request sees whatever it wrote.
+  await new Promise((r) => setTimeout(r, 500));
+  reading('charlie', 95, { resetAt: Date.now() - 1000 });
+  await is('a seat whose window resets serves at once', 'charlie', ask());
+  await is('as it does a Claude request that falls back', 'charlie', ask(opening(), { model: 'claude-sonnet-5' }));
+  state.decline.clear();
 }
 
 await backend._codexBackgroundListReadsSettled();
