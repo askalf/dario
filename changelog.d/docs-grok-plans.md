@@ -1,1 +1,0 @@
-- **The Grok sign-in names the plans it works with.** `dario add grok`, the CLI help and the docs now say a paid Grok plan, Plus or higher, instead of "SuperGrok or X Premium". The docs say what xAI answers when the account approved at sign-in holds no plan (#1959).
