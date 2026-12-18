@@ -2454,7 +2454,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // /wham/usage (no model call) at most once per DARIO_CODEX_USAGE_POLL_MS.
   setCodexRouting({ strategy: poolStrategy, floor: pool.headroomFloor, overrides, hardFloor: opts.poolHeadroomFloorMode === 'hard' });
   if (opts.poolHeadroomFloorMode === 'hard') {
-    console.log('[dario] ChatGPT seats stop at the headroom floor: a seat at or under it is held as if cooling until its window resets.');
+    console.log('[dario] ChatGPT seats stop at the headroom floor: a seat at or under it is held as if cooling until a fresh reading shows it above the floor or its window resets.');
   }
   const codexUsagePollMs = resolveCodexUsagePollMs(process.env['DARIO_CODEX_USAGE_POLL_MS']);
   let codexUsageTimer: NodeJS.Timeout | null = null;

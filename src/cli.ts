@@ -614,6 +614,10 @@ async function proxy() {
   // --pool-headroom-floor-mode=soft|hard: whether seats stop at the floor, Claude and ChatGPT
   // seats alike (dario#2121). Flag > env > file. An invalid flag aborts startup; an invalid env
   // value warns and leaves the mode unset, and still hides the config file's.
+  if (args.includes('--pool-headroom-floor-mode')) {
+    console.error('[dario] --pool-headroom-floor-mode needs a value: --pool-headroom-floor-mode=soft or --pool-headroom-floor-mode=hard.');
+    process.exit(1);
+  }
   const floorModeFlag = '--pool-headroom-floor-mode=';
   const poolHeadroomFloorModeFromFlag = args.find((a) => a.startsWith(floorModeFlag))?.slice(floorModeFlag.length);
   if (poolHeadroomFloorModeFromFlag !== undefined && parsePoolHeadroomFloorMode(poolHeadroomFloorModeFromFlag) === null) {

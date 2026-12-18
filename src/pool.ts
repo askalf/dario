@@ -2136,13 +2136,8 @@ export class AccountPool {
   /** Whether a preferred (but not pinned) seat may bypass normal pool ordering. */
   canPrefer(account: PoolAccount, now = Date.now(), family?: string | null): boolean {
     if (!isAccountEligible(account, now, family)) return false;
-    if (!this.hardHeadroomFloor) {
-      // Under an explicit soft floor a preferred seat at or under it serves only while no seat is above it.
-      return !this.explicitFloor
-        || isAbovePoolFloors(account.rateLimit, family, this.headroomFloors, now)
-        || ![...this.accounts.values()].some(a =>
-          isAccountEligible(a, now, family) && isAbovePoolFloors(a.rateLimit, family, this.headroomFloors, now));
-    }
+    // Under an explicit soft floor a preferred seat at or under it gives way to the pool's own pick.
+    if (!this.hardHeadroomFloor) return !this.explicitFloor || isAbovePoolFloors(account.rateLimit, family, this.headroomFloors, now);
     if (isAbovePoolFloors(account.rateLimit, family, this.headroomFloors, now)) return true;
     // A stale below-floor reading needs one probe to refresh it; a reading
     // with a known future reset remains hard-parked until that reset.

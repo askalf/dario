@@ -92,8 +92,18 @@ header('soft: while a seat is above the floor, the floor works as a hard one');
   addAccount(pool, 'b-spill', 0.5);
   check('fill-first spills at the soft floor', pool.select()?.alias === 'b-spill');
   check('a preferred seat under it gives way while another seat is above it', pool.canPrefer(pool.get('a-main')) === false);
-  setUtil(pool, 'b-spill', 0.9);
-  check('with no seat above it, the preferred seat may serve', pool.canPrefer(pool.get('a-main')) === true);
+  check('a preferred seat above it may serve', pool.canPrefer(pool.get('b-spill')) === true);
+
+  // A named key prefers the seat closest to empty while every seat is under the floor.
+  const named = new AccountPool('headroom', 0.2, {}, 'soft');
+  addAccount(named, 'a-preferred', 0.95);   // 5% left
+  addAccount(named, 'b-peer', 0.85);        // 15% left
+  check('with every seat under it, a preferred seat with less headroom gives way', named.canPrefer(named.get('a-preferred')) === false);
+  check('and the pool serves the seat with the most headroom', named.select()?.alias === 'b-peer');
+  const implicit = new AccountPool('headroom', undefined, {}, 'soft');
+  addAccount(implicit, 'a-preferred', 0.99);
+  addAccount(implicit, 'b-peer', 0.5);
+  check('under the implicit 2% a preferred seat still serves as before', implicit.canPrefer(implicit.get('a-preferred')) === true);
 
   // Below one floor but first by headroom: 100% / 29% left against floors of 10% / 30%,
   // beside a seat with 15% / 40% left that clears both.
@@ -184,6 +194,10 @@ header('dario proxy startup');
   check('an invalid env value warns and startup goes on',
     (badEnv.out + badEnv.err).includes(ENV_WARNING) && reachedHostGuard(badEnv), `${badEnv.code} ${badEnv.err.slice(0, 300)}`);
 
+  const bare = await runProxy({}, ['--pool-headroom-floor-mode']);
+  check('the flag with no value stops startup', bare.code === 1 && bare.err.includes('--pool-headroom-floor-mode needs a value')
+    && !reachedHostGuard(bare), `${bare.code} ${bare.err.slice(0, 300)}`);
+
   const doubled = await runProxy({}, ['--pool-headroom-floor-mode=soft=hard']);
   check('a value with a second equals sign is refused whole',
     doubled.code === 1 && doubled.err.includes('Invalid --pool-headroom-floor-mode "soft=hard"') && !reachedHostGuard(doubled),
@@ -195,7 +209,8 @@ header('dario proxy startup');
 
   // The runs above stop at the host guard, before startProxy: check the call carries the mode.
   const cliSource = readFileSync(new URL('../src/cli.ts', import.meta.url), 'utf8');
-  check('the CLI passes the resolved mode to startProxy', /await startProxy\(\{[^}]*\bpoolHeadroomFloorMode\b[^}]*\}\)/.test(cliSource));
+  // Shorthand only: `poolHeadroomFloorMode: undefined` would drop the resolved mode.
+  check('the CLI passes the resolved mode to startProxy', /await startProxy\(\{[^}]*,\s*poolHeadroomFloorMode\s*,[^}]*\}\)/.test(cliSource));
 }
 
 header('the proxy under soft sends a below-floor request upstream');
