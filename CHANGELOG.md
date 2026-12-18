@@ -14,7 +14,7 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
-## [6.31.8] - 2026-12-18
+## [6.32.0] - 2026-12-18
 
 - **The Grok sign-in names the plans it works with.** `dario add grok`, the CLI help and the docs now say a paid Grok plan, Plus or higher, instead of "SuperGrok or X Premium". The docs say what xAI answers when the account approved at sign-in holds no plan (#1959).
 - **Grok requests reach xAI's prompt cache more often.** dario now sends `x-grok-conv-id` on the Grok route: the client's own when it sends one, otherwise a hash of how the conversation starts, so xAI can send the later turns of a conversation to the server holding its cached prompt. A request with no id of its own and no non-empty `messages` list is sent without one, and a client's `prompt_cache_key` in the body takes precedence over the header at xAI. The Grok docs now list the models a Plus plan served in testing and how to turn off the model's thinking on `grok-4.3` (#1959).
