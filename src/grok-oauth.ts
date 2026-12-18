@@ -1,6 +1,6 @@
 /**
  * xAI Grok OAuth primitives: the device-code sign-in for a Grok subscription
- * (SuperGrok or X Premium) and the token refresh.
+ * (a paid Grok plan, Plus or higher) and the token refresh.
  *
  * Standalone, like codex-oauth.ts. The client id is the Grok CLI's public one,
  * the value OpenCode and Kilo Code (the two tools xAI announced a subscription

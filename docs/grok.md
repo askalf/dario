@@ -1,6 +1,6 @@
 # A Grok subscription
 
-dario can serve `grok-*` models from a SuperGrok or X Premium subscription. It is an addition to a dario that already runs: a Grok account does not count for the login check `dario proxy` makes at startup by default (that check looks for a Claude or ChatGPT seat), nor for `/health`.
+dario can serve `grok-*` models from a paid Grok plan: Plus or higher on [grok.com/pricing](https://grok.com/pricing). It has been tested on Plus. It is an addition to a dario that already runs: a Grok account does not count for the login check `dario proxy` makes at startup by default (that check looks for a Claude or ChatGPT seat), nor for `/health`.
 
 ```bash
 dario add grok          # prints a URL and a short code; approve it in any browser
@@ -32,6 +32,7 @@ curl http://localhost:3456/v1/chat/completions \
 - **A lock left behind.** An add, a removal and a refresh hold a lock file beside the account (`NAME.json.lock`), so two proxies that share `~/.dario` do not refresh the same sign-in at once. dario never takes a lock from its holder, so one stopped in the middle of a refresh leaves the file: each request that needs a refresh then answers `503` naming it, `dario grok remove NAME` fails naming it too, and deleting the file clears it. A dario that cannot remove its own lock fails that one operation, naming the file. If that operation was a refresh that had already stored its new tokens, it still answers `503`, and later requests are served from those tokens until one needs a refresh. If nothing new was stored (xAI rejected the refresh, say), the next request needs the refresh as well. Either way, a request that needs a refresh answers `503` naming the file until it is deleted.
 - **A store that cannot be read.** If `~/.dario/grok-accounts` exists and cannot be listed (permissions, no file descriptors left), `dario grok list` reports the error, and a `grok-*` request answers `503` saying so and is not routed to another provider.
 - **Plans the API refuses.** If xAI answers `403` for your plan or for a model, dario passes that answer through.
+- **A sign-in on the wrong account.** If the account you approved at sign-in holds no Grok plan, xAI answers `402` with the code `personal-team-blocked:spending-limit`, and dario passes it through. Check which account the approval page is signed in to, then `dario grok remove NAME` and `dario add grok NAME` with the account that holds the plan.
 
 ## Which client this is
 
