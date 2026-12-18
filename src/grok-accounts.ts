@@ -13,7 +13,6 @@
 import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
 import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { createHash } from 'node:crypto';
 import { GrokRefreshError, isAccessToken, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
 import { AccountLockedError, AccountLockReleaseError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
 
@@ -39,14 +38,20 @@ export function parseGrokModel(name: string): { model: string; prefixed: boolean
  * server, so every turn of one conversation can read the cache the turns before it wrote. A
  * conversation is known by how it starts: the messages up to and including the first `user`
  * message (all of them when there is none), which a client sends unchanged on every later turn.
- * The id is a hash of those messages, so it carries nothing xAI is not already sent. Null when
- * `messages` is not a non-empty list.
+ * The id is a hash of those messages, so it carries nothing xAI is not already sent. Nothing
+ * depends on it being hard to reverse or to collide: two conversations that share an id only
+ * share a server. So it is FNV-1a, four 32-bit passes from four offsets, not a cryptographic
+ * hash. Null when `messages` is not a non-empty list.
  */
 export function grokConversationId(messages: unknown): string | null {
   if (!Array.isArray(messages) || messages.length === 0) return null;
   const firstUser = messages.findIndex((m) => (m as { role?: unknown } | null)?.role === 'user');
-  const opening = firstUser === -1 ? messages : messages.slice(0, firstUser + 1);
-  return createHash('sha256').update(JSON.stringify(opening)).digest('hex').slice(0, 32);
+  const opening = Buffer.from(JSON.stringify(firstUser === -1 ? messages : messages.slice(0, firstUser + 1)));
+  return [0x811c9dc5, 0x050c5d1f, 0x2f0f1e33, 0x6b43a9b5].map((offset) => {
+    let h = offset;
+    for (const byte of opening) h = Math.imul(h ^ byte, 0x01000193);
+    return (h >>> 0).toString(16).padStart(8, '0');
+  }).join('');
 }
 
 /**
