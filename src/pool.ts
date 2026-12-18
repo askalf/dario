@@ -824,7 +824,7 @@ export function describePoolStrategy(
  * CLI flag, which only the running process knows (GET /status reports it).
  */
 export function configuredPoolRouting(
-  file: (PoolFloorConfig & { strategy?: string; headroomFloor?: number }) | undefined,
+  file: (PoolFloorConfig & { strategy?: string; headroomFloor?: number; headroomFloorMode?: string }) | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ) {
   const floorCandidate = env.DARIO_POOL_HEADROOM_FLOOR ?? file?.headroomFloor;
@@ -832,6 +832,8 @@ export function configuredPoolRouting(
     strategy: resolvePoolStrategy(env.DARIO_POOL_STRATEGY ?? file?.strategy, env),
     headroomFloor: resolvePoolHeadroomFloor(floorCandidate, env),
     headroomFloorExplicit: parsePoolHeadroomFloor(floorCandidate) !== null,
+    // Same order as the proxy: an env value, valid or not, hides the config file's.
+    headroomFloorMode: parsePoolHeadroomFloorMode(env.DARIO_POOL_HEADROOM_FLOOR_MODE ?? file?.headroomFloorMode),
     ...resolvePoolHeadroomOverrides(file, env),
   };
 }
@@ -1397,6 +1399,23 @@ export function resolvePoolHeadroomFloor(
   return DEFAULT_POOL_HEADROOM_FLOOR;
 }
 
+/**
+ * Whether seats stop at their headroom floor, Claude and ChatGPT seats alike
+ * (dario#2121). `hard`: a seat at or under its floor is held, the implicit 2%
+ * floor included. `soft`: a seat at or under its floor is still used when no
+ * seat is above it. On Claude seats an explicit soft floor otherwise works as
+ * a hard one: new conversations, failover, a key's preferred seat and a sticky
+ * session that has to move all take a seat above it first. Unset keeps the
+ * earlier rule: an explicitly set Claude floor is hard, the implicit 2% is
+ * soft, and ChatGPT seats are soft.
+ */
+export type PoolHeadroomFloorMode = 'soft' | 'hard';
+
+/** `soft` or `hard`; null for anything else, unset included. */
+export function parsePoolHeadroomFloorMode(value: unknown): PoolHeadroomFloorMode | null {
+  return value === 'soft' || value === 'hard' ? value : null;
+}
+
 export interface PoolHeadroomFloors {
   fiveHour: number;
   sevenDay: number;
@@ -1559,21 +1578,29 @@ export class AccountPool {
   /** Headroom at/below which a seat counts as drained — see DEFAULT_POOL_HEADROOM_FLOOR. */
   readonly headroomFloor: number;
   readonly headroomFloors: Readonly<PoolHeadroomFloors>;
-  /** Only an explicitly configured floor is a hard stop; the implicit 2% remains a preference. */
+  /**
+   * Whether the floors are a hard stop. With no mode, only an explicitly
+   * configured floor is; the implicit 2% remains a preference. A mode decides
+   * it either way (PoolHeadroomFloorMode).
+   */
   readonly hardHeadroomFloor: boolean;
+  /** A floor was set explicitly; under `soft` the seats above it still come first. */
+  private readonly explicitFloor: boolean;
 
   constructor(
     readonly strategy: PoolStrategy = 'headroom',
     headroomFloor?: number,
     overrides: Partial<PoolHeadroomFloors> = {},
+    mode?: PoolHeadroomFloorMode | null,
   ) {
     this.headroomFloor = headroomFloor ?? DEFAULT_POOL_HEADROOM_FLOOR;
     this.headroomFloors = {
       fiveHour: overrides.fiveHour ?? this.headroomFloor,
       sevenDay: overrides.sevenDay ?? this.headroomFloor,
     };
-    this.hardHeadroomFloor = headroomFloor !== undefined
+    this.explicitFloor = headroomFloor !== undefined
       || overrides.fiveHour !== undefined || overrides.sevenDay !== undefined;
+    this.hardHeadroomFloor = mode === 'hard' || (mode !== 'soft' && this.explicitFloor);
   }
 
   add(alias: string, opts: {
@@ -1913,7 +1940,13 @@ export class AccountPool {
         : pickExpiringFirst(eligible, family, this.headroomFloors, now);
       if (first) return first;
     }
-    if (!this.hardHeadroomFloor) return pickMaxHeadroom(eligible, family, this.strategy === 'headroom-by-plan');
+    if (!this.hardHeadroomFloor) {
+      // An explicit soft floor ranks the seats above it first and gives way only when none is.
+      const above = this.explicitFloor
+        ? eligible.filter(a => isAbovePoolFloors(a.rateLimit, family, this.headroomFloors, now))
+        : [];
+      return pickMaxHeadroom(above.length > 0 ? above : eligible, family, this.strategy === 'headroom-by-plan');
+    }
     const aboveFloor = eligible.filter(a =>
       isAbovePoolFloors(a.rateLimit, family, this.headroomFloors, now),
     );
@@ -2103,7 +2136,8 @@ export class AccountPool {
   /** Whether a preferred (but not pinned) seat may bypass normal pool ordering. */
   canPrefer(account: PoolAccount, now = Date.now(), family?: string | null): boolean {
     if (!isAccountEligible(account, now, family)) return false;
-    if (!this.hardHeadroomFloor) return true;
+    // Under an explicit soft floor a preferred seat at or under it gives way to the pool's own pick.
+    if (!this.hardHeadroomFloor) return !this.explicitFloor || isAbovePoolFloors(account.rateLimit, family, this.headroomFloors, now);
     if (isAbovePoolFloors(account.rateLimit, family, this.headroomFloors, now)) return true;
     // A stale below-floor reading needs one probe to refresh it; a reading
     // with a known future reset remains hard-parked until that reset.

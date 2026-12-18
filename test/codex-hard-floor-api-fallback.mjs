@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// --pool-headroom-floor-hard with DARIO_CODEX_API_FALLBACK (dario#2100). Seat alpha
+// --pool-headroom-floor-mode=hard with DARIO_CODEX_API_FALLBACK (dario#2100). Seat alpha
 // is held at its floor and bravo answers 429: the retry after bravo's 429 passes over
 // alpha, and the request goes on to the OpenAI API while the day's cap lasts. Once it
 // is spent, the 429 names the time a seat is back. A stub ChatGPT backend and a stub
@@ -99,7 +99,7 @@ await startProxy({
     return json(500, { error: { message: 'claude must not serve a GPT request here' } });
   },
   poolHeadroomFloor: '10%',
-  poolHeadroomFloorHard: process.env.TEST_SOFT_FLOOR ? undefined : true,
+  poolHeadroomFloorMode: process.env.TEST_SOFT_FLOOR ? undefined : 'hard',
 });
 for (const alias of ['alpha', 'bravo']) await backend.getCodexModelSlugs(await accounts.loadCodexAccount(alias));
 

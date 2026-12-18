@@ -107,8 +107,8 @@ export interface DarioConfig {
     /** Optional ratio or percent overrides for each window. */
     headroomFloor5h?: string | number;
     headroomFloor7d?: string | number;
-    /** ChatGPT seats stop at the floor too (dario#2100). */
-    headroomFloorHard?: boolean;
+    /** Whether seats stop at the floor, Claude and ChatGPT seats alike (dario#2121). Other values are treated as unset. */
+    headroomFloorMode?: 'soft' | 'hard';
   };
 
   // Per-request overrides
@@ -464,7 +464,9 @@ function sanitize(parsed: Record<string, unknown>): DarioConfig {
         out.pool[key] = value;
       }
     }
-    if (typeof parsed.pool.headroomFloorHard === 'boolean') out.pool.headroomFloorHard = parsed.pool.headroomFloorHard;
+    if (parsed.pool.headroomFloorMode === 'soft' || parsed.pool.headroomFloorMode === 'hard') {
+      out.pool.headroomFloorMode = parsed.pool.headroomFloorMode;
+    }
   }
 
   if (isPlainObject(parsed.poolFallback)) {
