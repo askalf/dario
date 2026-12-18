@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.32.1] - 2026-12-18
+
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.352.** It is 6501 characters; the bundle held a 10416-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+
 ## [6.32.0] - 2026-12-18
 
 - **The Grok sign-in names the plans it works with.** `dario add grok`, the CLI help and the docs now say a paid Grok plan, Plus or higher, instead of "SuperGrok or X Premium". The docs say what xAI answers when the account approved at sign-in holds no plan (#1959).
