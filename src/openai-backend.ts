@@ -134,6 +134,7 @@ export async function forwardToOpenAI(
   upstreamTimeoutMs: number,
   verbose: boolean,
   subscription: boolean = false,
+  extraHeaders: Record<string, string> = {},
 ): Promise<void> {
   const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const clientBeta = req.headers['anthropic-beta'];
@@ -157,6 +158,7 @@ export async function forwardToOpenAI(
   }
   // Drop Anthropic-specific headers entirely
   void clientBeta;
+  Object.assign(headers, extraHeaders);
 
   const abort = new AbortController();
   // Caps the wait until headers, then the gap between chunks of a 2xx body.

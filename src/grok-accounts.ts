@@ -13,6 +13,7 @@
 import { readFile, mkdir, unlink, readdir, lstat } from 'node:fs/promises';
 import { join, basename, dirname } from 'node:path';
 import { homedir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { GrokRefreshError, isAccessToken, refreshGrokAccessToken, type GrokTokens } from './grok-oauth.js';
 import { AccountLockedError, AccountLockReleaseError, withAccountLock, publishAccountFile, removeLeftoverPublishes } from './account-lock.js';
 
@@ -30,6 +31,22 @@ export function parseGrokModel(name: string): { model: string; prefixed: boolean
   const prefixed = /^(?:grok|xai):(.*)$/is.exec(name);
   if (prefixed) return { model: prefixed[1]!, prefixed: true };
   return /^grok-/i.test(name) ? { model: name, prefixed: false } : null;
+}
+
+/**
+ * The conversation id dario sends xAI as `x-grok-conv-id` when the client sent none. xAI keeps
+ * its prompt cache on each server separately, and requests that carry the same id go to the same
+ * server, so every turn of one conversation can read the cache the turns before it wrote. A
+ * conversation is known by how it starts: the messages up to and including the first `user`
+ * message (all of them when there is none), which a client sends unchanged on every later turn.
+ * The id is a hash of those messages, so it carries nothing xAI is not already sent. Null when
+ * `messages` is not a non-empty list.
+ */
+export function grokConversationId(messages: unknown): string | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  const firstUser = messages.findIndex((m) => (m as { role?: unknown } | null)?.role === 'user');
+  const opening = firstUser === -1 ? messages : messages.slice(0, firstUser + 1);
+  return createHash('sha256').update(JSON.stringify(opening)).digest('hex').slice(0, 32);
 }
 
 /**
