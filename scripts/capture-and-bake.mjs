@@ -52,7 +52,7 @@ import { writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { captureLiveTemplateAsync, findInstalledCC, promptVariantsOf, TEMPLATE_BASE_MODEL, VARIANT_FAMILIES, unclassifiedToolDrops, variantShapeHash, classifyVariantShape } from '../dist/live-fingerprint.js';
+import { captureLiveTemplateAsync, findInstalledCC, promptVariantsOf, TEMPLATE_BASE_MODEL, VARIANT_FAMILIES, unclassifiedToolDrops, variantShapeHash, classifyVariantShape, promptParagraphHashes } from '../dist/live-fingerprint.js';
 import { scrubTemplate, findUserPathHits } from '../dist/scrub-template.js';
 import { PLATFORM_ONLY_TOOLS, INTERACTIVE_ONLY_TOOLS, CONFIG_SCOPED_TOOLS, DEFERRED_TOOLS } from '../dist/cc-template.js';
 import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, formatVariantOnlySummary, stripModelConditionalBetas, labelSyncTarget, bakeReleaseCheck, replayLabelRefusal, detectIssue881Residue, formatIssue881Warning } from './drift-report.mjs';
@@ -372,6 +372,7 @@ if (residue881.detected) {
 // Stored ONLY when it differs from the base — otherwise runtime falls back to base.
 const prevVariants = promptVariantsOf(prev);
 const prevMemory = prev._variantShapeHashes ?? {};
+const prevParagraphs = prev._variantParagraphHashes ?? {};
 const variants = {};
 // Per-family outcome, consumed by the lock-step gate below: 'fresh'
 // (captured, stored), 'known-alt' (captured a known A/B arm, the previous
@@ -385,6 +386,7 @@ const variants = {};
 // the base).
 const variantOutcomes = {};
 const capturedArmHashes = {};   // key -> sha256 of the arm THIS run captured (for the shape memory)
+const capturedArmParagraphs = {};   // key -> its paragraph hashes (for the paragraph memory)
 // Without --shape-runs nothing is counted, and a known shape never replaces
 // the held one: a bake by hand, or a check of an open rebake PR's bundle.
 const shapeRuns = SHAPE_RUNS_FILE ? readShapeRuns(SHAPE_RUNS_FILE) : undefined;
@@ -422,9 +424,10 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
     // for the same model at the same CC version, per request. Re-baking onto
     // whichever arm this capture's dice rolled is what produced four rebakes
     // in 25h flip-flopping fable between the SAME two byte-stable shapes. A
-    // captured shape already in the known set keeps the previous canonical, so
-    // the bundle moves when CC serves a shape it has never served before, or
-    // when a known one is all that has been captured for a while (shapeRuns).
+    // captured shape already in the known set keeps the previous canonical, and
+    // so does one made only of paragraphs the family has had (prevParagraphs).
+    // The bundle moves when CC serves a paragraph it has never served before, or
+    // when a known shape is all that has been captured for a while (shapeRuns).
     // For a family within another, the wider family's known shapes count too:
     // a capture that is one of them is the wider family's prompt.
     const widerHashes = within
@@ -439,6 +442,7 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
       inherited,
       previous: prevVariants[key],
       knownHashes: prevMemory[key],
+      knownParagraphs: prevParagraphs[key],
       widerHashes,
     });
     variantOutcomes[key] = decision.outcome;
@@ -448,6 +452,7 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
     }
     variants[key] = decision.store;
     capturedArmHashes[key] = variantShapeHash(vScrubbed.system_prompt);
+    capturedArmParagraphs[key] = promptParagraphHashes(vScrubbed.system_prompt);
     if (decision.outcome === 'known-alt') {
       log(`${key} system-prompt variant: captured a KNOWN A/B arm (${vScrubbed.system_prompt.length} chars), keeping canonical (${prevVariants[key].length} chars).${shapeRuns ? ` In a row: ${shapeRuns[key].captures}.` : ''}`);
       continue;
@@ -515,6 +520,19 @@ if (Object.keys(variants).length > 0) scrubbed.system_prompt_variants = variants
     if (s.size > 0) memory[k] = [...s].sort();
   }
   if (Object.keys(memory).length > 0) scrubbed._variantShapeHashes = memory;
+  // The paragraph memory grows the same way: what it held, plus the paragraphs
+  // of the variant before, the variant baked now and the arm this run captured.
+  const paragraphs = {};
+  for (const k of new Set([...Object.keys(prevParagraphs), ...keys])) {
+    const s = new Set([
+      ...(prevParagraphs[k] ?? []),
+      ...promptParagraphHashes(prevVariants[k] ?? ''),
+      ...promptParagraphHashes(variants[k] ?? ''),
+      ...(capturedArmParagraphs[k] ?? []),
+    ]);
+    if (s.size > 0) paragraphs[k] = [...s].sort();
+  }
+  if (Object.keys(paragraphs).length > 0) scrubbed._variantParagraphHashes = paragraphs;
 }
 
 // ── --check mode: diff and exit; do not write ────────────────────────

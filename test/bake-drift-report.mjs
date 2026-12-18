@@ -3,7 +3,7 @@
 // test runner spawns each file via node:test which is fine for imports
 // too, but the existing pattern groups script-imports in serial).
 
-import { unifiedDiff, computeDrift, meaningfulTemplateKeys, TRANSIENT_TEMPLATE_FIELDS, describeTool, formatDriftReport, interpretDrift, formatDriftSummary, MODEL_CONDITIONAL_BETAS, REMOTE_CONFIG_CONDITIONAL_BETAS, normalizeMemoryPath, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning, ISSUE_881_MARKER, ISSUE_881_BASELINE_LEN, ISSUE_881_ANOMALY_LEN } from '../scripts/drift-report.mjs';
+import { unifiedDiff, computeDrift, meaningfulTemplateKeys, shippedTemplateKeys, TRANSIENT_TEMPLATE_FIELDS, PROMPT_MEMORY_FIELDS, describeTool, formatDriftReport, interpretDrift, formatDriftSummary, MODEL_CONDITIONAL_BETAS, REMOTE_CONFIG_CONDITIONAL_BETAS, normalizeMemoryPath, stripModelConditionalBetas, isOlderCCVersion, detectIssue881Residue, formatIssue881Warning, ISSUE_881_MARKER, ISSUE_881_BASELINE_LEN, ISSUE_881_ANOMALY_LEN } from '../scripts/drift-report.mjs';
 import { describeBundleChange, formatRebakeSummary, formatRebakeChangelog, formatVariantOnlySummary, familyLabel, rebakePrAction, labelSyncTarget, bakeReleaseCheck, replayLabelRefusal } from '../scripts/drift-report.mjs';
 import { bumpTemplateLabels, labelNote, codeSpan, rawEndOfDecodedPrefix } from '../scripts/_drift-patch-helpers.mjs';
 import { spawnSync } from 'node:child_process';
@@ -924,6 +924,21 @@ header('42. meaningfulTemplateKeys — the content-empty rebake gate (dario#990)
   const { anthropic_beta, ...missingBeta } = v5518;
   check('a removed key is reported', meaningfulTemplateKeys(v5517, missingBeta).join() === 'anthropic_beta');
   check('an added key is reported', meaningfulTemplateKeys(v5517, { ...v5518, brand_new: 1 }).join() === 'brand_new');
+
+  // A bake whose capture is a known prompt keeps the prompt it held and only
+  // adds to the memory of prompts and paragraphs seen. That ships nothing.
+  const remembered = { ...v5517, _variantShapeHashes: { fable: ['a'] }, _variantParagraphHashes: { fable: ['p'] } };
+  const rememberedMore = { ...v5518, _variantShapeHashes: { fable: ['a', 'b'] }, _variantParagraphHashes: { fable: ['p', 'q'] } };
+  check('the prompt memory is its own set', PROMPT_MEMORY_FIELDS.has('_variantShapeHashes') && PROMPT_MEMORY_FIELDS.has('_variantParagraphHashes') && PROMPT_MEMORY_FIELDS.size === 2);
+  check('only the stamp and the prompt memory moved → the gate sees nothing shipped', shippedTemplateKeys(remembered, rememberedMore).length === 0);
+  check('a memory the bundle did not have before ships nothing either', shippedTemplateKeys(v5517, rememberedMore).length === 0);
+  check('prompt memory next to a changed variant: the gate reports the variant, not the memory',
+    shippedTemplateKeys(remembered, { ...rememberedMore, system_prompt_variants: { fable: 'CHANGED' } }).join() === 'system_prompt_variants');
+  check('the gate reports every other key as before', shippedTemplateKeys(v5517, { ...v5518, tools: [], system_prompt: 'x' }).join() === 'system_prompt,tools');
+  check('the rebake summary is still given the memory fields that moved',
+    meaningfulTemplateKeys(remembered, rememberedMore).join() === '_variantParagraphHashes,_variantShapeHashes');
+  const gate = readFileSync(new URL('../scripts/check-rebake-content.mjs', import.meta.url), 'utf8');
+  check('check-rebake-content.mjs asks for what ships', /const changed = shippedTemplateKeys\(committed, baked\);/.test(gate));
 
   // Multiple changes come back sorted and complete.
   const multi = meaningfulTemplateKeys(v5517, { ...v5518, tools: [], system_prompt: 'x' });
