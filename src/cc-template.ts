@@ -241,13 +241,13 @@ const EDIT_READ_NOTE_START = "The Edit tool's description says you must Read a f
 const EDIT_READ_NOTE_END = 'edit directly.';
 
 /**
- * Removes the paragraph telling the model that Claude Code's Edit needs no
- * prior Read inside the working directory. It describes Claude Code's own
- * Edit: with the client's tools preserved, the client's Edit goes out as the
- * client wrote it and may still require the Read. The paragraph is found by
- * its start and end markers within one paragraph; a prompt without it is
- * returned unchanged, so a second pass is a no-op. Applied per request,
- * never to the bundle, which stays as captured.
+ * Removes the paragraph telling the model that Edit needs no prior Read inside
+ * the working directory. Whatever Edit definition a rebuilt request carries,
+ * the Edit call is run by the client's own implementation, which may still
+ * require the Read. The paragraph is found by its start and end markers within
+ * one paragraph; a prompt without it is returned unchanged, so a second pass is
+ * a no-op. Applied to the exported prompts, never to the bundle, which stays as
+ * captured.
  */
 export function withoutEditReadNote(prompt: string): string {
   const start = prompt.indexOf(EDIT_READ_NOTE_START);
@@ -279,9 +279,9 @@ export function withCredentialMemoryRule(prompt: string): string {
 }
 
 /** The prompt as dario sends it: the capture without the paste-only sentence
- *  and with the credential rule in its memory section. */
+ *  or the Edit note, and with the credential rule in its memory section. */
 export function outboundSystemPrompt(prompt: string): string {
-  return withCredentialMemoryRule(withoutPasteOnlyExemption(prompt));
+  return withCredentialMemoryRule(withoutEditReadNote(withoutPasteOnlyExemption(prompt)));
 }
 
 /** CC's static system prompt (~25KB). The shared base — baked from a non-Fable
@@ -2505,9 +2505,7 @@ export function buildCCRequest(
   // aggressive|<file>. Default (undefined) returns CC_SYSTEM_PROMPT
   // unchanged. See docs/research/system-prompt-classifier-study.md for the empirical
   // validation that this slot is unfingerprinted by the billing classifier.
-  const resolvedSystemPrompt = resolveSystemPrompt(opts.systemPrompt, model);
-  // Claude Code's note that its Edit needs no prior Read does not describe a preserved client Edit.
-  const baseSystemPrompt = effectivePreserveTools ? withoutEditReadNote(resolvedSystemPrompt) : resolvedSystemPrompt;
+  const baseSystemPrompt = resolveSystemPrompt(opts.systemPrompt, model);
   const fullSystemPrompt = systemText
     ? `${baseSystemPrompt}${CLIENT_SYSTEM_PREFACE}${systemText}`
     : baseSystemPrompt;
