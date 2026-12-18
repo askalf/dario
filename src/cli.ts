@@ -48,7 +48,7 @@ function readBudgetFlags(args: string[]): KeyBudget | undefined {
   return budget;
 }
 import { loadAllAccounts as loadAllAccountsForIdentity, regenerateClientIdentity } from './accounts.js';
-import { maskEmail, parsePoolHeadroomFloor, headroomFloorProblem, headroomFloorFlagProblem, resolvePoolHeadroomFloor, resolvePoolHeadroomOverrides, configuredPoolRouting, describePoolStrategy } from './pool.js';
+import { maskEmail, parsePoolHeadroomFloor, parsePoolHeadroomFloorMode, headroomFloorProblem, headroomFloorFlagProblem, resolvePoolHeadroomFloor, resolvePoolHeadroomOverrides, configuredPoolRouting, describePoolStrategy } from './pool.js';
 import { realpathSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -611,11 +611,27 @@ async function proxy() {
   }
   const poolHeadroomFloor5h = overrides.fiveHour;
   const poolHeadroomFloor7d = overrides.sevenDay;
-  // --pool-headroom-floor-hard / DARIO_POOL_HEADROOM_FLOOR_HARD: ChatGPT seats stop at the floor too (dario#2100). Flag > env > file.
-  const poolHeadroomFloorHard = args.includes('--pool-headroom-floor-hard')
-    || parseBooleanEnv(process.env['DARIO_POOL_HEADROOM_FLOOR_HARD'])
-    || fileCfg.pool?.headroomFloorHard
-    || undefined;
+  // --pool-headroom-floor-mode=soft|hard: whether seats stop at the floor, Claude and ChatGPT
+  // seats alike (dario#2121). Flag > env > file. An invalid flag aborts startup; an invalid env
+  // value warns and leaves the mode unset, and still hides the config file's.
+  if (args.includes('--pool-headroom-floor-mode')) {
+    console.error('[dario] --pool-headroom-floor-mode needs a value: --pool-headroom-floor-mode=soft or --pool-headroom-floor-mode=hard.');
+    process.exit(1);
+  }
+  const floorModeFlag = '--pool-headroom-floor-mode=';
+  const poolHeadroomFloorModeFromFlag = args.find((a) => a.startsWith(floorModeFlag))?.slice(floorModeFlag.length);
+  if (poolHeadroomFloorModeFromFlag !== undefined && parsePoolHeadroomFloorMode(poolHeadroomFloorModeFromFlag) === null) {
+    console.error(`[dario] Invalid --pool-headroom-floor-mode "${poolHeadroomFloorModeFromFlag}". Must be soft or hard.`);
+    process.exit(1);
+  }
+  const poolHeadroomFloorModeFromEnv = process.env['DARIO_POOL_HEADROOM_FLOOR_MODE'];
+  if (poolHeadroomFloorModeFromFlag === undefined && poolHeadroomFloorModeFromEnv
+      && parsePoolHeadroomFloorMode(poolHeadroomFloorModeFromEnv) === null) {
+    console.warn(`[dario] DARIO_POOL_HEADROOM_FLOOR_MODE "${poolHeadroomFloorModeFromEnv}" is not soft or hard. Leaving the mode unset.`);
+  }
+  const poolHeadroomFloorMode = parsePoolHeadroomFloorMode(
+    poolHeadroomFloorModeFromFlag ?? poolHeadroomFloorModeFromEnv ?? fileCfg.pool?.headroomFloorMode,
+  ) ?? undefined;
 
   // --pool-shared-state — share rate-limit readings and sticky bindings with
   // the other instances through the refresh-lock service (docs/multi-instance.md).
@@ -874,7 +890,7 @@ async function proxy() {
     process.exit(1);
   }
 
-  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolHeadroomFloorHard, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, claudeCodeOnly, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
+  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolHeadroomFloorMode, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, claudeCodeOnly, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
 }
 
 /**
@@ -2161,7 +2177,7 @@ async function codex() {
 }
 
 /**
- * Grok subscription accounts (SuperGrok or X Premium): list, add, remove.
+ * Grok subscription accounts (a paid Grok plan, Plus or higher): list, add, remove.
  * Sign-in is xAI's device-code flow: approve a short code in a browser on any
  * device, with no redirect to paste back. Served on /v1/chat/completions.
  */
@@ -2213,7 +2229,7 @@ async function grok() {
       const device = await requestGrokDeviceCode();
       console.log('');
       console.log('  Open this URL on any device and sign in with the account that holds');
-      console.log('  your SuperGrok or X Premium subscription:');
+      console.log('  your Grok plan (Plus or higher):');
       console.log('');
       console.log(`  ${device.verificationUrl}`);
       console.log('');
@@ -2661,9 +2677,9 @@ export const FULL_HELP = `
     dario add altman [NAME]  Attach a ChatGPT subscription — the same thing
                              as 'dario codex add', named by whose plan it is.
                              'dario add amodei' attaches a Claude account.
-    dario add grok [NAME]    Attach a Grok subscription (SuperGrok or X
-                             Premium): approve a code in a browser. Serves
-                             grok-* models on /v1/chat/completions.
+    dario add grok [NAME]    Attach a Grok subscription (Plus or higher):
+                             approve a code in a browser. Serves grok-*
+                             models on /v1/chat/completions.
     dario grok list          List Grok-subscription accounts.
     dario grok remove NAME   Remove a Grok-subscription account.
     dario add antigravity [NAME] --accept-risk
@@ -2997,7 +3013,8 @@ export const FULL_HELP = `
                              Headroom at or below which a seat counts as
                              drained: a sticky session rebinds off it and
                              new conversations skip it. Setting this makes
-                             the floor a hard stop. 0.05 or 5%; implicit
+                             the floor a hard stop unless the floor mode
+                             is soft. 0.05 or 5%; implicit
                              default 2% is a preference, max 50%. Use it when your seats
                              answer with API errors in the last percent
                              of a window (dario#1333).
@@ -3007,20 +3024,26 @@ export const FULL_HELP = `
     --pool-headroom-floor-7d=<ratio|percent>
                              Override the shared floor for one window.
                              Per window: flag, env, then config. Either
-                             override also makes the Claude floors hard.
+                             override also makes the Claude floors hard
+                             unless the floor mode is soft.
                              Env: DARIO_POOL_HEADROOM_FLOOR_5H and
                              DARIO_POOL_HEADROOM_FLOOR_7D.
                              Config: pool.headroomFloor5h and
                              pool.headroomFloor7d.
-    --pool-headroom-floor-hard
-                             ChatGPT seats stop at the floor too: a seat
-                             at or under it is held as if cooling, a
-                             conversation already on it included, until
-                             its window resets. With every seat held, a
-                             GPT request is handled as when every seat
-                             is cooling.
-                             Env: DARIO_POOL_HEADROOM_FLOOR_HARD=1;
-                             config: pool.headroomFloorHard.
+    --pool-headroom-floor-mode=soft|hard
+                             Whether seats stop at the floor, Claude and
+                             ChatGPT seats alike. hard: a seat at or
+                             under its floor, the implicit 2% included,
+                             is held until a fresh reading shows it
+                             above the floor or its window resets; a
+                             ChatGPT conversation already on it moves.
+                             soft: a
+                             seat at or under its floor is still used
+                             when no seat is above it. Unset: an
+                             explicitly set Claude floor is hard, the
+                             rest soft.
+                             Env: DARIO_POOL_HEADROOM_FLOOR_MODE;
+                             config: pool.headroomFloorMode.
     --pool-fallback=<model>  When every pool seat is drained or cooling,
                              serve the request as <model> from whichever
                              provider can, instead of surfacing the
@@ -3872,7 +3895,7 @@ async function add() {
   console.error('');
   console.error('    dario add altman [NAME]   a ChatGPT subscription (Codex backend)');
   console.error('    dario add amodei          a Claude subscription (adds a pool seat)');
-  console.error('    dario add grok [NAME]     a Grok subscription (SuperGrok or X Premium)');
+  console.error('    dario add grok [NAME]     a Grok subscription (Plus or higher)');
   console.error('    dario add antigravity [NAME] --accept-risk');
   console.error('                              an Antigravity account, against Google\'s terms (docs/antigravity.md)');
   console.error('');

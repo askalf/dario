@@ -12,7 +12,7 @@ import { buildHealthResponse, derivePoolStatus, probeRequested, shouldDiscloseHe
 import { allowedHosts, isBrowserRequest, isCrossOriginAllowed, isHostAllowed, trustedOriginSet } from './browser-guard.js';
 import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
-import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
+import { getFreshGrokAccount, grokConversationId, listGrokAccountAliases, parseGrokModel, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
 import { getFreshAntigravityAccount, listAntigravityAccountAliases, parseAntigravityModel, AntigravityCredentialsUnavailableError, type AntigravityAccountCredentials } from './antigravity-accounts.js';
 import { chatToAntigravityRequest, hasInexactNumber, AntigravityRequestError } from './antigravity-translate.js';
 import { forwardToAntigravity } from './antigravity-backend.js';
@@ -21,7 +21,7 @@ import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity, buildMetadataUserId } from './body-identity.js';
 import { foldTiming, timingHeaders, timingLogFields, type RequestTiming } from './timing.js';
 import { describeTemplate, detectDrift, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
-import { AccountPool, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, weeklyWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, describeCreditsRefusal, isCreditsRefusal, maskEmail } from './pool.js';
+import { AccountPool, type PoolHeadroomFloorMode, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, weeklyWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, describeCreditsRefusal, isCreditsRefusal, maskEmail } from './pool.js';
 import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
 import { AccountSync, DEFAULT_ACCOUNT_SYNC_INTERVAL_MS } from './account-sync.js';
@@ -1404,7 +1404,8 @@ interface ProxyOptions {
    * Headroom at/below which a seat counts as drained (dario#1333): a sticky
    * session rebinds off it and new conversations skip it. Ratio (`0.05`) or
    * percent (`5%`). The implicit 2% default is a routing preference; setting
-   * this option explicitly makes the floor a hard stop. Sourced from `--pool-headroom-floor` /
+   * this option explicitly makes the floor a hard stop, unless `poolHeadroomFloorMode` is `soft`.
+   * Sourced from `--pool-headroom-floor` /
    * `DARIO_POOL_HEADROOM_FLOOR` / config `pool.headroomFloor`.
    */
   poolHeadroomFloor?: string | number;
@@ -1413,11 +1414,15 @@ interface ProxyOptions {
   /** Overrides the shared floor for the weekly window and its per-model buckets. */
   poolHeadroomFloor7d?: string | number;
   /**
-   * ChatGPT seats stop at the floor too (dario#2100): a seat at or under it is held as if it were
-   * cooling, a conversation bound to it included, until the windows holding it reset. Sourced from
-   * `--pool-headroom-floor-hard` / `DARIO_POOL_HEADROOM_FLOOR_HARD` / config `pool.headroomFloorHard`.
+   * Whether seats stop at the floor, Claude and ChatGPT seats alike (dario#2121). `hard`: a seat at
+   * or under its floor is held, the implicit 2% included; a ChatGPT seat is held as if it were
+   * cooling, a conversation bound to it included, until a fresh reading shows it above the floor
+   * or the windows holding it reset (dario#2100). `soft`: a seat at or under its floor is still
+   * used when no seat is above it, and on Claude seats the seats above it come first. Unset: an
+   * explicitly set Claude floor is hard, the rest soft. Sourced from `--pool-headroom-floor-mode` /
+   * `DARIO_POOL_HEADROOM_FLOOR_MODE` / config `pool.headroomFloorMode`.
    */
-  poolHeadroomFloorHard?: boolean;
+  poolHeadroomFloorMode?: PoolHeadroomFloorMode;
   /**
    * Share rate-limit readings and sticky bindings with other instances
    * through the refresh-lock service (pool-sync.ts). Needs
@@ -2374,10 +2379,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   };
   const explicitFloor = parsePoolHeadroomFloor(opts.poolHeadroomFloor) !== null
     || overrides.fiveHour !== undefined || overrides.sevenDay !== undefined;
-  const pool = new AccountPool(poolStrategy, explicitFloor ? poolHeadroomFloor : undefined, overrides);
+  const pool = new AccountPool(poolStrategy, explicitFloor ? poolHeadroomFloor : undefined, overrides, opts.poolHeadroomFloorMode);
   if (pool.hardHeadroomFloor) {
     const { fiveHour, sevenDay } = pool.headroomFloors;
     console.log(`[dario] Pool headroom floors: 5h ${Math.round(fiveHour * 1000) / 10}%, 7d ${Math.round(sevenDay * 1000) / 10}%. Sticky sessions rebind and new conversations skip seats at or below either floor.`);
+  } else if (explicitFloor) {
+    const { fiveHour, sevenDay } = pool.headroomFloors;
+    console.log(`[dario] Pool headroom floors: 5h ${Math.round(fiveHour * 1000) / 10}%, 7d ${Math.round(sevenDay * 1000) / 10}%, soft. With no seat above them, a request still goes to the seat with the most headroom left.`);
   }
 
   // Two aliases that are one account (same OAuth account uuid) are one
@@ -2444,9 +2452,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   console.log(`  Pool strategy: ${describePoolStrategy(poolStrategy, pool.headroomFloor, pool.headroomFloors)}`);
   // ChatGPT seats: same strategy and floor. Each seat is read from
   // /wham/usage (no model call) at most once per DARIO_CODEX_USAGE_POLL_MS.
-  setCodexRouting({ strategy: poolStrategy, floor: pool.headroomFloor, overrides, hardFloor: opts.poolHeadroomFloorHard === true });
-  if (opts.poolHeadroomFloorHard === true) {
-    console.log('[dario] ChatGPT seats stop at the headroom floor: a seat at or under it is held as if cooling until its window resets.');
+  setCodexRouting({ strategy: poolStrategy, floor: pool.headroomFloor, overrides, hardFloor: opts.poolHeadroomFloorMode === 'hard' });
+  if (opts.poolHeadroomFloorMode === 'hard') {
+    console.log('[dario] ChatGPT seats stop at the headroom floor: a seat at or under it is held as if cooling until a fresh reading shows it above the floor or its window resets.');
   }
   const codexUsagePollMs = resolveCodexUsagePollMs(process.env['DARIO_CODEX_USAGE_POLL_MS']);
   let codexUsageTimer: NodeJS.Timeout | null = null;
@@ -5538,10 +5546,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${modelForLog(grokTarget.model)}) → grok subscription (${grokCreds.alias})`);
+          // The client's own x-grok-conv-id goes on as sent; without one, dario names the
+          // conversation by how it starts, so its turns reach the server holding its cached prompt.
+          const clientConvId = req.headers['x-grok-conv-id'];
+          const grokConvId = typeof clientConvId === 'string' && clientConvId !== '' ? clientConvId : grokConversationId(parsedBody.messages);
           await forwardToOpenAI(
             req, res, grokBody,
             { provider: 'grok', name: `grok:${grokCreds.alias}`, apiKey: grokCreds.accessToken, baseUrl: GROK_API_BASE_URL },
             corsOrigin, SECURITY_HEADERS, upstreamTimeoutMs, verbose, true,
+            grokConvId === null ? {} : { 'x-grok-conv-id': grokConvId },
           );
           return;
         }

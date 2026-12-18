@@ -112,7 +112,7 @@ header('every surface uses the helpers');
   check('banner prints describePoolStrategy unconditionally', /console\.log\(`  Pool strategy: \$\{describePoolStrategy\(poolStrategy, pool\.headroomFloor, pool\.headroomFloors\)\}`\)/.test(proxy)
     && !/if \(poolStrategy !== 'headroom'\)/.test(proxy));
   check('/status carries pool.strategy', /pool: pool\.size > 0 \? \{\s*strategy: pool\.strategy,\s*headroomFloor: pool\.headroomFloor/.test(proxy));
-  check('doctor builds its preview from configuredPoolRouting', /new AccountPool\(\s*routing\.strategy, routing\.headroomFloorExplicit \? routing\.headroomFloor : undefined, routing\.overrides,\s*\)/.test(doctor)
+  check('doctor builds its preview from configuredPoolRouting', /new AccountPool\(\s*routing\.strategy, routing\.headroomFloorExplicit \? routing\.headroomFloor : undefined, routing\.overrides,\s*routing\.headroomFloorMode,\s*\)/.test(doctor)
     && !/const pool = new AccountPool\(\);/.test(doctor));
   check('doctor names the strategy it used', /describePoolStrategy\(routing\.strategy, routing\.headroomFloor, routing\.overrides\)/.test(doctor));
   check('accounts list prints a Routing line', /Routing: \$\{describePoolStrategy\(routing\.strategy, routing\.headroomFloor, routing\.overrides\)\}/.test(cli));
