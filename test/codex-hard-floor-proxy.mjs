@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// --pool-headroom-floor-hard (dario#2100), through the proxy. A local stub plays
+// --pool-headroom-floor-mode=hard (dario#2100), through the proxy. A local stub plays
 // the ChatGPT backend for three seats. With the hard floor on, a seat at or under
 // its floor is held as if cooling: a bound conversation moves off it, every pick
 // passes over it, and with every seat held nothing is sent. Nothing leaves the machine.
@@ -100,7 +100,7 @@ await startProxy({
   poolFallbackModel: MODEL,
   poolHeadroomFloor: '10%',
   poolHeadroomFloor5h: '30%',
-  poolHeadroomFloorHard: process.env.TEST_SOFT_FLOOR ? undefined : true,
+  poolHeadroomFloorMode: process.env.TEST_SOFT_FLOOR ? undefined : 'hard',
 });
 
 const WEEK = 7 * 24 * 60;
@@ -145,10 +145,10 @@ header('the config file setting');
 {
   const { loadConfig } = await import('../dist/config-file.js');
   const file = join(tmpHome, 'config-hard.json');
-  await writeFile(file, JSON.stringify({ pool: { headroomFloorHard: true } }));
-  check('pool.headroomFloorHard: true is read', loadConfig(file).config.pool?.headroomFloorHard === true);
-  await writeFile(file, JSON.stringify({ pool: { headroomFloorHard: 'yes' } }));
-  check('a value that is not a boolean is left unset', loadConfig(file).config.pool?.headroomFloorHard === undefined);
+  await writeFile(file, JSON.stringify({ pool: { headroomFloorMode: 'hard' } }));
+  check('pool.headroomFloorMode: hard is read', loadConfig(file).config.pool?.headroomFloorMode === 'hard');
+  await writeFile(file, JSON.stringify({ pool: { headroomFloorMode: 'firm' } }));
+  check('a value other than soft or hard is left unset', loadConfig(file).config.pool?.headroomFloorMode === undefined);
 }
 
 header('how long a reading holds a seat');
