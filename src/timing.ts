@@ -12,8 +12,7 @@
  * Five stamps, all milliseconds, all measured by dario on the same clock:
  *
  *   queueMs         waited for a `--max-concurrent` slot
- *   pacingMs        slept in the rate governor (pacing / think-time /
- *                   session-start floors)
+ *   pacingMs        slept in the rate governor (the pacing floor)
  *   upstreamTtfbMs  first outbound byte → upstream response headers
  *                   (the provider's time-to-first-byte, failover attempts
  *                   included — that is provider time, not dario's)
@@ -122,7 +121,7 @@ export function timingStats(timings: readonly (RequestTiming | undefined)[]): Ti
 /** The five families `/metrics` exports as summaries, each read off the recent records that carry a split. */
 export const TIMING_METRIC_FAMILIES: ReadonlyArray<{ name: string; help: string; pick: (t: RequestTiming) => number }> = [
   { name: 'dario_queue_wait_ms', help: 'Time a request waited for a concurrency slot, ms.', pick: t => t.queueMs },
-  { name: 'dario_pacing_wait_ms', help: 'Time a request slept in the rate governor (pacing / think-time / session-start floors), ms.', pick: t => t.pacingMs },
+  { name: 'dario_pacing_wait_ms', help: 'Time a request slept in the rate governor (the pacing floor), ms.', pick: t => t.pacingMs },
   { name: 'dario_upstream_ttfb_ms', help: 'First outbound byte to upstream response headers, ms (the provider\'s time to first byte).', pick: t => t.upstreamTtfbMs },
   { name: 'dario_upstream_latency_ms', help: 'First outbound byte to upstream body fully consumed, ms (the provider\'s time).', pick: t => t.upstreamMs },
   { name: 'dario_overhead_ms', help: 'Time dario itself spent on a request: total minus upstream, queue and pacing, ms.', pick: overheadMs },

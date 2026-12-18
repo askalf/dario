@@ -111,7 +111,7 @@ const anthropicFetch = async (url) => {
 };
 
 const server = await startProxy({
-  port: PROXY_PORT, host: '127.0.0.1', verbose: false,
+  port: PROXY_PORT, host: '127.0.0.1', verbose: false, noLiveCapture: true,
   passthrough: false, fetchImpl: anthropicFetch,
 });
 

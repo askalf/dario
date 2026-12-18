@@ -58,6 +58,7 @@ Halts the proxy when an upstream response reports `representative-claim: overage
 
 | Variable | Flag | Default | Notes |
 |---|---|---|---|
+| `DARIO_CODEX_MAX_INFLIGHT_PER_SEAT` | none | `4` | Local load threshold for a bound stateless turn under the headroom strategies. Counts open forwards and pending assignments. An eligible peer can take the turn without changing the binding only if it remains strictly less busy after taking the assignment. `0` disables borrowing. Other values must be whole numbers of zero or more. |
 | `DARIO_CODEX_USAGE_POLL_MS` | none | `1800000` (30 min) | how often the proxy checks for ChatGPT seats to re-read from `/backend-api/wham/usage` (no model call): a seat with no reading, or one older than this when checked, is read. It is a cadence, not a bound on age: a reading can be up to about twice this old before it is replaced. A seat that is serving is read from every answer, and from the endpoint only when its reset counts (`usage.resetCredits`, which answers never carry) are due; boot reads each seat once. `0` turns the background reads off and leaves the per-answer headers; the reset route and `GET /admin/codex/accounts?refresh=1` still read on demand. Floored at one minute |
 | `DARIO_CODEX_USAGE_URL` | none | derived from `DARIO_CODEX_BASE_URL` | the usage endpoint; `…/backend-api/wham/usage` beside the Responses base |
 | `DARIO_CODEX_RESET_CREDITS_URL` | none | derived from `DARIO_CODEX_BASE_URL` | the one-time reset list; `…/backend-api/wham/rate-limit-reset-credits` beside the Responses base, with `/consume` under it. Set apart from `DARIO_CODEX_USAGE_URL`, which it does not follow |
@@ -88,9 +89,7 @@ Off by default, each one a deliberate divergence from what real CC sends.
 
 | Variable | Flag | Notes |
 |---|---|---|
-| `DARIO_STEALTH` | `--stealth` | Behavioural-stealth preset. Per-knob pacing vars below still win, so you can flip this on and tune one axis. |
 | `DARIO_HONOR_CLIENT_THINKING` | `--honor-client-thinking` | Pass a client's own `thinking` block through unchanged. |
-| `DARIO_PRESERVE_OUTPUT_FORMAT` | `--preserve-output-format` | Carry a client's `output_config.format` schema through, for structured-output SDKs. |
 | `DARIO_PRESERVE_ORCHESTRATION_TAGS` | `--preserve-orchestration-tags` | Keep orchestration tags instead of stripping them ([`#78`](https://github.com/askalf/dario/issues/78)). |
 | `DARIO_EFFORT` | `--effort=` | Forces a reasoning-effort level. Can flip requests to overage billing — watch `-v` logs for representative-claim changes ([`#87`](https://github.com/askalf/dario/issues/87)). |
 | `DARIO_MAX_TOKENS` | `--max-tokens=` | Anthropic enforces the per-model ceiling server-side, so too-high values return a clean 400 ([`#88`](https://github.com/askalf/dario/issues/88)). |
@@ -104,7 +103,7 @@ level in the model itself, and only that request changes:
 
 ```
 claude-opus-4-8:high      colon form
-claude-opus-4-8-high      hyphen form, for Cursor, which rewrites colons
+claude-opus-4-8-high      hyphen form, for a client that rewrites colons
 gpt-5.6-terra:high        a Codex model, same two spellings
 ```
 
@@ -137,16 +136,12 @@ run into its own timeout.
 
 ## Pacing
 
-Only meaningful with stealth, and all default to 0 (off) except the cap. See [`wire-fidelity.md`](./wire-fidelity.md).
-
-| Variable | Flag | Default |
+| Flag | `config.json` | Default |
 |---|---|---|
-| `DARIO_THINK_TIME_BASE_MS` | `--think-time-base=MS` | `0` |
-| `DARIO_THINK_TIME_PER_TOKEN_MS` | `--think-time-per-token=MS` | `0` |
-| `DARIO_THINK_TIME_JITTER_MS` | `--think-time-jitter=MS` | `0` |
-| `DARIO_THINK_TIME_MAX_MS` | `--think-time-max=MS` | `30000` |
-| `DARIO_SESSION_START_MIN_MS` | `--session-start-min=MS` | `0` |
-| `DARIO_SESSION_START_JITTER_MS` | `--session-start-jitter=MS` | `0` |
+| `--pace-min=MS` | `pacing.minMs` | `500` |
+| `--pace-jitter=MS` | `pacing.jitterMs` | `0` |
+
+The gap is kept per seat. `DARIO_STEALTH` (`--stealth`) and the think-time and session-start settings (`DARIO_THINK_TIME_*`, `DARIO_SESSION_START_*` and their flags) are no longer used. A value that would have switched one on is named in one warning at startup and otherwise ignored; a delay set to 0 or the think-time cap on its own switched nothing on, so it is not named.
 
 ## Pool and routing
 

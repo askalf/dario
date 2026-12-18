@@ -232,9 +232,28 @@ header('a model version within a family: its own prompt, else the family\'s');
     check(`${f.captureModel} gets ${plain(f.key) ? 'its own variant' : `the ${f.within} variant`}`,
       systemPromptForModel(f.captureModel) === (plain(f.key) ?? plain(f.within) ?? CC_SYSTEM_PROMPT));
   }
-  // The identity paragraph names the model version, so a Fable 5.2 variant that says another one is the wrong capture.
-  if (loaded['fable-5-2']) check('the Fable 5.2 variant names Fable 5.2', loaded['fable-5-2'].includes('Claude Fable 5.2'));
+  // The identity paragraph names the model version, so a variant that says another one is the wrong capture.
+  // Claude Code also sends Fable 5.2 a prompt without that paragraph, so a Fable 5.2 variant may name no model.
+  const namedModel = (prompt) => /This iteration of Claude is (Claude [A-Za-z]+ \d+(?:\.\d+)*)/.exec(prompt)?.[1];
+  check('the identity paragraph is read with its version', namedModel(loaded.fable) === 'Claude Fable 5', namedModel(loaded.fable));
+  if (loaded['fable-5-2']) {
+    const named = namedModel(loaded['fable-5-2']);
+    check('the Fable 5.2 variant names no other model', named === undefined || named === 'Claude Fable 5.2', named);
+  }
   if (loaded['fable-5-1']) check('the Fable 5.1 variant names Fable 5.1', loaded['fable-5-1'].includes('Claude Fable 5.1'));
+}
+
+// ─────────────────────────────────────────────────────────────
+header('a request is built from the prompt held, with the outbound edits');
+{
+  const loaded = promptVariantsOf(CC_TEMPLATE);
+  for (const { key, captureModel: model } of VARIANT_FAMILIES) {
+    const held = loaded[key];
+    if (!held) continue; // a version within a family may hold none; the checks above cover a required one
+    const sent = buildCCRequest({ model, messages: [{ role: 'user', content: 'hi' }], stream: false },
+      'billing', { type: 'ephemeral' }, { deviceId: 'D', accountUuid: 'A', sessionId: 'S' }).body.system[2].text;
+    check(key, sent === outboundSystemPrompt(held));
+  }
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);

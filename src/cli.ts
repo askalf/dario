@@ -60,7 +60,7 @@ import { grantAge, describeGrantAge } from './refresh-grant.js';
 import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS, isLoginSeatAlias } from './accounts.js';
 import { removeAccountEverywhere, type SharedRemovalResult } from './account-sync.js';
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
-import { listCodexAccountAliases, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, CodexReauthUnconfirmedError, compareCodexIdentity, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
+import { listCodexAccountAliases, pausedCodexSeats, setCodexSeatPaused, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, CodexReauthUnconfirmedError, compareCodexIdentity, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
 import { describeCodexWindow, type CodexUsageView } from './codex-usage.js';
 import { listGrokAccountAliases, loadGrokAccount, addGrokAccount, removeGrokAccount, isValidGrokAlias } from './grok-accounts.js';
 import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
@@ -468,23 +468,16 @@ async function proxy() {
   const pacingMinMs = parsePositiveIntFlag('--pace-min=') ?? fileCfg.pacing?.minMs;
   const pacingJitterMs = parsePositiveIntFlag('--pace-jitter=') ?? fileCfg.pacing?.jitterMs;
 
-  // --think-time-* / --session-start-* — behavioral smoothing extension.
-  // Same v4 precedence (flag > file > built-in default).
-  const thinkTimeBaseMs = parsePositiveIntFlag('--think-time-base=') ?? fileCfg.thinkTime?.baseMs;
-  const thinkTimePerTokenMs = parsePositiveIntFlag('--think-time-per-token=') ?? fileCfg.thinkTime?.perTokenMs;
-  const thinkTimeJitterMs = parsePositiveIntFlag('--think-time-jitter=') ?? fileCfg.thinkTime?.jitterMs;
-  const thinkTimeMaxMs = parsePositiveIntFlag('--think-time-max=') ?? fileCfg.thinkTime?.maxMs;
-  const sessionStartMinMs = parsePositiveIntFlag('--session-start-min=') ?? fileCfg.sessionStart?.minMs;
-  const sessionStartJitterMs = parsePositiveIntFlag('--session-start-jitter=') ?? fileCfg.sessionStart?.jitterMs;
-
-  // --stealth flips all three pacing layers (pace, think, session-start)
-  // into their behavioral-stealth presets. Same v4 precedence (flag >
-  // env > file > false). Per-knob flags above still win even when
-  // stealth is on, so operators can flip on then tune individual axes.
-  const stealth = args.includes('--stealth')
-    || parseBooleanEnv(process.env['DARIO_STEALTH'])
-    || fileCfg.stealth
-    || undefined;
+  // --stealth and the think-time / session-start delays are retired: they
+  // held requests back only to imitate a person's timing. A setup that
+  // still names one starts as before and is told once (src/pacing.ts).
+  {
+    const { retiredPacingSettings } = await import('./pacing.js');
+    const retired = retiredPacingSettings(args, process.env, fileResult.raw);
+    if (retired.length > 0) {
+      console.warn(`[dario] ${retired.join(', ')}: no longer used and ignored. dario no longer delays requests to imitate a person's timing; --pace-min still sets the gap between requests.`);
+    }
+  }
 
   // --drain-on-close (v3.25, direction #5). When set, a client
   // disconnect no longer aborts the upstream SSE — dario keeps
@@ -618,6 +611,11 @@ async function proxy() {
   }
   const poolHeadroomFloor5h = overrides.fiveHour;
   const poolHeadroomFloor7d = overrides.sevenDay;
+  // --pool-headroom-floor-hard / DARIO_POOL_HEADROOM_FLOOR_HARD: ChatGPT seats stop at the floor too (dario#2100). Flag > env > file.
+  const poolHeadroomFloorHard = args.includes('--pool-headroom-floor-hard')
+    || parseBooleanEnv(process.env['DARIO_POOL_HEADROOM_FLOOR_HARD'])
+    || fileCfg.pool?.headroomFloorHard
+    || undefined;
 
   // --pool-shared-state — share rate-limit readings and sticky bindings with
   // the other instances through the refresh-lock service (docs/multi-instance.md).
@@ -808,7 +806,7 @@ async function proxy() {
 
   // --claude-code-only (dario#2039): refuse requests that carry no Claude
   // Code billing line, against a tool that inherited ANTHROPIC_BASE_URL by
-  // accident. Flag > env > file, like --stealth. See claude-code-only.ts.
+  // accident. Flag > env > file. See claude-code-only.ts.
   const claudeCodeOnly = args.includes('--claude-code-only')
     || parseBooleanEnv(process.env['DARIO_CLAUDE_CODE_ONLY'])
     || fileCfg.claudeCodeOnly
@@ -856,12 +854,6 @@ async function proxy() {
     process.exit(1);
   }
 
-  // --preserve-output-format — carry the client body's `output_config.format`
-  // (structured-output JSON schema) through to upstream instead of dropping it
-  // during the CC rebuild. See ProxyOptions.preserveOutputFormat for rationale.
-  const preserveOutputFormat = args.includes('--preserve-output-format')
-    || ['1', 'true', 'yes', 'on'].includes((process.env['DARIO_PRESERVE_OUTPUT_FORMAT'] ?? '').toLowerCase());
-
   // Non-loopback bind without DARIO_API_KEY turns dario into an open
   // OAuth-subscription relay for anyone on the reachable network. Refuse
   // to start rather than rely on the operator to read the startup banner.
@@ -882,7 +874,7 @@ async function proxy() {
     process.exit(1);
   }
 
-  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, thinkTimeBaseMs, thinkTimePerTokenMs, thinkTimeJitterMs, thinkTimeMaxMs, sessionStartMinMs, sessionStartJitterMs, stealth, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, claudeCodeOnly, preserveOutputFormat, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
+  await startProxy({ port, host, verbose, verboseBodies, cacheTrace, model, fastModel, noClaudeAuth, analyticsToken, transcriptToken, passthrough, preserveTools, hybridTools, mergeTools, noAutoDetect, strictTls, pacingMinMs, pacingJitterMs, drainOnClose, sessionIdleRotateMs, sessionRotateJitterMs, sessionMaxAgeMs, sessionPerClient, preserveOrchestrationTags, noLiveCapture, strictTemplate, maxConcurrent, maxQueued, queueTimeoutMs, maxConcurrentPerConsumer, shutdownGraceMs, upstreamTimeoutMs, maxBodyMb, poolStrategy, poolHeadroomFloor, poolHeadroomFloor5h, poolHeadroomFloor7d, poolHeadroomFloorHard, poolSharedState, poolSharedStateIntervalMs, poolSharedAccounts, effort, maxTokens, poolFallbackModel, familyFallback, modelAliases, logFile, passthroughBetas, skipFields, systemPrompt, overageGuardEnabled, overageGuardBehavior, overageGuardCooldownMs, overageGuardNotifyOs, honorClientThinking, claudeCodeOnly, midstreamContinue, ledger, keys, keysPath, keySockets: keySockets.length > 0 ? keySockets : undefined });
 }
 
 /**
@@ -940,10 +932,10 @@ async function keys() {
     if (list.length === 0) {
       console.log(`  No named keys yet (${path}).`);
       console.log('');
-      console.log('  One key per developer on a shared dario, attributed by credential:');
+      console.log('  One key per tool or script, attributed by credential:');
       console.log('');
-      console.log('    dario keys create alice');
-      console.log('    dario keys create bob --seat=bobs-max --models=claude-sonnet-5');
+      console.log('    dario keys create aider');
+      console.log('    dario keys create zed --seat=work-max --models=claude-sonnet-5');
       console.log('');
       return;
     }
@@ -1526,7 +1518,7 @@ export interface LiveCodexSeat {
   alias: string;
   expiresInMs: number;
   requestCount: number;
-  status: 'ok' | 'cooling' | 'refresh-failed';
+  status: 'ok' | 'cooling' | 'refresh-failed' | 'paused';
   cooldownRemainingMs: number;
   lastRefreshError: { at: number; status: number; message: string } | null;
   /** Absent from a proxy older than this field. */
@@ -1546,7 +1538,10 @@ export function formatLiveCodexListing(accounts: readonly LiveCodexSeat[], port:
     const mins = Math.floor(Math.max(0, a.expiresInMs) / 60000);
     const expiry = a.expiresInMs > 0 ? `${mins}m` : 'expired';
     let state: string;
-    if (a.status === 'refresh-failed') {
+    if (a.status === 'paused') {
+      const why = a.lastRefreshError ? '; its last token refresh was refused' : '';
+      state = `paused: gets no request until dario codex resume ${a.alias}${why}`;
+    } else if (a.status === 'refresh-failed') {
       const e = a.lastRefreshError;
       const retry = a.refreshRetryInMs === undefined ? '' : a.refreshRetryInMs > 0 ? `, next try in ${Math.ceil(a.refreshRetryInMs / 1000)}s` : ', may try again now';
       state = `refresh-failed (${e ? `${e.status}: ${e.message}` : 'token endpoint refused'}${retry}) — sign it in again: dario codex add ${a.alias} --force-reauth`;
@@ -1994,6 +1989,7 @@ async function codex() {
       return;
     }
     const loaded = await loadAllCodexAccounts();
+    const paused = await pausedCodexSeats();
     const now = Date.now();
     console.log(`  ${aliases.length} account${aliases.length === 1 ? '' : 's'}`);
     console.log('');
@@ -2001,7 +1997,7 @@ async function codex() {
       const msLeft = Math.max(0, a.expiresAt - now);
       const mins = Math.floor(msLeft / 60000);
       const expiry = msLeft > 0 ? `${mins}m` : 'expired';
-      console.log(`    ${a.alias.padEnd(20)} token expires in ${expiry}`);
+      console.log(`    ${a.alias.padEnd(20)} token expires in ${expiry}${paused.has(a.alias) ? ', paused' : ''}`);
     }
     console.log('');
     console.log('  (what the proxy will do with each seat — cooling, refresh refused — is `dario codex list --live` on a running proxy)');
@@ -2136,8 +2132,31 @@ async function codex() {
     return;
   }
 
+  if (sub === 'pause' || sub === 'resume') {
+    const alias = args[2];
+    if (!alias) {
+      console.error('');
+      console.error(`  Usage: dario codex ${sub} <alias>`);
+      console.error('');
+      process.exit(1);
+    }
+    const result = await setCodexSeatPaused(alias, sub === 'pause');
+    if (!result.found) {
+      console.error(`[dario] No Codex account "${alias}" found.${result.listedAs ? ` It is listed as "${result.listedAs}".` : ''}`);
+      process.exit(1);
+    }
+    if (!result.changed) {
+      console.log(`[dario] Codex account "${alias}" is ${sub === 'pause' ? 'already paused' : 'not paused'}.`);
+    } else if (sub === 'pause') {
+      console.log(`[dario] Codex account "${alias}" paused. It gets no new request until \`dario codex resume ${alias}\`; its sign-in is kept.`);
+    } else {
+      console.log(`[dario] Codex account "${alias}" resumed. A running proxy uses it again from the next request.`);
+    }
+    return;
+  }
+
   console.error(`[dario] Unknown codex subcommand: ${sub}`);
-  console.error('Usage: dario codex [list|add <alias>|remove <alias>]');
+  console.error('Usage: dario codex [list|add <alias>|remove <alias>|pause <alias>|resume <alias>]');
   process.exit(1);
 }
 
@@ -2603,14 +2622,15 @@ export const FULL_HELP = `
                              running proxy to serve the seat on it.
     dario accounts remove N  Remove an account from the pool
     dario keys create NAME [--seat=ALIAS] [--models=a,b,prefix*] [--expires=30d]
-                             Mint a named key for one developer on a shared
-                             dario (v6.8). Prints the secret once; stores a
+                             Mint a named key for one tool or script
+                             (v6.8). Prints the secret once; stores a
                              hash in ~/.dario/keys.json. Requests it
                              authenticates are attributed to NAME in
                              /analytics, the ledger and the log, next to
                              the root DARIO_API_KEY which keeps working.
-                             --seat prefers a pool seat when it has
-                             headroom (normal routing otherwise); --models
+                             --seat prefers a pool seat, Claude or
+                             ChatGPT, when it has headroom (normal
+                             routing otherwise); --models
                              refuses any other model with 403 before
                              anything goes upstream; --expires refuses the
                              key after 30d / 12h / 2w / an ISO date. The
@@ -2634,6 +2654,10 @@ export const FULL_HELP = `
                              completed sign-in to the same ChatGPT account.
                              A running proxy uses it on the next request.
     dario codex remove NAME  Remove a ChatGPT-subscription account.
+    dario codex pause NAME   Send the seat no request until it is resumed. Its
+                             sign-in is kept, and the pause outlives a restart.
+    dario codex resume NAME  Use a paused seat again. A running proxy sees
+                             both on its next request.
     dario add altman [NAME]  Attach a ChatGPT subscription — the same thing
                              as 'dario codex add', named by whose plan it is.
                              'dario add amodei' attaches a Claude account.
@@ -2805,17 +2829,6 @@ export const FULL_HELP = `
                              older BoringSSL whose ClientHello diverges (#813).
                              Install/upgrade Bun (https://bun.sh) so dario
                              auto-relaunches under it. (v3.23)
-    --stealth                Single-flag behavioral-stealth preset.
-                             Flips pace-jitter, think-time, and
-                             session-start defaults from 0 to non-zero
-                             values sized for real-CC inter-arrival
-                             statistics (pace-jitter=300, think
-                             base/perToken/jitter=800/4/1500 capped at
-                             25s, session-start min/jitter=1200/3000).
-                             Per-knob --pace-jitter / --think-time-* /
-                             --session-start-* flags and env vars
-                             still win — flip stealth on, tune any
-                             axis afterwards. Env: DARIO_STEALTH.
     --pace-min=MS            Minimum ms between upstream requests
                              (default: 500). Prevents request floods
                              that are distinguishable from human-paced
@@ -2825,37 +2838,6 @@ export const FULL_HELP = `
                              Default: 0 (off). Set to e.g. 300 to hide
                              the floor from long-run inter-arrival
                              statistics. (v3.24)
-    --think-time-base=MS     Post-response "think time" base — constant
-                             ms added before the next request fires.
-                             Models the wall-clock pause between an
-                             interactive CC user reading a response and
-                             typing the next message. Default: 0 (off).
-                             Env: DARIO_THINK_TIME_BASE_MS.
-    --think-time-per-token=MS
-                             Additional ms per output token of the
-                             previous response (linear). e.g. 5 → a
-                             1000-token response adds 5s of read time
-                             before the next request. Default: 0.
-                             Env: DARIO_THINK_TIME_PER_TOKEN_MS.
-    --think-time-jitter=MS   Max uniform-random jitter on top of
-                             base+perToken*tokens. Hides the formula
-                             from long-run inter-arrival statistics.
-                             Default: 0.
-                             Env: DARIO_THINK_TIME_JITTER_MS.
-    --think-time-max=MS      Upper bound on think time so a 50k-token
-                             response doesn't pause for minutes.
-                             Default: 30000 (30s).
-                             Env: DARIO_THINK_TIME_MAX_MS.
-    --session-start-min=MS   Floor on session-start delay — applied to
-                             the first request only (lastResponseTime
-                             === 0). Real CC sessions open with seconds
-                             of startup latency, not microseconds.
-                             Default: 0 (off).
-                             Env: DARIO_SESSION_START_MIN_MS.
-    --session-start-jitter=MS
-                             Max uniform-random jitter on session-start
-                             delay. Default: 0.
-                             Env: DARIO_SESSION_START_JITTER_MS.
     --drain-on-close         When the client disconnects mid-stream,
                              keep consuming the upstream SSE to EOF
                              so Anthropic sees the same read-to-
@@ -3030,6 +3012,15 @@ export const FULL_HELP = `
                              DARIO_POOL_HEADROOM_FLOOR_7D.
                              Config: pool.headroomFloor5h and
                              pool.headroomFloor7d.
+    --pool-headroom-floor-hard
+                             ChatGPT seats stop at the floor too: a seat
+                             at or under it is held as if cooling, a
+                             conversation already on it included, until
+                             its window resets. With every seat held, a
+                             GPT request is handled as when every seat
+                             is cooling.
+                             Env: DARIO_POOL_HEADROOM_FLOOR_HARD=1;
+                             config: pool.headroomFloorHard.
     --pool-fallback=<model>  When every pool seat is drained or cooling,
                              serve the request as <model> from whichever
                              provider can, instead of surfacing the
@@ -3188,17 +3179,6 @@ export const FULL_HELP = `
                              as does dario accounts check. Per key:
                              dario keys claude-code-only <name> on.
                              Env: DARIO_CLAUDE_CODE_ONLY.
-
-    --preserve-output-format
-                             Pass the client body's
-                             \`output_config.format\` (structured-output
-                             JSON schema) through to upstream instead of
-                             dropping it during the CC rebuild. Lets SDK
-                             clients (e.g. the Vercel AI SDK's
-                             \`generateObject\`) get schema-constrained
-                             output through dario. No effect when the
-                             client omits \`output_config.format\`. Env:
-                             DARIO_PRESERVE_OUTPUT_FORMAT.
 
     --upstream-proxy=URL / --via=URL
                              Route all of dario's outbound fetch

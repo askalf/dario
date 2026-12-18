@@ -37,19 +37,21 @@ jobs:
     # A pull request fuzzes 60 s per target, the targets side by side; the weekly run gets 300 s each.
     timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 40 }}
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
+      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
         with:
           persist-credentials: false
-      # Which paths the pull request touches, against its base commit. The diff is between the
-      # two commits rather than from the merge base, so a branch behind master may list master's
-      # own changes too: that can only fuzz more often, never less. Rename detection is off so a
-      # move lists both its source and its destination, and a file moved out of a watched
-      # directory still counts.
+      # Which paths the pull request touches: the diff between GitHub's test merge (github.sha)
+      # and that commit's first parent, the master it merges into. pull_request.base.sha can be
+      # an older commit, and a diff from there lists what master changed since and misses a file
+      # master changed since that the PR puts back as the older commit had it, which skipped the
+      # fuzzing for a PR that changes a target's source (review on #2073). Rename detection is
+      # off so a move lists both its source and its destination, and a file moved out of a
+      # watched directory still counts.
       - name: Scope
         id: scope
         env:
           EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then
@@ -57,8 +59,15 @@ jobs:
             echo "not a pull request: every target runs"
             exit 0
           fi
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          changed=$(git diff --no-renames --name-only "$BASE_SHA" HEAD)
+          # The parents in the commit's own header, which a shallow checkout still holds.
+          parents="$(git cat-file -p "$MERGE_SHA" | sed -n '/^$/q; s/^parent //p' | tr '\n' ' ')"
+          read -r base head more <<< "$parents"
+          if [ -z "$head" ] || [ -n "$more" ]; then
+            echo "::error::fuzz scope: FAIL (no decision: the event's commit is not a pull request merged into its base)"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$base"
+          changed=$(git diff --no-renames --name-only "$base" "$MERGE_SHA")
           relevant=$(echo "$changed" | grep -E '^(fuzz/|src/|package\.json$|package-lock\.json$|\.clusterfuzzlite/package\.json$|\.github/workflows/fuzz\.yml$)' || true)
           if [ -n "$relevant" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"

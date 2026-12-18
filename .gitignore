@@ -21,6 +21,7 @@ label-target.keep
 drift-output.txt
 label-target.txt
 issue-881-tripwire.txt
+shape-runs.json
 .tui-audit/
 # fuzz.yml / fuzz/run.mjs working dirs
 fuzz/corpus/

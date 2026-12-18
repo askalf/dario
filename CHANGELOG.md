@@ -14,6 +14,109 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.7] - 2026-12-17
+
+- **Claude Code 2.1.352 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.351.
+- **The bundled `ReportFindings` and `ScheduleWakeup` tool definitions changed.** With the capture from Claude Code 2.1.352: `ReportFindings` (input schema) and `ScheduleWakeup` (input schema).
+- **The bundled template is labelled Claude Code 2.1.352.** It was labelled 2.1.351. Its `user-agent` value is `claude-cli/2.1.352 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
+## [6.31.6] - 2026-12-17
+
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.351.** It is 6768 characters; the bundle held a 7397-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+
+- **A named key can prefer a ChatGPT seat.** `dario keys create alice --seat=codex-alice` starts that key's new ChatGPT conversations on the seat with that alias while it can serve them, and on another seat otherwise. A Claude request that falls back to a ChatGPT seat is placed by the pool strategy, as before. Until now `--seat` was read for Claude seats only. A conversation stays on the seat it is on, and load does not move a request off the preferred seat. An existing key whose `--seat` is also the alias of a ChatGPT seat now prefers that seat too. See [named keys](https://github.com/askalf/dario/blob/master/docs/keys.md#a-preferred-chatgpt-seat) (#2098).
+
+## [6.31.5] - 2026-12-17
+
+- **The bundled system prompts follow Claude Code back to an earlier version.** When Claude Code added text to a model's prompt and later took it out, the drift watcher kept the longer prompt, because it treats every prompt it has seen before as one of two served in turn. It now counts captures in a row, and once the earlier prompt is the only one captured for about three days, it re-bakes onto it. Prompts served in turn still do not trigger a release.
+
+- **Claude Code 2.1.351 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.350.
+- **The bundled template is labelled Claude Code 2.1.351.** It was labelled 2.1.350. Its `user-agent` value is `claude-cli/2.1.351 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.349, the release `dario doctor` and proxy startup name when they use the bundle.
+
+## [6.31.4] - 2026-12-16
+
+- **Claude Code 2.1.350 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.349.
+- **The bundled template is labelled Claude Code 2.1.350.** It was labelled 2.1.349. Its `user-agent` value is `claude-cli/2.1.350 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.349, the release `dario doctor` and proxy startup name when they use the bundle.
+
+## [6.31.3] - 2026-12-16
+
+- **Claude Code 2.1.349 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.348.
+- **The bundled Fable system prompt is the one captured from Claude Code 2.1.349.** It is 10795 characters; the bundle held a 10496-character one. Requests for Fable models built from the bundled template carry it.
+- **The bundled Fable 5.1 system prompt is the one captured from Claude Code 2.1.349.** It is 12540 characters; the bundle held a 12241-character one. Requests for Fable 5.1 models built from the bundled template carry it.
+- **The bundled Fable 5.2 system prompt is the one captured from Claude Code 2.1.349.** It is 7154 characters; the bundle held a 6855-character one. Requests for Fable 5.2 models built from the bundled template carry it.
+- **The bundled Haiku 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 9293 characters; the bundle held a 8994-character one. Requests for Haiku 5.5 models built from the bundled template carry it.
+- **The bundled Opus 5 system prompt is the one captured from Claude Code 2.1.349.** It is 9881 characters; the bundle held a 9582-character one. Requests for Opus 5 models built from the bundled template carry it.
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 7397 characters; the bundle held a 7098-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.349.** It is 10416 characters; the bundle held a 10117-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+- **The bundled base system prompt is the one captured from Claude Code 2.1.349.** It is 6443 characters; the bundle held a 6144-character one.
+- **The bundled template is labelled Claude Code 2.1.349.** It was labelled 2.1.348. Its `user-agent` value is `claude-cli/2.1.349 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` and `_variantShapeHashes` fields differ** in a way these notes do not break down.
+
+## [6.31.2] - 2026-12-16
+
+- **A strict JSON schema stays strict when a `/v1/responses` request falls back from Claude to ChatGPT.** It went out with `strict: false`, so ChatGPT was free to answer outside the schema the client had asked to have enforced. It now goes out with `strict: true`, as a chat schema already did. ChatGPT's strict mode does not take every schema Claude does: one with an optional property gets a `400` on that fallback, as it does from a chat request. The structured output paragraph in `docs/cli-and-endpoints.md` now says which schemas Claude enforces (#2122).
+
+## [6.31.1] - 2026-12-16
+
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.348.** The capture in the bundle is 10117 characters; the bundle held a 6202-character one. Requests for Sonnet 5.5 models built from the bundled template use the new capture with dario's usual edits before sending: the exception for messages that are nothing but pasted text is removed, and the rule to never save a password, token or key is added to the memory section. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **`_variantShapeHashes` remembers one more prompt shape for Sonnet 5.5:** the one captured for this release. A later capture of that shape is read as a known shape rather than as drift.
+
+## [6.31.0] - 2026-12-16
+
+- **Fable 5, Fable 5.1, Opus 5, Haiku 5.5 and Sonnet 5.5 requests are built from the system prompts Claude Code sends now.** Claude Code added text to these prompts and later took it out, and dario kept the longer versions. All five lose a paragraph about saved memories. Sonnet 5.5 also loses three more: one on making original work instead of copying a video game or a copyrighted character, one on images of people, and one on doing legitimate work after raising a concern once. dario still makes its usual edits to a prompt before sending it, and one of them keeps the rule to never save a password, token or key. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **Fable 5.2 requests are built from the system prompt Claude Code sends now.** Claude Code 2.1.348 sends Fable 5.2 a shorter prompt: the capture is 6855 characters, and the one dario held was 11176. It has no paragraph naming the model and no "Finishing work" or "Memory, notes and feedback" section. dario still makes its usual edits to the prompt before sending it. Requests from Claude Code itself keep the prompt they arrive with, as before.
+- **Structured output reaches a Claude model.** dario dropped `response_format` from a chat request, `text.format` from a `/v1/responses` request, and `output_config.format` from a Messages request unless `--preserve-output-format` was set, so a client that asked for JSON could get prose. A Messages schema now goes to Claude, which enforces it, and so does a chat or Responses schema with `strict: true`. In a chat or Responses request, a schema that leaves out `strict` or sets it to `false`, and JSON mode, become an instruction in the system prompt: that is best effort, so check the answer. Claude answers 400 to an enforced schema it cannot take, such as one with `minimum` or with an object that lacks `additionalProperties: false`; dario used to leave such a schema out. `--preserve-output-format` and `DARIO_PRESERVE_OUTPUT_FORMAT` are gone, and setting them does nothing.
+
+## [6.30.5] - 2026-12-15
+
+- **Claude Code 2.1.348 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.347.
+- **The bundled `Workflow` tool definition changed.** Its description moved with the capture from Claude Code 2.1.348.
+- **The bundled template is labelled Claude Code 2.1.348.** It was labelled 2.1.347. Its `user-agent` value is `claude-cli/2.1.348 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
+## [6.30.4] - 2026-12-15
+
+- **The bundled `Bash` and `Read` tool definitions changed.** With the capture from Claude Code 2.1.347: `Bash` (description) and `Read` (description).
+
+## [6.30.3] - 2026-12-15
+
+- **Structured output reaches a ChatGPT plan.** dario dropped `response_format` from a chat request and `output_config.format` from a Messages request when a ChatGPT model served it, so a client that asked for JSON got prose. Both are now sent to the backend. A chat schema keeps its own `strict` setting. A Messages schema is best effort: it always goes without `strict`, because it may have optional properties that ChatGPT's strict mode refuses. The answer can then miss the schema, so check it before you use it. JSON mode (`json_object`) adds one short message asking for a JSON object, because the backend refuses the mode unless the messages themselves mention JSON. An answer that is resumed after a dropped connection is finished without the format, so the rest joins what the client already has. `/v1/responses` requests already carried their format. A schema the backend does not accept is now a `400`, as it is at OpenAI (`--verbose` logs the reason); before, it was ignored.
+
+## [6.30.2] - 2026-12-15
+
+- **ChatGPT routing checks the configured seats' model lists before choosing a provider.** A listed model stays on the subscription while its seat cools or cannot refresh. If a catalog read fails, dario keeps the last list for that sign-in. A cold catalog failure returns a local 503 for an unprefixed GPT request only when usable credentials have never returned a list. After a 429 on a stateless request, dario can use the suffix as effort on a peer that lists the base model when the key allows that wire name. The OpenAI API fallback keeps an effort the model suffix named. A separate `reasoning.effort` on Responses stays separate from the model name. Pinned seats must list peer-owned models to serve them. Comparisons honor the key's model allowlist and use their own effort when specified. Addresses #1934.
+- **Busy ChatGPT seats can share a bound stateless turn.** This is on by default under the headroom strategies once the bound seat has four open forwards or pending assignments. The stand-in must have the same fresh model list and still be less busy after taking the turn. The original binding stays in place, but the borrowed turn runs without that conversation's warm prompt cache and can use more of the plan's quota. Set `DARIO_CODEX_MAX_INFLIGHT_PER_SEAT=0` to disable borrowing. Pins, stored threads, stream resumes and native Responses turns with account-bound input or requested encrypted reasoning keep their existing placement.
+- **A client that hangs up frees its slot at once.** dario stops the Claude request and gives the concurrency slot back as soon as the client is gone. A client that leaves while its request waits out the pacing gap is noticed at the end of that wait, and no Claude request is sent for it. Before, a hang-up during a streamed Claude answer went unnoticed and held the slot until the upstream timeout, five minutes by default. A few of them could fill `--max-concurrent`, and new requests then waited in the queue. With `--drain-on-close` the request is still sent and its answer read to the end.
+- **A Fable refusal for want of usage credits rests Fable, not the seat.** A plan that runs Fable on usage credits alone answers it with a 429 ("Usage credits are required for this model.") while it serves every other model. dario took the whole seat out of rotation for a minute on that 429, so `--family-fallback=fable=claude-opus-5-5` found no seat for Opus and other Claude requests got a 429 or the `--pool-fallback` model. Now only that model family rests on that seat, for the stated `retry-after` or a minute.
+- **`count_tokens` is never answered by ChatGPT.** With the Claude seats rate-limited and a ChatGPT seat in `--pool-fallback`, a token count ran a generation on the ChatGPT plan and returned its message. It now gets the pool's 429. A count that names a ChatGPT model ran one every time. It now gets `404 not_found_error`. `x-dario-compare` no longer runs a comparison beside a count.
+
+## [6.30.1] - 2026-12-15
+
+- **Stored ChatGPT responses stay with the account and user that issued them.** Signing in again on the same seat as the same account and user keeps its threads. Another account or user under that alias is refused. When dario cannot identify the issuer, a follow-up routed to ChatGPT requires a configured pin or a single seat. An ID recorded without both identity claims can continue only on its original seat with the same stored credentials. With several seats and no pin, resend the full input after a restart for each stored thread. A ChatGPT follow-up stays on its seat on an error, and keeps its native model spelling and separately supplied reasoning effort when that seat's catalog is unavailable.
+- **Codex skips unavailable peers in its existing seat failover.** If a preselected seat was removed, changed sign-in, started cooling or could not refresh, dario skips it and checks the remaining configured targets. Seats near expiry can refresh before forwarding when their stored sign-in is still verifiable. A retry rejected at authentication ends there. The conversation moves only when a retry seat accepts, even if several seats declined first. When the retry loop ends locally without a configured provider fallback, it preserves a valid upstream Retry-After on the 429. This includes an expired peer whose refresh failed, where dario could previously return an upstream 401.
+
+## [6.30.0] - 2026-12-15
+
+- **`DARIO_PACE_MIN_MS` and `DARIO_PACE_JITTER_MS` are deprecated, as `DARIO_MIN_INTERVAL_MS` already was.** Since v4, `config.json`'s pace defaults (500 and 0) mask all three in `dario proxy`, so setting one there changes nothing. A program that calls `startProxy` without pace options still gets them until the next major release removes them. dario names any that is set in one warning at startup. Use `--pace-min` and `--pace-jitter`, `pacing.minMs` and `pacing.jitterMs` in `config.json`, or the `pacingMinMs` and `pacingJitterMs` options.
+- **`--stealth` and the think-time and session-start delays are retired.** They held requests back only to imitate a person's timing. A setup that still sets one starts as before: a value that would have switched one on is named in one startup warning and otherwise ignored. `--pace-min` and `--pace-jitter` still set the gap between requests, and the TUI's Config tab no longer lists the retired rows. Named keys are now described as one key per tool or script.
+
+- **The bundled Opus 5.5 system prompt is the one captured from Claude Code 2.1.347.** It is 7098 characters; the bundle held a 6652-character one. Requests for Opus 5.5 models built from the bundled template carry it.
+- **The bundled Fable 5.2 system prompt stays the 11176-character one.** With no new Claude Code release, the capture for Fable 5.2 now returns a 6855-character prompt without the Fable 5.2 identity paragraph and without the "Finishing work" and "Memory, notes and feedback" sections. dario keeps the full prompt and treats the shorter one as another arm of the Fable 5.2 prompt, as it already does for the arms it has seen for other models.
+- **`_variantShapeHashes` remembers one more prompt shape each for Fable 5.2 and Opus 5.5:** the two captured for this release. A later capture of the 6855-character Fable 5.2 shape keeps the bundled prompt and is not reported as drift.
+
+## [6.29.9] - 2026-12-14
+
+- **Claude Code 2.1.347 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.346.
+- **The bundled `Read` tool definition changed.** Its description moved with the capture from Claude Code 2.1.347.
+- **The bundled template is labelled Claude Code 2.1.347.** It was labelled 2.1.346. Its `user-agent` value is `claude-cli/2.1.347 (external, sdk-cli)`.
+- **The bundle's `_supportedMaxTested` field differs** in a way these notes do not break down.
+
+## [6.29.8] - 2026-12-14
+
+- **The image smoke and the fuzzing are scoped against the master a PR merges into.** Two more CI steps read the base commit recorded on the pull request, which can be older than master: the one that decides whether a PR owes the Docker image smoke, and the one that decides whether it is fuzzed. A diff from that commit lists what master changed since, and misses a file master changed since that the PR puts back as it was, so such a PR skipped the smoke or the fuzzing. Both now diff GitHub's test merge against its first parent, as the changelog check does since #2073.
+
 ## [6.29.7] - 2026-12-14
 
 - **Only a release PR changes the version now, ours included.** CI's release-authority check failed a version bump only in an outside contributor's fork PR. It now fails any PR that changes the version in `package.json` or `package-lock.json`, or adds a release heading to `CHANGELOG.md`, unless its head is a release branch in this repository: the daily release PR's, a drift bot's, or one made by hand on a branch named `release-*`. The version bump advice comment no longer asks our own PRs for a bump: it tells a PR that changes shipping code that the daily release PR ships it, and a PR that bumps to take the bump out.

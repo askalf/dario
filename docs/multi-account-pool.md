@@ -112,7 +112,7 @@ DARIO_CODEX_API_FALLBACK=400 dario proxy
 
 ## Family fallback
 
-`--family-fallback=<family=model,...>` (env `DARIO_FAMILY_FALLBACK`, config `familyFallback`) is for a pool that has room, but not for the family a request asks for. Fable is the case it was written for: it is metered on a seat's included credit (the `7d_oi` bucket), so once that credit is spent every Fable request is refused while the same seat still serves Opus. Without a fallback, Fable requests get `429` until the credit resets.
+`--family-fallback=<family=model,...>` (env `DARIO_FAMILY_FALLBACK`, config `familyFallback`) is for a pool that has room, but not for the family a request asks for. Fable is the case it was written for: it is metered on a seat's included credit (the `7d_oi` bucket), so once that credit is spent every Fable request is refused while the same seat still serves Opus. Without a fallback, Fable requests get `429` until the credit resets. A plan that runs Fable on usage credits alone is refused the same way while the account has none: Fable rests on that seat for a minute at a time, so it comes back by itself once credits are bought, and the seat keeps serving the other families.
 
 ```bash
 dario proxy --family-fallback=fable=claude-opus-5-5
@@ -224,9 +224,9 @@ The running proxy presents a rewritten identity on the seat's next request; no r
 
 ## Consumers: who a request is for
 
-A pool shared by a team serves several people through one `DARIO_API_KEY`, and until now nothing said whose traffic went where. A request can now name its consumer, and dario attributes and, optionally, paces by it:
+One pool often serves several tools through one `DARIO_API_KEY`, and until now nothing said which traffic went where. A request can now name its consumer, and dario attributes and, optionally, paces by it:
 
-- **A named key** (6.8) — `dario keys create alice` mints a credential whose name is the consumer. Attribution rides the credential, so a header cannot overrule it, and the key can prefer a seat or be held to a model allowlist. The rest of this section applies to it unchanged. See [Named keys](./keys.md).
+- **A named key** (6.8): `dario keys create aider` mints a credential whose name is the consumer. Attribution rides the credential, so a header cannot overrule it, and the key can prefer a seat or be held to a model allowlist. The rest of this section applies to it unchanged. See [Named keys](./keys.md).
 - **`x-dario-consumer: <name>`** — one printable token, up to 64 characters, no spaces. Set it per user in whatever fronts dario (LiteLLM's per-key headers, a reverse proxy, the client itself). This is the name the per-consumer cap keys on.
 - **Without the header**, attribution falls back to a hash of the body's user id: the Anthropic `metadata.user_id` (Claude Code sends `user_<hash>_account_<uuid>_session_<uuid>`; the session part is dropped, so one person is one key across sessions) or the OpenAI `user` field. The key is `u_` plus twelve hex characters — no account id or raw user id becomes an analytics key. The fallback is attribution only: the body is parsed after the concurrency slot is taken, so only the header can pace.
 

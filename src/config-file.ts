@@ -40,7 +40,7 @@ export const DEFAULT_CONFIG_PATH = join(homedir(), '.dario', 'config.json');
 
 /**
  * Every user-tunable setting. Grouped into sub-objects when the knobs
- * cluster naturally (pacing, thinkTime, session, queue) so the TUI's
+ * cluster naturally (pacing, session, queue) so the TUI's
  * Config tab can render each cluster as a folder without extra glue.
  *
  * Optional everywhere — a partially-populated config file is valid; the
@@ -70,26 +70,8 @@ export interface DarioConfig {
   noLiveCapture?: boolean;
   drainOnClose?: boolean;
 
-  // Behavioral stealth — single-flag preset that nudges the clusters
-  // below away from zero
-  stealth?: boolean;
-
   // Pacing — floor + jitter between upstream requests
   pacing?: {
-    minMs?: number;
-    jitterMs?: number;
-  };
-
-  // Think time — post-response read-time before the next request
-  thinkTime?: {
-    baseMs?: number;
-    perTokenMs?: number;
-    jitterMs?: number;
-    maxMs?: number;
-  };
-
-  // Session start — one-shot startup latency
-  sessionStart?: {
     minMs?: number;
     jitterMs?: number;
   };
@@ -125,6 +107,8 @@ export interface DarioConfig {
     /** Optional ratio or percent overrides for each window. */
     headroomFloor5h?: string | number;
     headroomFloor7d?: string | number;
+    /** ChatGPT seats stop at the floor too (dario#2100). */
+    headroomFloorHard?: boolean;
   };
 
   // Per-request overrides
@@ -219,10 +203,7 @@ export function defaultConfig(): DarioConfig {
     strictTemplate: false,
     noLiveCapture: false,
     drainOnClose: false,
-    stealth: false,
     pacing: { minMs: 500, jitterMs: 0 },
-    thinkTime: { baseMs: 0, perTokenMs: 0, jitterMs: 0, maxMs: 30_000 },
-    sessionStart: { minMs: 0, jitterMs: 0 },
     session: {
       idleRotateMs: 900_000,
       rotateJitterMs: 0,
@@ -271,6 +252,8 @@ export function loadConfig(path: string = DEFAULT_CONFIG_PATH): {
   config: DarioConfig;
   source: 'file' | 'missing' | 'invalid';
   error?: string;
+  /** The file's own parsed object, before sanitizing, for checks on settings dario no longer reads. */
+  raw?: Record<string, unknown>;
 } {
   if (!existsSync(path)) {
     return { config: defaultConfig(), source: 'missing' };
@@ -310,6 +293,7 @@ export function loadConfig(path: string = DEFAULT_CONFIG_PATH): {
   return {
     config: mergeOver(defaultConfig(), typed),
     source: 'file',
+    raw: parsed as Record<string, unknown>,
   };
 }
 
@@ -359,7 +343,7 @@ export function mergeOver<T extends object>(base: T, over: Partial<T>): T {
   for (const [k, v] of Object.entries(over)) {
     if (v === undefined) continue;
     if (isPlainObject(v) && isPlainObject(out[k])) {
-      // Recurse into nested object groups (pacing, thinkTime, …) so a
+      // Recurse into nested object groups (pacing, session, …) so a
       // partial override on one sub-field doesn't wipe siblings.
       out[k] = mergeOver(
         out[k] as Record<string, unknown>,
@@ -431,7 +415,7 @@ function sanitize(parsed: Record<string, unknown>): DarioConfig {
 
   for (const k of ['passthrough', 'preserveTools', 'hybridTools', 'mergeTools',
                    'noAutoDetect', 'strictTls', 'strictTemplate', 'noLiveCapture',
-                   'drainOnClose', 'stealth', 'preserveOrchestrationTags', 'claudeCodeOnly'] as const) {
+                   'drainOnClose', 'preserveOrchestrationTags', 'claudeCodeOnly'] as const) {
     const v = pickBool(k);
     // Each `k` is a literal boolean-typed field on DarioConfig (verified
     // by the `as const` tuple type above), so the assignment is sound
@@ -445,19 +429,6 @@ function sanitize(parsed: Record<string, unknown>): DarioConfig {
     out.pacing = {};
     if (typeof parsed.pacing.minMs === 'number') out.pacing.minMs = parsed.pacing.minMs;
     if (typeof parsed.pacing.jitterMs === 'number') out.pacing.jitterMs = parsed.pacing.jitterMs;
-  }
-  if (isPlainObject(parsed.thinkTime)) {
-    out.thinkTime = {};
-    for (const k of ['baseMs', 'perTokenMs', 'jitterMs', 'maxMs'] as const) {
-      if (typeof parsed.thinkTime[k] === 'number') {
-        out.thinkTime[k] = parsed.thinkTime[k] as number;
-      }
-    }
-  }
-  if (isPlainObject(parsed.sessionStart)) {
-    out.sessionStart = {};
-    if (typeof parsed.sessionStart.minMs === 'number') out.sessionStart.minMs = parsed.sessionStart.minMs;
-    if (typeof parsed.sessionStart.jitterMs === 'number') out.sessionStart.jitterMs = parsed.sessionStart.jitterMs;
   }
   if (isPlainObject(parsed.session)) {
     out.session = {};
@@ -493,6 +464,7 @@ function sanitize(parsed: Record<string, unknown>): DarioConfig {
         out.pool[key] = value;
       }
     }
+    if (typeof parsed.pool.headroomFloorHard === 'boolean') out.pool.headroomFloorHard = parsed.pool.headroomFloorHard;
   }
 
   if (isPlainObject(parsed.poolFallback)) {

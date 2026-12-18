@@ -117,7 +117,9 @@ export interface TemplateData {
    * capture differs from the baked arm" is NOT drift — only a shape absent
    * from this set is. The canonical arm dario replays stays in
    * system_prompt_variants; this set exists solely so the drift check and the
-   * bake can tell a re-served known arm from a genuinely new prompt.
+   * bake can tell a re-served known arm from a genuinely new prompt. A known
+   * shape becomes the canonical one again only when nothing else has been
+   * captured for a while (KNOWN_SHAPE_RETURN_CAPTURES).
    */
   _variantShapeHashes?: Record<string, string[]>;
   agent_identity: string;
@@ -265,8 +267,8 @@ export interface VariantFamily {
  * invariants. Without either, the bundle must hold a variant.
  */
 export const VARIANT_FAMILIES: readonly VariantFamily[] = [
-  // Fable's prompt names the model version ("This iteration of Claude is
-  // Claude Fable 5.2"), so each version is captured on its own. The version
+  // Fable's prompt can name the model version ("This iteration of Claude is
+  // Claude Fable 5.1"), so each version is captured on its own. The version
   // is bounded like `-5` below: a dated claude-fable-5-20260601 is Fable 5,
   // not Fable 5.2.
   { key: 'fable-5-2', captureModel: 'claude-fable-5-2', matches: (m) => /fable-5-2(?!\d)/.test(m), within: 'fable' },
@@ -348,11 +350,24 @@ export function classifyVariantShape(
 }
 
 /**
+ * How many captures in a row have to be one known shape, while the bundle
+ * holds another, before the bake stores it again. An A/B arm takes turns with
+ * the held one and does not get there. A prompt Claude Code has gone back to
+ * does. The template watch runs a little more than hourly, so this is about
+ * three days.
+ */
+export const KNOWN_SHAPE_RETURN_CAPTURES = 78;
+
+/**
  * What the bake does with one family's scrubbed capture.
  *
  *   'fresh'      the capture is the family's variant (`store` is the capture)
  *   'known-alt'  the capture is an A/B arm seen before, so the variant the
  *                bundle holds stays (`store` is that variant)
+ *   'returned'   the capture is a shape seen before, and so were the captures
+ *                ahead of it: KNOWN_SHAPE_RETURN_CAPTURES in a row
+ *                (`capturesInARow`, this one included). It replaces the
+ *                variant the bundle holds (`store` is the capture)
  *   'inherited'  the capture is what the family's models get with no variant
  *                of their own, so none is stored
  *
@@ -363,8 +378,8 @@ export function classifyVariantShape(
  * family that shares the wider family's prompt can capture another of its
  * arms; such a capture is the wider family's prompt, not a variant, and it
  * retires a variant the family holds, so its models fall back to the wider
- * family's. 'known-alt' is reserved for a shape in the family's own memory
- * (`knownHashes`). With no variant held, a shape known only to the family
+ * family's. 'known-alt' and 'returned' are for a shape in the family's own
+ * memory (`knownHashes`). With no variant held, a shape known only to the family
  * itself is its own prompt and is stored again.
  */
 export function decideVariant(a: {
@@ -373,7 +388,8 @@ export function decideVariant(a: {
   previous?: string;
   knownHashes?: string[];
   widerHashes?: string[];
-}): { outcome: 'fresh' | 'known-alt' | 'inherited'; store?: string } {
+  capturesInARow?: number;
+}): { outcome: 'fresh' | 'known-alt' | 'returned' | 'inherited'; store?: string } {
   if (a.captured === a.inherited) return { outcome: 'inherited' };
   const hash = variantShapeHash(a.captured);
   const own = a.knownHashes ?? [];
@@ -381,6 +397,7 @@ export function decideVariant(a: {
   if (sharedWithWider) return { outcome: 'inherited' };
   if (a.previous === undefined || a.previous === '') return { outcome: 'fresh', store: a.captured };
   if (a.captured !== a.previous && own.includes(hash)) {
+    if ((a.capturesInARow ?? 0) >= KNOWN_SHAPE_RETURN_CAPTURES) return { outcome: 'returned', store: a.captured };
     return { outcome: 'known-alt', store: a.previous };
   }
   return { outcome: 'fresh', store: a.captured };
@@ -1530,7 +1547,7 @@ export function detectDrift(t: TemplateData, installedOverride?: string | null):
  */
 export const SUPPORTED_CC_RANGE = {
   min: '1.0.0',
-  maxTested: '2.1.346',
+  maxTested: '2.1.352',
 } as const;
 
 /**

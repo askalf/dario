@@ -288,7 +288,7 @@ const messages = (base) => fetch(`${base}/v1/messages`, {
 const chat = (base) => fetch(`${base}/v1/chat/completions`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ model: 'claude-opus-5', messages: [{ role: 'user', content: 'ping' }] }),
+  body: JSON.stringify({ model: 'claude-opus-5', messages: [{ role: 'user', content: 'ping' }], response_format: { type: 'json_object' } }),
 });
 
 header('armed: the seat 429s mid-flight, the key serves the same request');
@@ -337,6 +337,8 @@ header('armed: the OpenAI wire shape rides the same rung');
   const key = armedCalls[before];
   check('the key request is Anthropic-shaped with the rung\'s model', key && key.apiKey === KEY && key.body?.model === 'claude-sonnet-5' && Array.isArray(key.body?.messages),
     String(JSON.stringify(key?.body)).slice(0, 200));
+  check('JSON mode goes out as the instruction, with no template to carry it', /^Answer with one JSON object/.test(key?.body?.system) && !('output_config' in (key?.body ?? {})),
+    JSON.stringify({ system: key?.body?.system, output_config: key?.body?.output_config }));
 }
 
 header('armed: the receipt files the three requests under credits, and the guard did not halt');

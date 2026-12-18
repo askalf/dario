@@ -1,25 +1,25 @@
-# Named keys — one credential per developer
+# Named keys: one credential per tool
 
-A team runs one dario for several people. `DARIO_API_KEY` is one secret for
-all of them, so nothing says whose traffic is whose except an
+One dario usually serves several tools and scripts. `DARIO_API_KEY` is one
+secret for all of them, so nothing says which traffic is which except an
 `x-dario-consumer` header any client can set to anything. A named key ties
-attribution to the credential: the request authenticated with alice's key
-*is* alice's — in `/analytics`, in the ledger, on every log line — and a key
+attribution to the credential: the request authenticated with aider's key
+*is* aider's (in `/analytics`, in the ledger, on every log line), and a key
 can carry two things a header never could: a preferred seat and a model
 allowlist.
 
 ```bash
-dario keys create alice
-#   Key "alice" created (id 3f1c9a2b).
+dario keys create aider
+#   Key "aider" created (id 3f1c9a2b).
 #
 #     dk_7c0e…   ← shown once; dario keeps only a hash
 #
-dario keys create bob --seat=bobs-max --models=claude-sonnet-5,claude-haiku*
+dario keys create zed --seat=work-max --models=claude-sonnet-5,claude-haiku*
 dario keys create ci --expires=30d
 dario keys list
 ```
 
-Give each person their key as the API key of whatever they point at dario
+Give each tool its own key, as the API key it sends to dario
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, a `Bearer` header — both wire shapes,
 both headers). Nothing else changes: the root `DARIO_API_KEY` keeps working
 beside the named keys, and a running proxy sees a new, rotated or revoked key
@@ -29,7 +29,7 @@ on its next request, no restart.
 
 | Option | Effect |
 |---|---|
-| `--seat=<alias>` | The pool seat this key's traffic prefers. Taken whenever that seat is eligible right now; when it is parked on a 429, cooling down after an auth failure, or missing, the request routes like any other. A preference, not a pin: in-flight failover is unchanged, and the sticky binding follows the key so a conversation stays on the developer's own subscription. |
+| `--seat=<alias>` | The pool seat this key's traffic prefers: the Claude seat with that alias, the ChatGPT seat with it, or both when each pool has one. On Claude it is taken whenever that seat is eligible right now; when it is parked on a 429, cooling down after an auth failure, or missing, the request routes like any other. A preference, not a pin: in-flight failover is unchanged, and the sticky binding follows the key so a conversation stays on the developer's own subscription. On ChatGPT it decides where a new conversation starts; see **A preferred ChatGPT seat**. |
 | `--models=a,b,prefix*` | An allowlist. A request for any other model is refused with `403`, in the request's own wire shape, before anything goes upstream. It also holds for a fallback: dario never serves the key's request as a model the list leaves out, on any fallback path (the pool fallback chain either way, the credits rung, the openai-compat backend, a mid-stream continuation, the family fallback). A candidate is judged as the model that would go upstream (after the server's `--model` / `--fast-model` override, and without the `[1m]` label wherever dispatch strips it), and the body a fallback sends is checked once more at each send: every pass of the Claude and credits dispatch, the ChatGPT and openai-compat routes, and the ChatGPT and openai-compat fallbacks. The requests dario sends back through its own front door for a continuation or a family fallback carry the key's list with them. With no allowed substitute the request gets what it would get with no fallback configured, usually the upstream's `429`. Entries are exact ids or patterns where `*` stands for any run of characters (`prefix*`, `gpt-*-astra*`), case-insensitive. |
 | `--expires=30d` | Refused after this, like a revoked key. `12h`, `2w`, or an ISO date. |
 | `--budget=$5/day` | A daily cap on the API-equivalent price of the key's traffic. See **Budgets**. |
@@ -44,9 +44,36 @@ on its next request, no restart.
 models and expiry, and the old secret stops at once; `dario keys remove
 <name>` forgets it.
 
+## A preferred ChatGPT seat
+
+```bash
+dario keys create alice --seat=codex-alice
+dario keys create bob --seat=codex-bob
+```
+
+A new conversation on the key starts on that ChatGPT seat when the seat lists the
+model, is above the headroom floor, is not cooling after a 429, and its sign-in
+works. Otherwise the pool strategy places it, as for a key with no seat. A seat that
+lists the model under the exact name comes before a preferred seat that would serve it
+by reading the end of the name as an effort.
+
+- **A conversation stays where it is.** If the preferred seat declines part way,
+  the request moves to another seat and the conversation stays there, also after
+  the preferred seat is back. It also moves, and stays, when its seat cannot serve the
+  model it asks for next. New conversations start on the preferred seat again. Adding or
+  removing the preferred seat does not move a conversation that is on another one.
+- **Load does not move it.** While a request is on the preferred seat, dario does
+  not hand it to a less busy one.
+- **It reserves nothing.** Other keys can still be placed on that seat.
+- **Claude requests are not included.** When one ends on a ChatGPT seat, through the
+  pool fallback or because its stream died, the pool strategy picks that seat.
+- **A pin wins.** With `DARIO_CODEX_ACCOUNT` set to a stored seat, every key uses that seat.
+  A `previous_response_id` follow-up still goes to the login that issued the response.
+- **A paused seat is passed over**, pinned or preferred ([pausing a ChatGPT seat](pool-keys-and-analytics.md#pausing-a-chatgpt-seat)).
+
 ## Default effort
 
-`dario keys create alice --effort=low`, or `dario keys effort alice low` on an
+`dario keys create aider --effort=low`, or `dario keys effort aider low` on an
 existing key (`--clear` to remove it), sets the effort the key's requests run
 at when they name none themselves. Resolution per request, first match wins:
 
@@ -78,8 +105,8 @@ column; `GET /admin/keys` and `dario keys --json` carry `effort`.
 
 ## Budgets
 
-`dario keys create alice --budget=$5/day --budget-tokens=2M/day` — or
-`dario keys budget alice --budget=$5/day` on an existing key, `--clear` to
+`dario keys create aider --budget=5/day --budget-tokens=2M/day`, or
+`dario keys budget aider --budget=5/day` on an existing key, `--clear` to
 remove it — caps what a key may use **per UTC day**:
 
 - **`--budget=$5/day`**: the API-equivalent price of the key's traffic, the
@@ -114,7 +141,7 @@ with today's use; `GET /metrics` exports `dario_key_budget_usd_per_day`,
 
 Budgets are **read from the ledger**. With the ledger off (`--no-ledger`,
 `DARIO_LEDGER=0`) there is nothing to read; the proxy says so at startup
-(`budgets on alice are NOT enforced`) and the key is served as if it had none.
+(`budgets on aider are NOT enforced`) and the key is served as if it had none.
 Over HTTP: `budget_usd_per_day` / `budget_tokens_per_day` on
 `POST /admin/keys`, and `POST /admin/keys/<name>/budget` with the same
 fields (an empty body clears), audited as `key_budget`.
@@ -122,7 +149,7 @@ fields (an empty body clears), audited as `key_budget`.
 
 ## Transcripts
 
-`dario keys transcript alice on` keeps what that key's requests said and what came back, one private file per request under `~/.dario/transcripts`. `off` stops it. `dario keys list` shows `kept` in the TEXT column for an armed key.
+`dario keys transcript aider on` keeps what that key's requests said and what came back, one private file per request under `~/.dario/transcripts`. `off` stops it. `dario keys list` shows `kept` in the TEXT column for an armed key.
 
 - Only a key armed by name is kept. A client cannot arm it, and the root key is never kept.
 - A record is served for 48 hours, read or not, and its file goes at the next hourly cleanup, so a file can sit up to an hour past that. Cleanup needs a running proxy: a stopped proxy removes nothing until it starts, and it cleans up as it starts. Turning a key off changes none of this for what is already there.
@@ -241,11 +268,11 @@ the same file is editable without shell access:
 ```bash
 curl -s -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys
 curl -s -X POST -H "authorization: Bearer $DARIO_ADMIN_TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"alice","seat":"work","models":["claude-sonnet-5"],"expires":"30d"}' \
+  -d '{"name":"aider","seat":"work","models":["claude-sonnet-5"],"expires":"30d"}' \
   http://localhost:3456/admin/keys
 # -> 201 { "key": { "id", "name", "status", "seat", "models", "expires", … }, "secret": "dk_…" }
-curl -s -X POST   -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys/alice/rotate
-curl -s -X DELETE -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys/alice
+curl -s -X POST   -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys/aider/rotate
+curl -s -X DELETE -H "authorization: Bearer $DARIO_ADMIN_TOKEN" http://localhost:3456/admin/keys/aider
 ```
 
 Every mutation is audited by key name; the secret appears in exactly one

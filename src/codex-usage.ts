@@ -516,12 +516,42 @@ export function codexAboveHeadroomFloor(
   const usage = readingFor(alias, grant);
   if (!usage) return 1 > floor;
   if (activeLimitReached(usage, now)) return false;
-  return [usage.primary, usage.secondary].every((w) => {
-    if (!w) return true;
-    const windowFloor = w.windowMinutes === 300 ? overrides.fiveHour
-      : w.windowMinutes === 10080 ? overrides.sevenDay : undefined;
-    return (100 - (effectiveUsed(w, now) ?? 0)) / 100 > (windowFloor ?? floor);
-  });
+  return [usage.primary, usage.secondary].every((w) => !w || windowHeadroom(w, now) > windowFloor(w, floor, overrides));
+}
+
+function windowHeadroom(w: CodexUsageWindow, now: number): number {
+  return (100 - (effectiveUsed(w, now) ?? 0)) / 100;
+}
+
+/** A window's own floor when its duration is a known one, else the shared floor. */
+function windowFloor(w: CodexUsageWindow, floor: number, overrides: Partial<PoolHeadroomFloors>): number {
+  const own = w.windowMinutes === 300 ? overrides.fiveHour : w.windowMinutes === 10080 ? overrides.sevenDay : undefined;
+  return own ?? floor;
+}
+
+/**
+ * How long a seat stays at or under its floor on the reading of the login named, in ms: 0 when
+ * codexAboveHeadroomFloor holds or there is no reading. Until the last of the windows holding it
+ * resets; `unknownMs` when one of them states no reset, and then the next reading decides.
+ */
+export function codexFloorHoldMs(
+  alias: string,
+  now: number,
+  floor: number,
+  overrides: Partial<PoolHeadroomFloors>,
+  grant: string | null | undefined,
+  unknownMs: number,
+): number {
+  const usage = readingFor(alias, grant);
+  if (!usage) return 0;
+  const windows = [usage.primary, usage.secondary].filter((w): w is CodexUsageWindow => w !== null);
+  const limited = activeLimitReached(usage, now);
+  const holding = limited
+    ? windows.filter((w) => w.resetAt === null || w.resetAt > now)
+    : windows.filter((w) => windowHeadroom(w, now) <= windowFloor(w, floor, overrides));
+  if (!limited && holding.length === 0) return 0;
+  if (holding.length === 0 || holding.some((w) => w.resetAt === null)) return unknownMs;
+  return Math.max(...holding.map((w) => w.resetAt as number)) - now;
 }
 
 /**

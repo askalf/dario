@@ -67,7 +67,8 @@ jobs:
     # but this repository. Pull requests do not trigger this workflow (see the header), so
     # push, schedule and dispatch all pass here and no event guard is needed.
     if: github.repository == 'askalf/dario'
-    # Runs as root on the host: it copies the live template from /root/.dario into an isolated home.
+    # Runs as root on the host: it captures the template from the Claude Code installed there, and
+    # upgrades that install when the claim is ahead of it.
     runs-on: [self-hosted, dario-build]
     timeout-minutes: 10
     # Promote the API-key secret into job-level env so step-level `if:`
@@ -90,7 +91,7 @@ jobs:
       # calls and drops the sleep to ~10s.
       DARIO_COMPAT_PACE_MS: '1000'
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
+      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -222,7 +223,15 @@ jobs:
           #
           # Capturing synchronously here makes the run self-healing: no manual
           # re-run needed after a CC bump, and no silent-stale window.
-          node --input-type=module -e "
+          #
+          # The capture goes straight into the isolated home the proxy below
+          # runs under, never into the runner's own ~/.dario: wire-drift
+          # writes its capture there, can run at the same time, and measures
+          # a separately installed CC whose version can differ from this one.
+          ISO_HOME="${RUNNER_TEMP:-/tmp}/dario-compat-home"
+          rm -rf "$ISO_HOME"
+          mkdir -p "$ISO_HOME/.dario"
+          DARIO_LIVE_TEMPLATE_CACHE="$ISO_HOME/.dario/cc-template.live.json" node --input-type=module -e "
             const m = await import('./dist/live-fingerprint.js');
             const t = await m.refreshLiveFingerprintAsync({ force: true, silent: false });
             if (!t) {
@@ -278,20 +287,14 @@ jobs:
           # container, which then looped `invalid_grant` and stopped serving
           # the whole fleet (#1103) until it was hand-recovered.
           #
-          # Fix: give the proxy its OWN empty HOME. It then materializes an
+          # Fix: give the proxy its OWN HOME, holding nothing but the template
+          # captured above. It then materializes an
           # empty pool — a supported configuration when an upstream API key is
           # set (requiresClaudeLogin() returns false for exactly this case) —
           # and every request still goes out with x-api-key, which is what this
           # job tests anyway. Note --no-claude-auth is NOT the right tool here
           # despite its name: it makes Claude-bound requests return an
           # unauthenticated error, which would break the suite's own traffic.
-          ISO_HOME="${RUNNER_TEMP:-/tmp}/dario-compat-home"
-          rm -rf "$ISO_HOME"
-          mkdir -p "$ISO_HOME/.dario"
-          # --strict-template reads ~/.dario/cc-template.live.json, which the
-          # capture step above wrote into the REAL home. Copy it across (never
-          # move — that file belongs to the box), or the proxy refuses to boot.
-          cp "$HOME/.dario/cc-template.live.json" "$ISO_HOME/.dario/" 2>/dev/null || true
           # Ask the kernel for a free loopback port, then refuse it if anything
           # answers there anyway (the pick is not a reservation).
           port="$(node -e 'const s=require("net").createServer();s.listen(0,"127.0.0.1",()=>{process.stdout.write(String(s.address().port));s.close()})')"
@@ -415,7 +418,7 @@ jobs:
       # under that title, closed by title on a clean run.
       - name: Report
         if: ${{ !cancelled() }}
-        uses: askalf/ci/actions/drift-report@83c3d30e970e5c34c28d75f41f3256df406b5c98 # main 2026-12-10, askalf/ci#299
+        uses: askalf/ci/actions/drift-report@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
         with:
           label: compatibility
           label-color: 0075ca

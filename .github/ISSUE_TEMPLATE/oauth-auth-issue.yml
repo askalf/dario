@@ -55,7 +55,7 @@ body:
     id: client_tool
     attributes:
       label: Client tool
-      description: "Which tool are you pointing at dario? (OpenClaw / Hermes / Aider / Cursor / curl / your-own-script / etc.)"
+      description: "Which tool are you pointing at dario? (OpenClaw / Hermes / Aider / Grok Build (formerly Cursor) / curl / your-own-script / etc.)"
       placeholder: "e.g. OpenClaw 2026.04.21, or curl, or Aider 0.80"
     validations:
       required: false

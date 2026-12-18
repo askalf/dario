@@ -7,7 +7,7 @@
  * through dario's proxy often abort mid-stream (close their request the
  * instant they see the tool-use content block they wanted). Dario's
  * default has been to propagate that abort upstream by triggering
- * `upstreamAbort.abort()` from the `req.on('close')` handler — clean from
+ * `upstreamAbort.abort()` from the `res.on('close')` handler: clean from
  * a billing standpoint (Anthropic stops generating, stops billing), but a
  * fingerprint axis: "connection closed mid-stream" vs CC's "connection
  * read to EOF" is visible on Anthropic's side.
@@ -33,7 +33,7 @@
 export type ClientCloseAction = 'abort' | 'drain' | 'noop';
 
 /**
- * Decide what `onClientClose` should do when the client's `req.on('close')`
+ * Decide what `onClientClose` should do when the client's `res.on('close')`
  * fires. Pure over its three inputs.
  *
  *   `writableEnded`      — `res.writableEnded` at the moment the handler

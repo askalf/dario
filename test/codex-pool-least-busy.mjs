@@ -11,6 +11,7 @@ const sandbox = await mkdtemp(join(tmpdir(), 'dario-codex-least-busy-'));
 process.env['HOME'] = sandbox;
 process.env['USERPROFILE'] = sandbox;
 delete process.env['DARIO_CODEX_ACCOUNT'];
+delete process.env['DARIO_CODEX_MAX_INFLIGHT_PER_SEAT'];
 const accountsDir = join(sandbox, '.dario', 'codex-accounts');
 await mkdir(accountsDir, { recursive: true });
 
@@ -24,7 +25,7 @@ for (const alias of ['alpha', 'bravo', 'charlie', 'drained']) {
 const accounts = await import('../dist/codex-accounts.js');
 const usage = await import('../dist/codex-usage.js');
 const {
-  selectCodexAccount, pickCodexAccount, claimCodexSeat, codexInFlightStart, codexInFlightEnd, codexSeatLoad,
+  selectCodexAccount, pickCodexAccount, claimCodexSeat, codexOverflowThreshold, codexInFlightStart, codexInFlightEnd, codexSeatLoad,
   rebindCodexSticky, codexStickyAliasFor, noteCodexDecline, _resetCodexPoolForTest,
 } = accounts;
 
@@ -358,6 +359,101 @@ header('a pinned seat is held, and load does not move it');
   claim.release();
   codexInFlightEnd('charlie');
   delete process.env['DARIO_CODEX_ACCOUNT'];
+}
+
+header('a temporary seat is rechecked after asynchronous work');
+{
+  _resetCodexPoolForTest();
+  const stickyKey = 'overflow';
+  const alpha = (await pickCodexAccount(undefined, { stickyKey })).account;
+  for (let i = 0; i < 4; i++) codexInFlightStart('alpha');
+  const tryOverflow = (overflowThreshold = 4) => claimCodexSeat(alpha, { stickyKey, overflowThreshold, standsIn: any });
+
+  const pending = tryOverflow();
+  codexInFlightEnd('alpha');
+  const stayed = await pending;
+  check('the turn stays on alpha if its load falls below the threshold during seat discovery',
+    stayed.account.alias === 'alpha' && !stayed.temporary);
+  stayed.release();
+  codexInFlightStart('alpha');
+
+  for (const [threshold, label] of [[0, 'zero disables temporary placement'], [5, 'a threshold above the bound load keeps the seat']]) {
+    const held = await tryOverflow(threshold);
+    check(label, held.account.alias === 'alpha' && !held.temporary);
+    held.release();
+  }
+  const claim = await tryOverflow();
+  check('strategy order breaks ties between idle eligible peers', claim.temporary && claim.account.alias === 'bravo');
+  for (let i = 0; i < 2; i++) codexInFlightStart('bravo');
+  check('bravo has two forwards and one hold, and remains less busy than alpha',
+    codexSeatLoad('bravo') === 3 && codexSeatLoad('alpha') === 4 && claim.settle());
+  check('confirming the temporary seat leaves the binding on alpha', codexStickyAliasFor(stickyKey) === 'alpha');
+  codexInFlightStart('bravo');
+  check('a tie including the one hold sends the turn back', codexSeatLoad('bravo') === 4 && !claim.settle());
+  codexInFlightStart('bravo');
+  check('a busier temporary seat is also rejected', codexSeatLoad('bravo') === 5 && !claim.settle());
+  codexInFlightEnd('alpha');
+  check('the temporary seat is rejected once the bound seat drops below the threshold', !claim.settle());
+  codexInFlightStart('alpha');
+
+  claim.backToRouted();
+  check('the temporary hold is gone and only the other requests remain on bravo', codexSeatLoad('bravo') === 4);
+  check('the returned claim holds alpha', !claim.temporary && codexSeatLoad('alpha') === 5);
+  claim.release();
+  for (let i = 0; i < 4; i++) {
+    codexInFlightEnd('alpha');
+    codexInFlightEnd('bravo');
+  }
+  check('all seats are clear', codexSeatLoad('alpha') === 0 && codexSeatLoad('bravo') === 0, loads());
+}
+
+header('a temporary seat whose hold lapsed while its credentials loaded still counts the turn');
+{
+  _resetCodexPoolForTest();
+  const stickyKey = 'lapsed';
+  const alpha = (await pickCodexAccount(undefined, { stickyKey })).account;
+  for (let i = 0; i < 4; i++) codexInFlightStart('alpha');
+  for (let i = 0; i < 2; i++) codexInFlightStart('bravo');
+  const onlyBravo = (seat) => seat.alias === 'bravo';
+  const claim = await claimCodexSeat(alpha, { stickyKey, overflowThreshold: 4, standsIn: onlyBravo });
+  check('the turn holds bravo', claim.temporary && codexSeatLoad('bravo') === 3, loads());
+  const clock = Date.now;
+  Date.now = () => clock() + 16_000;
+  try {
+    check('the hold has lapsed', codexSeatLoad('bravo') === 2, loads());
+    check('with two other forwards the seat is still less busy, and the turn counts once', claim.settle() && codexSeatLoad('bravo') === 3, loads());
+    Date.now = () => clock() + 32_000;
+    codexInFlightStart('bravo');
+    check('with three, this turn would make the seats tie: sent back', !claim.settle(), loads());
+  } finally {
+    Date.now = clock;
+  }
+  claim.backToRouted();
+  claim.release();
+  check('only the forwards are left', codexSeatLoad('alpha') === 4 && codexSeatLoad('bravo') === 3, loads());
+  for (let i = 0; i < 4; i++) codexInFlightEnd('alpha');
+  for (let i = 0; i < 3; i++) codexInFlightEnd('bravo');
+}
+
+header('the local threshold accepts zero or a whole number and warns about an invalid setting');
+{
+  const errors = [];
+  const log = console.error;
+  console.error = (...args) => errors.push(args.join(' '));
+  try {
+    check('unset uses the default', codexOverflowThreshold() === 4);
+    check('zero disables borrowing', codexOverflowThreshold('0') === 0);
+    check('a whole number sets the threshold', codexOverflowThreshold(' 5 ') === 5);
+    check('valid settings need no warning', errors.length === 0);
+    for (const bad of ['-1', '2.5', '', '9007199254740992']) {
+      const before = errors.length;
+      check(`invalid ${JSON.stringify(bad)} uses the default and reports one warning`,
+        codexOverflowThreshold(bad) === 4 && errors.length === before + 1
+        && errors.at(-1).includes('DARIO_CODEX_MAX_INFLIGHT_PER_SEAT'));
+    }
+  } finally {
+    console.error = log;
+  }
 }
 
 await rm(sandbox, { recursive: true, force: true });
