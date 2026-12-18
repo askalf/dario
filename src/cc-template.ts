@@ -237,6 +237,27 @@ export function withoutPasteOnlyExemption(prompt: string): string {
   return prompt.slice(0, from) + prompt.slice(end + PASTE_ONLY_RULE_END.length);
 }
 
+const EDIT_READ_NOTE_START = "The Edit tool's description says you must Read a file before editing it.";
+const EDIT_READ_NOTE_END = 'edit directly.';
+
+/**
+ * Removes the paragraph telling the model that Edit needs no prior Read inside
+ * the working directory. Whatever Edit definition a rebuilt request carries,
+ * the Edit call is run by the client's own implementation, which may still
+ * require the Read. The paragraph is found by its start and end markers within
+ * one paragraph; a prompt without it is returned unchanged, so a second pass is
+ * a no-op. Applied to the exported prompts, never to the bundle, which stays as
+ * captured.
+ */
+export function withoutEditReadNote(prompt: string): string {
+  const start = prompt.indexOf(EDIT_READ_NOTE_START);
+  if (start === -1) return prompt;
+  const end = prompt.indexOf(EDIT_READ_NOTE_END, start);
+  if (end === -1 || prompt.slice(start, end).includes('\n')) return prompt;
+  const from = prompt.endsWith('\n\n', start) ? start - 2 : start;
+  return prompt.slice(0, from) + prompt.slice(end + EDIT_READ_NOTE_END.length);
+}
+
 const MEMORY_HEADING = '\n# Memory\n';
 export const CREDENTIAL_MEMORY_RULE = 'Never save a password, token or key; save where it is kept instead.';
 
@@ -258,9 +279,9 @@ export function withCredentialMemoryRule(prompt: string): string {
 }
 
 /** The prompt as dario sends it: the capture without the paste-only sentence
- *  and with the credential rule in its memory section. */
+ *  or the Edit note, and with the credential rule in its memory section. */
 export function outboundSystemPrompt(prompt: string): string {
-  return withCredentialMemoryRule(withoutPasteOnlyExemption(prompt));
+  return withCredentialMemoryRule(withoutEditReadNote(withoutPasteOnlyExemption(prompt)));
 }
 
 /** CC's static system prompt (~25KB). The shared base — baked from a non-Fable
