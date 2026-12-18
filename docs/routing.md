@@ -68,6 +68,29 @@ An entry for a provider whose model ids are its own and that publishes no fixed 
 
 `test/backend-presets.mjs` checks every entry: names, aliases and regions unique, lower case and not a built-in prefix (`claude`, `anthropic`, `codex`, `chatgpt`); URLs `https` with no trailing slash; a catalog non-empty, with a `bareModel` that every listed model matches and that carries no `g` or `y` flag (one regex serves every request, so it must keep no `lastIndex`), and reached from the entry's own URLs. Add the new prefix to its routing pins, and its usage line to the usage pin, then a doc section like the MiniMax one above. Accounts that sign in instead of taking a key (Codex, [Grok](grok.md), [Antigravity](antigravity.md)) are routes of their own, not presets.
 
+## AI/ML API API-key backend
+
+`dario backend add aimlapi --key=<api-key>` uses `https://api.aimlapi.com/v1`
+(keys at https://aimlapi.com/app/keys); `--base-url` still wins. The proxy
+uses one compatible backend: running the add command again under the same
+name overwrites the saved key and URL, and adding it under another name next
+to an existing backend leaves which of them the proxy picks unspecified, so
+remove the other backend (`dario backend remove <name>`) first.
+Restart the proxy after changing its backend. With no subscription account,
+start it with `dario proxy --no-claude-auth`.
+
+Model IDs are AI/ML API's own `vendor/model` IDs (the chat models in
+`GET https://api.aimlapi.com/v1/models`, type `openai/chat-completions`), sent
+with the `aimlapi:` prefix, for example `aimlapi:openai/gpt-5-mini` or
+`aimlapi:anthropic/claude-sonnet-5`. The prefix only sends the request to the
+configured compatible backend; it does not select the AI/ML API host, so it
+reaches AI/ML API only when that is the configured backend. dario removes
+`aimlapi:` from `model` and forwards the other fields, including `tools` and
+`stream`, as sent. dario does
+not publish a fixed AI/ML API catalog in `/v1/models`. This API-key route
+supports Chat Completions, not Messages.
+See the [AI/ML API docs](https://docs.aimlapi.com/).
+
 ---
 
 [← README](../README.md) · [all reference docs](../README.md#reference)

@@ -83,6 +83,11 @@ export const BACKEND_PRESETS: readonly BackendPreset[] = [
     },
     example: 'dario backend add minimax --key=<api-key>  (global; minimax-cn for China)',
   },
+  {
+    name: 'aimlapi',
+    baseUrl: 'https://api.aimlapi.com/v1',
+    example: 'dario backend add aimlapi --key=<api-key>  (AI/ML API, https://api.aimlapi.com/v1)',
+  },
 ];
 
 /** Prefixes that are not compatible-backend presets: the Claude pool and the Codex engine. */

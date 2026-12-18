@@ -41,6 +41,9 @@ assert(anth?.provider === 'claude' && anth.model === 'claude-opus-4-6', 'anthrop
 const router = parseProviderPrefix('openrouter:meta-llama/llama-3.1-70b');
 assert(router?.provider === 'openai' && router.model === 'meta-llama/llama-3.1-70b', 'openrouter:path/with-slash preserved');
 
+const aiml = parseProviderPrefix('aimlapi:openai/gpt-5-mini');
+assert(aiml?.provider === 'openai' && aiml.model === 'openai/gpt-5-mini', 'aimlapi:vendor/model → openai backend / slash preserved');
+
 // Bare names — no prefix, must return null
 assert(parseProviderPrefix('gpt-4o') === null, 'bare gpt-4o → null');
 assert(parseProviderPrefix('claude-opus-4-6') === null, 'bare claude-opus-4-6 → null');
