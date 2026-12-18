@@ -12,7 +12,7 @@ import { buildHealthResponse, derivePoolStatus, probeRequested, shouldDiscloseHe
 import { allowedHosts, isBrowserRequest, isCrossOriginAllowed, isHostAllowed, trustedOriginSet } from './browser-guard.js';
 import { getServingProbe } from './serving-probe.js';
 import { darioVersion } from './version.js';
-import { getFreshGrokAccount, listGrokAccountAliases, parseGrokModel, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
+import { getFreshGrokAccount, grokConversationId, listGrokAccountAliases, parseGrokModel, modelValueSpan, withModelName, GrokCredentialsUnavailableError, GROK_API_BASE_URL, type GrokAccountCredentials } from './grok-accounts.js';
 import { getFreshAntigravityAccount, listAntigravityAccountAliases, parseAntigravityModel, AntigravityCredentialsUnavailableError, type AntigravityAccountCredentials } from './antigravity-accounts.js';
 import { chatToAntigravityRequest, hasInexactNumber, AntigravityRequestError } from './antigravity-translate.js';
 import { forwardToAntigravity } from './antigravity-backend.js';
@@ -5546,10 +5546,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${modelForLog(grokTarget.model)}) → grok subscription (${grokCreds.alias})`);
+          // The client's own x-grok-conv-id goes on as sent; without one, dario names the
+          // conversation by how it starts, so its turns reach the server holding its cached prompt.
+          const clientConvId = req.headers['x-grok-conv-id'];
+          const grokConvId = typeof clientConvId === 'string' && clientConvId !== '' ? clientConvId : grokConversationId(parsedBody.messages);
           await forwardToOpenAI(
             req, res, grokBody,
             { provider: 'grok', name: `grok:${grokCreds.alias}`, apiKey: grokCreds.accessToken, baseUrl: GROK_API_BASE_URL },
             corsOrigin, SECURITY_HEADERS, upstreamTimeoutMs, verbose, true,
+            grokConvId === null ? {} : { 'x-grok-conv-id': grokConvId },
           );
           return;
         }

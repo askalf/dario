@@ -33,6 +33,92 @@ export function parseGrokModel(name: string): { model: string; prefixed: boolean
 }
 
 /**
+ * The conversation id dario sends xAI as `x-grok-conv-id` when the client sent none. xAI keeps
+ * its prompt cache on each server separately, and requests that carry the same id go to the same
+ * server, so every turn of one conversation can read the cache the turns before it wrote. A
+ * conversation is known by how it starts: the messages up to and including the first `user`
+ * message (all of them when there is none), which a client sends unchanged on every later turn.
+ * The id is a hash of those messages, so it carries nothing xAI is not already sent. Nothing
+ * depends on it being hard to reverse or to collide: two conversations that share an id only
+ * share a server. So it is FNV-1a, four 32-bit passes from four offsets, not a cryptographic
+ * hash. Null when `messages` is not a non-empty list.
+ *
+ * The opening is written with object keys sorted, so a message whose fields come back in another
+ * order names the same conversation, and without recursion, so no depth of nesting can overflow
+ * the stack. Only its first GROK_CONV_ID_OPENING_LIMIT characters are hashed: the work per request
+ * stays small however large the opening (an inline image, say), and openings that agree that far
+ * only share a server. Null too when the opening's objects hold too many keys to sort cheaply:
+ * the request then goes on without an id.
+ */
+export function grokConversationId(messages: unknown): string | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  const firstUser = messages.findIndex((m) => (m as { role?: unknown } | null)?.role === 'user');
+  const text = stableOpening(firstUser === -1 ? messages : messages.slice(0, firstUser + 1), GROK_CONV_ID_OPENING_LIMIT);
+  if (text === null) return null;
+  const opening = Buffer.from(text);
+  return [0x811c9dc5, 0x050c5d1f, 0x2f0f1e33, 0x6b43a9b5].map((offset) => {
+    let h = offset;
+    for (const byte of opening) h = Math.imul(h ^ byte, 0x01000193);
+    return (h >>> 0).toString(16).padStart(8, '0');
+  }).join('');
+}
+
+const GROK_CONV_ID_OPENING_LIMIT = 256 * 1024;
+const GROK_CONV_ID_KEY_LIMIT = 4096;
+
+/**
+ * `value` (parsed JSON) as JSON text with object keys in sorted order and array order kept, cut at
+ * `limit` characters; null when its objects hold more than GROK_CONV_ID_KEY_LIMIT keys in all
+ * before the cut. Walks with an explicit stack of one frame per open array or object, visiting
+ * array elements one at a time, so neither nesting depth nor width costs more than the output it
+ * writes, and only objects within the key budget are enumerated and sorted.
+ */
+function stableOpening(value: unknown, limit: number): string | null {
+  type Frame = { arr: unknown[]; i: number } | { obj: Record<string, unknown>; keys: string[]; i: number };
+  const stack: Frame[] = [];
+  let out = '';
+  let keyBudget = GROK_CONV_ID_KEY_LIMIT;
+  let next: { v: unknown } | null = { v: value };
+  while (out.length < limit) {
+    if (next === null) {
+      const top = stack[stack.length - 1];
+      if (top === undefined) break;
+      if ('arr' in top) {
+        if (top.i >= top.arr.length) { out += ']'; stack.pop(); continue; }
+        if (top.i > 0) out += ',';
+        next = { v: top.arr[top.i++] };
+      } else {
+        if (top.i >= top.keys.length) { out += '}'; stack.pop(); continue; }
+        const key = top.keys[top.i++]!;
+        out += `${top.i > 1 ? ',' : ''}${JSON.stringify(key)}:`;
+        next = { v: top.obj[key] };
+      }
+      continue;
+    }
+    const v = next.v;
+    next = null;
+    if (Array.isArray(v)) {
+      out += '[';
+      stack.push({ arr: v, i: 0 });
+    } else if (v !== null && typeof v === 'object') {
+      let count = 0;
+      for (const k in v) {
+        if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+        if (++count > keyBudget) return null;
+      }
+      keyBudget -= count;
+      out += '{';
+      stack.push({ obj: v as Record<string, unknown>, keys: Object.keys(v).sort(), i: 0 });
+    } else if (typeof v === 'string') {
+      out += JSON.stringify(v.length > limit ? v.slice(0, limit) : v);
+    } else {
+      out += JSON.stringify(v) ?? 'null';
+    }
+  }
+  return out.length > limit ? out.slice(0, limit) : out;
+}
+
+/**
  * Where the value of the top-level "model" member sits in `body`, a JSON
  * object: null when the object does not have exactly one such member. With
  * two, which one a reader takes is the reader's choice, so the model dario

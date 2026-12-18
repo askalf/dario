@@ -184,6 +184,40 @@ header('a stored account serves /v1/chat/completions');
     sent.headers['x-title'] === undefined && sent.headers['http-referer'] === undefined && sent.headers['x-openrouter-app'] === undefined,
     `${sent.headers['x-title']} ${sent.headers['http-referer']} ${sent.headers['x-openrouter-app']}`);
 
+  // xAI's prompt cache is kept per server, and x-grok-conv-id sends the turns of one conversation to one server.
+  const convOf = async (messages, extraHeaders = {}) => {
+    const r = await post('/v1/chat/completions', { model: 'grok-4', messages }, ROOT_KEY, extraHeaders);
+    return r.status === 200 ? chats.at(-1).headers['x-grok-conv-id'] : `status ${r.status}`;
+  };
+  const sys = { role: 'system', content: 'a long shared prompt' };
+  const first = { role: 'user', content: 'first question' };
+  const turn1 = await convOf([sys, first]);
+  const turn2 = await convOf([sys, first, { role: 'assistant', content: 'an answer' }, { role: 'user', content: 'a second question' }]);
+  check('a conversation id is sent to xAI when the client sends none', /^[0-9a-f]{32}$/.test(turn1 ?? ''), turn1);
+  check('later turns of the same conversation carry the same id', turn2 === turn1, `${turn1} ${turn2}`);
+  const reordered = await convOf([{ content: sys.content, role: sys.role }, { content: first.content, role: first.role }, { role: 'assistant', content: 'an answer' }, { role: 'user', content: 'a second question' }]);
+  check('a later turn whose opening messages list their fields in another order keeps the id', reordered === turn1, `${turn1} ${reordered}`);
+  const otherQuestion = await convOf([sys, { role: 'user', content: 'another first question' }]);
+  const otherSystem = await convOf([{ role: 'system', content: 'another prompt' }, first]);
+  check('a conversation that starts differently, in its first user message or before it, gets another id',
+    otherQuestion !== turn1 && otherSystem !== turn1 && otherQuestion !== otherSystem && /^[0-9a-f]{32}$/.test(otherQuestion ?? ''), `${turn1} ${otherQuestion} ${otherSystem}`);
+  const systemOnly = await convOf([sys, { role: 'assistant', content: 'a greeting' }]);
+  const otherSystemOnly = await convOf([sys, { role: 'assistant', content: 'another greeting' }]);
+  check('a conversation with no user message is named by all its messages',
+    /^[0-9a-f]{32}$/.test(systemOnly ?? '') && systemOnly !== turn1 && otherSystemOnly !== systemOnly, `${systemOnly} ${otherSystemOnly}`);
+  const deep = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` },
+    body: `{"model":"grok-4","messages":[{"role":"user","content":${'['.repeat(20000)}${']'.repeat(20000)}}]}`,
+  });
+  check('an opening nested too deep for a recursive walk still goes to xAI with an id',
+    deep.status === 200 && /^[0-9a-f]{32}$/.test(chats.at(-1).headers['x-grok-conv-id'] ?? ''), `${deep.status} ${chats.at(-1).headers['x-grok-conv-id']}`);
+  const wideArray = await convOf([{ role: 'user', content: Array.from({ length: 500000 }, () => 0) }]);
+  check('an opening with a very wide array is named from its start', /^[0-9a-f]{32}$/.test(wideArray ?? ''), wideArray);
+  const wideObject = await convOf([{ role: 'user', content: 'q', extra: Object.fromEntries(Array.from({ length: 10000 }, (_, i) => [`k${i}`, i])) }]);
+  check('an opening whose objects hold too many keys to sort cheaply goes to xAI with no id', wideObject === undefined, wideObject);
+  const own = await convOf([sys, first], { 'x-grok-conv-id': 'client-session-7' });
+  check('the client\'s own x-grok-conv-id goes on as sent', own === 'client-session-7', own);
+
   const raw = '{"model":"grok-test-high",  "messages":[{"role":"user","content":"spacing kept"}]}';
   await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` }, body: raw });
   check('the body is forwarded byte for byte, a name ending in an effort word included', chats.at(-1).raw === raw, chats.at(-1).raw);
@@ -196,6 +230,7 @@ header('a stored account serves /v1/chat/completions');
   const odd = await post('/v1/chat/completions', { model: 'grok:grok-4', messages: 'not a list', extra: { kept: true } });
   check('a prefixed body goes to xAI and nowhere else whatever its other fields hold, with only its model changed',
     chats.at(-1).raw === '{"model":"grok-4","messages":"not a list","extra":{"kept":true}}' && claude.calls === claudeBefore, `${odd.status} ${chats.at(-1)?.raw}`);
+  check('a body whose messages are not a list is sent with no conversation id', chats.at(-1).headers['x-grok-conv-id'] === undefined, chats.at(-1).headers['x-grok-conv-id']);
   // The bytes xAI receives, with a seed JavaScript cannot hold exactly: only the model value differs.
   const rawPost = async (text) => (await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/chat/completions`, {
     method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${ROOT_KEY}` }, body: text,
