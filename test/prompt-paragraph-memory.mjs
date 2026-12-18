@@ -116,6 +116,10 @@ header('the shipped bundle\'s paragraph memory is well formed');
     check(`${k}: 16 hex characters each, sorted, each once`,
       Array.isArray(list) && list.every((h) => /^[0-9a-f]{16}$/.test(h)) && same(list, [...new Set(list)].sort()));
   }
+  // The bake puts the paragraphs of every variant it stores into that family's memory.
+  for (const [k, text] of Object.entries(d.system_prompt_variants ?? {})) {
+    check(`${k}: its memory knows every paragraph of the variant the bundle holds`, madeOfKnownParagraphs(text, mem[k] ?? []));
+  }
 }
 
 console.log(`\n  ${pass} passed, ${fail} failed`);

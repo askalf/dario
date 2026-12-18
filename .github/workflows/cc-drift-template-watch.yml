@@ -508,7 +508,7 @@ jobs:
           # a bundle byte-identical to v5.5.17 apart from that timestamp,
           # carrying a patch bump and a CHANGELOG entry for drift that was not
           # in its diff. check-rebake-content.mjs compares key by key and
-          # ignores only the transient provenance stamp.
+          # ignores only the provenance stamps and the memory of prompts seen.
           if ! changed_keys=$(node scripts/check-rebake-content.mjs); then
             echo "skipped=true" >> "$GITHUB_OUTPUT"
             exit 0
