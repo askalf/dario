@@ -115,13 +115,22 @@ export interface TemplateData {
    * same model at the same CC version (fable flip-flopped between two
    * byte-stable shapes across four rebakes in 25h, 2026-08-23/24), so "the
    * capture differs from the baked arm" is NOT drift — only a shape absent
-   * from this set is. The canonical arm dario replays stays in
+   * from this set is, and of those only one with a paragraph the family has
+   * not had (`_variantParagraphHashes`). The canonical arm dario replays stays in
    * system_prompt_variants; this set exists solely so the drift check and the
    * bake can tell a re-served known arm from a genuinely new prompt. A known
    * shape becomes the canonical one again only when nothing else has been
    * captured for a while (KNOWN_SHAPE_RETURN_CAPTURES).
    */
   _variantShapeHashes?: Record<string, string[]>;
+  /**
+   * Every paragraph seen in a family's prompts, as paragraphHash values. Claude
+   * Code switches paragraphs of one model's prompt off and on again without a
+   * release, and edits others in between, so a prompt it goes back to is often
+   * not byte-equal to one in `_variantShapeHashes`. A capture made only of
+   * paragraphs in this set is a prompt seen before all the same.
+   */
+  _variantParagraphHashes?: Record<string, string[]>;
   agent_identity: string;
   system_prompt: string;
   tools: Array<{ name: string; description: string; input_schema: Record<string, unknown>; defer_loading?: true }>;
@@ -349,6 +358,30 @@ export function classifyVariantShape(
   return 'new';
 }
 
+/** A prompt's paragraphs: the text between blank lines, trimmed, empty ones left out. */
+export function promptParagraphs(text: string): string[] {
+  return text.split(/\n\s*\n/).map((p) => p.trim()).filter((p) => p !== '');
+}
+
+/** One paragraph's identity in the paragraph memory (`_variantParagraphHashes`):
+ *  the first 16 hex characters of its sha256, enough to tell a family's few
+ *  dozen paragraphs apart. */
+export function paragraphHash(paragraph: string): string {
+  return createHash('sha256').update(paragraph).digest('hex').slice(0, 16);
+}
+
+/** The paragraph hashes of `text`, sorted, each once. */
+export function promptParagraphHashes(text: string): string[] {
+  return [...new Set(promptParagraphs(text).map(paragraphHash))].sort();
+}
+
+/** Whether `text` has a paragraph and every one of its paragraphs is in `known`. */
+export function madeOfKnownParagraphs(text: string, known: Iterable<string>): boolean {
+  const set = new Set(known);
+  const own = promptParagraphHashes(text);
+  return own.length > 0 && own.every((h) => set.has(h));
+}
+
 /**
  * How many captures in a row have to be one known shape, while the bundle
  * holds another, before the bake stores it again. An A/B arm takes turns with
@@ -379,14 +412,18 @@ export const KNOWN_SHAPE_RETURN_CAPTURES = 78;
  * arms; such a capture is the wider family's prompt, not a variant, and it
  * retires a variant the family holds, so its models fall back to the wider
  * family's. 'known-alt' and 'returned' are for a shape in the family's own
- * memory (`knownHashes`). With no variant held, a shape known only to the family
- * itself is its own prompt and is stored again.
+ * memory (`knownHashes`), and for one made only of paragraphs the family has
+ * had before: those in `knownParagraphs` and those of the variant it holds.
+ * Paragraphs switched off or back on make such a shape, a paragraph never seen
+ * does not. With no variant held, a shape known only to the family itself is
+ * its own prompt and is stored again.
  */
 export function decideVariant(a: {
   captured: string;
   inherited: string;
   previous?: string;
   knownHashes?: string[];
+  knownParagraphs?: string[];
   widerHashes?: string[];
   capturesInARow?: number;
 }): { outcome: 'fresh' | 'known-alt' | 'returned' | 'inherited'; store?: string } {
@@ -396,7 +433,9 @@ export function decideVariant(a: {
   const sharedWithWider = a.widerHashes !== undefined && a.widerHashes.includes(hash);
   if (sharedWithWider) return { outcome: 'inherited' };
   if (a.previous === undefined || a.previous === '') return { outcome: 'fresh', store: a.captured };
-  if (a.captured !== a.previous && own.includes(hash)) {
+  const seenBefore = own.includes(hash)
+    || madeOfKnownParagraphs(a.captured, [...(a.knownParagraphs ?? []), ...promptParagraphHashes(a.previous)]);
+  if (a.captured !== a.previous && seenBefore) {
     if ((a.capturesInARow ?? 0) >= KNOWN_SHAPE_RETURN_CAPTURES) return { outcome: 'returned', store: a.captured };
     return { outcome: 'known-alt', store: a.previous };
   }

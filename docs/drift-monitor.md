@@ -108,6 +108,13 @@ one a capture happened to get would cut a release on every swap, so the bundle
 remembers every prompt it has seen per family (`_variantShapeHashes`), and a
 capture of one it knows but does not hold is not drift.
 
+Claude Code also switches paragraphs of one model's prompt off and on again
+without a release, and edits other paragraphs in between. The prompt it goes
+back to is then not byte-equal to any the bundle has seen. So the bundle also
+remembers each family's paragraphs (`_variantParagraphHashes`), and a capture
+made only of paragraphs the family has had before is a known prompt too. A
+capture with a paragraph never seen is drift.
+
 Claude Code also takes text out of a prompt again for good, and that goes back
 to a prompt the bundle knows. The watcher tells the two apart by counting
 captures in a row. When 78 in a row (`KNOWN_SHAPE_RETURN_CAPTURES`, about three

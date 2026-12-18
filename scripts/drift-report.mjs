@@ -775,6 +775,14 @@ export function formatIssue881Warning(detection) {
 export const TRANSIENT_TEMPLATE_FIELDS = new Set(['_captured', '_capturedVersion']);
 
 /**
+ * The bundle's memory of the prompts and paragraphs captures have brought.
+ * dario never sends it, and requests are built the same with or without an
+ * entry in it. A bake that moves only the memory kept every prompt it held, so
+ * it ships nothing; a bake with content carries the memory along.
+ */
+export const PROMPT_MEMORY_FIELDS = new Set(['_variantShapeHashes', '_variantParagraphHashes']);
+
+/**
  * Top-level keys whose value differs between two baked templates, ignoring
  * `TRANSIENT_TEMPLATE_FIELDS`. Compared by canonical JSON so key order inside
  * a nested object never reads as a change.
@@ -791,6 +799,15 @@ export function meaningfulTemplateKeys(prev, now) {
     if (JSON.stringify(prev?.[k]) !== JSON.stringify(now?.[k])) changed.push(k);
   }
   return changed.sort();
+}
+
+/**
+ * The keys of `meaningfulTemplateKeys` that a rebake ships: all of them but
+ * `PROMPT_MEMORY_FIELDS`. The rebake content gate asks this one, so a bake
+ * that only adds to the memory opens no PR.
+ */
+export function shippedTemplateKeys(prev, now) {
+  return meaningfulTemplateKeys(prev, now).filter((k) => !PROMPT_MEMORY_FIELDS.has(k));
 }
 
 // ── What a rebake changes, read from the two bundles ─────────────────

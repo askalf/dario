@@ -17,7 +17,8 @@
  * human to check; nothing stopped the PR from existing.
  *
  * Compares the freshly-baked working-tree bundle against the committed one
- * key by key, ignoring TRANSIENT_TEMPLATE_FIELDS.
+ * key by key, ignoring TRANSIENT_TEMPLATE_FIELDS and PROMPT_MEMORY_FIELDS: a
+ * bake that only adds to the memory of prompts seen kept every prompt it held.
  *
  * Exits: 0 the bake ships real content (changed keys listed on stdout)
  *        1 content-empty — caller should skip the PR
@@ -28,7 +29,7 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { meaningfulTemplateKeys, TRANSIENT_TEMPLATE_FIELDS } from './drift-report.mjs';
+import { shippedTemplateKeys, TRANSIENT_TEMPLATE_FIELDS, PROMPT_MEMORY_FIELDS } from './drift-report.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const REL = 'src/cc-template-data.json';
@@ -51,10 +52,10 @@ try {
   process.exit(2);
 }
 
-const changed = meaningfulTemplateKeys(committed, baked);
+const changed = shippedTemplateKeys(committed, baked);
 
 if (changed.length === 0) {
-  const ignored = [...TRANSIENT_TEMPLATE_FIELDS].join(', ');
+  const ignored = [...TRANSIENT_TEMPLATE_FIELDS, ...PROMPT_MEMORY_FIELDS].join(', ');
   console.error(
     `::warning title=content-empty rebake::--check reported drift but the bake produced no content change vs HEAD (only ${ignored} moved) — transient capture, skipping PR. See dario#990.`,
   );
