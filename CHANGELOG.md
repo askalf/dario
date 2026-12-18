@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.32.3] - 2026-12-18
+
+- **Claude Code 2.1.353 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.352.
+- **The bundled template is labelled Claude Code 2.1.353.** It was labelled 2.1.352. Its `user-agent` value is `claude-cli/2.1.353 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.352, the release `dario doctor` and proxy startup name when they use the bundle.
+
 ## [6.32.2] - 2026-12-18
 
 - **Fable 5.2 requests are built from the longer system prompt Claude Code 2.1.352 sends.** It names the model, adds sections on finishing work and on saved memories and notes, and swaps the paragraph on sexual content and photo edits of real people for one on building original games. The prompt also says Edit needs no prior Read for files inside the working directory; dario leaves that paragraph out of the bundled prompts it sends, because the client's own Edit runs the call and may still require the Read. dario still makes its usual edits to a prompt before sending it. The shorter prompt stays known, so a capture of it is reported as drift only after 78 captures in a row bring no other.
