@@ -112,7 +112,7 @@ dario runs entirely on your machine, authenticates as you with your own Claude l
 - **[Per-tool setup](docs/tools.md)**: Codex CLI, Claude Code, Grok Build, Cline / Roo / Kilo, Aider, Continue, Zed, OpenHands, OpenClaw, the SDKs, curl, Docker
 - **[Routing and the model lineup](docs/routing.md)**
 - **[Two plans](docs/two-plans.md)**: your ChatGPT plan on both endpoints, failover between subscriptions, shadow compare
-- **[A Grok subscription](docs/grok.md)**: SuperGrok or X Premium on the OpenAI endpoint
+- **[A Grok subscription](docs/grok.md)**: a Grok plan, Plus or higher, on the OpenAI endpoint
 - **[An Antigravity account](docs/antigravity.md)**: against Google's terms, and Google suspends accounts for it; read the warning first
 - **[Seats, keys and analytics](docs/pool-keys-and-analytics.md)**: the pool, named keys and budgets, the TUI, the ledger, `/metrics`
 - **[How dario tracks Claude Code](docs/tracking-claude-code.md)**: the watchers, their live status, and what they caught

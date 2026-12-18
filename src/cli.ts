@@ -2161,7 +2161,7 @@ async function codex() {
 }
 
 /**
- * Grok subscription accounts (SuperGrok or X Premium): list, add, remove.
+ * Grok subscription accounts (a paid Grok plan, Plus or higher): list, add, remove.
  * Sign-in is xAI's device-code flow: approve a short code in a browser on any
  * device, with no redirect to paste back. Served on /v1/chat/completions.
  */
@@ -2213,7 +2213,7 @@ async function grok() {
       const device = await requestGrokDeviceCode();
       console.log('');
       console.log('  Open this URL on any device and sign in with the account that holds');
-      console.log('  your SuperGrok or X Premium subscription:');
+      console.log('  your Grok plan (Plus or higher):');
       console.log('');
       console.log(`  ${device.verificationUrl}`);
       console.log('');
@@ -2661,9 +2661,9 @@ export const FULL_HELP = `
     dario add altman [NAME]  Attach a ChatGPT subscription — the same thing
                              as 'dario codex add', named by whose plan it is.
                              'dario add amodei' attaches a Claude account.
-    dario add grok [NAME]    Attach a Grok subscription (SuperGrok or X
-                             Premium): approve a code in a browser. Serves
-                             grok-* models on /v1/chat/completions.
+    dario add grok [NAME]    Attach a Grok subscription (Plus or higher):
+                             approve a code in a browser. Serves grok-*
+                             models on /v1/chat/completions.
     dario grok list          List Grok-subscription accounts.
     dario grok remove NAME   Remove a Grok-subscription account.
     dario add antigravity [NAME] --accept-risk
@@ -3872,7 +3872,7 @@ async function add() {
   console.error('');
   console.error('    dario add altman [NAME]   a ChatGPT subscription (Codex backend)');
   console.error('    dario add amodei          a Claude subscription (adds a pool seat)');
-  console.error('    dario add grok [NAME]     a Grok subscription (SuperGrok or X Premium)');
+  console.error('    dario add grok [NAME]     a Grok subscription (Plus or higher)');
   console.error('    dario add antigravity [NAME] --accept-risk');
   console.error('                              an Antigravity account, against Google\'s terms (docs/antigravity.md)');
   console.error('');
