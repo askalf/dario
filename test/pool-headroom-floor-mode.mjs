@@ -6,18 +6,19 @@
  * the headroom floor. Covers:
  *   - parsePoolHeadroomFloorMode: soft and hard, nothing else
  *   - AccountPool with no mode: an explicit floor is hard, the implicit 2% soft
- *   - soft: fill-first still spills at an explicit floor and a sticky session
- *     still leaves a seat at it, the seat with the most headroom serves when no
- *     seat is above it, and a key's preferred seat may serve under it, as under
- *     the implicit 2%
+ *   - soft: while a seat is above an explicit floor it works as a hard one
+ *     (every strategy, both windows, sticky sessions, preferred seats), and
+ *     the seat with the most headroom serves when no seat is above it
  *   - hard: the implicit 2% floor stops the pool too
  *   - configuredPoolRouting (doctor, accounts list): env first, then config
- *   - `dario proxy` startup: an invalid flag stops it, an invalid env warns
+ *   - `dario proxy` startup: an invalid flag stops it, an invalid env warns,
+ *     and the resolved mode reaches startProxy
  *   - the proxy under soft sends a below-floor pool's request upstream
  *     (pool-headroom-floor-proxy.mjs shows the unset mode answering 429)
  * The ChatGPT side of hard is covered in codex-hard-floor-proxy.mjs.
  */
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,19 +44,19 @@ const check = (name, cond, detail) => {
 const header = (n) => console.log(`\n=== ${n} ===`);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A five-hour reading with a known reset, so a hard floor parks the seat instead of probing it. */
-function setUtil(pool, alias, util5h) {
+/** A reading with a known reset, so a hard floor parks the seat instead of probing it. */
+function setUtil(pool, alias, util5h, util7d = 0) {
   pool.updateRateLimits(alias, {
-    ...EMPTY_SNAPSHOT, util5h, claim: 'five_hour', reset: Math.floor(Date.now() / 1000) + 300,
+    ...EMPTY_SNAPSHOT, util5h, util7d, claim: 'five_hour', reset: Math.floor(Date.now() / 1000) + 300,
     status: 'ok', updatedAt: Date.now(),
   });
 }
-function addAccount(pool, alias, util5h) {
+function addAccount(pool, alias, util5h, util7d = 0) {
   pool.add(alias, {
     accessToken: `tok-${alias}`, refreshToken: `ref-${alias}`, expiresAt: Date.now() + 3600_000,
     deviceId: `dev-${alias}`, accountUuid: `uuid-${alias}`,
   });
-  setUtil(pool, alias, util5h);
+  setUtil(pool, alias, util5h, util7d);
 }
 
 header('parsePoolHeadroomFloorMode');
@@ -84,16 +85,35 @@ for (const strategy of ['headroom', 'fill-first', 'expiring-first']) {
   check(`${strategy}: with no mode the same pool serves nothing`, unset.select() === null);
 }
 
-header('soft: fill-first spills at the floor and sessions leave it');
+header('soft: while a seat is above the floor, the floor works as a hard one');
 {
   const pool = new AccountPool('fill-first', 0.2, {}, 'soft');
   addAccount(pool, 'a-main', 0.85);
   addAccount(pool, 'b-spill', 0.5);
   check('fill-first spills at the soft floor', pool.select()?.alias === 'b-spill');
-  check('a preferred seat under the soft floor may serve', pool.canPrefer(pool.get('a-main')) === true);
-  const hard = new AccountPool('fill-first', 0.2);
-  addAccount(hard, 'a-main', 0.85);
-  check('with no mode it may not', hard.canPrefer(hard.get('a-main')) === false);
+  check('a preferred seat under it gives way while another seat is above it', pool.canPrefer(pool.get('a-main')) === false);
+  setUtil(pool, 'b-spill', 0.9);
+  check('with no seat above it, the preferred seat may serve', pool.canPrefer(pool.get('a-main')) === true);
+
+  // Below one floor but first by headroom: 100% / 29% left against floors of 10% / 30%,
+  // beside a seat with 15% / 40% left that clears both.
+  for (const strategy of ['headroom', 'headroom-by-plan', 'fill-first', 'expiring-first']) {
+    const mixed = new AccountPool(strategy, undefined, { fiveHour: 0.1, sevenDay: 0.3 }, 'soft');
+    addAccount(mixed, 'a-weekly-low', 0, 0.71);
+    addAccount(mixed, 'b-clears-both', 0.85, 0.6);
+    check(`${strategy}: the seat that clears both floors serves`, mixed.select()?.alias === 'b-clears-both', mixed.select()?.alias);
+  }
+  const mixed = new AccountPool('headroom', undefined, { fiveHour: 0.1, sevenDay: 0.3 }, 'soft');
+  addAccount(mixed, 'a-weekly-low', 0, 0.71);
+  addAccount(mixed, 'b-clears-both', 0.85, 0.6);
+  addAccount(mixed, 'c-half', 0.5, 0.5);
+  check('failover off one seat above the floors goes to the other, not the one under them',
+    mixed.selectExcluding(new Set(['c-half']))?.alias === 'b-clears-both', mixed.selectExcluding(new Set(['c-half']))?.alias);
+  check('a preferred seat under one floor gives way', mixed.canPrefer(mixed.get('a-weekly-low')) === false);
+  const weeklyKey = computeStickyKey('weekly floor session');
+  mixed.rebindSticky(weeklyKey, 'a-weekly-low');
+  check('a session on it moves to a seat above both floors', ['b-clears-both', 'c-half'].includes(mixed.selectSticky(weeklyKey)?.alias),
+    mixed.selectSticky(weeklyKey)?.alias);
 
   const sticky = new AccountPool('headroom', 0.2, {}, 'soft');
   addAccount(sticky, 'a', 0.85);
@@ -164,9 +184,18 @@ header('dario proxy startup');
   check('an invalid env value warns and startup goes on',
     (badEnv.out + badEnv.err).includes(ENV_WARNING) && reachedHostGuard(badEnv), `${badEnv.code} ${badEnv.err.slice(0, 300)}`);
 
+  const doubled = await runProxy({}, ['--pool-headroom-floor-mode=soft=hard']);
+  check('a value with a second equals sign is refused whole',
+    doubled.code === 1 && doubled.err.includes('Invalid --pool-headroom-floor-mode "soft=hard"') && !reachedHostGuard(doubled),
+    `${doubled.code} ${doubled.err.slice(0, 300)}`);
+
   const flagWins = await runProxy({ DARIO_POOL_HEADROOM_FLOOR_MODE: 'firm' }, ['--pool-headroom-floor-mode=soft']);
   check('a valid flag hides the env value', !(flagWins.out + flagWins.err).includes(ENV_WARNING) && reachedHostGuard(flagWins),
     `${flagWins.code} ${flagWins.err.slice(0, 300)}`);
+
+  // The runs above stop at the host guard, before startProxy: check the call carries the mode.
+  const cliSource = readFileSync(new URL('../src/cli.ts', import.meta.url), 'utf8');
+  check('the CLI passes the resolved mode to startProxy', /await startProxy\(\{[^}]*\bpoolHeadroomFloorMode\b[^}]*\}\)/.test(cliSource));
 }
 
 header('the proxy under soft sends a below-floor request upstream');
@@ -187,6 +216,10 @@ header('the proxy under soft sends a below-floor request upstream');
       return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-5', type: 'model' }] }), {
         status: 200, headers: { 'content-type': 'application/json' },
       });
+    }
+    // Only the inference calls count; anything else the proxy sends on its own gets an empty answer.
+    if (!String(url).includes('/v1/messages')) {
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }
     inferenceCalls++;
     return new Response(JSON.stringify({

@@ -614,7 +614,8 @@ async function proxy() {
   // --pool-headroom-floor-mode=soft|hard: whether seats stop at the floor, Claude and ChatGPT
   // seats alike (dario#2121). Flag > env > file. An invalid flag aborts startup; an invalid env
   // value warns and leaves the mode unset, and still hides the config file's.
-  const poolHeadroomFloorModeFromFlag = args.find((a) => a.startsWith('--pool-headroom-floor-mode='))?.split('=')[1];
+  const floorModeFlag = '--pool-headroom-floor-mode=';
+  const poolHeadroomFloorModeFromFlag = args.find((a) => a.startsWith(floorModeFlag))?.slice(floorModeFlag.length);
   if (poolHeadroomFloorModeFromFlag !== undefined && parsePoolHeadroomFloorMode(poolHeadroomFloorModeFromFlag) === null) {
     console.error(`[dario] Invalid --pool-headroom-floor-mode "${poolHeadroomFloorModeFromFlag}". Must be soft or hard.`);
     process.exit(1);
@@ -3028,9 +3029,11 @@ export const FULL_HELP = `
     --pool-headroom-floor-mode=soft|hard
                              Whether seats stop at the floor, Claude and
                              ChatGPT seats alike. hard: a seat at or
-                             under its floor is held until its window
-                             resets, the implicit 2% included; a ChatGPT
-                             conversation already on it moves. soft: a
+                             under its floor, the implicit 2% included,
+                             is held until a fresh reading shows it
+                             above the floor or its window resets; a
+                             ChatGPT conversation already on it moves.
+                             soft: a
                              seat at or under its floor is still used
                              when no seat is above it. Unset: an
                              explicitly set Claude floor is hard, the

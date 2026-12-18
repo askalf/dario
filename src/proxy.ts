@@ -1416,8 +1416,9 @@ interface ProxyOptions {
   /**
    * Whether seats stop at the floor, Claude and ChatGPT seats alike (dario#2121). `hard`: a seat at
    * or under its floor is held, the implicit 2% included; a ChatGPT seat is held as if it were
-   * cooling, a conversation bound to it included, until the windows holding it reset (dario#2100).
-   * `soft`: a seat at or under its floor is still used when no seat is above it. Unset: an
+   * cooling, a conversation bound to it included, until a fresh reading shows it above the floor
+   * or the windows holding it reset (dario#2100). `soft`: a seat at or under its floor is still
+   * used when no seat is above it, and on Claude seats the seats above it come first. Unset: an
    * explicitly set Claude floor is hard, the rest soft. Sourced from `--pool-headroom-floor-mode` /
    * `DARIO_POOL_HEADROOM_FLOOR_MODE` / config `pool.headroomFloorMode`.
    */
