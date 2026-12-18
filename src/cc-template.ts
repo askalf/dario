@@ -237,6 +237,27 @@ export function withoutPasteOnlyExemption(prompt: string): string {
   return prompt.slice(0, from) + prompt.slice(end + PASTE_ONLY_RULE_END.length);
 }
 
+const EDIT_READ_NOTE_START = "The Edit tool's description says you must Read a file before editing it.";
+const EDIT_READ_NOTE_END = 'edit directly.';
+
+/**
+ * Removes the paragraph telling the model that Claude Code's Edit needs no
+ * prior Read inside the working directory. It describes Claude Code's own
+ * Edit: with the client's tools preserved, the client's Edit goes out as the
+ * client wrote it and may still require the Read. The paragraph is found by
+ * its start and end markers within one paragraph; a prompt without it is
+ * returned unchanged, so a second pass is a no-op. Applied per request,
+ * never to the bundle, which stays as captured.
+ */
+export function withoutEditReadNote(prompt: string): string {
+  const start = prompt.indexOf(EDIT_READ_NOTE_START);
+  if (start === -1) return prompt;
+  const end = prompt.indexOf(EDIT_READ_NOTE_END, start);
+  if (end === -1 || prompt.slice(start, end).includes('\n')) return prompt;
+  const from = prompt.endsWith('\n\n', start) ? start - 2 : start;
+  return prompt.slice(0, from) + prompt.slice(end + EDIT_READ_NOTE_END.length);
+}
+
 const MEMORY_HEADING = '\n# Memory\n';
 export const CREDENTIAL_MEMORY_RULE = 'Never save a password, token or key; save where it is kept instead.';
 
@@ -2484,7 +2505,9 @@ export function buildCCRequest(
   // aggressive|<file>. Default (undefined) returns CC_SYSTEM_PROMPT
   // unchanged. See docs/research/system-prompt-classifier-study.md for the empirical
   // validation that this slot is unfingerprinted by the billing classifier.
-  const baseSystemPrompt = resolveSystemPrompt(opts.systemPrompt, model);
+  const resolvedSystemPrompt = resolveSystemPrompt(opts.systemPrompt, model);
+  // Claude Code's note that its Edit needs no prior Read does not describe a preserved client Edit.
+  const baseSystemPrompt = effectivePreserveTools ? withoutEditReadNote(resolvedSystemPrompt) : resolvedSystemPrompt;
   const fullSystemPrompt = systemText
     ? `${baseSystemPrompt}${CLIENT_SYSTEM_PREFACE}${systemText}`
     : baseSystemPrompt;
