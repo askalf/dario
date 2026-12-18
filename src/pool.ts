@@ -824,7 +824,7 @@ export function describePoolStrategy(
  * CLI flag, which only the running process knows (GET /status reports it).
  */
 export function configuredPoolRouting(
-  file: (PoolFloorConfig & { strategy?: string; headroomFloor?: number }) | undefined,
+  file: (PoolFloorConfig & { strategy?: string; headroomFloor?: number; headroomFloorMode?: string }) | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ) {
   const floorCandidate = env.DARIO_POOL_HEADROOM_FLOOR ?? file?.headroomFloor;
@@ -832,6 +832,8 @@ export function configuredPoolRouting(
     strategy: resolvePoolStrategy(env.DARIO_POOL_STRATEGY ?? file?.strategy, env),
     headroomFloor: resolvePoolHeadroomFloor(floorCandidate, env),
     headroomFloorExplicit: parsePoolHeadroomFloor(floorCandidate) !== null,
+    // Same order as the proxy: an env value, valid or not, hides the config file's.
+    headroomFloorMode: parsePoolHeadroomFloorMode(env.DARIO_POOL_HEADROOM_FLOOR_MODE ?? file?.headroomFloorMode),
     ...resolvePoolHeadroomOverrides(file, env),
   };
 }
@@ -1397,6 +1399,22 @@ export function resolvePoolHeadroomFloor(
   return DEFAULT_POOL_HEADROOM_FLOOR;
 }
 
+/**
+ * Whether seats stop at their headroom floor, Claude and ChatGPT seats alike
+ * (dario#2121). `hard`: a seat at or under its floor is held, the implicit 2%
+ * floor included. `soft`: a seat at or under its floor is still used when no
+ * seat is above it; the floors keep their other effects (fill-first and
+ * expiring-first move on at them, a sticky session leaves a seat at them).
+ * Unset keeps the earlier rule: an explicitly set Claude floor is hard, the
+ * implicit 2% is soft, and ChatGPT seats are soft.
+ */
+export type PoolHeadroomFloorMode = 'soft' | 'hard';
+
+/** `soft` or `hard`; null for anything else, unset included. */
+export function parsePoolHeadroomFloorMode(value: unknown): PoolHeadroomFloorMode | null {
+  return value === 'soft' || value === 'hard' ? value : null;
+}
+
 export interface PoolHeadroomFloors {
   fiveHour: number;
   sevenDay: number;
@@ -1559,21 +1577,27 @@ export class AccountPool {
   /** Headroom at/below which a seat counts as drained — see DEFAULT_POOL_HEADROOM_FLOOR. */
   readonly headroomFloor: number;
   readonly headroomFloors: Readonly<PoolHeadroomFloors>;
-  /** Only an explicitly configured floor is a hard stop; the implicit 2% remains a preference. */
+  /**
+   * Whether the floors are a hard stop. With no mode, only an explicitly
+   * configured floor is; the implicit 2% remains a preference. A mode decides
+   * it either way (PoolHeadroomFloorMode).
+   */
   readonly hardHeadroomFloor: boolean;
 
   constructor(
     readonly strategy: PoolStrategy = 'headroom',
     headroomFloor?: number,
     overrides: Partial<PoolHeadroomFloors> = {},
+    mode?: PoolHeadroomFloorMode | null,
   ) {
     this.headroomFloor = headroomFloor ?? DEFAULT_POOL_HEADROOM_FLOOR;
     this.headroomFloors = {
       fiveHour: overrides.fiveHour ?? this.headroomFloor,
       sevenDay: overrides.sevenDay ?? this.headroomFloor,
     };
-    this.hardHeadroomFloor = headroomFloor !== undefined
+    const explicit = headroomFloor !== undefined
       || overrides.fiveHour !== undefined || overrides.sevenDay !== undefined;
+    this.hardHeadroomFloor = mode === 'hard' || (mode !== 'soft' && explicit);
   }
 
   add(alias: string, opts: {

@@ -884,7 +884,7 @@ interface CodexRouting {
   strategy: PoolStrategy;
   floor: number;
   overrides?: Partial<PoolHeadroomFloors>;
-  /** A seat at or under its floor is held as if cooling until its window resets (DARIO_POOL_HEADROOM_FLOOR_HARD). */
+  /** A seat at or under its floor is held as if cooling until its window resets (DARIO_POOL_HEADROOM_FLOOR_MODE=hard). */
   hardFloor?: boolean;
 }
 

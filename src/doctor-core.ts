@@ -1353,6 +1353,7 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
           const routing = configuredPoolRouting(poolConfig);
           const pool = new AccountPool(
             routing.strategy, routing.headroomFloorExplicit ? routing.headroomFloor : undefined, routing.overrides,
+            routing.headroomFloorMode,
           );
           for (const acc of loaded) {
             pool.add(acc.alias, {
