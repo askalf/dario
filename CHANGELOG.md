@@ -14,6 +14,15 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.31.8] - 2026-12-18
+
+- **The bundled Fable 5.2 system prompt is the one captured from Claude Code 2.1.352.** It is 11292 characters; the bundle held a 7154-character one. Requests for Fable 5.2 models built from the bundled template carry it.
+- **The bundle's `_variantShapeHashes` field differs** in a way these notes do not break down.
+
+- **AI/ML API has an API-key backend preset.** `dario backend add aimlapi --key=<api-key>` stores `https://api.aimlapi.com/v1`, and the `aimlapi:` model prefix routes to the configured compatible backend: the client sends `aimlapi:openai/gpt-5-mini` and the backend receives `openai/gpt-5-mini`; the prefix does not select the AI/ML API host. The proxy still uses one compatible backend, so remove any other backend before adding this one; `--base-url` still wins over the preset URL. See [routing](https://github.com/askalf/dario/blob/master/docs/routing.md#aiml-api-api-key-backend).
+- **A ChatGPT seat can stop at its headroom floor.** With `--pool-headroom-floor-hard` (env `DARIO_POOL_HEADROOM_FLOOR_HARD=1`, config `pool.headroomFloorHard: true`), a ChatGPT seat at or under its floor is treated as cooling until a later reading shows it above the floor or the window holding it resets, so the rest of that window is left for use outside dario. Its conversations move to another seat, failover and a pinned or sole seat pass over it, and when every seat is held a GPT request with nothing else to take it is answered 429 with `retry-after`. Off by default (#2100).
+- **A ChatGPT seat can be paused.** `dario codex pause <alias>` sends it no new request, sticky conversations and failover included, until `dario codex resume <alias>`. Its sign-in and history stay, the pause outlives a restart, and a running proxy sees both commands on its next request. The admin API has the same two, and the seat shows as `paused` in the CLI and the dashboard (#2101).
+
 ## [6.31.7] - 2026-12-17
 
 - **Claude Code 2.1.352 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.351.
