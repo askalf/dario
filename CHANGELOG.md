@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.32.2] - 2026-12-18
+
+- **Fable 5.2 requests are built from the longer system prompt Claude Code 2.1.352 sends.** It names the model, adds sections on finishing work and on saved memories and notes, and swaps the paragraph on sexual content and photo edits of real people for one on building original games. The prompt also says Edit needs no prior Read for files inside the working directory; dario leaves that paragraph out of the bundled prompts it sends, because the client's own Edit runs the call and may still require the Read. dario still makes its usual edits to a prompt before sending it. The shorter prompt stays known, so a capture of it is reported as drift only after 78 captures in a row bring no other.
+- **A prompt made of paragraphs Claude Code has sent before is no longer template drift.** Claude Code switches paragraphs of one model's prompt off and on again without a release, and edits others in between. The bundle remembered whole prompts only, so the prompt Claude Code went back to looked new and cut a release. The bundle now also remembers each model family's paragraphs (`_variantParagraphHashes`). A capture made only of those keeps the prompt the bundle holds, and replaces it after 78 captures in a row, the same as a prompt seen before. A capture with a paragraph never seen is still drift.
+
 ## [6.32.1] - 2026-12-18
 
 - **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.352.** It is 6501 characters; the bundle held a 10416-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
