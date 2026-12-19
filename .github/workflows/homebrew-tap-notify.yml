@@ -33,7 +33,7 @@ jobs:
     # Never from a fork, and only for a release run that succeeded: a release
     # that failed partway is never announced.
     if: github.repository == 'askalf/dario' && github.event.workflow_run.conclusion == 'success'
-    runs-on: ${{ github.repository == 'askalf/dario' && fromJSON('["self-hosted","dario-exec"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'askalf/dario' && fromJSON('["self-hosted","dario-ops"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -86,7 +86,7 @@ jobs:
   notify:
     needs: shipped
     if: needs.shipped.outputs.version != ''
-    runs-on: ${{ github.repository == 'askalf/dario' && fromJSON('["self-hosted","dario-exec"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'askalf/dario' && fromJSON('["self-hosted","dario-ops"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions: {}
     steps:

@@ -52,7 +52,7 @@ jobs:
     # Never from a fork, and only from master: this pushes a branch with the PAT, and the release
     # is cut from the checkout, so a dispatch on another branch would cut that branch's files.
     if: github.repository == 'askalf/dario' && github.ref == 'refs/heads/master'
-    runs-on: [self-hosted, dario-exec]
+    runs-on: [self-hosted, dario-ops]
     timeout-minutes: 10
     permissions:
       contents: read

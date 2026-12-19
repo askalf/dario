@@ -17,7 +17,7 @@ permissions: {}
 
 jobs:
   backfill:
-    runs-on: ${{ github.repository == 'askalf/dario' && fromJSON('["self-hosted","dario-exec"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'askalf/dario' && fromJSON('["self-hosted","dario-ops"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read

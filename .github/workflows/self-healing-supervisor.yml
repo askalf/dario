@@ -57,7 +57,7 @@ jobs:
     if: github.repository == 'askalf/dario'
     # Our own script on its own triggers, never PR code: on our runner, so this keeps PRs moving
     # while GitHub's hosted queue is down.
-    runs-on: [self-hosted, dario-exec]
+    runs-on: [self-hosted, dario-ops]
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
