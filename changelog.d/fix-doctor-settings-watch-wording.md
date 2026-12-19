@@ -1,0 +1,1 @@
+- **The `dario doctor` Server settings row no longer overstates when a template update follows.** It said dario's template watch opens one whenever a prompt changes; it does so when a prompt changes to one the watch has not seen, and a known alternate opens none.
