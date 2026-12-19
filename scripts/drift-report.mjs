@@ -849,6 +849,61 @@ export function familyLabel(key) {
 const promptWithout = (v) => (v.within ? `the ${familyLabel(v.within)} prompt` : 'the base prompt');
 
 /**
+ * Whether `text` names the tool `name`: the name followed by "tool" or
+ * "tools", or the name in backticks. A capitalised word on its own ("Read the
+ * file") is not taken for the tool.
+ */
+export function namesTool(text, name) {
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^\\w])${n}\\s+tools?(?!\\w)|\`${n}\``).test(text);
+}
+
+/**
+ * The paragraphs a prompt of `now` adds to the same prompt of `prev`, which is
+ * what requests built from the bundle start to carry. The paragraph memory does
+ * not count: a paragraph Claude Code sent once and stopped sending is new to
+ * these requests when it comes back. `key` is the family, or null for the base
+ * prompt. Each comes with the names of the tools of `now` it names
+ * (`namesTool`), in the bundle's tool order.
+ */
+export function newParagraphsOf(prev, now, key, { promptParagraphs, paragraphHash }) {
+  const text = (t) => (key === null ? t?.system_prompt : t?.system_prompt_variants?.[key]) ?? '';
+  const known = new Set(promptParagraphs(text(prev)).map(paragraphHash));
+  const toolNames = (now?.tools ?? []).map((t) => t.name);
+  return promptParagraphs(text(now))
+    .filter((p) => !known.has(paragraphHash(p)))
+    .map((p) => ({ text: p, tools: toolNames.filter((name) => namesTool(p, name)) }));
+}
+
+/** One line of a paragraph for a list: whitespace collapsed, at most 160 characters, no run of three backticks. */
+function paragraphExcerpt(text) {
+  const flat = text.replace(/\s+/g, ' ').trim().replace(/`{3,}/g, "'''");
+  return flat.length > 160 ? `${flat.slice(0, 159)}…` : flat;
+}
+
+/**
+ * The lines under a prompt's bullet in a rebake summary: how many paragraphs
+ * it adds, each as one line, and a note when one names a Claude Code tool.
+ * dario sends the bundled prompts to clients that run their own tools, so text
+ * about Claude Code's own tools may not hold for them.
+ */
+export function newParagraphLines(newParagraphs) {
+  if (!newParagraphs || newParagraphs.length === 0) return [];
+  const n = newParagraphs.length;
+  const lines = [`  - ${n} paragraph${n === 1 ? '' : 's'} the prompt did not have before:`, '    ```text'];
+  for (const p of newParagraphs) {
+    lines.push(`    ${p.tools.length ? `[names ${p.tools.join(', ')}] ` : ''}${paragraphExcerpt(p.text)}`);
+  }
+  lines.push('    ```');
+  const marked = newParagraphs.filter((p) => p.tools.length).length;
+  const naming = [...new Set(newParagraphs.flatMap((p) => p.tools))];
+  if (marked) {
+    lines.push(`  - **Check the marked paragraph${marked === 1 ? '' : 's'}:** ${marked === 1 ? 'it names' : 'they name'} ${code(naming)}. dario also sends this prompt to clients that run their own tools, where text about Claude Code's tools may not hold.`);
+  }
+  return lines;
+}
+
+/**
  * Everything that differs between two bundles, as data. `prev` is the bundle
  * being replaced, `now` the freshly baked one.
  *
@@ -861,13 +916,21 @@ const promptWithout = (v) => (v.within ? `the ${familyLabel(v.within)} prompt` :
  * (VARIANT_FAMILIES in src/live-fingerprint.ts). A changed variant of such a
  * family carries that key, because a bundle with no variant for it gives its
  * models the wider family's prompt, not the base.
+ *
+ * `paragraphs`, when given, is `{ promptParagraphs, paragraphHash }` from
+ * src/live-fingerprint.ts. A changed prompt then carries `newParagraphs`: the
+ * paragraphs it adds to the prompt before (`newParagraphsOf`).
  */
-export function describeBundleChange(prev, now, within = {}) {
+export function describeBundleChange(prev, now, within = {}, paragraphs = null) {
   const pv = prev.system_prompt_variants ?? {};
   const nv = now.system_prompt_variants ?? {};
   const variants = [...new Set([...Object.keys(pv), ...Object.keys(nv)])].sort()
     .filter((k) => (pv[k] ?? '') !== (nv[k] ?? ''))
-    .map((k) => ({ key: k, before: (pv[k] ?? '').length, after: (nv[k] ?? '').length, ...(within[k] ? { within: within[k] } : {}) }));
+    .map((k) => ({
+      key: k, before: (pv[k] ?? '').length, after: (nv[k] ?? '').length,
+      ...(within[k] ? { within: within[k] } : {}),
+      ...(paragraphs && nv[k] ? { newParagraphs: newParagraphsOf(prev, now, k, paragraphs) } : {}),
+    }));
 
   const prevTools = new Map((prev.tools ?? []).map((t) => [t.name, t]));
   const nowTools = new Map((now.tools ?? []).map((t) => [t.name, t]));
@@ -912,7 +975,10 @@ export function describeBundleChange(prev, now, within = {}) {
   const prompt = (t) => t.system_prompt ?? '';
   const change = {
     version: { before: prev._version ?? null, after: now._version ?? null },
-    systemPrompt: prompt(prev) === prompt(now) ? null : { before: prompt(prev).length, after: prompt(now).length },
+    systemPrompt: prompt(prev) === prompt(now) ? null : {
+      before: prompt(prev).length, after: prompt(now).length,
+      ...(paragraphs ? { newParagraphs: newParagraphsOf(prev, now, null, paragraphs) } : {}),
+    },
     variants,
     unchangedVariants: Object.keys(nv).filter((k) => (pv[k] ?? '') === nv[k]).sort(),
     toolsAdded,
@@ -963,8 +1029,12 @@ export function formatRebakeSummary(c) {
     if (v.after === 0) lines.push(`- **${name}:** removed from the bundle. Requests for ${familyLabel(v.key)} models built from it carry ${promptWithout(v)}.`);
     else if (v.before === 0) lines.push(`- **${name}:** new in the bundle, ${v.after} characters.`);
     else lines.push(`- **${name}:** \`system_prompt_variants.${v.key}\` goes from ${v.before} to ${v.after} characters.`);
+    lines.push(...newParagraphLines(v.newParagraphs));
   }
-  if (c.systemPrompt) lines.push(`- **Base system prompt:** goes from ${c.systemPrompt.before} to ${c.systemPrompt.after} characters.`);
+  if (c.systemPrompt) {
+    lines.push(`- **Base system prompt:** goes from ${c.systemPrompt.before} to ${c.systemPrompt.after} characters.`);
+    lines.push(...newParagraphLines(c.systemPrompt.newParagraphs));
+  }
   if (c.agentIdentity) lines.push('- **Agent identity line:** changed.');
   if (c.toolsAdded.length) lines.push(`- **Tools added:** ${code(c.toolsAdded)}.`);
   if (c.toolsRemoved.length) lines.push(`- **Tools removed:** ${code(c.toolsRemoved)}.`);

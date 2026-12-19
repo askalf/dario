@@ -94,13 +94,14 @@ try {
   committedText = null;
 }
 // The workflow builds before it bakes, so dist/ is there to name the families
-// that sit within a wider one.
-const { VARIANT_FAMILIES } = await import('../dist/live-fingerprint.js');
+// that sit within a wider one, and to split prompts into paragraphs the way the
+// paragraph memory does.
+const { VARIANT_FAMILIES, promptParagraphs, paragraphHash } = await import('../dist/live-fingerprint.js');
 const within = Object.fromEntries(VARIANT_FAMILIES.filter((f) => f.within).map((f) => [f.key, f.within]));
 const baked = JSON.parse(readFileSync(join(repoRoot, BUNDLE), 'utf-8'));
 const change = committedText === null
   ? null
-  : describeBundleChange(JSON.parse(committedText), baked, within);
+  : describeBundleChange(JSON.parse(committedText), baked, within, { promptParagraphs, paragraphHash });
 
 // The supported range follows the bake when the workflow asks for it. The
 // bundle was captured from this version and the upstream check ran on it,
