@@ -287,25 +287,27 @@ jobs:
         # they change its prompt with no release. The check above wrote
         # server-settings-notice.md when a capture brought a setting name no
         # bake has recorded for that family: one line each, its text up to " ("
-        # the key. Each key is posted once, to one open issue. Here, before the
-        # open-PR check, because every capture-and-bake run removes the file.
-        # A failed post does not stop the rebake steps.
+        # the key. Each key is posted once, to one open issue this workflow
+        # opened. Only this workflow's own posts count as posted, so a comment
+        # on the issue cannot stop a notice (scripts/server-settings-notice.mjs).
+        # Here, before the open-PR check, because every capture-and-bake run
+        # removes the file. A failed post does not stop the rebake steps.
         if: hashFiles('server-settings-notice.md') != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           title="Claude Code server settings dario has not seen"
-          num=$(gh issue list --state open --label cc-drift --search "in:title \"${title}\"" --json number,title --jq "map(select(.title == \"${title}\"))[0].number // empty")
-          posted=""
+          bot="github-actions[bot]"
+          num=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=cc-drift&creator=${bot}&per_page=100" \
+            --jq ".[] | select(.pull_request == null and .user.login == \"${bot}\" and .title == \"${title}\") | .number" | sed -n 1p)
+          posts=$(mktemp)
           if [ -n "$num" ]; then
-            posted=$(gh issue view "$num" --json body,comments --jq '[.body] + [.comments[].body] | join("\n")')
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${num}" --jq '{author: .user.login, body: .body}' >> "$posts"
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${num}/comments?per_page=100" --jq '.[] | {author: .user.login, body: .body}' >> "$posts"
           fi
           new=$(mktemp)
-          while IFS= read -r line; do
-            key="${line%% (*}"
-            printf '%s\n' "$posted" | grep -qF -- "$key" || printf '%s\n' "$line" >> "$new"
-          done < server-settings-notice.md
+          node scripts/server-settings-notice.mjs server-settings-notice.md "$posts" "$bot" > "$new"
           if [ ! -s "$new" ]; then
             echo "every setting name in the notice is already on #${num}"
             exit 0

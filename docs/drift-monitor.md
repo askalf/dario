@@ -140,7 +140,9 @@ list of paragraphs to remove, and paragraphs the server sends itself. That is
 how one release can send another prompt the next day. Claude Code keeps what it
 fetched in `.claude.json` (in `CLAUDE_CONFIG_DIR`, else the home folder), under
 `clientDataCacheSlots`. Each capture reads the newest print-mode (`sdk-cli`)
-entry for the model it ran, which is the one that run used: Claude Code fetches
+entry for the model it ran and the account Claude Code is logged in to
+(`oauthAccount.organizationUuid`; the config can hold entries of other
+accounts), which is the one that run used: Claude Code fetches
 a new entry when it has none for its release, and between releases it can reuse
 the one it has, so a capture often writes none.
 
@@ -160,8 +162,11 @@ They are used twice:
 - **A name the family has never had**, read by the `--check`, is written to
   `server-settings-notice.md`, and the watch posts it to one open issue,
   *Claude Code server settings dario has not seen* (label `cc-drift`). Each name
-  is posted once. A new name can mean the server steers something it did not
-  before. The next bake records it.
+  is posted once: only the workflow's own issue and comments count as posted
+  (`scripts/server-settings-notice.mjs`), so a comment from anyone else cannot
+  stop a notice. Two runs that overlap can post a name twice. A new name can
+  mean the server steers something it did not before. The next bake records
+  it.
 
 ### Exit 2 vs exit 3: why the split, and what each needs to merge
 

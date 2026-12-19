@@ -10,7 +10,9 @@
  * entrypoint, each with the time it was written. A `--print` run, which is how
  * dario captures, uses the `sdk-cli` entry for the model it ran: it fetches a
  * new one when it has none for its release, and between releases it can run
- * with the one it has. The newest such entry is the one a capture ran with.
+ * with the one it has. The newest such entry for the account Claude Code is
+ * logged in to is the one a capture ran with; the config can hold entries of
+ * other accounts.
  *
  * The capture records each setting by name, with the JSON type of its value
  * and a fingerprint of it, never the value. The bundle keeps every name seen per
@@ -50,22 +52,26 @@ export function settingFingerprint(value) {
 }
 
 /**
- * The settings in the newest `sdk-cli` entry for `model`, as
- * `{ at, settings: { name: { type, fingerprint } } }`, names sorted. `at` is
- * the time Claude Code wrote the entry, in milliseconds. Null when the config
- * cannot be read or holds no such entry.
+ * The settings in the newest `sdk-cli` entry for `model` of the account the
+ * config is logged in to (`oauthAccount.organizationUuid`, which each entry
+ * records as `org`), as `{ at, settings: { name: { type, fingerprint } } }`,
+ * names sorted. `at` is the time Claude Code wrote the entry, in milliseconds.
+ * Null when the config cannot be read, names no logged-in account, or holds no
+ * such entry for it.
  */
 export function readServerSettings(model, configFile = claudeConfigFile()) {
-  let slots;
+  let config;
   try {
-    slots = JSON.parse(readFileSync(configFile, 'utf8'))?.clientDataCacheSlots;
+    config = JSON.parse(readFileSync(configFile, 'utf8'));
   } catch {
     return null;
   }
-  if (!slots || typeof slots !== 'object') return null;
+  const slots = config?.clientDataCacheSlots;
+  const org = config?.oauthAccount?.organizationUuid;
+  if (!slots || typeof slots !== 'object' || typeof org !== 'string' || org === '') return null;
   let newest = null;
   for (const slot of Object.values(slots)) {
-    if (!slot || slot.model !== model || slot.entrypoint !== 'sdk-cli') continue;
+    if (!slot || slot.model !== model || slot.entrypoint !== 'sdk-cli' || slot.org !== org) continue;
     if (!slot.data || typeof slot.data !== 'object' || Array.isArray(slot.data)) continue;
     if (!newest || (Number(slot.at) || 0) > (Number(newest.at) || 0)) newest = slot;
   }
@@ -102,8 +108,7 @@ export function mergeServerSettings(prevSettings, prevNames, captured) {
   const settings = { ...(prevSettings ?? {}), ...(captured ?? {}) };
   const names = {};
   for (const k of new Set([...Object.keys(prevNames ?? {}), ...Object.keys(captured ?? {})])) {
-    const s = new Set([...((prevNames ?? {})[k] ?? []), ...Object.keys((captured ?? {})[k] ?? {})]);
-    if (s.size > 0) names[k] = [...s].sort();
+    names[k] = [...new Set([...((prevNames ?? {})[k] ?? []), ...Object.keys((captured ?? {})[k] ?? {})])].sort();
   }
   return { settings: sorted(settings), names: sorted(names) };
 }
@@ -126,6 +131,19 @@ export function noticeLines(unseen) {
     for (const { name, type } of unseen[family]) out.push(`- \`${family}\` has \`${name}\` (${type})`);
   }
   return out;
+}
+
+/**
+ * The notice lines still to post: those whose key (the text up to " (") is in
+ * no post by `author`. `posts` are `{ author, body }`. Posts by anyone else do
+ * not count, so a comment on the issue cannot stop a notice.
+ */
+export function linesToPost(lines, posts, author) {
+  const own = (posts ?? []).filter((p) => p && p.author === author).map((p) => String(p.body ?? ''));
+  return lines.filter((line) => {
+    const key = line.split(' (')[0];
+    return !own.some((body) => body.split('\n').some((l) => l.split(' (')[0] === key));
+  });
 }
 
 /** The drift summary section: per drifted family, how its server settings differ from those of the last bake. */

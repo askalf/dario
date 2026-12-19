@@ -2,11 +2,13 @@
 // The per-model settings Claude Code fetches from Anthropic's servers are recorded with each capture: by name, value type
 // and fingerprint, never the value. A name no bake has read is reported, and a drift summary says which settings changed.
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   claudeConfigFile, settingFingerprint, readServerSettings, unseenByFamily, mergeServerSettings,
-  diffServerSettings, noticeLines, settingsSummaryLines,
+  diffServerSettings, noticeLines, linesToPost, settingsSummaryLines,
 } from '../scripts/_server-settings.mjs';
 
 let pass = 0, fail = 0;
@@ -15,8 +17,14 @@ const header = (n) => console.log(`\n=== ${n} ===`);
 const same = (got, want) => JSON.stringify(got) === JSON.stringify(want);
 
 const dir = mkdtempSync(join(tmpdir(), 'dario-server-settings-'));
-const config = (slots) => { const f = join(dir, `c${Math.random().toString(36).slice(2)}.json`); writeFileSync(f, JSON.stringify({ clientDataCacheSlots: slots })); return f; };
+const ORG = 'org-a';
+const config = (slots, account = { organizationUuid: ORG }) => {
+  const f = join(dir, `c${Math.random().toString(36).slice(2)}.json`);
+  writeFileSync(f, JSON.stringify({ ...(account ? { oauthAccount: account } : {}), clientDataCacheSlots: slots }));
+  return f;
+};
 const SECRET = 'a-value-that-must-not-appear';
+const NOTICE_SCRIPT = fileURLToPath(new URL('../scripts/server-settings-notice.mjs', import.meta.url));
 
 try {
   header('where Claude Code keeps its config');
@@ -32,10 +40,10 @@ try {
 
   header('reading the settings a capture ran with');
   const file = config({
-    old: { model: 'claude-x', entrypoint: 'sdk-cli', org: 'o', at: 1000, data: { gone: true } },
-    newer: { model: 'claude-x', entrypoint: 'sdk-cli', org: 'o', at: 3000, data: { zeta: SECRET, alpha: false, list: ['p'], obj: { k: 1 }, nil: null, num: 2 } },
-    interactive: { model: 'claude-x', entrypoint: 'cli', org: 'o', at: 9000, data: { interactive_only: true } },
-    other: { model: 'claude-y', entrypoint: 'sdk-cli', org: 'o', at: 9000, data: { other_model: true } },
+    old: { model: 'claude-x', entrypoint: 'sdk-cli', org: ORG, at: 1000, data: { gone: true } },
+    newer: { model: 'claude-x', entrypoint: 'sdk-cli', org: ORG, at: 3000, data: { zeta: SECRET, alpha: false, list: ['p'], obj: { k: 1 }, nil: null, num: 2 } },
+    interactive: { model: 'claude-x', entrypoint: 'cli', org: ORG, at: 9000, data: { interactive_only: true } },
+    other: { model: 'claude-y', entrypoint: 'sdk-cli', org: ORG, at: 9000, data: { other_model: true } },
   });
   const read = readServerSettings('claude-x', file);
   check('the newest print-mode entry for the model', read?.at === 3000);
@@ -50,7 +58,19 @@ try {
   writeFileSync(broken, '{ not json');
   check('a config that does not parse → null', readServerSettings('claude-x', broken) === null);
   check('a config with no entries → null', readServerSettings('claude-x', config(undefined)) === null);
-  check('an entry whose settings are not an object is passed over', readServerSettings('claude-x', config({ a: { model: 'claude-x', entrypoint: 'sdk-cli', at: 5, data: ['x'] } })) === null);
+  check('an entry whose settings are not an object is passed over', readServerSettings('claude-x', config({ a: { model: 'claude-x', entrypoint: 'sdk-cli', org: ORG, at: 5, data: ['x'] } })) === null);
+
+  header('only the logged-in account');
+  const twoAccounts = {
+    mine: { model: 'claude-x', entrypoint: 'sdk-cli', org: ORG, at: 1000, data: { mine: true } },
+    theirs: { model: 'claude-x', entrypoint: 'sdk-cli', org: 'org-b', at: 5000, data: { theirs: true } },
+  };
+  const mine = readServerSettings('claude-x', config(twoAccounts));
+  check('a newer entry of another account is passed over', mine?.at === 1000 && same(Object.keys(mine.settings), ['mine']), JSON.stringify(mine));
+  check('logged in to the other account, its entry is read', same(Object.keys(readServerSettings('claude-x', config(twoAccounts, { organizationUuid: 'org-b' })).settings), ['theirs']));
+  check('a config that names no logged-in account → null', readServerSettings('claude-x', config(twoAccounts, null)) === null);
+  check('an account with no organization → null', readServerSettings('claude-x', config(twoAccounts, { organizationUuid: '' })) === null);
+  check('an entry with no org is not the account\'s', readServerSettings('claude-x', config({ a: { model: 'claude-x', entrypoint: 'sdk-cli', at: 5, data: { x: 1 } } })) === null);
 
   header('names no bake has read');
   const s = (type, fingerprint = '000000000000') => ({ type, fingerprint });
@@ -66,6 +86,27 @@ try {
   check('one notice line per name, families sorted', same(lines, ['- `haiku-5-5` has `first` (object)', '- `opus-5-5` has `fresh_one` (string)']));
   check('each line\'s text before " (" names the family and the setting', lines.every((l) => /^- `[^`]+` has `[^`]+`$/.test(l.split(' (')[0])));
 
+  header('posting each name once');
+  const BOT = 'github-actions[bot]';
+  const notice = ['- `opus-5-5` has `fresh_one` (string)', '- `base` has `per_turn_effort` (boolean)'];
+  const ownPost = { author: BOT, body: 'Intro line:\n\n- `opus-5-5` has `fresh_one` (string)\n\nfooter' };
+  check('a line the bot has posted is not posted again', same(linesToPost(notice, [ownPost], BOT), [notice[1]]));
+  check('the same name with another type is still the same key', same(linesToPost(['- `opus-5-5` has `fresh_one` (number)'], [ownPost], BOT), []));
+  const outsider = { author: 'someone-else', body: '- `base` has `per_turn_effort` (boolean)\n- `opus-5-5` has `fresh_one` (string)' };
+  check('a matching line from anyone else does not stop a post', same(linesToPost(notice, [outsider], BOT), notice));
+  check('nor one from a login that only looks like the bot', same(linesToPost(notice, [{ ...outsider, author: 'github-actions' }], BOT), notice));
+  check('a key inside a longer line is not the key', same(linesToPost(['- `base` has `a` (boolean)'], [{ author: BOT, body: '- `base` has `a`, and more (boolean)' }], BOT), ['- `base` has `a` (boolean)']));
+  check('no posts → every line', same(linesToPost(notice, [], BOT), notice));
+  const noticeFile = join(dir, 'notice.md');
+  const postsFile = join(dir, 'posts.jsonl');
+  writeFileSync(noticeFile, notice.join('\n') + '\n');
+  writeFileSync(postsFile, [ownPost, outsider].map((p) => JSON.stringify(p)).join('\n') + '\n');
+  const run = spawnSync(process.execPath, [NOTICE_SCRIPT, noticeFile, postsFile, BOT], { encoding: 'utf8' });
+  check('the script prints the lines still to post, one per line', run.status === 0 && run.stdout === notice[1] + '\n', JSON.stringify([run.status, run.stdout, run.stderr]));
+  writeFileSync(postsFile, '');
+  const fresh = spawnSync(process.execPath, [NOTICE_SCRIPT, noticeFile, postsFile, BOT], { encoding: 'utf8' });
+  check('with no issue yet, every line', fresh.status === 0 && fresh.stdout === notice.join('\n') + '\n', JSON.stringify([fresh.status, fresh.stdout]));
+
   header('what a bake writes');
   const prevSettings = { base: { a: s('boolean', '111111111111') }, 'fable-5-2': { old: s('string') } };
   const prevNames = { base: ['a', 'retired'], 'fable-5-2': ['old'] };
@@ -77,6 +118,8 @@ try {
   check('families sorted', same(Object.keys(merged.settings), ['base', 'fable-5-2', 'haiku-5-5']) && same(Object.keys(merged.names), ['base', 'fable-5-2', 'haiku-5-5']));
   const empty = mergeServerSettings(undefined, undefined, {});
   check('nothing before and nothing read → nothing written', empty.settings === undefined && empty.names === undefined);
+  const none = mergeServerSettings(undefined, undefined, { 'opus-5': {} });
+  check('a family read with no settings is in both, with no names', same(none.settings, { 'opus-5': {} }) && same(none.names, { 'opus-5': [] }));
   const after = mergeServerSettings(undefined, undefined, captured);
   check('names written by a bake are known to the next check', same(unseenByFamily(captured, after.names), {}));
 
@@ -123,6 +166,10 @@ try {
   check('right after the drift check, before the next capture removes the file',
     report > watch.indexOf('- name: Run drift check') && report < watch.indexOf('- name: Check the open rebake PR against live'));
   check('a failed post does not stop the rebake', /Report server settings dario has not seen[\s\S]*?continue-on-error: true[\s\S]*?- name: Check the open rebake PR against live/.test(watch));
+  const step = watch.slice(report, watch.indexOf('- name: Check the open rebake PR against live'));
+  check('the issue is one the bot opened', step.includes('bot="github-actions[bot]"') && step.includes('creator=${bot}') && step.includes('.user.login == \\"${bot}\\"'));
+  check('the posts carry their author, and only the bot\'s count', (step.match(/\{author: \.user\.login, body: \.body\}/g) ?? []).length === 2
+    && step.includes('node scripts/server-settings-notice.mjs server-settings-notice.md "$posts" "$bot"'));
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
