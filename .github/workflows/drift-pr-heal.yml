@@ -80,7 +80,7 @@ jobs:
     # each candidate branch and runs that branch's scripts, so the code it runs is the drift bots':
     # only same-owner branches named bot/cc-drift-, bot/template-label- or bot/template-rebake-
     # (the candidate filter below), never a fork's.
-    runs-on: [self-hosted, dario-exec]
+    runs-on: [self-hosted, dario-ops]
     timeout-minutes: 15
     permissions:
       # The job's own token only reads: the checkout and the push use the drift-bot PAT.

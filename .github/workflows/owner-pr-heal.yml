@@ -47,7 +47,7 @@ jobs:
     # scripts it runs are the checkout's, so a dispatch on another branch would run that branch's.
     if: github.repository == 'askalf/dario' && github.ref == 'refs/heads/master'
     # It runs scripts copied from master's checkout only, never a candidate branch's.
-    runs-on: [self-hosted, dario-exec]
+    runs-on: [self-hosted, dario-ops]
     timeout-minutes: 15
     permissions:
       contents: read
