@@ -297,6 +297,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # A failed issue lookup must stop the step, not read as "no issue
+          # yet": the default shell does not fail a pipeline on its first part.
+          set -o pipefail
           title="Claude Code server settings dario has not seen"
           bot="github-actions[bot]"
           num=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=cc-drift&creator=${bot}&per_page=100" \
