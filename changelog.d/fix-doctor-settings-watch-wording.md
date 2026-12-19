@@ -1,1 +1,1 @@
-- **The `dario doctor` Server settings row no longer overstates when a template update follows.** It said dario's template watch opens one whenever a prompt changes; it does so when a prompt changes to one the watch has not seen, and a known alternate opens none.
+- **The `dario doctor` Server settings row no longer says a template update follows every prompt change.** It now says dario's template watch can open one when it detects prompt drift: a capture of a prompt the watch already knows is not always drift.
