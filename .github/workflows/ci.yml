@@ -190,7 +190,7 @@ jobs:
     timeout-minutes: 15
     strategy:
       matrix:
-        node-version: [18, 20, 22]
+        node-version: [20, 22]
     steps:
       - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
       # A push to the default branch whose tree this job already tested green on the merged pull

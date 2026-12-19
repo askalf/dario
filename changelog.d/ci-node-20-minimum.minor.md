@@ -1,0 +1,1 @@
+- **dario now needs Node 20 or newer.** Node 18 reached its end of life in April 2025, and CI no longer builds on it. `engines` in package.json reads `>=20.0.0`, and `dario doctor` fails its Node check below 20.
