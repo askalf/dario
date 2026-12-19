@@ -432,7 +432,7 @@ export function checkServerSettings(input: ServerSettingsInput): Check {
     detail:
       `Claude Code on this machine gets other server settings than dario's template records: ${differ.join(' | ')}. ` +
       'These settings can change the prompt Claude Code sends for a model without a release, so dario\'s bundled prompt for those models may differ from the one Claude Code sends here. ' +
-      `dario's template watch captures Claude Code every hour and opens a template update when a prompt changes.${same.length > 0 ? ` Same as recorded: ${same.join(', ')}.` : ''}${tail}`,
+      `dario's template watch captures Claude Code every hour and can open a template update when it detects prompt drift.${same.length > 0 ? ` Same as recorded: ${same.join(', ')}.` : ''}${tail}`,
   };
 }
 
