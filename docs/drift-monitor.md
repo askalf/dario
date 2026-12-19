@@ -374,6 +374,12 @@ and not from the `--check` log:
   say what the bundle holds. What a request carries also depends on the proxy,
   which prefers a fresh live capture, sets some headers itself and manages some
   beta flags per request.
+  Under each prompt that changed, the list shows the paragraphs it adds to the
+  prompt the bundle held, one line each, whether or not a capture brought them
+  before: a paragraph that comes back is new to requests. A paragraph that names
+  one of the bundled tools ("the Edit tool", or a tool name in backticks) is
+  marked, with a note to check it. dario sends these prompts to clients that
+  run their own tools, and text about Claude Code's tools may not hold for them.
 - **Validation.** `scripts/rebake-upstream-check.mjs` starts the checkout's
   proxy in code (`scripts/_rebake-probe-proxy.mjs`), with the bundle as its
   only template and the proxy's own defaults for building a request: the
