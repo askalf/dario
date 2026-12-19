@@ -170,14 +170,17 @@ They are used three times:
 - **`dario doctor`** has a *Server settings* row. It reads the settings Claude
   Code fetched on the machine it runs on, from the newest entry of any
   entrypoint for each family's model and the logged-in account
-  (`src/server-settings.ts`), and compares them with the ones the bundled
-  prompts were captured with. `base` is compared only when the base prompt is
-  the bundled one, since a live capture replaces it. The row is ok when they
-  match. When they differ it is info, not a warning, naming per family the
-  settings added (marking a name no bake has recorded), removed or changed and
-  the date Claude Code fetched them: a setting can change without the prompt
-  changing. A family Claude Code has not fetched on that machine is listed as
-  not fetched. Only names are printed, never values.
+  (`src/server-settings.ts`), and compares them with the ones the last bake ran
+  with, from the bundle even when a live capture is loaded. `base` is compared
+  only when the base prompt is the bundled one, since a live capture replaces
+  it. A bake that keeps a family's prompt, because the capture was a known
+  alternate, still records the settings it ran with, so a match says the
+  settings are the bake's, not that they produced the bundled prompt. The row
+  is ok when they match. When they differ it is info, not a warning, naming per
+  family the settings added (marking a name no bake has recorded), removed or
+  changed and the date Claude Code fetched them: a setting can change without
+  the prompt changing. A family Claude Code has not fetched on that machine is
+  listed as not fetched. Only names are printed, never values.
 
 ### Exit 2 vs exit 3: why the split, and what each needs to merge
 

@@ -11,9 +11,9 @@
  *
  * Settings are handled by name, with the JSON type of the value and a
  * fingerprint of it, never the value. The template bake records the settings
- * each bundled prompt was captured with (`_serverSettings`) and every name it
- * has seen per family (`_serverSettingNames`); `dario doctor` compares the
- * settings Claude Code fetched on this machine with those.
+ * each family's capture ran with (`_serverSettings`) and every name it has seen
+ * per family (`_serverSettingNames`); `dario doctor` compares the settings
+ * Claude Code fetched on this machine with those.
  */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -110,10 +110,12 @@ export function compareServerSettings(
   seenNames: readonly string[] = [],
 ): SettingsDifference {
   const seen = new Set(seenNames);
-  const added = Object.keys(local).filter((n) => !(n in baked)).sort().map((name) => ({ name, unseen: !seen.has(name) }));
-  const removed = Object.keys(baked).filter((n) => !(n in local)).sort();
+  // Own keys only: a setting named like an Object.prototype member is still a name.
+  const has = (o: object, n: string) => Object.prototype.hasOwnProperty.call(o, n);
+  const added = Object.keys(local).filter((n) => !has(baked, n)).sort().map((name) => ({ name, unseen: !seen.has(name) }));
+  const removed = Object.keys(baked).filter((n) => !has(local, n)).sort();
   const changed = Object.keys(local)
-    .filter((n) => n in baked && (baked[n].type !== local[n].type || baked[n].fingerprint !== local[n].fingerprint))
+    .filter((n) => has(baked, n) && (baked[n].type !== local[n].type || baked[n].fingerprint !== local[n].fingerprint))
     .sort();
   return { added, removed, changed };
 }

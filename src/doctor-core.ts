@@ -41,6 +41,7 @@ import {
   VARIANT_FAMILIES,
   TEMPLATE_BASE_MODEL,
   loadBundledTemplate,
+  type TemplateData,
 } from './live-fingerprint.js';
 import {
   compareServerSettings,
@@ -358,9 +359,29 @@ export interface ServerSettingsInput {
 }
 
 /**
+ * The families the Server settings row compares, each with the model Claude
+ * Code fetches its settings for. A live capture replaces only the base prompt,
+ * so `base` is left out when the loaded template is live.
+ */
+export function serverSettingsFamilies(source: TemplateData['_source']): Array<{ key: string; model: string }> {
+  return [
+    ...(source === 'live' ? [] : [{ key: 'base', model: TEMPLATE_BASE_MODEL }]),
+    ...VARIANT_FAMILIES.map((f) => ({ key: f.key, model: f.captureModel })),
+  ];
+}
+
+function fetchedOn(at: number): string {
+  const d = new Date(at);
+  return at > 0 && Number.isFinite(d.getTime()) ? ` (fetched ${d.toISOString().slice(0, 10)})` : '';
+}
+
+/**
  * Compare the server settings Claude Code fetched on this machine with the
- * ones each bundled prompt was captured with. A difference is reported as
- * info, not a warning: a setting can change without the prompt changing.
+ * ones the last template bake ran with for each family. A bake can keep a
+ * family's prompt (a known alternate) and still record the settings it ran
+ * with, so a match says the settings are the bake's, not that they produced
+ * the bundled prompt. A difference is info, not a warning: a setting can
+ * change without the prompt changing.
  */
 export function checkServerSettings(input: ServerSettingsInput): Check {
   const label = 'Server settings';
@@ -369,7 +390,7 @@ export function checkServerSettings(input: ServerSettingsInput): Check {
   const differ: string[] = [];
   const notFetched: string[] = [];
   for (const { key, model } of input.families) {
-    const bakedSettings = baked[key];
+    const bakedSettings = Object.prototype.hasOwnProperty.call(baked, key) ? baked[key] : undefined;
     if (!bakedSettings) continue;
     const local = input.read(model);
     if (!local) { notFetched.push(key); continue; }
@@ -381,30 +402,33 @@ export function checkServerSettings(input: ServerSettingsInput): Check {
     }
     if (d.removed.length > 0) parts.push(`removed ${d.removed.join(', ')}`);
     if (d.changed.length > 0) parts.push(`changed ${d.changed.join(', ')}`);
-    const fetched = local.at > 0 ? ` (fetched ${new Date(local.at).toISOString().slice(0, 10)})` : '';
-    differ.push(`${key}${fetched}: ${parts.join('; ')}`);
+    differ.push(`${key}${fetchedOn(local.at)}: ${parts.join('; ')}`);
+  }
+  if (same.length === 0 && differ.length === 0 && notFetched.length === 0) {
+    return { status: 'info', label, detail: 'nothing to compare: the bundled template records no server settings for these model families' };
   }
   if (same.length === 0 && differ.length === 0) {
-    const why = Object.keys(baked).length === 0
-      ? 'the bundled template records no server settings'
-      : 'Claude Code has not fetched server settings for these models on this machine';
-    return { status: 'info', label, detail: `nothing to compare: ${why}` };
+    return {
+      status: 'info',
+      label,
+      detail: `nothing to compare: Claude Code has not fetched server settings on this machine for ${notFetched.join(', ')}`,
+    };
   }
   const tail = notFetched.length > 0 ? ` Not fetched here: ${notFetched.join(', ')}.` : '';
   if (differ.length === 0) {
     return {
       status: 'ok',
       label,
-      detail: `Claude Code on this machine gets the server settings dario's bundled prompts were captured with (${same.join(', ')}).${tail}`,
+      detail: `Claude Code on this machine gets the server settings dario's last template bake ran with (${same.join(', ')}).${tail}`,
     };
   }
   return {
     status: 'info',
     label,
     detail:
-      `Claude Code on this machine gets other server settings than dario's bundled prompts were captured with: ${differ.join(' | ')}. ` +
-      'These settings can change the prompt Claude Code sends for a model without a release, so dario\'s prompt for those models may differ from the one Claude Code sends here. ' +
-      `dario's template watch captures Claude Code every hour and opens a template update when a prompt changes.${same.length > 0 ? ` Same as captured: ${same.join(', ')}.` : ''}${tail}`,
+      `Claude Code on this machine gets other server settings than dario's last template bake ran with: ${differ.join(' | ')}. ` +
+      'These settings can change the prompt Claude Code sends for a model without a release, so dario\'s bundled prompt for those models may differ from the one Claude Code sends here. ' +
+      `dario's template watch captures Claude Code every hour and opens a template update when a prompt changes.${same.length > 0 ? ` Same as the bake: ${same.join(', ')}.` : ''}${tail}`,
   };
 }
 
@@ -1051,17 +1075,13 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
   } catch (err) {
     checks.push({ status: 'warn', label: 'Template drift', detail: `check failed: ${(err as Error).message}` });
   }
-  // ---- Server settings behind the bundled prompts. A live capture replaces
-  // only the base prompt, so the base is compared only when it is bundled.
+  // ---- Server settings the last template bake ran with, read from the
+  // bundle even when a live capture is loaded.
   try {
     const bundled = CC_TEMPLATE._source === 'live' ? loadBundledTemplate({ silent: true }) : CC_TEMPLATE;
-    const families = [
-      ...(CC_TEMPLATE._source === 'live' ? [] : [{ key: 'base', model: TEMPLATE_BASE_MODEL }]),
-      ...VARIANT_FAMILIES.map((f) => ({ key: f.key, model: f.captureModel })),
-    ];
     const configFile = claudeConfigFile();
     checks.push(checkServerSettings({
-      families,
+      families: serverSettingsFamilies(CC_TEMPLATE._source),
       baked: bundled._serverSettings,
       names: bundled._serverSettingNames,
       read: (model) => readServerSettings(model, configFile),
