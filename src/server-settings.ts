@@ -11,7 +11,7 @@
  *
  * Settings are handled by name, with the JSON type of the value and a
  * fingerprint of it, never the value. The template bake records the settings
- * each family's capture ran with (`_serverSettings`) and every name it has seen
+ * the latest capture of each family read (`_serverSettings`) and every name it has seen
  * per family (`_serverSettingNames`); `dario doctor` compares the settings
  * Claude Code fetched on this machine with those.
  */

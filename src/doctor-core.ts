@@ -370,6 +370,11 @@ export function serverSettingsFamilies(source: TemplateData['_source']): Array<{
   ];
 }
 
+/** The template whose `_serverSettings` the row compares with: the bundle, also when a live capture is loaded. */
+export function serverSettingsBaseline(loaded: TemplateData, loadBundled: () => TemplateData): TemplateData {
+  return loaded._source === 'live' ? loadBundled() : loaded;
+}
+
 function fetchedOn(at: number): string {
   const d = new Date(at);
   return at > 0 && Number.isFinite(d.getTime()) ? ` (fetched ${d.toISOString().slice(0, 10)})` : '';
@@ -377,11 +382,10 @@ function fetchedOn(at: number): string {
 
 /**
  * Compare the server settings Claude Code fetched on this machine with the
- * ones the last template bake ran with for each family. A bake can keep a
- * family's prompt (a known alternate) and still record the settings it ran
- * with, so a match says the settings are the bake's, not that they produced
- * the bundled prompt. A difference is info, not a warning: a setting can
- * change without the prompt changing.
+ * ones dario's template records for each family (`_serverSettings`): the
+ * latest a bake read, not necessarily the ones behind the bundled prompt. A
+ * difference is info, not a warning: a setting can change without the prompt
+ * changing.
  */
 export function checkServerSettings(input: ServerSettingsInput): Check {
   const label = 'Server settings';
@@ -419,16 +423,16 @@ export function checkServerSettings(input: ServerSettingsInput): Check {
     return {
       status: 'ok',
       label,
-      detail: `Claude Code on this machine gets the server settings dario's last template bake ran with (${same.join(', ')}).${tail}`,
+      detail: `Claude Code on this machine gets the server settings dario's template records (${same.join(', ')}).${tail}`,
     };
   }
   return {
     status: 'info',
     label,
     detail:
-      `Claude Code on this machine gets other server settings than dario's last template bake ran with: ${differ.join(' | ')}. ` +
+      `Claude Code on this machine gets other server settings than dario's template records: ${differ.join(' | ')}. ` +
       'These settings can change the prompt Claude Code sends for a model without a release, so dario\'s bundled prompt for those models may differ from the one Claude Code sends here. ' +
-      `dario's template watch captures Claude Code every hour and opens a template update when a prompt changes.${same.length > 0 ? ` Same as the bake: ${same.join(', ')}.` : ''}${tail}`,
+      `dario's template watch captures Claude Code every hour and opens a template update when a prompt changes.${same.length > 0 ? ` Same as recorded: ${same.join(', ')}.` : ''}${tail}`,
   };
 }
 
@@ -1075,10 +1079,10 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
   } catch (err) {
     checks.push({ status: 'warn', label: 'Template drift', detail: `check failed: ${(err as Error).message}` });
   }
-  // ---- Server settings the last template bake ran with, read from the
-  // bundle even when a live capture is loaded.
+  // ---- Server settings the bundled template records, compared with the
+  // ones Claude Code fetched on this machine.
   try {
-    const bundled = CC_TEMPLATE._source === 'live' ? loadBundledTemplate({ silent: true }) : CC_TEMPLATE;
+    const bundled = serverSettingsBaseline(CC_TEMPLATE, () => loadBundledTemplate({ silent: true }));
     const configFile = claudeConfigFile();
     checks.push(checkServerSettings({
       families: serverSettingsFamilies(CC_TEMPLATE._source),

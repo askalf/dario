@@ -132,10 +132,12 @@ export interface TemplateData {
    */
   _variantParagraphHashes?: Record<string, string[]>;
   /**
-   * Per family (`base` and each VARIANT_FAMILIES key), the server settings
-   * Claude Code ran with when the bundled prompt was captured, by name, with
-   * the value's JSON type and fingerprint (src/server-settings.ts). Written by
-   * the bake only.
+   * Per family (`base` and each VARIANT_FAMILIES key), the latest server
+   * settings a bake read for that family, by name, with the value's JSON type
+   * and fingerprint (src/server-settings.ts). Independent of which prompt the
+   * bake kept: a bake that keeps a family's prompt still records the settings
+   * it read, and one that read none for a family carries the earlier record.
+   * Written by the bake only.
    */
   _serverSettings?: Record<string, Record<string, { type: string; fingerprint: string }>>;
   /** Per family, every server setting name a bake has recorded. Written by the bake only. */

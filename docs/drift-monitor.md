@@ -170,12 +170,14 @@ They are used three times:
 - **`dario doctor`** has a *Server settings* row. It reads the settings Claude
   Code fetched on the machine it runs on, from the newest entry of any
   entrypoint for each family's model and the logged-in account
-  (`src/server-settings.ts`), and compares them with the ones the last bake ran
-  with, from the bundle even when a live capture is loaded. `base` is compared
-  only when the base prompt is the bundled one, since a live capture replaces
-  it. A bake that keeps a family's prompt, because the capture was a known
-  alternate, still records the settings it ran with, so a match says the
-  settings are the bake's, not that they produced the bundled prompt. The row
+  (`src/server-settings.ts`), and compares them with the ones the bundle
+  records under `_serverSettings`, also when a live capture is loaded. `base`
+  is compared only when the base prompt is the bundled one, since a live
+  capture replaces it. Those are the latest settings a bake read for each
+  family, not necessarily the ones behind the bundled prompt: a bake that keeps
+  a family's prompt, because the capture was a known alternate, still records
+  the settings it read, and one that read none for a family carries the earlier
+  record. So a match says the settings are the recorded ones. The row
   is ok when they match. When they differ it is info, not a warning, naming per
   family the settings added (marking a name no bake has recorded), removed or
   changed and the date Claude Code fetched them: a setting can change without

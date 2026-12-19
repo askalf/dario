@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // The `Server settings` doctor row: the settings Claude Code fetched on this
-// machine against the ones each bundled prompt was captured with. The row
+// machine against the ones dario's bundled template records. The row
 // builder is pure; the reader is run against config files in a temp folder.
 
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkServerSettings, serverSettingsFamilies } from '../dist/doctor-core.js';
+import { checkServerSettings, serverSettingsFamilies, serverSettingsBaseline } from '../dist/doctor-core.js';
 import { VARIANT_FAMILIES, TEMPLATE_BASE_MODEL } from '../dist/live-fingerprint.js';
 import { compareServerSettings, isSameSettings, readServerSettings, settingFingerprint, claudeConfigFile } from '../dist/server-settings.js';
 
@@ -44,7 +44,7 @@ header('checkServerSettings');
 
   const same = checkServerSettings({ families, baked, names, read: reads({ 'm-base': { a: A }, 'm-opus': { a: A, b: B } }) });
   check('all fetched families the same -> ok', same.status === 'ok' && same.label === 'Server settings', JSON.stringify(same));
-  check('ok names the families compared', /last template bake ran with \(base, opus-5-5\)/.test(same.detail), same.detail);
+  check('ok names the families compared', /settings dario's template records \(base, opus-5-5\)/.test(same.detail), same.detail);
   check('ok names the families not fetched here', /Not fetched here: fable-5-1\./.test(same.detail), same.detail);
 
   const diff = checkServerSettings({ families, baked, names, read: reads({ 'm-base': { a: A }, 'm-opus': { a: A, b: B2, old: A, atis: C } }) });
@@ -53,7 +53,7 @@ header('checkServerSettings');
   check('added names, a never-recorded one marked', /added atis \(never recorded by dario's watch\), old;/.test(diff.detail), diff.detail);
   check('changed names', /changed b/.test(diff.detail), diff.detail);
   check('says a setting may change the prompt, not that it did', /may differ from the one Claude Code sends here/.test(diff.detail), diff.detail);
-  check('lists the families that are the same', /Same as the bake: base\./.test(diff.detail), diff.detail);
+  check('lists the families that are the same', /Same as recorded: base\./.test(diff.detail), diff.detail);
   check('never prints a value', !diff.detail.includes(A.fingerprint) && !diff.detail.includes('"x"'), diff.detail);
 
   const removed = checkServerSettings({ families, baked, names, read: reads({ 'm-opus': { a: A } }) });
@@ -64,7 +64,7 @@ header('checkServerSettings');
   const onlyBase = checkServerSettings({ families: families.slice(1), baked: { base: { a: A } }, names, read: () => null });
   check('no compared family has bake settings -> says so, not "not fetched"', onlyBase.status === 'info' && /records no server settings/.test(onlyBase.detail), onlyBase.detail);
   const badDate = checkServerSettings({ families, baked, names, read: (m) => (m === 'm-opus' ? { at: 9e15, settings: { a: A } } : m === 'm-base' ? { at: 1, settings: { a: A } } : null) });
-  check('a timestamp outside the date range drops the date, keeps the comparison', badDate.status === 'info' && /opus-5-5: removed b/.test(badDate.detail) && /Same as the bake: base\./.test(badDate.detail), badDate.detail);
+  check('a timestamp outside the date range drops the date, keeps the comparison', badDate.status === 'info' && /opus-5-5: removed b/.test(badDate.detail) && /Same as recorded: base\./.test(badDate.detail), badDate.detail);
   const noBake = checkServerSettings({ families, baked: undefined, names: undefined, read: reads({ 'm-base': { a: A } }) });
   check('a bundle without settings -> info', noBake.status === 'info' && /records no server settings/.test(noBake.detail), noBake.detail);
   const skipped = checkServerSettings({ families: [{ key: 'opus-5-5', model: 'm-opus' }], baked, names, read: reads({ 'm-base': { a: B2 }, 'm-opus': { a: A, b: B } }) });
@@ -79,6 +79,12 @@ header('serverSettingsFamilies');
   const live = serverSettingsFamilies('live');
   check('live capture: base left out, variant families kept', !live.some((f) => f.key === 'base') && live.length === VARIANT_FAMILIES.length, JSON.stringify(live.map((f) => f.key)));
   check('no source given counts as bundled', serverSettingsFamilies(undefined)[0].key === 'base');
+  const bundle = { _source: 'bundled', _serverSettings: { 'opus-5-5': { a: A } } };
+  let loads = 0;
+  const fromLive = serverSettingsBaseline({ _source: 'live' }, () => { loads++; return bundle; });
+  check('live capture loaded: the baseline is the bundle', fromLive === bundle && loads === 1);
+  const fromBundle = serverSettingsBaseline(bundle, () => { loads++; return null; });
+  check('bundle loaded: it is the baseline, nothing reloaded', fromBundle === bundle && loads === 1);
 }
 
 header('readServerSettings');
