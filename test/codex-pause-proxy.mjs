@@ -347,6 +347,8 @@ await backend._codexBackgroundListReadsSettled();
 check('every request went to a local stub', outbound.length === 0, outbound.join(', '));
 codexStub.close();
 apiStub.close();
-await rm(tmpHome, { recursive: true, force: true });
+// The proxy started above keeps running in this process and can still be
+// writing under tmpHome, which makes a single rmdir fail with ENOTEMPTY.
+await rm(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail === 0 ? 0 : 1);
