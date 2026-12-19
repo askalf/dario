@@ -14,6 +14,12 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.33.0] - 2026-12-19
+
+- **dario now needs Node 20 or newer.** Node 18 reached its end of life in April 2025, and CI no longer builds on it. `engines` in package.json reads `>=20.0.0`, and `dario doctor` fails its Node check below 20.
+- **`dario doctor` shows whether Claude Code on your machine gets the server settings dario's template records.** Anthropic's servers send Claude Code per-model settings that can change its system prompt without a release. The new *Server settings* row compares the ones Claude Code fetched on your machine with the latest ones dario's template watch recorded, and names per model family any setting added, removed or changed, and when it was fetched. Names only, never values.
+- **The template watch records the server settings behind each model's prompt.** Claude Code changes a model's prompt by settings Anthropic's servers send for that model, with no release. Each capture now records those settings by name, value type and a fingerprint of the value, never the value, and the bundle keeps them (`_serverSettings`, `_serverSettingNames`). A drift report says which settings changed since the last bake, and a setting name no bake has seen is posted once to a watch issue. Requests are built as before.
+
 ## [6.32.3] - 2026-12-18
 
 - **Claude Code 2.1.353 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.352.
