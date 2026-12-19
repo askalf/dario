@@ -39,7 +39,17 @@ import {
   CURRENT_SCHEMA_VERSION,
   compareVersions,
   VARIANT_FAMILIES,
+  TEMPLATE_BASE_MODEL,
+  loadBundledTemplate,
 } from './live-fingerprint.js';
+import {
+  compareServerSettings,
+  isSameSettings,
+  readServerSettings,
+  claudeConfigFile,
+  type ServerSettingsRead,
+  type SettingShape,
+} from './server-settings.js';
 import { detectCCOAuthConfig } from './cc-oauth-detect.js';
 import { runAuthorizeProbe } from './cc-authorize-probe.js';
 import { MIGRATED_LOGIN_ALIAS } from './accounts.js';
@@ -336,6 +346,68 @@ export function formatChecksJson(checks: Check[]): string {
  * an opt-in network probe that hits Anthropic with the bearer and live
  * deviceId to confirm they align.
  */
+export interface ServerSettingsInput {
+  /** The families to compare, each with the model Claude Code fetches its settings for. */
+  families: ReadonlyArray<{ key: string; model: string }>;
+  /** The bundle's `_serverSettings`. */
+  baked: Record<string, Record<string, SettingShape>> | undefined;
+  /** The bundle's `_serverSettingNames`. */
+  names: Record<string, string[]> | undefined;
+  /** The settings Claude Code fetched on this machine for a model, or null. */
+  read: (model: string) => ServerSettingsRead | null;
+}
+
+/**
+ * Compare the server settings Claude Code fetched on this machine with the
+ * ones each bundled prompt was captured with. A difference is reported as
+ * info, not a warning: a setting can change without the prompt changing.
+ */
+export function checkServerSettings(input: ServerSettingsInput): Check {
+  const label = 'Server settings';
+  const baked = input.baked ?? {};
+  const same: string[] = [];
+  const differ: string[] = [];
+  const notFetched: string[] = [];
+  for (const { key, model } of input.families) {
+    const bakedSettings = baked[key];
+    if (!bakedSettings) continue;
+    const local = input.read(model);
+    if (!local) { notFetched.push(key); continue; }
+    const d = compareServerSettings(bakedSettings, local.settings, input.names?.[key] ?? []);
+    if (isSameSettings(d)) { same.push(key); continue; }
+    const parts: string[] = [];
+    if (d.added.length > 0) {
+      parts.push(`added ${d.added.map((a) => (a.unseen ? `${a.name} (never recorded by dario's watch)` : a.name)).join(', ')}`);
+    }
+    if (d.removed.length > 0) parts.push(`removed ${d.removed.join(', ')}`);
+    if (d.changed.length > 0) parts.push(`changed ${d.changed.join(', ')}`);
+    const fetched = local.at > 0 ? ` (fetched ${new Date(local.at).toISOString().slice(0, 10)})` : '';
+    differ.push(`${key}${fetched}: ${parts.join('; ')}`);
+  }
+  if (same.length === 0 && differ.length === 0) {
+    const why = Object.keys(baked).length === 0
+      ? 'the bundled template records no server settings'
+      : 'Claude Code has not fetched server settings for these models on this machine';
+    return { status: 'info', label, detail: `nothing to compare: ${why}` };
+  }
+  const tail = notFetched.length > 0 ? ` Not fetched here: ${notFetched.join(', ')}.` : '';
+  if (differ.length === 0) {
+    return {
+      status: 'ok',
+      label,
+      detail: `Claude Code on this machine gets the server settings dario's bundled prompts were captured with (${same.join(', ')}).${tail}`,
+    };
+  }
+  return {
+    status: 'info',
+    label,
+    detail:
+      `Claude Code on this machine gets other server settings than dario's bundled prompts were captured with: ${differ.join(' | ')}. ` +
+      'These settings can change the prompt Claude Code sends for a model without a release, so dario\'s prompt for those models may differ from the one Claude Code sends here. ' +
+      `dario's template watch captures Claude Code every hour and opens a template update when a prompt changes.${same.length > 0 ? ` Same as captured: ${same.join(', ')}.` : ''}${tail}`,
+  };
+}
+
 export interface IdentityDriftInput {
   /** Live `{deviceId, accountUuid}` from `~/.claude.json`, or null if absent. */
   live: { deviceId: string; accountUuid: string } | null;
@@ -978,6 +1050,24 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
     checks.push({ status, label: 'Template drift', detail: drift.message });
   } catch (err) {
     checks.push({ status: 'warn', label: 'Template drift', detail: `check failed: ${(err as Error).message}` });
+  }
+  // ---- Server settings behind the bundled prompts. A live capture replaces
+  // only the base prompt, so the base is compared only when it is bundled.
+  try {
+    const bundled = CC_TEMPLATE._source === 'live' ? loadBundledTemplate({ silent: true }) : CC_TEMPLATE;
+    const families = [
+      ...(CC_TEMPLATE._source === 'live' ? [] : [{ key: 'base', model: TEMPLATE_BASE_MODEL }]),
+      ...VARIANT_FAMILIES.map((f) => ({ key: f.key, model: f.captureModel })),
+    ];
+    const configFile = claudeConfigFile();
+    checks.push(checkServerSettings({
+      families,
+      baked: bundled._serverSettings,
+      names: bundled._serverSettingNames,
+      read: (model) => readServerSettings(model, configFile),
+    }));
+  } catch (err) {
+    checks.push({ status: 'warn', label: 'Server settings', detail: `check failed: ${(err as Error).message}` });
   }
   void CURRENT_SCHEMA_VERSION; // keep the import load-bearing for future schema checks
 

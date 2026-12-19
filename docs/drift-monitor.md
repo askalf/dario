@@ -153,7 +153,7 @@ The value is never stored. The bake writes the settings it read by family under
 Both are memory like the prompt hashes: dario never sends them, and a bake that
 changes only them opens no PR.
 
-They are used twice:
+They are used three times:
 
 - **A drift summary** for a family whose prompt drifted, or for `base` when a
   slot did, gets a line saying which settings were added, are gone or changed
@@ -167,6 +167,17 @@ They are used twice:
   stop a notice. Two runs that overlap can post a name twice. A new name can
   mean the server steers something it did not before. The next bake records
   it.
+- **`dario doctor`** has a *Server settings* row. It reads the settings Claude
+  Code fetched on the machine it runs on, from the newest entry of any
+  entrypoint for each family's model and the logged-in account
+  (`src/server-settings.ts`), and compares them with the ones the bundled
+  prompts were captured with. `base` is compared only when the base prompt is
+  the bundled one, since a live capture replaces it. The row is ok when they
+  match. When they differ it is info, not a warning, naming per family the
+  settings added (marking a name no bake has recorded), removed or changed and
+  the date Claude Code fetched them: a setting can change without the prompt
+  changing. A family Claude Code has not fetched on that machine is listed as
+  not fetched. Only names are printed, never values.
 
 ### Exit 2 vs exit 3: why the split, and what each needs to merge
 
