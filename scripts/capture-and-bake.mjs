@@ -59,6 +59,7 @@ import { computeDrift, formatDriftReport, interpretDrift, formatDriftSummary, fo
 import { stampBundleProvenance } from './_drift-patch-helpers.mjs';
 import { isRelease } from './_cc-release.mjs';
 import { readShapeRuns, writeShapeRuns, decideVariantInRun } from './_shape-runs.mjs';
+import { readServerSettings, unseenByFamily, mergeServerSettings, noticeLines, settingsSummaryLines } from './_server-settings.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
@@ -101,17 +102,28 @@ const BASE_MODEL = TEMPLATE_BASE_MODEL;
 // from at runtime — a family added there is captured here with no second
 // hand-maintained list to forget (the tool_names ≠ tools divergence class).
 const VARIANT_MODELS = VARIANT_FAMILIES.map((f) => ({ key: f.key, model: f.captureModel, within: f.within, mayShareBase: f.mayShareBase === true }));
-async function captureForModel(model, label) {
+// The server settings Claude Code ran each family's capture with, by family
+// key ('base' for the base model). A family with none read has no entry.
+const capturedSettings = {};
+async function captureForModel(model, label, key) {
   const saved = process.env.ANTHROPIC_MODEL;
   process.env.ANTHROPIC_MODEL = model;
   try {
     log(`spawning CC (${label}: ${model}) against loopback MITM to capture /v1/messages...`);
-    return await captureLiveTemplateAsync(20_000);
+    const result = await captureLiveTemplateAsync(20_000);
+    const read = result ? readServerSettings(model) : null;
+    if (read) capturedSettings[key] = read.settings;
+    else if (result) log(`note: no server settings for ${model} in Claude Code's config.`);
+    return result;
   } finally {
     if (saved === undefined) delete process.env.ANTHROPIC_MODEL; else process.env.ANTHROPIC_MODEL = saved;
   }
 }
-const captured = await captureForModel(BASE_MODEL, 'base');
+// A notice left by an earlier run on a persistent runner workdir would be
+// reported as this run's.
+const NOTICE_FILE = join(repoRoot, 'server-settings-notice.md');
+rmSync(NOTICE_FILE, { force: true });
+const captured = await captureForModel(BASE_MODEL, 'base', 'base');
 if (!captured) {
   log('error: capture timed out or CC did not send a /v1/messages request within 20s.');
   process.exit(1);
@@ -399,7 +411,7 @@ for (const { key, model, within, mayShareBase } of captureOrder) {
     else variantOutcomes[key] = within || mayShareBase ? 'unmeasured' : 'missing';
   };
   try {
-    const capturedVariant = await captureForModel(model, `${key}-variant`);
+    const capturedVariant = await captureForModel(model, `${key}-variant`, key);
     if (!capturedVariant) {
       log(`warning: ${key}-variant capture failed — keeping previous variant if any.`);
       keepPrevious();
@@ -533,6 +545,12 @@ if (Object.keys(variants).length > 0) scrubbed.system_prompt_variants = variants
     if (s.size > 0) paragraphs[k] = [...s].sort();
   }
   if (Object.keys(paragraphs).length > 0) scrubbed._variantParagraphHashes = paragraphs;
+  // The server settings: those this bake read, by family (a family not read
+  // this time keeps the settings of the bake before), and every name any bake
+  // has read for the family.
+  const merged = mergeServerSettings(prev._serverSettings, prev._serverSettingNames, capturedSettings);
+  if (merged.settings) scrubbed._serverSettings = merged.settings;
+  if (merged.names) scrubbed._serverSettingNames = merged.names;
 }
 
 // ── --check mode: diff and exit; do not write ────────────────────────
@@ -545,6 +563,14 @@ if (CHECK_MODE) {
   // it described THIS run's drift.
   const summaryPath = join(repoRoot, 'drift-summary.md');
   rmSync(summaryPath, { force: true });
+  // Setting names no bake has read for the family. The watch posts them to one
+  // issue: a new name is how the server starts steering something new.
+  const unseen = unseenByFamily(capturedSettings, prev._serverSettingNames);
+  if (Object.keys(unseen).length > 0) {
+    const lines = noticeLines(unseen);
+    for (const line of lines) log(`check: server setting not seen before: ${line.slice(2)}`);
+    writeFileSync(NOTICE_FILE, lines.join('\n') + '\n');
+  }
   const diff = computeDrift(prev, scrubbed);
   const newVariants = promptVariantsOf(scrubbed);
   const variantKeys = [...new Set([...Object.keys(prevVariants), ...Object.keys(newVariants)])].sort();
@@ -596,7 +622,7 @@ if (CHECK_MODE) {
     log('');
     log('check: per-slot detail:');
     for (const line of formatDriftReport(diff)) log(line);
-    writeFileSync(summaryPath, formatDriftSummary(interp).join('\n') + '\n');
+    writeFileSync(summaryPath, [...formatDriftSummary(interp), ...settingsSummaryLines(['base', ...variantDiffs], prev._serverSettings, capturedSettings)].join('\n') + '\n');
     log(`wrote drift-summary.md for workflow embedding`);
   }
   if (variantDrift) {
@@ -609,7 +635,7 @@ if (CHECK_MODE) {
       // instead of leaving the body summary-less (or, before the rmSync
       // above, stale).
       const variantSizes = variantDiffs.map((k) => ({ key: k, before: (prevVariants[k] ?? '').length, after: (newVariants[k] ?? '').length }));
-      writeFileSync(summaryPath, formatVariantOnlySummary(variantSizes).join('\n') + '\n');
+      writeFileSync(summaryPath, [...formatVariantOnlySummary(variantSizes), ...settingsSummaryLines(variantDiffs, prev._serverSettings, capturedSettings)].join('\n') + '\n');
       log('wrote drift-summary.md (variant-only) for workflow embedding');
     }
   }

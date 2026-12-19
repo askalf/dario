@@ -929,7 +929,12 @@ header('42. meaningfulTemplateKeys — the content-empty rebake gate (dario#990)
   // adds to the memory of prompts and paragraphs seen. That ships nothing.
   const remembered = { ...v5517, _variantShapeHashes: { fable: ['a'] }, _variantParagraphHashes: { fable: ['p'] } };
   const rememberedMore = { ...v5518, _variantShapeHashes: { fable: ['a', 'b'] }, _variantParagraphHashes: { fable: ['p', 'q'] } };
-  check('the prompt memory is its own set', PROMPT_MEMORY_FIELDS.has('_variantShapeHashes') && PROMPT_MEMORY_FIELDS.has('_variantParagraphHashes') && PROMPT_MEMORY_FIELDS.size === 2);
+  check('the prompt memory is its own set', ['_variantShapeHashes', '_variantParagraphHashes', '_serverSettings', '_serverSettingNames'].every((k) => PROMPT_MEMORY_FIELDS.has(k)) && PROMPT_MEMORY_FIELDS.size === 4);
+  // The server settings a bake read move with no prompt change when the server
+  // changes a setting that does not touch the prompt. That ships nothing either.
+  const settled = { ...remembered, _serverSettings: { fable: { a: { type: 'boolean', fingerprint: '111111111111' } } }, _serverSettingNames: { fable: ['a'] } };
+  const resettled = { ...rememberedMore, _serverSettings: { fable: { a: { type: 'boolean', fingerprint: '222222222222' }, b: { type: 'string', fingerprint: '333333333333' } } }, _serverSettingNames: { fable: ['a', 'b'] } };
+  check('only the server settings moved → the gate sees nothing shipped', shippedTemplateKeys(settled, resettled).length === 0);
   check('only the stamp and the prompt memory moved → the gate sees nothing shipped', shippedTemplateKeys(remembered, rememberedMore).length === 0);
   check('a memory the bundle did not have before ships nothing either', shippedTemplateKeys(v5517, rememberedMore).length === 0);
   check('prompt memory next to a changed variant: the gate reports the variant, not the memory',

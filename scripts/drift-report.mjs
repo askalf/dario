@@ -775,12 +775,14 @@ export function formatIssue881Warning(detection) {
 export const TRANSIENT_TEMPLATE_FIELDS = new Set(['_captured', '_capturedVersion']);
 
 /**
- * The bundle's memory of the prompts and paragraphs captures have brought.
- * dario never sends it, and requests are built the same with or without an
- * entry in it. A bake that moves only the memory kept every prompt it held, so
- * it ships nothing; a bake with content carries the memory along.
+ * The bundle's memory of the prompts and paragraphs captures have brought, and
+ * of the server settings Claude Code had fetched for them (names, value types
+ * and fingerprints; scripts/_server-settings.mjs). dario never sends it, and
+ * requests are built the same with or without an entry in it. A bake that
+ * moves only the memory kept every prompt it held, so it ships nothing; a bake
+ * with content carries the memory along.
  */
-export const PROMPT_MEMORY_FIELDS = new Set(['_variantShapeHashes', '_variantParagraphHashes']);
+export const PROMPT_MEMORY_FIELDS = new Set(['_variantShapeHashes', '_variantParagraphHashes', '_serverSettings', '_serverSettingNames']);
 
 /**
  * Top-level keys whose value differs between two baked templates, ignoring
