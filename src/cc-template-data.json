@@ -1948,5 +1948,190 @@
       "e9f8e72a8087ee3b",
       "fad3a69292ade70e"
     ]
+  },
+  "_serverSettings": {
+    "base": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      }
+    },
+    "fable": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      }
+    },
+    "fable-5-1": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      }
+    },
+    "fable-5-2": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      }
+    },
+    "haiku-5-5": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      },
+      "heather_vale": {
+        "type": "object",
+        "fingerprint": "6fa026ed7588"
+      },
+      "per_turn_effort": {
+        "type": "boolean",
+        "fingerprint": "b5bea41b6c62"
+      },
+      "tengu_luminous_whistle": {
+        "type": "boolean",
+        "fingerprint": "b5bea41b6c62"
+      }
+    },
+    "opus-5": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      }
+    },
+    "opus-5-5": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      },
+      "original_games_guidance": {
+        "type": "boolean",
+        "fingerprint": "fcbcf165908d"
+      },
+      "tengu_heron_brook": {
+        "type": "string",
+        "fingerprint": "cc28df242ad4"
+      },
+      "tengu_lapis_anchor": {
+        "type": "string",
+        "fingerprint": "9f3becba6e4b"
+      }
+    },
+    "sonnet-5": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      }
+    },
+    "sonnet-5-5": {
+      "cedar_basin": {
+        "type": "string",
+        "fingerprint": "c576142409b4"
+      },
+      "cedar_lagoon": {
+        "type": "object",
+        "fingerprint": "7f61c705a5d1"
+      },
+      "heather_vale": {
+        "type": "object",
+        "fingerprint": "4eb2624fbf1c"
+      },
+      "per_turn_effort": {
+        "type": "boolean",
+        "fingerprint": "b5bea41b6c62"
+      },
+      "silent_turn_reminder": {
+        "type": "boolean",
+        "fingerprint": "b5bea41b6c62"
+      },
+      "tengu_lapis_anchor": {
+        "type": "string",
+        "fingerprint": "9f3becba6e4b"
+      },
+      "tengu_luminous_whistle": {
+        "type": "boolean",
+        "fingerprint": "b5bea41b6c62"
+      }
+    }
+  },
+  "_serverSettingNames": {
+    "base": [
+      "cedar_basin",
+      "cedar_lagoon"
+    ],
+    "fable": [
+      "cedar_basin",
+      "cedar_lagoon"
+    ],
+    "fable-5-1": [
+      "cedar_basin",
+      "cedar_lagoon"
+    ],
+    "fable-5-2": [
+      "cedar_basin",
+      "cedar_lagoon"
+    ],
+    "haiku-5-5": [
+      "cedar_basin",
+      "cedar_lagoon",
+      "heather_vale",
+      "per_turn_effort",
+      "tengu_luminous_whistle"
+    ],
+    "opus-5": [
+      "cedar_basin",
+      "cedar_lagoon"
+    ],
+    "opus-5-5": [
+      "cedar_basin",
+      "cedar_lagoon",
+      "original_games_guidance",
+      "tengu_heron_brook",
+      "tengu_lapis_anchor"
+    ],
+    "sonnet-5": [
+      "cedar_basin",
+      "cedar_lagoon"
+    ],
+    "sonnet-5-5": [
+      "cedar_basin",
+      "cedar_lagoon",
+      "heather_vale",
+      "per_turn_effort",
+      "silent_turn_reminder",
+      "tengu_lapis_anchor",
+      "tengu_luminous_whistle"
+    ]
   }
 }
