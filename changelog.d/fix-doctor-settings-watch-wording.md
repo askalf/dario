@@ -1,1 +1,0 @@
-- **The `dario doctor` Server settings row no longer says a template update follows every prompt change.** It now says dario's template watch can open one when it detects prompt drift: a capture of a prompt the watch already knows is not always drift.

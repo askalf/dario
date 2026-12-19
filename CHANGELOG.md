@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.33.1] - 2026-12-19
+
+- **The `dario doctor` Server settings row no longer says a template update follows every prompt change.** It now says dario's template watch can open one when it detects prompt drift: a capture of a prompt the watch already knows is not always drift.
+
 ## [6.33.0] - 2026-12-19
 
 - **dario now needs Node 20 or newer.** Node 18 reached its end of life in April 2025, and CI no longer builds on it. `engines` in package.json reads `>=20.0.0`, and `dario doctor` fails its Node check below 20.
