@@ -20,36 +20,9 @@
  * reported, and the settings of its last bake (`_serverSettings`), so a prompt
  * change can be put next to the settings that changed with it.
  */
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { claudeConfigFile, readServerSettings as readSettings, settingFingerprint } from '../dist/server-settings.js';
 
-/** Claude Code's global config: `.claude.json` in CLAUDE_CONFIG_DIR when that is set, else in the home folder. */
-export function claudeConfigFile(env = process.env) {
-  return env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, '.claude.json') : join(homedir(), '.claude.json');
-}
-
-function jsonType(value) {
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return 'array';
-  return typeof value;
-}
-
-// Object keys sorted at every level, so the order the server sends them in
-// does not change the fingerprint.
-function canonicalJson(value) {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
-}
-
-/** The first 12 hex characters of the sha256 of a value's JSON, its object keys sorted. */
-export function settingFingerprint(value) {
-  return createHash('sha256').update(canonicalJson(value)).digest('hex').slice(0, 12);
-}
+export { claudeConfigFile, settingFingerprint };
 
 /**
  * The settings in the newest `sdk-cli` entry for `model` of the account the
@@ -60,27 +33,7 @@ export function settingFingerprint(value) {
  * such entry for it.
  */
 export function readServerSettings(model, configFile = claudeConfigFile()) {
-  let config;
-  try {
-    config = JSON.parse(readFileSync(configFile, 'utf8'));
-  } catch {
-    return null;
-  }
-  const slots = config?.clientDataCacheSlots;
-  const org = config?.oauthAccount?.organizationUuid;
-  if (!slots || typeof slots !== 'object' || typeof org !== 'string' || org === '') return null;
-  let newest = null;
-  for (const slot of Object.values(slots)) {
-    if (!slot || slot.model !== model || slot.entrypoint !== 'sdk-cli' || slot.org !== org) continue;
-    if (!slot.data || typeof slot.data !== 'object' || Array.isArray(slot.data)) continue;
-    if (!newest || (Number(slot.at) || 0) > (Number(newest.at) || 0)) newest = slot;
-  }
-  if (!newest) return null;
-  const settings = {};
-  for (const name of Object.keys(newest.data).sort()) {
-    settings[name] = { type: jsonType(newest.data[name]), fingerprint: settingFingerprint(newest.data[name]) };
-  }
-  return { at: Number(newest.at) || 0, settings };
+  return readSettings(model, configFile, { entrypoint: 'sdk-cli' });
 }
 
 /**

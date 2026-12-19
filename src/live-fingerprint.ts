@@ -131,6 +131,17 @@ export interface TemplateData {
    * paragraphs in this set is a prompt seen before all the same.
    */
   _variantParagraphHashes?: Record<string, string[]>;
+  /**
+   * Per family (`base` and each VARIANT_FAMILIES key), the latest server
+   * settings a bake read for that family, by name, with the value's JSON type
+   * and fingerprint (src/server-settings.ts). Independent of which prompt the
+   * bake kept: a bake that keeps a family's prompt still records the settings
+   * it read, and one that read none for a family carries the earlier record.
+   * Written by the bake only.
+   */
+  _serverSettings?: Record<string, Record<string, { type: string; fingerprint: string }>>;
+  /** Per family, every server setting name a bake has recorded. Written by the bake only. */
+  _serverSettingNames?: Record<string, string[]>;
   agent_identity: string;
   system_prompt: string;
   tools: Array<{ name: string; description: string; input_schema: Record<string, unknown>; defer_loading?: true }>;
@@ -793,7 +804,8 @@ export async function refreshLiveFingerprintAsync(options?: {
   }
 }
 
-function loadBundledTemplate(options?: { silent?: boolean }): TemplateData {
+/** The bundled cc-template-data.json snapshot, whatever template is loaded. */
+export function loadBundledTemplate(options?: { silent?: boolean }): TemplateData {
   const data: TemplateData = JSON.parse(
     readFileSync(join(__dirname, 'cc-template-data.json'), 'utf-8'),
   );
