@@ -132,6 +132,42 @@ another prompt. A re-run keeps its run number, so the workflow refuses one:
 dispatch it again instead. Without the flag nothing is counted, so a `--check`
 by hand reports a known prompt as no drift.
 
+### Server settings
+
+Claude Code builds a model's prompt from text in its binary and from settings
+Anthropic's servers send for that model: switches that leave paragraphs out, a
+list of paragraphs to remove, and paragraphs the server sends itself. That is
+how one release can send another prompt the next day. Claude Code keeps what it
+fetched in `.claude.json` (in `CLAUDE_CONFIG_DIR`, else the home folder), under
+`clientDataCacheSlots`. Each capture reads the newest print-mode (`sdk-cli`)
+entry for the model it ran and the account Claude Code is logged in to
+(`oauthAccount.organizationUuid`; the config can hold entries of other
+accounts), which is the one that run used: Claude Code fetches
+a new entry when it has none for its release, and between releases it can reuse
+the one it has, so a capture often writes none.
+
+A setting is recorded by name, with the JSON type of its value and the first 12
+hex characters of the sha256 of the value's JSON (`scripts/_server-settings.mjs`).
+The value is never stored. The bake writes the settings it read by family under
+`_serverSettings`, and every name any bake has read under `_serverSettingNames`.
+Both are memory like the prompt hashes: dario never sends them, and a bake that
+changes only them opens no PR.
+
+They are used twice:
+
+- **A drift summary** for a family whose prompt drifted, or for `base` when a
+  slot did, gets a line saying which settings were added, are gone or changed
+  value since the last bake, or that they are the same. The same settings point
+  at a Claude Code release; changed ones at the server.
+- **A name the family has never had**, read by the `--check`, is written to
+  `server-settings-notice.md`, and the watch posts it to one open issue,
+  *Claude Code server settings dario has not seen* (label `cc-drift`). Each name
+  is posted once: only the workflow's own issue and comments count as posted
+  (`scripts/server-settings-notice.mjs`), so a comment from anyone else cannot
+  stop a notice. Two runs that overlap can post a name twice. A new name can
+  mean the server steers something it did not before. The next bake records
+  it.
+
 ### Exit 2 vs exit 3: why the split, and what each needs to merge
 
 Because `--check` ignores `_version`, a CC release whose wire shape is

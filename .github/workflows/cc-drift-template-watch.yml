@@ -282,6 +282,51 @@ jobs:
             exit $code
           fi
 
+      - name: Report server settings dario has not seen
+        # Claude Code fetches settings per model from Anthropic's servers, and
+        # they change its prompt with no release. The check above wrote
+        # server-settings-notice.md when a capture brought a setting name no
+        # bake has recorded for that family: one line each, its text up to " ("
+        # the key. Each key is posted once, to one open issue this workflow
+        # opened. Only this workflow's own posts count as posted, so a comment
+        # on the issue cannot stop a notice (scripts/server-settings-notice.mjs).
+        # Here, before the open-PR check, because every capture-and-bake run
+        # removes the file. A failed post does not stop the rebake steps.
+        if: hashFiles('server-settings-notice.md') != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="Claude Code server settings dario has not seen"
+          bot="github-actions[bot]"
+          num=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=cc-drift&creator=${bot}&per_page=100" \
+            --jq ".[] | select(.pull_request == null and .user.login == \"${bot}\" and .title == \"${title}\") | .number" | sed -n 1p)
+          posts=$(mktemp)
+          if [ -n "$num" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${num}" --jq '{author: .user.login, body: .body}' >> "$posts"
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${num}/comments?per_page=100" --jq '.[] | {author: .user.login, body: .body}' >> "$posts"
+          fi
+          new=$(mktemp)
+          node scripts/server-settings-notice.mjs server-settings-notice.md "$posts" "$bot" > "$new"
+          if [ ! -s "$new" ]; then
+            echo "every setting name in the notice is already on #${num}"
+            exit 0
+          fi
+          cc=$(node -p "require('./src/cc-template-data.json')._version")
+          body=$(mktemp)
+          {
+            echo "The template watch captured Claude Code (bundle labelled ${cc}) with server settings that no bake has recorded for these model families:"
+            echo ""
+            cat "$new"
+            echo ""
+            echo "Claude Code fetches these settings per model, and they can switch parts of its system prompt off, remove paragraphs, or add text, with no release. A new name can mean the server steers something it did not before. The next bake records the name in \`_serverSettingNames\`, so it is reported once. [Run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          } > "$body"
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body-file "$body"
+          else
+            gh issue create --title "$title" --label cc-drift --body-file "$body"
+          fi
+
       - name: Check the open rebake PR against live
         # A bake is a snapshot, and Claude Code's remote configuration changes
         # without a version change, so an open rebake PR can stop matching
