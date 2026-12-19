@@ -1570,9 +1570,8 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
 function nodeStatus(): CheckStatus {
   const m = /^v(\d+)\./.exec(process.version);
   const major = m ? parseInt(m[1]!, 10) : 0;
-  // engines: >=18 (see package.json). 18/20 are current supported Node LTS
-  // lines — anything below 18 fails; above is ok.
-  if (major >= 18) return 'ok';
+  // engines: >=20 (see package.json): anything below 20 fails; 20 and above is ok.
+  if (major >= 20) return 'ok';
   if (major === 0) return 'warn';
   return 'fail';
 }
