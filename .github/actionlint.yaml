@@ -4,7 +4,8 @@ self-hosted-runner:
     - dario-build
     # non-root ephemeral exec runner for live-test
     - dario-exec
-    # non-root ephemeral exec runner for the jobs that never run a pull request's code
+    # non-root ephemeral runner for housekeeping jobs (scheduled, dispatched, workflow_run and
+    # pull_request_target); drift PR heal runs same-owner drift bot branches' scripts here
     - dario-ops
     # read-tier runner for the fleet status job, outside the exec cap
     - fleet-status
