@@ -80,7 +80,9 @@ for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
   } catch (err) {
     // `dario doctor` may exit non-zero while still printing its rows — keep that
     // output and parse it. Only a truly empty result is an infra error.
-    raw = (err.stdout || '').toString();
+    // Exit 255 is ssh's own failure: the connection dropped, so any rows it
+    // carried are a partial run that could read as clean. Treat it as no output.
+    raw = err.status === 255 ? '' : (err.stdout || '').toString();
     if (raw.trim()) break;
     // Empty output. Retry a fast container miss (mid-deploy bounce); surface a
     // timeout-kill or the exhausted final attempt as exit 3 (infra error — the

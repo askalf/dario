@@ -76,7 +76,10 @@ jobs:
           # The container's own package.json is the ground truth for what is
           # RUNNING. Not the image tag: `:latest` is a moving label that says
           # nothing about which build is actually resident.
-          deployed="$(bash scripts/dario-door.sh version 2>door.err)"; door=$?
+          # The `|| door=$?` keeps a nonzero answer (a container stopped mid-deploy) from ending
+          # the step under the -e that Actions starts bash with.
+          door=0
+          deployed="$(bash scripts/dario-door.sh version 2>door.err)" || door=$?
           # 255 is ssh's own failure (no connection, a host key or key refused), not the container's.
           if [ "$door" = 255 ]; then
             echo "::error::the door to the askalf-dario host did not answer (ssh exit 255)"
@@ -134,7 +137,13 @@ jobs:
             exit 0
           fi
 
-          inspect="$(bash scripts/dario-door.sh image 2>/dev/null || true)"
+          door=0
+          inspect="$(bash scripts/dario-door.sh image 2>door.err)" || door=$?
+          if [ "$door" = 255 ]; then
+            echo "::error::the door to the askalf-dario host did not answer (ssh exit 255)"
+            cat door.err
+            exit 1
+          fi
           image="$(printf '%s\n' "$inspect" | awk 'NR == 1 { print $1 }')"
           created="$(printf '%s\n' "$inspect" | awk 'NR == 1 { print $2 }')"
           image="${image:-?}"; created="${created:-?}"
