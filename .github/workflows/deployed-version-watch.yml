@@ -18,7 +18,8 @@ name: Deployed version watch (self-hosted)
 # DIVISION OF LABOUR. If the container is down or its version is unreadable,
 # this workflow stays SILENT: container-down is monitored outside this
 # repository. Two watchers alerting on one outage just doubles the noise on
-# the worst day.
+# the worst day. The door that asks the host (scripts/dario-door.sh) failing
+# is not that outage, so it fails the job instead of reading as "unreadable".
 #
 # The verdict itself lives in scripts/deploy-verdict.mjs and is unit-tested
 # (test/deploy-verdict.mjs), because this logic only runs for real when a
@@ -48,9 +49,10 @@ jobs:
     # Never from a fork: meaningless anywhere but this repository, and the
     # forks inherit the schedule (see #1039).
     if: github.repository == 'askalf/dario'
-    # Runs on the host: it reads the deployed version and image from the live container through
-    # docker exec and docker inspect.
-    runs-on: [self-hosted, dario-build]
+    # It reads the deployed version and image from the live container, asked through the door
+    # (scripts/dario-door.sh: a key held in this repository's secrets, whose only command on the
+    # container's host answers doctor, version or image).
+    runs-on: [self-hosted, dario-ops]
     timeout-minutes: 5
     steps:
       - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
@@ -60,6 +62,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          DARIO_DOOR_KEY: ${{ secrets.DARIO_DOOR_KEY }}
+          DARIO_DOOR_HOST: ${{ secrets.DARIO_DOOR_HOST }}
+          DARIO_DOOR_HOST_KEY: ${{ secrets.DARIO_DOOR_HOST_KEY }}
           # A release legitimately takes time to reach the box (multi-arch
           # build, ghcr push, pull). Alerting the instant a tag appears would
           # page on every single release, so this is what makes it a
@@ -71,7 +76,14 @@ jobs:
           # The container's own package.json is the ground truth for what is
           # RUNNING. Not the image tag: `:latest` is a moving label that says
           # nothing about which build is actually resident.
-          deployed="$(docker exec askalf-dario node -e 'console.log(require("/app/package.json").version)' 2>/dev/null | tr -d '\r\n[:space:]' || true)"
+          deployed="$(bash scripts/dario-door.sh version 2>door.err)"; door=$?
+          # 255 is ssh's own failure (no connection, a host key or key refused), not the container's.
+          if [ "$door" = 255 ]; then
+            echo "::error::the door to the askalf-dario host did not answer (ssh exit 255)"
+            cat door.err
+            exit 1
+          fi
+          deployed="$(printf '%s' "$deployed" | tr -d '\r\n[:space:]')"
 
           # The newest release from the list, pre-releases included. GHCR latest
           # carries whatever was released last, so the box legitimately runs it.
@@ -122,8 +134,10 @@ jobs:
             exit 0
           fi
 
-          image="$(docker inspect --format '{{.Config.Image}}' askalf-dario 2>/dev/null || echo '?')"
-          created="$(docker inspect --format '{{.Created}}' askalf-dario 2>/dev/null || echo '?')"
+          inspect="$(bash scripts/dario-door.sh image 2>/dev/null || true)"
+          image="$(printf '%s\n' "$inspect" | awk 'NR == 1 { print $1 }')"
+          created="$(printf '%s\n' "$inspect" | awk 'NR == 1 { print $2 }')"
+          image="${image:-?}"; created="${created:-?}"
 
           {
             echo "**The box is not running what was released.** $summary"

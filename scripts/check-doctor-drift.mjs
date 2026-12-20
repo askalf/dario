@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // BUILDOUT-06 — dario doctor drift check.
 //
-// Runs `docker exec askalf-dario dario doctor --obedience`, parses its status
-// rows, and reports the runtime drifts NO other watcher catches:
+// Asks the host of the askalf-dario container for `dario doctor --obedience`
+// through the door (scripts/dario-door.sh, a key whose only command there
+// answers doctor, version or image), parses its status rows, and reports the
+// runtime drifts NO other watcher catches:
 //   - OAuth not [OK]        -> the deployed bearer/refresh is dead or expiring;
 //                              dario 401s every non-Haiku call until re-authed
 //                              (the recurring identity-drift time-sink).
@@ -35,7 +37,10 @@
 // NOT a false drift issue). Mirrors scripts/check-sdk-drift.mjs's contract.
 
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { classifyDoctorOutput } from './doctor-drift-classify.mjs';
+
+const DOOR = fileURLToPath(new URL('./dario-door.sh', import.meta.url));
 
 /**
  * Synchronous sleep between retries — this script runs as a top-level sync
@@ -45,11 +50,12 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-// Run `docker exec askalf-dario dario doctor --obedience`, retrying ONLY the
-// transient "container momentarily unreachable" case. The askalf-dario
-// container is bounced during a deploy (image pull + recreate); a doctor run
-// that lands in that window fails INSTANTLY with empty stdout — docker exits
-// non-zero before dario prints a row. Un-retried, that surfaces as a false red
+// Ask for `dario doctor --obedience` through the door, retrying ONLY a run
+// that produced no output: the transient "container momentarily unreachable"
+// case, or a connection that did not open. The askalf-dario container is
+// bounced during a deploy (image pull + recreate); a doctor run that lands in
+// that window fails INSTANTLY with empty stdout: docker exits non-zero on the
+// host before dario prints a row. Un-retried, that surfaces as a false red
 // CI run (exit 3) even though nothing drifted, and the container is back
 // seconds later. Same transient-blip guard scripts/check-sdk-drift.mjs already
 // wraps around its npm calls.
@@ -66,7 +72,7 @@ for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
   try {
     // 180s: the obedience probe is up to 3 serial attempts × 30s per family
     // (families run in parallel) on top of doctor's local checks.
-    raw = execFileSync('docker', ['exec', 'askalf-dario', 'dario', 'doctor', '--obedience'], {
+    raw = execFileSync('bash', [DOOR, 'doctor'], {
       encoding: 'utf8',
       timeout: 180_000,
     });
@@ -81,7 +87,7 @@ for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
     // workflow shows red but files NO false drift issue).
     if (!err.killed && attempt < ATTEMPTS) {
       process.stderr.write(
-        `check-doctor-drift: docker exec produced no output (attempt ${attempt}/${ATTEMPTS}: ${err.message}) — retrying, askalf-dario may be mid-deploy\n`,
+        `check-doctor-drift: the door produced no output (attempt ${attempt}/${ATTEMPTS}: ${err.message}); retrying, askalf-dario may be mid-deploy\n`,
       );
       // Seconds-scale backoff (5s, then 10s), not check-sdk-drift's ms-scale:
       // an image pull + container recreate takes seconds, and a ~1s retry
@@ -92,7 +98,7 @@ for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       continue;
     }
     process.stderr.write(
-      `check-doctor-drift: \`docker exec askalf-dario dario doctor\` produced no output after ${attempt} attempt(s): ${err.message}\n`,
+      `check-doctor-drift: \`dario doctor\` through the door produced no output after ${attempt} attempt(s): ${err.message}\n`,
     );
     process.exit(3);
   }
