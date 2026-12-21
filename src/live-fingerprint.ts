@@ -296,8 +296,10 @@ export const VARIANT_FAMILIES: readonly VariantFamily[] = [
   { key: 'fable', captureModel: 'claude-fable-5', matches: (m) => m.includes('fable') },
   // `-5` bounded so a future opus-50 doesn't match, and so the `[1m]` tag
   // (which is not a digit) still does.
+  { key: 'opus-5-6', captureModel: 'claude-opus-5-6', matches: (m) => /opus-5-6(?!\d)/.test(m), within: 'opus-5' },
   { key: 'opus-5-5', captureModel: 'claude-opus-5-5', matches: (m) => /opus-5-5(?!\d)/.test(m), within: 'opus-5' },
   { key: 'opus-5', captureModel: 'claude-opus-5', matches: (m) => /opus-5(?!\d)/.test(m) },
+  { key: 'sonnet-5-6', captureModel: 'claude-sonnet-5-6', matches: (m) => /sonnet-5-6(?!\d)/.test(m), within: 'sonnet-5' },
   { key: 'sonnet-5-5', captureModel: 'claude-sonnet-5-5', matches: (m) => /sonnet-5-5(?!\d)/.test(m), within: 'sonnet-5' },
   { key: 'sonnet-5', captureModel: 'claude-sonnet-5', matches: (m) => /sonnet-5(?!\d)/.test(m) },
   // Haiku 5.5 has a prompt of its own: 8633 characters against a base of 5783

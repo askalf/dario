@@ -431,6 +431,8 @@ export const PRICING: Record<string, PricingEntry> = {
   // 5m cache-write $5, and cache-read $0.20 — 0.05x input where every other model
   // is 0.1x (the pricing page footnotes it). Not a derived row; copy the table.
   'claude-opus-5-5': { input: 4, output: 20, cacheRead: 0.2, cacheCreate: 5, cacheCreate1h: 8 },
+  // Opus 5.6 kept every Opus 5.5 rate.
+  'claude-opus-5-6': { input: 4, output: 20, cacheRead: 0.2, cacheCreate: 5, cacheCreate1h: 8 },
   'claude-opus-4-8': { input: 5, output: 25, cacheRead: 0.5, cacheCreate: 6.25, cacheCreate1h: 10 },
   'claude-opus-4-7': { input: 5, output: 25, cacheRead: 0.5, cacheCreate: 6.25, cacheCreate1h: 10 },
   // Opus 4.6 is $5/$25 (same as 4.7/4.8), not the old $15/$75 Opus-4.1 rate.
@@ -440,6 +442,8 @@ export const PRICING: Record<string, PricingEntry> = {
   // Sonnet 5.5 is Sonnet 5's $2/$10 with cache reads at $0.10: 0.05x input,
   // the same footnote as Opus 5.5.
   'claude-sonnet-5-5': { input: 2, output: 10, cacheRead: 0.1, cacheCreate: 2.5, cacheCreate1h: 4 },
+  // Sonnet 5.6 kept every Sonnet 5.5 rate.
+  'claude-sonnet-5-6': { input: 2, output: 10, cacheRead: 0.1, cacheCreate: 2.5, cacheCreate1h: 4 },
   // Sonnet 5 is $2/$10 — PERMANENTLY. This shipped as "introductory pricing
   // through 2026-08-31, then $3/$15", and was modeled here as a dated cutover.
   // Anthropic has since cancelled that increase and made $2/$10 the standard

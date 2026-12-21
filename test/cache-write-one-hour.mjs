@@ -37,6 +37,7 @@ header('the rate table: every Claude row carries the one-hour write at 2x input'
     if (row.intro) check(`${id} intro: one-hour write is twice input`, near(row.intro.cacheCreate1h, row.intro.input * 2), row.intro.cacheCreate1h);
   }
   check('Fable 5.2 at $16, Opus 5.5 at $8, Sonnet 5.5 at $4', PRICING['claude-fable-5-2'].cacheCreate1h === 16 && PRICING['claude-opus-5-5'].cacheCreate1h === 8 && PRICING['claude-sonnet-5-5'].cacheCreate1h === 4);
+  check('Opus 5.6 and Sonnet 5.6 have rows of their own, at the 5.5 rates', JSON.stringify(PRICING['claude-opus-5-6']) === JSON.stringify(PRICING['claude-opus-5-5']) && JSON.stringify(PRICING['claude-sonnet-5-6']) === JSON.stringify(PRICING['claude-sonnet-5-5']) && pricingRateFor('claude-opus-5-6[1m]', T).input === 4 && pricingRateFor('claude-sonnet-5-6', T).input === 2);
   check('Haiku 5.5 at $0.20, and $1 over 100,000 prompt tokens', pricingRateFor('claude-haiku-5-5', T).cacheCreate1h === 0.2 && pricingRateFor('claude-haiku-5-5[long]', T).cacheCreate1h === 1);
   check('a dated or [1m] id reads the same row', pricingRateFor('claude-opus-5-5[1m]', T).cacheCreate1h === 8 && pricingRateFor('claude-haiku-4-5-20251001', T).cacheCreate1h === 2);
   check('an unlisted Claude id takes the fallback row\'s', pricingRateFor('claude-mystery-9', T).cacheCreate1h === PRICING['claude-sonnet-4-6'].cacheCreate1h);
