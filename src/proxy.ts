@@ -8714,12 +8714,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   });
 
   // Session presence heartbeat — keeps the OAuth session marked active
-  // (matches the ~5s cadence of a real Claude Code session).
+  // (matches the ~5s cadence of a real Claude Code session). DARIO_PRESENCE=0
+  // turns it off: the test suite does, since the pulse goes through a test's
+  // stand-in for the API and a test that runs past 5 s counts it as a request.
+  const presenceOff = process.env.DARIO_PRESENCE === '0';
   const clientId = randomUUID();
   const connectedAt = new Date().toISOString();
   let lastPresencePulse = 0;
 
   const presenceInterval = setInterval(async () => {
+    if (presenceOff) return;
     const now = Date.now();
     if (now - lastPresencePulse < 5000) return;
     lastPresencePulse = now;
