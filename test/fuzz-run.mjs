@@ -1,8 +1,8 @@
 // fuzz/run.mjs scheduling: FUZZ_JOBS concurrency and its normalisation, the serial default, no new
 // target after a failure while running ones finish, the exit status of the first failure, and a
 // held output block that reaches a piped stdout in full when the run fails.
-// Where a case depends on which target ends first, or on an overlap, the sleeps are seconds apart:
-// on a busy runner one process can start most of a second after another.
+// The three-way overlap and the first-failure exit status allow seconds between processes: on a
+// busy runner one can start most of a second after another.
 //
 // Each case copies run.mjs into a scratch tree with a stand-in for Jazzer's CLI. The stand-in reads
 // its behaviour from the target name, split on '_': `s<ms>` sleeps that long (default 200),
