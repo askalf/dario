@@ -744,6 +744,6 @@ header('nothing left the machine');
 
 codexStub.close();
 // The in-process proxy can still be writing here, so a delete that finds the folder not empty is tried again.
-await rm(tmpHome, { recursive: true, force: true });
+await rm(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail === 0 ? 0 : 1);
