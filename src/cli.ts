@@ -268,6 +268,8 @@ async function refresh() {
     const tokens = await refreshTokens();
     const expiresIn = Math.round((tokens.expiresAt - Date.now()) / 60000);
     console.log(`[dario] Token refreshed. Expires in ${expiresIn} minutes.`);
+    // The `login` seat keeps its own copy, which a running proxy reads: bring it up to date.
+    await materializeLoginPool();
   } catch (err) {
     console.error(`[dario] Refresh failed: ${sanitizeError(err)}`);
     process.exit(1);

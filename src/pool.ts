@@ -596,6 +596,16 @@ export function familyParkedOnBuckets(rl: RateLimitSnapshot, family: string | nu
   return bucketsBindingFamily(rl, family).some((b) => parked.includes(b));
 }
 
+/**
+ * Whether a response said nothing about the seat's limits. An upstream
+ * failure (a 529, a 500, a 401) carries no rate-limit header: it parses to
+ * zeros, which are no reading of a seat, least of all of an empty one.
+ */
+export function namesNoLimit(s: RateLimitSnapshot): boolean {
+  return s.has5h === undefined && s.status === 'unknown' && s.claim === 'unknown' && s.reset === 0
+    && s.util5h === 0 && s.util7d === 0 && Object.keys(s.perModel7d).length === 0;
+}
+
 /** `next` with the parked buckets `prev` still holds carried forward (see `RateLimitSnapshot.parkedBuckets`). */
 export function withParkedBuckets(prev: RateLimitSnapshot, next: RateLimitSnapshot, now: number = Date.now()): RateLimitSnapshot {
   // A reading that MEASURED a parked bucket below the threshold is that bucket's
@@ -2019,6 +2029,11 @@ export class AccountPool {
   updateRateLimits(alias: string, snapshot: RateLimitSnapshot, family?: string | null): void {
     const account = this.accounts.get(alias);
     if (!account) return;
+    // It answered, and measured nothing: what is known of the seat stands, a park included.
+    if (namesNoLimit(snapshot)) {
+      account.requestCount++;
+      return;
+    }
     if (family && account.familyCooldowns) delete account.familyCooldowns[family];
     const at = snapshot.updatedAt || Date.now();
     // A reading without the 7d-reset header does not un-learn it while it is
@@ -2054,6 +2069,13 @@ export class AccountPool {
       return !wasCooling;
     }
     const wasParked = account.rateLimit.status === 'rejected' && !rateLimitWindowPassed(account.rateLimit, now);
+    // A bare 429 on a seat parked for an exhausted window of its own adds nothing to
+    // that; a one-minute cool-down in its place would bring the seat back hours early.
+    if (wasParked && account.rateLimit.exhausted === true && !account.rateLimit.parkedBuckets?.length && namesNoLimit(snapshot)) {
+      account.rejectedCount++;
+      account.lastRejectedAt = now;
+      return false;
+    }
     // The status code says "no"; the headers say WHY. Only a 429 that names an
     // exhausted window is parked until that window's reset. Any other 429 —
     // no claim, or a claim with utilization nowhere near the threshold — is
@@ -2116,7 +2138,8 @@ export class AccountPool {
     const account = this.accounts.get(alias);
     if (!account) return false;
     const merged = withBoundBuckets(account.rateLimit, withKnownWindows(account.rateLimit, snapshot));
-    account.rateLimit = rejected ? { ...merged, status: 'rejected' } : { ...merged };
+    // A bucket parked here stays parked across a peer's reading that did not measure it, as across this instance's own.
+    account.rateLimit = rejected ? { ...merged, status: 'rejected' } : { ...withParkedBuckets(account.rateLimit, merged, snapshot.updatedAt || Date.now()) };
     account.adoptedFrom = from;
     return true;
   }
