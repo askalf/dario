@@ -115,8 +115,9 @@ const runFile = (f) => new Promise((resolve, reject) => {
 // not the code under test, so a file whose only failure is that error is
 // run once more; every other failure is reported as it is. startProxy reports
 // the same collision as "Port N is already in use by another process", with
-// no errno in the output, so both messages count.
-const PORT_RACE = /EADDRINUSE|already in use by another process/;
+// no errno in the output, and scripts/rebake-upstream-check.mjs as "port N is already
+// in use", so all three messages count.
+const PORT_RACE = /EADDRINUSE|port \d+ is already in use/i;
 // The quiet form of the same collision: startProxy found ANOTHER dario on its
 // port, printed "already running" and exited 0, so the file "passed" having
 // tested nothing. No test asks for that path, so it is a collision, never a
