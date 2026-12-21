@@ -471,10 +471,16 @@ header('only the authenticated key that opened a response can continue it');
   process.env.DARIO_CODEX_ACCOUNT = issuer;
   const refusal = await ask({ previous: opened.id, key: otherKey, headers: { 'x-dario-consumer': 'first' } });
   const root = await ask({ previous: opened.id });
-  const deniedLog = (await readFile(requestLog, 'utf8')).trim().split('\n').map(JSON.parse).at(-2);
+  // The log is written behind the answer. This refusal is the first line under the other key.
+  let deniedLog;
+  for (let i = 0; i < 100 && !deniedLog; i++) {
+    if (i > 0) await sleep(50);
+    const lines = (await readFile(requestLog, 'utf8')).split('\n').slice(0, -1).map((line) => JSON.parse(line));
+    deniedLog = lines.find((line) => line.consumer === 'other');
+  }
   check('the local refusal has CORS and does not write the response ID into the request log',
     refusal.headers.get('access-control-allow-origin') === `http://localhost:${PROXY_PORT}`
-      && deniedLog.reject === 'previous_response_not_found' && deniedLog.consumer === 'other'
+      && deniedLog?.reject === 'previous_response_not_found'
       && !JSON.stringify(deniedLog).includes(opened.id), JSON.stringify(deniedLog));
   for (const model of ['claude:claude-sonnet-5', 'openai:claude-sonnet-5', 'api-alias']) {
     const [known, unknown] = await Promise.all([
