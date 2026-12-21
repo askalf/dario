@@ -1919,6 +1919,8 @@ async function forwardResponsesToCodexUntracked(
   let finished = false;
   const onClientClose = (): void => { if (!finished && !clientGone) { clientGone = true; if (!abort.signal.aborted) abort.abort(); } };
   res.on('close', onClientClose);
+  // It may have left while a seat, a token or a model list was awaited: no 'close' is coming then.
+  if (res.destroyed) onClientClose();
   // Caps the wait until headers, then the gap between chunks of the 2xx body.
   const timeout = upstreamDeadline(upstreamTimeoutMs, () => abort.abort());
   let usage: CodexTokenUsage | null = null;
@@ -2265,6 +2267,8 @@ async function forwardToCodexUntracked(
     if (!abort.signal.aborted) abort.abort();
   };
   res.on('close', onClientClose);
+  // It may have left while a seat, a token or a model list was awaited: no 'close' is coming then.
+  if (res.destroyed) onClientClose();
   // Every streamed write goes through here: after a disconnect the socket is
   // gone and writing to it is wasted at best, an EPIPE at worst.
   const write = (chunk: string): void => {
