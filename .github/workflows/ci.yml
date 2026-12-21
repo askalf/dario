@@ -26,7 +26,7 @@ jobs:
       issues: read
       pull-requests: read
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+      - uses: askalf/ci/actions/checkout-with-retry@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
       # A maxTested raise is vouched for by live-test.yml's wire stage, and live-test's pull_request
       # run skips a fork's PR and a Dependabot PR. GitHub counts the skipped job as a pass, so on
       # those PRs the required check alone let a raise through unmeasured (review on #2053); a
@@ -192,7 +192,7 @@ jobs:
       matrix:
         node-version: [20, 22]
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+      - uses: askalf/ci/actions/checkout-with-retry@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
       # A push to the default branch whose tree this job already tested green on the merged pull
       # request skips the steps below; anything else runs them as before (askalf/ci#209).
       # same-on-pull-request is this job's word that it runs the same on push as on a pull request:
@@ -201,7 +201,7 @@ jobs:
       # for our own pull requests: they skip steps of validate-package-json, and most skip the image
       # smoke. It is this job's word that it reads nothing another job made (askalf/ci#320).
       - id: tree
-        uses: askalf/ci/actions/tree-tested@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+        uses: askalf/ci/actions/tree-tested@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
         with:
           same-on-pull-request: true
           evidence: job
@@ -240,7 +240,7 @@ jobs:
     runs-on: ${{ (github.repository != 'askalf/dario' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","dario-exec"]') }}
     timeout-minutes: 15
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+      - uses: askalf/ci/actions/checkout-with-retry@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
       # A push to the default branch whose tree this job already tested green on the merged pull
       # request skips the steps below; anything else runs them as before (askalf/ci#209).
       # same-on-pull-request is this job's word that it runs the same on push as on a pull request:
@@ -249,7 +249,7 @@ jobs:
       # for our own pull requests: they skip steps of validate-package-json, and most skip the image
       # smoke. It is this job's word that it reads nothing another job made (askalf/ci#320).
       - id: tree
-        uses: askalf/ci/actions/tree-tested@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+        uses: askalf/ci/actions/tree-tested@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
         with:
           same-on-pull-request: true
           evidence: job
@@ -277,13 +277,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+      - uses: askalf/ci/actions/checkout-with-retry@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
       # A push to the default branch whose tree the merged pull request already tested green, with
       # every job, skips the steps below; anything else runs them as before (askalf/ci#209).
       # same-on-pull-request is this job's word that it runs the same on push as on a pull request:
       # no push-only step, one checkout of the event's commit, nothing that moves it afterwards.
       - id: tree
-        uses: askalf/ci/actions/tree-tested@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+        uses: askalf/ci/actions/tree-tested@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
         with:
           same-on-pull-request: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -322,7 +322,7 @@ jobs:
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+      - uses: askalf/ci/actions/checkout-with-retry@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
         with:
           persist-credentials: false
       # github.sha is the PR merged into master, so that commit's first parent is the master it
@@ -364,7 +364,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+      - uses: askalf/ci/actions/checkout-with-retry@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
