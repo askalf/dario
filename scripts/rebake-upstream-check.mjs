@@ -109,7 +109,8 @@ const srcBundle = readFileSync(join(repoRoot, 'src/cc-template-data.json'), 'utf
 const bundle = JSON.parse(srcBundle);
 // One probe per model, each with the prompt the bundle holds for it, as the
 // request builder sends it: without the paste-only sentence of its
-// <pasted_content> rule, and with the credential rule in its memory section.
+// <pasted_content> rule, with the credential rule in its memory section and
+// the confirm-first rule in its paragraph on outward-facing actions.
 const PROBES = probeModels(TEMPLATE_BASE_MODEL, VARIANT_FAMILIES)
   .map((probe) => ({ model: probe.model, prompt: probePrompt(bundle, probe) }))
   .map((probe) => ({ ...probe, prompt: typeof probe.prompt === 'string' ? outboundSystemPrompt(probe.prompt) : probe.prompt }));

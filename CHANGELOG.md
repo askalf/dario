@@ -16,8 +16,9 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [6.33.2] - 2026-12-21
 
-- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.353.** It is 8130 characters; the bundle held a 6501-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
-- **The bundle's `_serverSettingNames`, `_serverSettings`, `_variantParagraphHashes` and `_variantShapeHashes` fields differ** in a way these notes do not break down.
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.353.** As captured it is 8130 characters; the bundle held a 6501-character one. The capture adds three paragraphs: one on original games and characters, one on visual content, and one telling the model to state a concern and then do the work. Its paragraph on outward-facing actions no longer opens with the rule to confirm first. Requests for Sonnet 5.5 models built from the bundled template carry this prompt with dario's own edits to it: without the paste-only sentence, with the credential rule in its memory section, and with the rule below.
+- **Requests built from the bundled template keep the rule to confirm before an outward-facing or hard-to-reverse action.** Where a captured prompt has the paragraph on outward-facing actions without that rule, as the Sonnet 5.5 one now does, dario puts the rule back as the paragraph's first sentence before it sends the prompt. The bundle stays as captured, and a prompt set with `--system-prompt` is not edited.
+- **The bundle records the server settings captured with these prompts:** `atis` for Opus 5.5 and Sonnet 5.5, and `convolute_arcades`, `remove_prompt_strings` and `tengu_heron_brook` for Sonnet 5.5. Its paragraph and shape hashes for the Sonnet 5.5 prompt, which the template watch compares a live capture against, are those of the new prompt.
 
 ## [6.33.1] - 2026-12-19
 
