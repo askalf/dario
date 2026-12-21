@@ -78,7 +78,8 @@ preserved), `function` tools (and `namespace` groups, flattened),
 `message`, `function_call` and `reasoning` items, the full Responses event
 sequence with sequence numbers, usage in OpenAI terms (cached prefix inside
 `input_tokens`, reported again under `cached_tokens`), `incomplete` on
-`max_tokens` or a refusal, `response.failed` on an upstream error or when
+`max_tokens`, a full context window or a refusal (`response.incomplete` on a
+stream), `response.failed` on an upstream error or when
 Opus 5.6 or Sonnet 5.6 could not match the requested schema
 (`error.code: schema_enforcement_failed`; send the request again).
 

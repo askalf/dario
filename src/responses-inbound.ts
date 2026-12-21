@@ -429,7 +429,8 @@ export class ResponsesOutStream {
         }
         const st = statusFor(this.stopReason);
         const response = { ...this.snapshot(st.status), incomplete_details: st.incomplete_details, usage: responsesUsage(this.usage) };
-        return this.ev('response.completed', { response });
+        // Clients dispatch on the event type, so it has to agree with the status.
+        return this.ev(st.status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response });
       }
       case 'error': {
         const err = (d.error ?? {}) as { type?: string; message?: string };

@@ -103,6 +103,8 @@ header('anthropicMessageToResponses — buffered');
   check('usage in OpenAI terms: input includes the cached prefix, cached_tokens reports it', r.usage.input_tokens === 113 && r.usage.input_tokens_details.cached_tokens === 100 && r.usage.output_tokens === 5 && r.usage.total_tokens === 118, JSON.stringify(r.usage));
   const cut = anthropicMessageToResponses({ ...msg, stop_reason: 'max_tokens' });
   check('max_tokens → incomplete / max_output_tokens', cut.status === 'incomplete' && cut.incomplete_details.reason === 'max_output_tokens');
+  const full = anthropicMessageToResponses({ ...msg, stop_reason: 'model_context_window_exceeded' });
+  check('model_context_window_exceeded → incomplete / max_output_tokens', full.status === 'incomplete' && full.incomplete_details.reason === 'max_output_tokens');
   const refused = anthropicMessageToResponses({ ...msg, stop_reason: 'refusal' });
   check('refusal → incomplete / content_filter', refused.status === 'incomplete' && refused.incomplete_details.reason === 'content_filter');
   const unmatched = anthropicMessageToResponses({ ...msg, stop_reason: 'schema_enforcement_failed' });
@@ -155,11 +157,14 @@ header('ResponsesOutStream — Anthropic SSE → Responses SSE');
   eo += e.feed(ev('error', { error: { type: 'overloaded_error', message: 'Overloaded' } }));
   const ee = parseAll(eo);
   check('in-band error → response.failed + error event', ee.some((x) => x.type === 'response.failed' && x.response.status === 'failed' && x.response.error.message === 'Overloaded') && ee.at(-1).type === 'error');
-  const inc = new ResponsesOutStream('m');
-  let io = inc.feed(ev('message_start', { message: { id: 'msg_2', model: 'm', usage: {} } }));
-  io += inc.feed(ev('message_delta', { delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 1 } }));
-  io += inc.feed(ev('message_stop', {}));
-  check('max_tokens → completed event with status incomplete', parseAll(io).at(-1).response.status === 'incomplete');
+  for (const [stop, reason] of [['max_tokens', 'max_output_tokens'], ['model_context_window_exceeded', 'max_output_tokens'], ['refusal', 'content_filter']]) {
+    const inc = new ResponsesOutStream('m');
+    let io = inc.feed(ev('message_start', { message: { id: 'msg_2', model: 'm', usage: {} } }));
+    io += inc.feed(ev('message_delta', { delta: { stop_reason: stop }, usage: { output_tokens: 1 } }));
+    io += inc.feed(ev('message_stop', {}));
+    const ie = parseAll(io);
+    check(`${stop} → response.incomplete / ${reason}, never response.completed`, ie.at(-1).type === 'response.incomplete' && ie.at(-1).response.status === 'incomplete' && ie.at(-1).response.incomplete_details.reason === reason && !ie.some((x) => x.type === 'response.completed'), io);
+  }
   const sf = new ResponsesOutStream('m');
   let so = sf.feed(ev('message_start', { message: { id: 'msg_5', model: 'm', usage: { input_tokens: 4 } } }));
   so += sf.feed(ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }));
