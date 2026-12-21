@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.33.2] - 2026-12-21
+
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.353.** It is 8130 characters; the bundle held a 6501-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+- **The bundle's `_serverSettingNames`, `_serverSettings`, `_variantParagraphHashes` and `_variantShapeHashes` fields differ** in a way these notes do not break down.
+
 ## [6.33.1] - 2026-12-19
 
 - **The `dario doctor` Server settings row no longer says a template update follows every prompt change.** It now says dario's template watch can open one when it detects prompt drift: a capture of a prompt the watch already knows is not always drift.
