@@ -64,11 +64,11 @@ type Msg = { role: 'user' | 'assistant'; content: Part[] };
 
 function textPart(text: string): Part { return { type: 'text', text }; }
 
-function imagePart(url: string, warnings: string[]): Part | null {
+export function imagePart(url: string, warnings: string[]): Part | null {
   const m = /^data:([^;,]+);base64,(.+)$/s.exec(url);
   if (m) return { type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } };
   if (/^https?:\/\//.test(url)) return { type: 'image', source: { type: 'url', url } };
-  warnings.push(`input_image with an unsupported image_url dropped (${url.slice(0, 24)}…)`);
+  warnings.push(`image with an unsupported URL dropped (${url.slice(0, 24)}…)`);
   return null;
 }
 
@@ -110,7 +110,7 @@ function toolOutput(output: unknown, warnings: string[]): string | Part[] {
   return output === undefined || output === null ? '' : JSON.stringify(output);
 }
 
-function parseArguments(args: unknown, name: string, warnings: string[]): Record<string, unknown> {
+export function parseArguments(args: unknown, name: string, warnings: string[]): Record<string, unknown> {
   if (typeof args !== 'string' || args.trim() === '') return {};
   try {
     const v = JSON.parse(args) as unknown;
@@ -149,7 +149,7 @@ function translateTools(tools: unknown, warnings: string[]): Part[] {
   return out;
 }
 
-function translateToolChoice(choice: unknown, parallel: unknown): Part | undefined {
+export function translateToolChoice(choice: unknown, parallel: unknown): Part | undefined {
   let out: Part | undefined;
   if (choice === undefined || choice === 'auto') out = { type: 'auto' };
   else if (choice === 'required') out = { type: 'any' };

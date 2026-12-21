@@ -60,6 +60,7 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
   return { outcome: guard.outcome, ...(guard.continuedBy ? { by: guard.continuedBy } : {}), partialChars: guard.partialChars };
 }
 import { applyClaudeFormat, toOutputFormat } from './claude-output-format.js';
+import { anthropicToOpenai, chatFinishReason, chatMessagesToAnthropic, chatToolsToAnthropic, chatUsage } from './chat-inbound.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
@@ -1175,18 +1176,17 @@ const OPENAI_MODEL_MAP: Record<string, string> = {
 };
 
 /** Translate OpenAI chat completion request → Anthropic Messages request. */
-export function openaiToAnthropic(body: Record<string, unknown>, modelOverride: string | null): Record<string, unknown> {
-  const messages = body.messages as Array<{ role: string; content: unknown }> | undefined;
-  if (!messages) return body;
-  const systemMessages = messages.filter(m => m.role === 'system');
-  const nonSystemMessages = messages.filter(m => m.role !== 'system');
+export function openaiToAnthropic(body: Record<string, unknown>, modelOverride: string | null, warnings: string[] = []): Record<string, unknown> {
+  if (!Array.isArray(body.messages)) return body;
+  const { system, messages } = chatMessagesToAnthropic(body.messages, warnings);
   const model = modelOverride || OPENAI_MODEL_MAP[String(body.model || '')] || String(body.model || 'claude-opus-4-6');
   const result: Record<string, unknown> = {
     model,
-    messages: nonSystemMessages.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
+    messages,
     max_tokens: body.max_tokens ?? body.max_completion_tokens ?? 8192,
   };
-  if (systemMessages.length > 0) result.system = systemMessages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
+  if (system) result.system = system;
+  Object.assign(result, chatToolsToAnthropic(body, warnings));
   const format = toOutputFormat(body.response_format);
   if (format) result.output_config = { format };
   if (body.stream) result.stream = true;
@@ -1196,29 +1196,6 @@ export function openaiToAnthropic(body: Record<string, unknown>, modelOverride: 
   return result;
 }
 
-/** Translate Anthropic Messages response → OpenAI chat completion response. */
-function anthropicToOpenai(body: Record<string, unknown>): Record<string, unknown> {
-  const text = (body.content as Array<{ type: string; text?: string }> | undefined)?.find(c => c.type === 'text')?.text ?? '';
-  const u = body.usage as { input_tokens?: number; output_tokens?: number } | undefined;
-  return {
-    id: `chatcmpl-${(body.id as string || '').replace('msg_', '')}`,
-    object: 'chat.completion',
-    created: Math.floor(Date.now() / 1000),
-    model: body.model,
-    choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: body.stop_reason === 'end_turn' ? 'stop' : 'length' }],
-    usage: { prompt_tokens: u?.input_tokens ?? 0, completion_tokens: u?.output_tokens ?? 0, total_tokens: (u?.input_tokens ?? 0) + (u?.output_tokens ?? 0) },
-  };
-}
-
-/**
- * Stop reasons that leave a streamed answer unfinished. The final chunk says
- * `length` for them, as a buffered answer does, so a client does not parse
- * half a JSON object as a whole one. `schema_enforcement_failed` is Opus 5.6
- * and Sonnet 5.6 saying the output never matched the request's schema;
- * Anthropic's own OpenAI-compatible endpoint reports it as `length` too.
- */
-const CUT_SHORT_STOPS = new Set(['max_tokens', 'model_context_window_exceeded', 'refusal', 'schema_enforcement_failed']);
-
 /**
  * Translate Anthropic SSE → OpenAI SSE. Returns a stateful per-CALL closure so
  * concurrent /v1/chat/completions streams don't share tool-call index/id state
@@ -1226,10 +1203,11 @@ const CUT_SHORT_STOPS = new Set(['max_tokens', 'model_context_window_exceeded', 
  * interleaved streams and emitted malformed tool_calls deltas). One translator
  * per request, mirroring createStreamingReverseMapper.
  */
-export function createOpenAIStreamTranslator(): (line: string) => string | null {
+export function createOpenAIStreamTranslator(options: { includeUsage?: boolean } = {}): (line: string) => string | null {
   let toolIndex = 0;
   let toolId = '';
-  let cutShort = false;
+  let finish = 'stop';
+  const usage: Record<string, unknown> = {};
   return function translateStreamChunk(line: string): string | null {
     if (!line.startsWith('data: ')) return null;
     const json = line.slice(6).trim();
@@ -1237,6 +1215,8 @@ export function createOpenAIStreamTranslator(): (line: string) => string | null 
     try {
       const e = JSON.parse(json) as Record<string, unknown>;
       const ts = Math.floor(Date.now() / 1000);
+
+      if (e.type === 'message_start') Object.assign(usage, (e.message as { usage?: object } | undefined)?.usage);
 
       if (e.type === 'content_block_start') {
         const block = e.content_block as { type: string; id?: string; name?: string } | undefined;
@@ -1264,14 +1244,17 @@ export function createOpenAIStreamTranslator(): (line: string) => string | null 
 
       if (e.type === 'message_delta') {
         const stop = (e.delta as { stop_reason?: string | null } | undefined)?.stop_reason;
-        if (typeof stop === 'string') cutShort = CUT_SHORT_STOPS.has(stop);
+        if (typeof stop === 'string') finish = chatFinishReason(stop);
+        Object.assign(usage, e.usage);
         return null;
       }
 
       if (e.type === 'message_stop') {
         toolIndex = 0;
         toolId = '';
-        return `data: ${JSON.stringify({ id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: ts, model: 'claude', choices: [{ index: 0, delta: {}, finish_reason: cutShort ? 'length' : 'stop' }] })}\n\ndata: [DONE]\n\n`;
+        const chunk = { id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: ts, model: 'claude' };
+        const counted = options.includeUsage ? `data: ${JSON.stringify({ ...chunk, choices: [], usage: chatUsage(usage) })}\n\n` : '';
+        return `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: finish }] })}\n\n${counted}data: [DONE]\n\n`;
       }
     } catch {}
     return null;
@@ -6845,8 +6828,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const parsed = JSON.parse(body.toString()) as unknown;
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
           const client = parsed as Record<string, unknown>;
-          sanitizeMessages(client, opts.preserveOrchestrationTags);
           const r = (isOpenAI ? openaiToAnthropic(client, target.model) : { ...client, model: target.model }) as Record<string, unknown>;
+          // After the translation: a chat turn that only calls tools has empty content, which this drops.
+          sanitizeMessages(r, opts.preserveOrchestrationTags);
           // The credits target, whatever the translation left: a chat body with no messages comes
           // back from openaiToAnthropic as it was, client model and all.
           r.model = stripContext1mTag(target.model);
@@ -6883,16 +6867,19 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // back to a fresh parse when the earlier block didn't run (e.g. the body
           // was not JSON, or an OpenAI-backend reroute skipped it).
           const parsed = parsedBody ?? (JSON.parse(body.toString()) as Record<string, unknown>);
-          // Strip orchestration tags from messages (Aider, Cursor, etc.)
-          sanitizeMessages(parsed, opts.preserveOrchestrationTags);
           // Tier-aware routing: under a forced --model, a Haiku-tier sub-agent
           // request routes to --fast-model (when set) instead of the forced
           // model, so CC's cheap sub-agents aren't silently upgraded. Inert
           // when --fast-model is unset (effectiveOverride === modelOverride).
           const incomingModel = typeof (parsed as { model?: unknown }).model === 'string' ? (parsed as { model: string }).model : '';
           const effectiveOverride = selectModelOverride(incomingModel, modelOverride, fastModelOverride);
-          const result = isOpenAI ? openaiToAnthropic(parsed, effectiveOverride) : (effectiveOverride ? { ...parsed, model: effectiveOverride } : parsed);
+          const chatWarnings: string[] = [];
+          const result = isOpenAI ? openaiToAnthropic(parsed, effectiveOverride, chatWarnings) : (effectiveOverride ? { ...parsed, model: effectiveOverride } : parsed);
+          if (verbose) for (const w of chatWarnings) console.log(`[dario] #${requestCount} chat/completions: ${w}`);
           const r = result as Record<string, unknown>;
+          // Strip orchestration tags from messages (Aider, Cursor, etc.). After the translation: a
+          // chat turn that only calls tools has empty content, which this drops.
+          sanitizeMessages(r, opts.preserveOrchestrationTags);
           requestModel = (r.model as string || '').toLowerCase();
           // Suspended-model guard. Empty by default (Fable 5 returned globally
           // 2026-07-01, so nothing is suspended out of the box). Operators can
@@ -8142,12 +8129,14 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // content_block_stop. Issue #29 fix lives here for the streaming
         // path; the non-streaming reverseMapResponse covers buffered
         // responses below.
-        const streamMapper = ccToolMap && !isOpenAI
+        const streamMapper = ccToolMap
           ? createStreamingReverseMapper(ccToolMap, reqCtx)
           : null;
         // Per-request OpenAI SSE translator — isolated tool-call state so
         // concurrent /v1/chat/completions streams don't cross-contaminate (#642-audit).
-        const openaiTranslate = isOpenAI ? createOpenAIStreamTranslator() : null;
+        const openaiTranslate = isOpenAI
+          ? createOpenAIStreamTranslator({ includeUsage: (parsedBody?.stream_options as { include_usage?: unknown } | null | undefined)?.include_usage === true })
+          : null;
         // Gated writer — a no-op once the downstream client has gone away
         // in drain-on-close mode. The read loop keeps consuming so the
         // upstream sees a full-length read; writes to a closed socket are
@@ -8250,8 +8239,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
 
             if (isOpenAI) {
-              // Translate Anthropic SSE → OpenAI SSE
-              buffer += decoder.decode(value, { stream: true });
+              // The client's tool names back first, then Anthropic SSE → OpenAI SSE
+              buffer += decoder.decode(streamMapper ? streamMapper.feed(value) : value, { stream: true });
               // Reject oversized SSE lines instead of silently truncating.
               // Truncation hid protocol bugs (a runaway upstream event would
               // stream indefinitely with the tail rewritten each chunk) and
@@ -8292,11 +8281,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           }
           // Flush remaining buffer
-          if (isOpenAI && buffer.trim()) {
-            const translated = openaiTranslate!(buffer);
-            if (translated) writeToClient(translated);
-          }
-          if (streamMapper) {
+          if (isOpenAI) {
+            if (streamMapper) buffer += decoder.decode(streamMapper.end(), { stream: true });
+            for (const line of buffer.split('\n')) {
+              const translated = openaiTranslate!(line);
+              if (translated) writeToClient(translated);
+            }
+          } else if (streamMapper) {
             const tail = streamMapper.end();
             if (tail.length > 0) writeToClient(tail);
           }
