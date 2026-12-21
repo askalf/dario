@@ -24,7 +24,7 @@ import { homedir } from 'node:os';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { detectCCOAuthConfig } from './cc-oauth-detect.js';
-import { loadCredentials, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry } from './oauth.js';
+import { loadCredentials, refreshTokens, saveCredentialsTokens, buildManualAuthorizeUrl, parseManualPaste, readLineFromStdin, enumerateKeychainCredentials, tokenRefreshDisabled, refreshDisabledError, type KeychainEntry } from './oauth.js';
 import { openBrowser } from './open-browser.js';
 import { redactSecrets } from './redact.js';
 import { durableWriteFile } from './durable-write.js';
@@ -1560,6 +1560,25 @@ export async function mirrorLoginToCredentials(
     grantedAt: refreshed.grantedAt ?? creds?.claudeAiOauth?.grantedAt,
   });
   return 'mirrored';
+}
+
+/**
+ * Renew the login now, for `dario refresh`; answers with the new expiry.
+ *
+ * With a `login` seat, that seat is renewed from its own record and the result
+ * mirrored to the stored login, as the proxy does on its timer. The stored
+ * login is not what to renew then: a refresh rotates the token the seat also
+ * holds, and the freshest stored login can be another account's (Claude Code
+ * signed in to a second one). Without the seat, the stored login is.
+ */
+export async function refreshLogin(): Promise<{ expiresAt: number }> {
+  const seat = (await listAccountAliases()).includes(MIGRATED_LOGIN_ALIAS) ? await loadAccount(MIGRATED_LOGIN_ALIAS) : null;
+  if (!seat) return refreshTokens();
+  const renewed = await refreshAccountToken(seat);
+  await mirrorLoginToCredentials(renewed).catch((err) => {
+    console.error(`[dario] could not mirror the renewed login to the stored one: ${err instanceof Error ? err.message : err}`);
+  });
+  return renewed;
 }
 
 /**
