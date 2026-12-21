@@ -28,16 +28,30 @@ put('accounts', 'one', { alias: 'one', accessToken: 'a', refreshToken: 'r', expi
 put('codex-accounts', 'gpt', { alias: 'gpt', accessToken: 'c', refreshToken: 'r', expiresAt: soon, accountId: 'acct' });
 
 const TEXT = 'x'.repeat(4_000);          // 1,000 tokens at four characters each
+const ARGS = JSON.stringify({ a: 'z'.repeat(3_992) });   // the same, as a tool's arguments
+let codexAnswered = 0;
 const listen = (handler) => new Promise((resolve) => { const s = createServer(handler); s.listen(0, '127.0.0.1', () => resolve(s)); });
 const read = async (req) => { let b = ''; for await (const c of req) b += c; return b; };
 
 // A ChatGPT backend that writes TEXT and then never finishes.
 const codex = await listen(async (req, res) => {
   if (req.url.includes('/models')) { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ models: [{ slug: 'gpt-target', visibility: 'list' }] })); }
-  await read(req);
+  const asked = await read(req);
   res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.flushHeaders();
+  codexAnswered++;
+  if (asked.includes('only-headers')) return;
   const ev = (type, d) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...d })}\n\n`);
   ev('response.created', { response: { id: 'resp_1', status: 'in_progress' } });
+  if (asked.includes('only-a-tool')) {
+    // The arguments come whole, in the closing events alone; then the connection drops.
+    const item = { id: 'fc', type: 'function_call', call_id: 'call_1', name: 'f', arguments: '' };
+    ev('response.output_item.added', { output_index: 0, item });
+    ev('response.function_call_arguments.done', { item_id: 'fc', output_index: 0, arguments: ARGS });
+    ev('response.output_item.done', { output_index: 0, item: { ...item, arguments: ARGS } });
+    setTimeout(() => res.destroy(), 50);
+    return;
+  }
   ev('response.output_item.added', { output_index: 0, item: { id: 'm', type: 'message', role: 'assistant', content: [] } });
   ev('response.content_part.added', { item_id: 'm', output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } });
   ev('response.output_text.delta', { item_id: 'm', output_index: 0, content_index: 0, delta: TEXT });
@@ -71,9 +85,16 @@ const fetchImpl = async (url, init) => {
         c.enqueue(enc.encode(open + text(`${TEXT.slice(-60)} the end.`) + ev('content_block_stop', { index: 0 }) + ev('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 50_000 } }) + ev('message_stop', {})));
         c.close(); return;
       }
+      init?.signal?.addEventListener('abort', () => { try { c.error(new Error('aborted')); } catch { /* closed */ } });
+      if (mode === 'spaced') {
+        // Valid JSON, spaced, its fields in another order, and a quote in the text.
+        const line = (o) => `event: x\ndata: ${JSON.stringify(o, null, 1).replace(/\n\s*/g, ' ')}\n\n`;
+        c.enqueue(enc.encode(open + line({ content_block: { text: '', type: 'text' }, type: 'content_block_start', index: 1 })
+          + line({ delta: { text: `"${TEXT}"`, type: 'text_delta' }, type: 'content_block_delta', index: 0 })));
+        return;
+      }
       c.enqueue(enc.encode(open + text(TEXT)));
       if (mode === 'die') setTimeout(() => c.error(new Error('reset')), 30);
-      init?.signal?.addEventListener('abort', () => { try { c.error(new Error('aborted')); } catch { /* closed */ } });
     },
   }), { headers: { 'content-type': 'text/event-stream', ...limits('0.10', 'allowed') } });
 };
@@ -83,7 +104,7 @@ const { createKey } = await import('../dist/keys.js');
 const file = { version: 1, keys: [] };
 const secret = (name, opts) => { const k = createKey(file, name, opts); if (!file.keys.includes(k.record)) file.keys.push(k.record); return k.secret; };
 const keys = {};
-for (const name of ['claude', 'claude-chat', 'gpt-messages', 'gpt-chat', 'gpt-responses', 'resumed', 'capped']) keys[name] = secret(name, { budget: { usdPerDay: 100, tokensPerDay: null } });
+for (const name of ['claude', 'claude-chat', 'gpt-messages', 'gpt-chat', 'gpt-responses', 'resumed', 'capped', 'spaced', 'tool-messages', 'tool-chat', 'tool-responses', 'early-messages', 'early-chat', 'early-responses']) keys[name] = secret(name, { budget: { usdPerDay: 100, tokensPerDay: null } });
 keys.free = secret('free', {});
 writeFileSync(join(dario, 'keys.json'), JSON.stringify(file));
 for (const m of ['log', 'warn', 'error']) console[m] = () => {};
@@ -93,12 +114,14 @@ await startProxy({ host: '127.0.0.1', port, noLiveCapture: true, fetchImpl, paci
 const post = (path, key, body) => fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, 'x-dario-consumer': 'someone-else' }, body: JSON.stringify(body) });
 /** Reads until the whole TEXT has arrived, then leaves. */
 const readAndLeave = (path, key, body) => new Promise((resolve, reject) => {
+  let left = false;
+  const t = setTimeout(() => reject(new Error('the answer never came whole')), 10_000);
   const req = request({ host: '127.0.0.1', port, path, method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` } }, (res) => {
     let got = '';
-    res.on('data', (d) => { got += d; if (got.includes(TEXT)) { req.destroy(); resolve(res.statusCode); } });
-    res.on('end', () => resolve(res.statusCode)); res.on('error', () => {});
+    res.on('data', (d) => { got += d; if (got.includes(TEXT)) { left = true; clearTimeout(t); req.destroy(); resolve(res.statusCode); } });
+    res.on('close', () => { clearTimeout(t); if (!left) reject(new Error('the answer was cut short')); }); res.on('error', () => {});
   });
-  req.on('error', (e) => { if (e.code !== 'ECONNRESET') reject(e); });
+  req.on('error', (e) => { clearTimeout(t); if (!left) reject(e); });
   req.end(JSON.stringify(body));
 });
 const usage = async (name) => {
@@ -122,6 +145,48 @@ header('a client that leaves before the final usage');
     const u = await settled(name, 1000);
     check(`${name}: the answer it read is charged`, status === 200 && u.budget?.usedTokens >= 1000 && u.budget.usedTokens < 3000 && u.budget.usedUsd > 0, { status, budget: u.budget });
     if (name.startsWith('gpt')) check(`${name}: and so is the request`, u.budget?.usedTokens >= 1100, u.budget);
+  }
+}
+
+header('JSON spaced and ordered another way');
+{
+  mode = 'spaced';
+  await readAndLeave('/v1/messages', keys.spaced, { model: 'claude-sonnet-5', max_tokens: 5000, stream: true, messages: [{ role: 'user', content: 'hi' }] });
+  const u = await settled('spaced', 1000);
+  check('the text is counted, and only the text', u.budget?.usedTokens === 10 + Math.ceil((TEXT.length + 2) / 4), u.budget);
+  mode = 'hang';
+}
+
+header('a ChatGPT answer that is one tool call, cut before its usage');
+{
+  const said = (key) => [{ role: 'user', content: `only-a-tool ${key}` }];
+  const cases = [
+    ['tool-messages', '/v1/messages', { model: 'gpt-target', max_tokens: 5000, stream: true, messages: said('m'), tools: [{ name: 'f', input_schema: { type: 'object' } }] }],
+    ['tool-chat', '/v1/chat/completions', { model: 'gpt-target', stream: true, messages: said('c'), tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] }],
+    ['tool-responses', '/v1/responses', { model: 'gpt-target', stream: true, store: false, input: 'only-a-tool r', tools: [{ type: 'function', name: 'f', parameters: { type: 'object' } }] }],
+  ];
+  for (const [name, path, body] of cases) {
+    await (await post(path, keys[name], body)).text().catch(() => '');
+    const u = await settled(name, 1000);
+    check(`${name}: its arguments are charged once`, u.budget?.usedTokens > 1000 && u.budget.usedTokens < 1900, u.budget);
+  }
+}
+
+header('a client that leaves before any answer began');
+{
+  const cases = [
+    ['early-messages', '/v1/messages', { model: 'gpt-target', max_tokens: 5000, stream: true, messages: [{ role: 'user', content: 'only-headers m' }] }],
+    ['early-chat', '/v1/chat/completions', { model: 'gpt-target', stream: true, messages: [{ role: 'user', content: 'only-headers c' }] }],
+    ['early-responses', '/v1/responses', { model: 'gpt-target', stream: true, store: false, input: 'only-headers r' }],
+  ];
+  for (const [name, path, body] of cases) {
+    const before = codexAnswered;
+    const leave = new AbortController();
+    const sent = fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', authorization: `Bearer ${keys[name]}` }, body: JSON.stringify(body) }).catch(() => {});
+    for (let i = 0; i < 100 && codexAnswered === before; i++) await sleep(20);
+    await sleep(80); leave.abort(); await sent; await sleep(200);
+    const u = await usage(name);
+    check(`${name}: is charged nothing`, codexAnswered === before + 1 && u.budget?.usedTokens === 0, u.budget);
   }
 }
 
@@ -154,6 +219,8 @@ header('an inline image is not charged by its length');
 {
   const { sentChars } = await import('../dist/codex-backend.js');
   const body = (url) => ({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'what is this?' }, { type: 'input_image', image_url: url }] }] });
+  const log = (text) => ({ input: [{ role: 'user', content: [{ type: 'input_text', text }] }], instructions: text });
+  check('text that starts with `data:` is counted', sentChars(log(`data: ${'y'.repeat(1_000)}`)) - sentChars(log('')) === 2 * 1_006);
   check('a data URL adds nothing', sentChars(body(`data:image/png;base64,${'A'.repeat(1_000_000)}`)) === sentChars(body('')));
 }
 
@@ -161,6 +228,7 @@ header('the length of a delta, read without parsing it');
 {
   const line = (delta) => `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta })}`;
   check('text, tool input, nothing', deltaLength(line({ type: 'text_delta', text: 'hello' })) === 5 && deltaLength(line({ type: 'input_json_delta', partial_json: 'abc' })) === 3 && deltaLength(line({ type: 'text_delta', text: '' })) === 0);
+  check('spacing, order and escapes', deltaLength('data: { "delta": { "text": "a\\n\\"text\\": \\"b", "type": "text_delta" }, "index": 0, "type": "content_block_delta" }') === 'a\n"text": "b'.length);
   check('a frame that is no delta', deltaLength('data: {"type":"ping"}') === 0 && deltaLength('data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}') === 0);
 }
 

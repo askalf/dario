@@ -139,7 +139,7 @@ its own headroom. `GET /analytics` lists every budgeted key under `budgets`
 with today's use; `GET /metrics` exports `dario_key_budget_usd_per_day`,
 `_used_usd`, `_tokens_per_day`, `_used_tokens` per key.
 
-An answer whose final usage never arrives, because the client left or the
+An answer that began and whose final usage never arrives, because the client left or the
 stream died, is charged an estimate: what came back, at four characters a
 token (and, on a ChatGPT seat, the request at the same rate, since that
 backend reports nothing before the end). Reasoning the provider does not show

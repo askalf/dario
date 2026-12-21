@@ -1772,17 +1772,20 @@ export function analyticsFrameOfInterest(dataLine: string): boolean {
   return dataLine.includes('"message_start"') || dataLine.includes('"message_delta"') || dataLine.includes('thinking_delta');
 }
 
+const CONTENT_DELTA = /"type"\s*:\s*"content_block_delta"/;
+const DELTA_VALUE = /"(?:text|partial_json)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/;
+
 /**
- * How long the text or tool input of a delta frame is, read off the line
- * without parsing it (this runs on every frame of a stream). The value is the
- * last one in the frame; what JSON escapes in it counts as written.
+ * How long the text or tool input of a content delta is; 0 for any other
+ * frame. Read without parsing the frame (this runs on every one of a stream),
+ * whatever its spacing and the order of its fields. A quote inside the value is
+ * escaped, so nothing in it can pass for a field.
  */
 export function deltaLength(dataLine: string): number {
-  for (const key of ['"text":"', '"partial_json":"']) {
-    const at = dataLine.indexOf(key);
-    if (at >= 0) return Math.max(0, dataLine.trimEnd().length - at - key.length - '"}}'.length);
-  }
-  return 0;
+  if (!CONTENT_DELTA.test(dataLine)) return 0;
+  const value = DELTA_VALUE.exec(dataLine)?.[1] ?? '';
+  if (!value.includes('\\')) return value.length;
+  try { return (JSON.parse(`"${value}"`) as string).length; } catch { return value.length; }
 }
 
 export function writeLogLine(stream: WriteStream | null, entry: ProxyLogEntry): void {
@@ -3468,6 +3471,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
      * served, and a rung with no entry it allows is no next option. Absent when the key names no models.
      */
     policy?: FallbackPolicy,
+    /** The key has a daily budget: the openai-compat backend, not metered, is no next option for it. */
+    keyHasBudget = false,
   ): Promise<boolean> => {
     const allows = policy?.allows;
     if (fallbackModels.length === 0) return false;
@@ -3502,7 +3507,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // An armed credits rung is a next option on both wire shapes.
     // Under a key's allowlist a rung counts only when it holds an entry the key allows: otherwise this
     // seat would decline its own 429 for a rung that then sends nothing.
-    const hasNextOption = (openaiBackend !== null && shape === 'openai' && withoutCreditsEntries(fallbackModels).some((m) => !allows || allows(m)))
+    const hasNextOption = (openaiBackend !== null && !keyHasBudget && shape === 'openai' && withoutCreditsEntries(fallbackModels).some((m) => !allows || allows(m)))
       || (creditsApiKey.length > 0 && (policy
         ? pickCreditsTarget(fallbackModels, getCachedBases(), (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m), policy.credits) !== null
         : creditsEntries(fallbackModels).length > 0));
@@ -3678,6 +3683,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       timing,
       onDone,
       policy,
+      keyHasBudget,
     )) {
       return 'served';
     }
@@ -6726,6 +6732,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         { queueMs, arrivedAt },
         reportFallbackCodex,
         fallbackPolicy,
+        keyHasBudget,
       )) {
         return;
       }
@@ -8274,6 +8281,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     // applies for buffered responses, so streaming + non-
                     // streaming numbers stay comparable.
                     const d = (e as { delta?: { type?: string; thinking?: string } }).delta;
+                    streamAnswerChars += deltaLength(dataLine);
                     if (d?.type === 'thinking_delta' && typeof d.thinking === 'string') {
                       streamThinkingChars += d.thinking.length;
                       streamAnswerChars += d.thinking.length;
