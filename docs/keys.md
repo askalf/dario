@@ -150,7 +150,8 @@ and `key_budget_unmetered`, and never falls back to one.
 
 Budgets are **read from the ledger**. With the ledger off (`--no-ledger`,
 `DARIO_LEDGER=0`) there is nothing to read; the proxy says so at startup
-(`budgets on aider are NOT enforced`) and the key is served as if it had none.
+(`budgets on aider are NOT enforced`) and the key has no limit, though the
+backends that are not metered still refuse it.
 Over HTTP: `budget_usd_per_day` / `budget_tokens_per_day` on
 `POST /admin/keys`, and `POST /admin/keys/<name>/budget` with the same
 fields (an empty body clears), audited as `key_budget`.

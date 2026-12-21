@@ -20,16 +20,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const home = mkdtempSync(join(tmpdir(), 'dario-budget-gaps-'));
 const dario = join(home, '.dario');
 const ROOT = 'root-secret-for-the-gap-test';
-Object.assign(process.env, { HOME: home, USERPROFILE: home, DARIO_API_KEY: ROOT, DARIO_IGNORE_CC_CREDENTIALS: '1', DARIO_CODEX_USAGE_POLL_MS: '0' });
+Object.assign(process.env, { HOME: home, USERPROFILE: home, DARIO_API_KEY: ROOT, DARIO_IGNORE_CC_CREDENTIALS: '1', DARIO_CODEX_USAGE_POLL_MS: '0', DARIO_PRESENCE: '0' });
 for (const k of ['DARIO_KEYS', 'DARIO_KEYS_PATH', 'DARIO_LEDGER', 'DARIO_LEDGER_PATH', 'DARIO_ANALYTICS_TOKEN']) delete process.env[k];
 const soon = Date.now() + 6 * 3_600_000;
 const put = (dir, name, value) => { mkdirSync(join(dario, dir), { recursive: true }); writeFileSync(join(dario, dir, `${name}.json`), JSON.stringify(value)); };
 put('accounts', 'one', { alias: 'one', accessToken: 'a', refreshToken: 'r', expiresAt: soon, scopes: ['user:inference'], deviceId: 'd', accountUuid: 'u' });
-put('codex-accounts', 'gpt', { alias: 'gpt', accessToken: 'c', refreshToken: 'r', expiresAt: soon, accountId: 'acct' });
+for (const alias of ['gpt', 'gpt2']) put('codex-accounts', alias, { alias, accessToken: `c-${alias}`, refreshToken: 'r', expiresAt: soon, accountId: `acct-${alias}` });
 
 const TEXT = 'x'.repeat(4_000);          // 1,000 tokens at four characters each
 const ARGS = JSON.stringify({ a: 'z'.repeat(3_992) });   // the same, as a tool's arguments
 let codexAnswered = 0;
+const cutOnce = new Set();               // the seats' answers to a `cut-once` request: the first is cut
 const listen = (handler) => new Promise((resolve) => { const s = createServer(handler); s.listen(0, '127.0.0.1', () => resolve(s)); });
 const read = async (req) => { let b = ''; for await (const c of req) b += c; return b; };
 
@@ -55,6 +56,12 @@ const codex = await listen(async (req, res) => {
   ev('response.output_item.added', { output_index: 0, item: { id: 'm', type: 'message', role: 'assistant', content: [] } });
   ev('response.content_part.added', { item_id: 'm', output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } });
   ev('response.output_text.delta', { item_id: 'm', output_index: 0, content_index: 0, delta: TEXT });
+  const once = /cut-once \w+/.exec(asked)?.[0];
+  if (once && !cutOnce.has(once)) { cutOnce.add(once); setTimeout(() => res.destroy(), 50); }
+  else if (once) {
+    ev('response.completed', { response: { id: 'resp_1', status: 'completed', output: [], usage: { input_tokens: 100, output_tokens: 400, total_tokens: 500 } } });
+    res.end();
+  }
 });
 process.env.DARIO_CODEX_BASE_URL = `http://127.0.0.1:${codex.address().port}`;
 
@@ -104,7 +111,7 @@ const { createKey } = await import('../dist/keys.js');
 const file = { version: 1, keys: [] };
 const secret = (name, opts) => { const k = createKey(file, name, opts); if (!file.keys.includes(k.record)) file.keys.push(k.record); return k.secret; };
 const keys = {};
-for (const name of ['claude', 'claude-chat', 'gpt-messages', 'gpt-chat', 'gpt-responses', 'resumed', 'capped', 'spaced', 'tool-messages', 'tool-chat', 'tool-responses', 'early-messages', 'early-chat', 'early-responses']) keys[name] = secret(name, { budget: { usdPerDay: 100, tokensPerDay: null } });
+for (const name of ['claude', 'claude-chat', 'gpt-messages', 'gpt-chat', 'gpt-responses', 'resumed', 'capped', 'spaced', 'tool-messages', 'tool-chat', 'tool-responses', 'early-messages', 'early-chat', 'early-responses', 'cut-messages', 'cut-chat']) keys[name] = secret(name, { budget: { usdPerDay: 100, tokensPerDay: null } });
 keys.free = secret('free', {});
 writeFileSync(join(dario, 'keys.json'), JSON.stringify(file));
 for (const m of ['log', 'warn', 'error']) console[m] = () => {};
@@ -172,6 +179,22 @@ header('a ChatGPT answer that is one tool call, cut before its usage');
   }
 }
 
+header('an answer cut before its client was sent anything, served by the next seat');
+{
+  const cases = [
+    ['cut-messages', '/v1/messages', { model: 'gpt-target', max_tokens: 5000, messages: [{ role: 'user', content: 'cut-once m' }] }],
+    ['cut-chat', '/v1/chat/completions', { model: 'gpt-target', messages: [{ role: 'user', content: 'cut-once c' }] }],
+  ];
+  for (const [name, path, body] of cases) {
+    const before = codexAnswered;
+    const r = await post(path, keys[name], body);
+    const text = await r.text();
+    const u = await settled(name, 1500);
+    check(`${name}: the next seat answers`, r.status === 200 && text.includes(TEXT) && codexAnswered === before + 2, { status: r.status, asked: codexAnswered - before });
+    check(`${name}: and both attempts are charged`, u.budget?.usedTokens > 1500 && u.budget.usedTokens < 3000, u.budget);
+  }
+}
+
 header('a client that leaves before any answer began');
 {
   const cases = [
@@ -222,6 +245,18 @@ header('an inline image is not charged by its length');
   const log = (text) => ({ input: [{ role: 'user', content: [{ type: 'input_text', text }] }], instructions: text });
   check('text that starts with `data:` is counted', sentChars(log(`data: ${'y'.repeat(1_000)}`)) - sentChars(log('')) === 2 * 1_006);
   check('a data URL adds nothing', sentChars(body(`data:image/png;base64,${'A'.repeat(1_000_000)}`)) === sentChars(body('')));
+}
+
+header('what an answer said, from its events');
+{
+  const { createAnswerCounter, splitResponsesUsage } = await import('../dist/codex-backend.js');
+  const said = (...events) => { const c = createAnswerCounter(); for (const e of events) c.push(e); return c.seen().chars; };
+  const at = (content_index) => ({ output_index: 0, item_id: 'm', content_index });
+  const two = [{ type: 'response.output_text.done', ...at(0), text: 'abc' }, { type: 'response.output_text.done', ...at(1), text: 'defgh' }];
+  check('two texts of one message are both counted', said(...two) === 8, said(...two));
+  const all = said({ type: 'response.output_text.delta', ...at(0), delta: 'abc' }, ...two, { type: 'response.output_item.done', output_index: 0, item: { id: 'm', type: 'message', content: [{ text: 'abc' }, { text: 'defgh' }] } });
+  check('and once each', all === 8, all);
+  check('a usage block with no count is no usage', splitResponsesUsage({}) === null && splitResponsesUsage({ input_tokens: 0, output_tokens: 0 })?.output === 0);
 }
 
 header('the length of a delta, read without parsing it');

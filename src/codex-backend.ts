@@ -1261,10 +1261,12 @@ export function reasoningTokensFromResponses(u: unknown, output: number): number
  * Terminal Responses usage -> analytics accounting. Delegates the netting to
  * anthropicUsageFromResponses so the analytics row and the Anthropic-shape
  * wire body can never disagree about what "input" means. Null when the
- * stream never delivered usage.
+ * stream never delivered usage, or a block with no count in it.
  */
 export function splitResponsesUsage(u: unknown): CodexTokenUsage | null {
   if (!u || typeof u !== 'object') return null;
+  const { input_tokens, output_tokens } = u as { input_tokens?: unknown; output_tokens?: unknown };
+  if (typeof input_tokens !== 'number' && typeof output_tokens !== 'number') return null;
   const a = anthropicUsageFromResponses(u as ResponsesUsage);
   return {
     input: a.input_tokens,
@@ -1302,7 +1304,7 @@ export function createAnswerCounter(): { push(event: unknown): void; seen(): { s
   return {
     push(event: unknown): void {
       const e = event as {
-        type?: unknown; delta?: unknown; arguments?: unknown; text?: unknown; item_id?: unknown; output_index?: unknown;
+        type?: unknown; delta?: unknown; arguments?: unknown; text?: unknown; item_id?: unknown; output_index?: unknown; content_index?: unknown;
         item?: { id?: unknown; type?: unknown; arguments?: unknown; content?: unknown };
       } | null;
       const type = typeof e?.type === 'string' ? e.type : '';
@@ -1310,18 +1312,20 @@ export function createAnswerCounter(): { push(event: unknown): void; seen(): { s
       if (!e || !/^response\.(output|content_part|function_call|custom_tool_call|reasoning|refusal)/.test(type)) return;
       started = true;
       const at = typeof e.output_index === 'number' ? e.output_index : String(e.item_id ?? e.item?.id ?? '');
-      const whole = (kind: string, n: number): void => { parts.set(`${kind} ${at}`, Math.max(parts.get(`${kind} ${at}`) ?? 0, n)); };
-      const kind = type.includes('arguments') ? 'arguments' : type.includes('reasoning') ? 'reasoning' : 'text';
+      // One message can hold several texts, each under its own content index.
+      const textAt = (i: unknown): string => `text ${at} ${typeof i === 'number' ? i : 0}`;
+      const whole = (key: string, n: number): void => { parts.set(key, Math.max(parts.get(key) ?? 0, n)); };
+      const key = type.includes('arguments') ? `arguments ${at}` : type.includes('reasoning') ? `reasoning ${at}` : textAt(e.content_index);
       if (typeof e.delta === 'string') {
-        parts.set(`${kind} ${at}`, (parts.get(`${kind} ${at}`) ?? 0) + e.delta.length);
+        parts.set(key, (parts.get(key) ?? 0) + e.delta.length);
       } else if (typeof e.arguments === 'string') {
-        whole('arguments', e.arguments.length);
+        whole(`arguments ${at}`, e.arguments.length);
       } else if (type === 'response.output_text.done' && typeof e.text === 'string') {
-        whole('text', e.text.length);
+        whole(key, e.text.length);
       } else if (type === 'response.output_item.done') {
-        if (typeof e.item?.arguments === 'string') whole('arguments', e.item.arguments.length);
+        if (typeof e.item?.arguments === 'string') whole(`arguments ${at}`, e.item.arguments.length);
         if (e.item?.type === 'message' && Array.isArray(e.item.content)) {
-          whole('text', (e.item.content as Array<{ text?: unknown } | null>).reduce((n, c) => n + (typeof c?.text === 'string' ? c.text.length : 0), 0));
+          (e.item.content as Array<{ text?: unknown } | null>).forEach((c, i) => { if (typeof c?.text === 'string') whole(textAt(i), c.text.length); });
         }
       }
     },
@@ -2569,6 +2573,10 @@ async function forwardToCodexUntracked(
       // an outage from a rate limit — an unreachable backend is not quota.
       try { onDecline?.({ status: 0, retryAfterMs: null, alias: creds.alias }); }
       catch { /* as above */ }
+      // A client that did not ask for a stream has been sent nothing yet, but the seat may have
+      // written part of an answer. The next provider reports its own share, never this one's.
+      const spent = usageSoFar();
+      if (spent) report(502, spent, clientWantsStream, model);
       return false;
     }
     if (!res.headersSent) {
