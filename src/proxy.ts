@@ -718,9 +718,47 @@ function moveBetaBefore(flags: string[], flag: string, anchor: string): string[]
   return i < 0 ? flags : [...without.slice(0, i), flag, ...without.slice(i)];
 }
 
+/** Chat body fields some OpenAI-compatible backends (OpenRouter, LiteLLM) take another model from. */
+const CHAT_MODEL_LISTS = ['models', 'fallbacks', 'context_window_fallbacks', 'content_policy_fallbacks'] as const;
+
+/**
+ * The model names in such a field: a name, `{model}`, a list of either, or
+ * LiteLLM's `{group: [replacements]}`. What cannot be read as one of these is
+ * the empty name, which no list of models holds, so a restricted key's request
+ * with a choice that cannot be checked is refused.
+ */
+function namesInModelList(value: unknown, depth = 0): string[] {
+  if (typeof value === 'string') return [value];
+  if (value === null || typeof value !== 'object' || depth > 4) return [''];
+  if (Array.isArray(value)) return value.flatMap((v) => namesInModelList(v, depth + 1));
+  const { model } = value as { model?: unknown };
+  if (typeof model === 'string') return [model];
+  const groups = Object.entries(value);
+  return groups.length === 0 ? [''] : groups.flatMap(([group, v]) => [group, ...namesInModelList(v, depth + 1)]);
+}
+
+/**
+ * The models a request names, for a named key's allowlist: its own, the one an
+ * advisor tool consults, and on the OpenAI shape those of CHAT_MODEL_LISTS.
+ */
+export function modelsNamedIn(body: Record<string, unknown>, isOpenAI: boolean): string[] {
+  const named = [typeof body.model === 'string' ? body.model : ''];
+  for (const tool of Array.isArray(body.tools) ? body.tools as unknown[] : []) {
+    const model = isAdvisorToolEntry(tool) ? (tool as { model?: unknown }).model : undefined;
+    if (typeof model === 'string') named.push(model);
+  }
+  if (isOpenAI) {
+    for (const field of CHAT_MODEL_LISTS) {
+      if (body[field] !== undefined && body[field] !== null) named.push(...namesInModelList(body[field]));
+    }
+  }
+  return named;
+}
+
 /** A `tools` entry for Anthropic's advisor tool: `type` is `advisor_<date>` (`advisor_20260301`). */
 function isAdvisorToolEntry(tool: unknown): boolean {
-  return !!tool && typeof tool === 'object' && /^advisor_[0-9]+$/.test(String((tool as { type?: unknown }).type ?? ''));
+  const type = (tool as { type?: unknown } | null | undefined)?.type;
+  return typeof type === 'string' && /^advisor_[0-9]+$/.test(type);
 }
 
 /**
@@ -4488,6 +4526,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       return;
     }
     if (urlPath === '/admin/resume' && req.method === 'POST') {
+      // The halt keeps the proxy off per-token billing: lifting it is the operator's call, not a named key's.
+      if (requestAuth.key) {
+        res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: `key "${requestAuth.key.name}" cannot lift an overage halt; use the proxy's own key (DARIO_API_KEY), as \`dario resume\` does` } }));
+        return;
+      }
       const wasHalted = overageGuard.state() !== null;
       overageGuard.clear('manual');
       res.writeHead(200, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
@@ -5251,8 +5295,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // A named key's model allowlist (dario#1318): refused here, in the
       // request's own wire shape, before anything goes upstream.
       if (requestAuth.key?.models?.length && parsedBody) {
-        const wanted = typeof parsedBody.model === 'string' ? parsedBody.model : '';
-        if (!keyAllowsModel(requestAuth.key, wanted)) {
+        const key = requestAuth.key;
+        const wanted = modelsNamedIn(parsedBody, isOpenAI).find((model) => !keyAllowsModel(key, model));
+        if (wanted !== undefined) {
           requestCount++;
           writeLogLine(logFileStream, {
             ts: new Date().toISOString(), req: requestCount,
