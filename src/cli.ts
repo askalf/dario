@@ -3168,7 +3168,8 @@ export const FULL_HELP = `
 
     --skip-fields=CSV        CC body fields to NOT inject into outbound
                              requests. Allowed: thinking,
-                             context_management, output_config. Headers
+                             context_management, output_config,
+                             stop_sequences, prompt_cache. Headers
                              and metadata stay intact (Max billing
                              unchanged). Use when an upstream model 400s
                              "Extra inputs are not permitted" on one of

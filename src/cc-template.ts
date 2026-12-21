@@ -2732,6 +2732,15 @@ export function buildCCRequest(
     ccRequest.output_config = { ...(ccRequest.output_config as Record<string, unknown> | undefined), format: output.format };
   }
 
+  // The client's own stop sequences: an agent that parses the text up to one (a ReAct loop's
+  // "Observation:") gets invented text past it without them. Claude Code sends none, so a request
+  // has the field only when its client set it. The API refuses one that is only white space
+  // ("\n", which chat clients do send), so those are left out.
+  const stops = Array.isArray(clientBody.stop_sequences)
+    ? (clientBody.stop_sequences as unknown[]).filter((s) => typeof s === 'string' && s.trim() !== '')
+    : [];
+  if (stops.length > 0 && !opts.skipFields?.has('stop_sequences')) ccRequest.stop_sequences = stops;
+
   ccRequest.stream = stream;
 
   // Replay the captured top-level key order. The hardcoded build order above

@@ -89,6 +89,8 @@ curl http://localhost:3456/v1/chat/completions \
 
 All supported. Claude backend: full Anthropic SSE format, and on `/v1/chat/completions` the OpenAI one: function tools, `tool_choice`, tool results and `image_url` parts go to the model, and its calls come back as `tool_calls`, streamed or not. Audio and file parts are dropped, with a line at `--verbose`. The tools go out as the client defined them, `strict` included, in every tool mode. Claude refuses a forced tool (`tool_choice: "required"` or a named function) with a 400 while the model is thinking, which the default mode always asks for, and from Opus 5.5, Sonnet 5.5 and Fable 5.1 on in every mode. OpenAI-compat backend: streaming body forwarded byte-for-byte. See [Wire-fidelity axes](./wire-fidelity.md) for the v3.25 `--drain-on-close` knob that matches CC's read-to-EOF stream-consumption pattern.
 
+A request to Claude is rebuilt in Claude Code's shape, which has no `temperature`, `top_p`, `top_k` or `mcp_servers`, and brings its own `thinking` and `context_management` (`--honor-client-thinking` sends yours). Your `stop_sequences` (`stop` on `/v1/chat/completions`) go with it, except one that is only white space, which Claude refuses. A response to a request that set one of these names it in `x-dario-fields-not-sent`. `--passthrough` sends the body as it is.
+
 ## Provider prefix
 
 Any request's `model` field can be written as `<provider>:<name>` to force which backend handles it, regardless of what the model name looks like.
