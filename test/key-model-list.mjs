@@ -67,12 +67,25 @@ r = await send('/v1/messages', open, advisor('claude-opus-5-6'));
 check('a key with no list is served', r.status === 200 && claude.length === 2, r);
 
 print('\n=== a list of models for the backend to choose from ===\n');
-for (const extra of [{ models: ['gpt-4o', 'gpt-5.5-pro'] }, { fallbacks: ['gpt-5.5-pro'] }, { fallbacks: [{ model: 'gpt-5.5-pro' }] }]) {
+for (const extra of [
+  { models: ['gpt-4o', 'gpt-5.5-pro'] }, { fallbacks: ['gpt-5.5-pro'] }, { fallbacks: [{ model: 'gpt-5.5-pro' }] },
+  // LiteLLM: a model group and what replaces it.
+  { fallbacks: [{ 'gpt-4o': ['gpt-5.5-pro'] }] }, { context_window_fallbacks: [{ 'gpt-4o': ['gpt-5.5-pro'] }] },
+  // A choice that cannot be read.
+  { fallbacks: [{}] }, { fallbacks: [7] }, { models: { a: { b: { c: { d: { e: 'gpt-4o' } } } } } },
+]) {
   r = await send('/v1/chat/completions', limited, { model: 'gpt-4o', messages, ...extra });
   check(`refused: ${JSON.stringify(extra)}`, r.status === 403 && r.body.error.code === 'model_not_allowed' && backendBodies.length === 0, r);
 }
 r = await send('/v1/chat/completions', limited, { model: 'gpt-4o', messages, models: ['gpt-4o'] });
 check('a list of allowed models is served as sent', r.status === 200 && backendBodies.length === 1 && backendBodies[0].models[0] === 'gpt-4o', r);
+
+r = await send('/v1/chat/completions', limited, { model: 'gpt-4o', messages, fallbacks: [{ 'gpt-4o': ['claude-sonnet-5'] }] });
+check('so is a group mapping of allowed models', r.status === 200 && backendBodies.length === 2, r);
+r = await send('/v1/chat/completions', open, { model: 'gpt-4o', messages, fallbacks: [{}] });
+check('a key with no list is not held to any of this', r.status === 200 && backendBodies.length === 3, r);
+r = await send('/v1/chat/completions', limited, { model: 'gpt-4o', messages, tools: [{ type: { toString: 1, valueOf: 1 } }] });
+check('a malformed tool is the backend\'s to judge', r.status === 200 && backendBodies.length === 4, r);
 
 print('\n=== what counts as a model named ===\n');
 check('a tool that only looks like it', modelsNamedIn({ model: 'a', tools: [{ name: 'advisor', model: 'b' }, null, 'x'] }, false).join() === 'a');

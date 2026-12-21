@@ -715,10 +715,28 @@ function moveBetaBefore(flags: string[], flag: string, anchor: string): string[]
   return i < 0 ? flags : [...without.slice(0, i), flag, ...without.slice(i)];
 }
 
+/** Chat body fields some OpenAI-compatible backends (OpenRouter, LiteLLM) take another model from. */
+const CHAT_MODEL_LISTS = ['models', 'fallbacks', 'context_window_fallbacks', 'content_policy_fallbacks'] as const;
+
 /**
- * Every model a request asks for, for a named key's allowlist: its own, the one
- * an advisor tool consults, and on the OpenAI shape the `models` and `fallbacks`
- * lists some backends (OpenRouter, LiteLLM) take their pick from.
+ * The model names in such a field: a name, `{model}`, a list of either, or
+ * LiteLLM's `{group: [replacements]}`. What cannot be read as one of these is
+ * the empty name, which no list of models holds, so a restricted key's request
+ * with a choice that cannot be checked is refused.
+ */
+function namesInModelList(value: unknown, depth = 0): string[] {
+  if (typeof value === 'string') return [value];
+  if (value === null || typeof value !== 'object' || depth > 4) return [''];
+  if (Array.isArray(value)) return value.flatMap((v) => namesInModelList(v, depth + 1));
+  const { model } = value as { model?: unknown };
+  if (typeof model === 'string') return [model];
+  const groups = Object.entries(value);
+  return groups.length === 0 ? [''] : groups.flatMap(([group, v]) => [group, ...namesInModelList(v, depth + 1)]);
+}
+
+/**
+ * The models a request names, for a named key's allowlist: its own, the one an
+ * advisor tool consults, and on the OpenAI shape those of CHAT_MODEL_LISTS.
  */
 export function modelsNamedIn(body: Record<string, unknown>, isOpenAI: boolean): string[] {
   const named = [typeof body.model === 'string' ? body.model : ''];
@@ -727,11 +745,8 @@ export function modelsNamedIn(body: Record<string, unknown>, isOpenAI: boolean):
     if (typeof model === 'string') named.push(model);
   }
   if (isOpenAI) {
-    for (const list of [body.models, body.fallbacks]) {
-      for (const entry of Array.isArray(list) ? list as unknown[] : []) {
-        const model = typeof entry === 'string' ? entry : (entry as { model?: unknown } | null)?.model;
-        if (typeof model === 'string') named.push(model);
-      }
+    for (const field of CHAT_MODEL_LISTS) {
+      if (body[field] !== undefined && body[field] !== null) named.push(...namesInModelList(body[field]));
     }
   }
   return named;
@@ -739,7 +754,8 @@ export function modelsNamedIn(body: Record<string, unknown>, isOpenAI: boolean):
 
 /** A `tools` entry for Anthropic's advisor tool: `type` is `advisor_<date>` (`advisor_20260301`). */
 function isAdvisorToolEntry(tool: unknown): boolean {
-  return !!tool && typeof tool === 'object' && /^advisor_[0-9]+$/.test(String((tool as { type?: unknown }).type ?? ''));
+  const type = (tool as { type?: unknown } | null | undefined)?.type;
+  return typeof type === 'string' && /^advisor_[0-9]+$/.test(type);
 }
 
 /**
