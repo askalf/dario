@@ -1211,6 +1211,15 @@ function anthropicToOpenai(body: Record<string, unknown>): Record<string, unknow
 }
 
 /**
+ * Stop reasons that leave a streamed answer unfinished. The final chunk says
+ * `length` for them, as a buffered answer does, so a client does not parse
+ * half a JSON object as a whole one. `schema_enforcement_failed` is Opus 5.6
+ * and Sonnet 5.6 saying the output never matched the request's schema;
+ * Anthropic's own OpenAI-compatible endpoint reports it as `length` too.
+ */
+const CUT_SHORT_STOPS = new Set(['max_tokens', 'model_context_window_exceeded', 'refusal', 'schema_enforcement_failed']);
+
+/**
  * Translate Anthropic SSE → OpenAI SSE. Returns a stateful per-CALL closure so
  * concurrent /v1/chat/completions streams don't share tool-call index/id state
  * (#642-audit: the previous module-global counters cross-contaminated
@@ -1220,6 +1229,7 @@ function anthropicToOpenai(body: Record<string, unknown>): Record<string, unknow
 export function createOpenAIStreamTranslator(): (line: string) => string | null {
   let toolIndex = 0;
   let toolId = '';
+  let cutShort = false;
   return function translateStreamChunk(line: string): string | null {
     if (!line.startsWith('data: ')) return null;
     const json = line.slice(6).trim();
@@ -1252,10 +1262,16 @@ export function createOpenAIStreamTranslator(): (line: string) => string | null 
         return null;
       }
 
+      if (e.type === 'message_delta') {
+        const stop = (e.delta as { stop_reason?: string | null } | undefined)?.stop_reason;
+        if (typeof stop === 'string') cutShort = CUT_SHORT_STOPS.has(stop);
+        return null;
+      }
+
       if (e.type === 'message_stop') {
         toolIndex = 0;
         toolId = '';
-        return `data: ${JSON.stringify({ id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: ts, model: 'claude', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`;
+        return `data: ${JSON.stringify({ id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: ts, model: 'claude', choices: [{ index: 0, delta: {}, finish_reason: cutShort ? 'length' : 'stop' }] })}\n\ndata: [DONE]\n\n`;
       }
     } catch {}
     return null;
