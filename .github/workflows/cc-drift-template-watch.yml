@@ -85,9 +85,9 @@ jobs:
       # Never from a fork. This job is meaningless anywhere but this
       # repository, and 54 forks inherit the schedule. See #1039.
     if: github.repository == 'askalf/dario'
-    # Runs as root on the host: it links the canonical credentials into /root/.claude and /root/.dario
-    # and reads the seat pool directory.
-    runs-on: [self-hosted, dario-build]
+    # A runner whose account reads the host's copy of the canonical credentials and of the seat pool:
+    # the job links the credentials into its own ~/.claude and ~/.dario.
+    runs-on: [self-hosted, dario-probe]
     timeout-minutes: 15
     steps:
       # A re-run keeps its run number, and the prompt shape counts below go from
@@ -184,7 +184,7 @@ jobs:
       - name: Pin OAuth credential to platform-dario canonical (sole-refresher)
         # The platform dario container is the SOLE refresher of the shared Max
         # OAuth (see the "no refresh from this side" note on the next step). But CC
-        # refreshes via atomic tmp+rename, which REPLACES the /root/.claude symlink
+        # refreshes via atomic tmp+rename, which REPLACES the ~/.claude symlink
         # with a regular file — splitting the shared refresh-token family across two
         # files that then rotate each other to death via Anthropic refresh-token
         # reuse-detection (the 2026-06-23 fleet outage: runner refreshed at 05:37 on
@@ -192,15 +192,19 @@ jobs:
         # family invalidated). Re-link to the container's canonical before the
         # Max-OAuth step so the runner reads its always-fresh token and never
         # refreshes here. See docs/recovery.md "OAuth credential dead".
+        env:
+          # The directory the host keeps a copy of the canonical credential in, for this runner's
+          # account to read. The runner cannot write there.
+          SEAT_POOL_DIR: ${{ secrets.DARIO_SEAT_POOL_DIR }}
         run: |
-          CANON=/var/lib/askalf-dario/credentials.json
-          if [ -e "$CANON" ]; then
-            mkdir -p /root/.claude /root/.dario
-            ln -sfn "$CANON" /root/.claude/.credentials.json
-            ln -sfn "$CANON" /root/.dario/credentials.json
+          CANON="${SEAT_POOL_DIR:+$SEAT_POOL_DIR/credentials.json}"
+          if [ -n "$CANON" ] && [ -e "$CANON" ]; then
+            mkdir -p "$HOME/.claude" "$HOME/.dario"
+            ln -sfn "$CANON" "$HOME/.claude/.credentials.json"
+            ln -sfn "$CANON" "$HOME/.dario/credentials.json"
             echo "pinned runner OAuth credential -> $CANON (inode $(stat -L -c %i "$CANON"))"
           else
-            echo "::warning::canonical $CANON missing (is the canonical dario down?); proceeding as-is"
+            echo "::warning::the canonical credential is missing (no DARIO_SEAT_POOL_DIR, or the canonical dario is down?); proceeding as-is"
           fi
 
       # How many captures in a row each family's prompt has been a known shape
@@ -237,8 +241,8 @@ jobs:
         # step recovers the failure code so the workflow run reflects the
         # actual drift outcome.
         #
-        # OAuth credential: shares /root/.claude/.credentials.json with the
-        # platform dario container instead of the isolated /root/.claude-runner
+        # OAuth credential: shares ~/.claude/.credentials.json with the
+        # platform dario container instead of the isolated ~/.claude-runner
         # path the v4.4.1 design used. Reason: the isolated credential
         # had no refresh authority — workflow fires were too sparse to
         # rotate the token before Anthropic's idle-refresh limit kicked
@@ -586,8 +590,8 @@ jobs:
           else
             echo "::warning::upstream check: no seat pool configured (SEAT_POOL_DIR); borrowing only the pinned credential"
           fi
-          if [ -f /root/.dario/credentials.json ]; then cp /root/.dario/credentials.json "$probe_home/.dario/credentials.json"; fi
-          if [ -f /root/.claude.json ]; then cp /root/.claude.json "$probe_home/.claude.json"; fi
+          if [ -f "$HOME/.dario/credentials.json" ]; then cp "$HOME/.dario/credentials.json" "$probe_home/.dario/credentials.json"; fi
+          if [ -f "$HOME/.claude.json" ]; then cp "$HOME/.claude.json" "$probe_home/.claude.json"; fi
           chmod -R go-rwx "$probe_home"
           echo "upstream check: seat pool snapshot with $(find "$probe_home/.dario/accounts" -name '*.json' | wc -l) seat(s)"
           set +e

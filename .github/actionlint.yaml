@@ -2,6 +2,7 @@ self-hosted-runner:
   labels:
     # root ephemeral build-tier runner for the host watches
     - dario-build
+    - dario-probe
     # non-root ephemeral exec runner for live-test
     - dario-exec
     # non-root ephemeral runner for housekeeping jobs (scheduled, dispatched, push and
