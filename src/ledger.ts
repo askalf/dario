@@ -198,8 +198,14 @@ function dayMs(day: string): number {
  * money the plan handed over and the request used up, not a bill that never
  * arrived, so it is reported as spent and never counted as saved.
  */
-export function ledgerBucketFor(record: Pick<RequestRecord, 'status' | 'claim'>): LedgerBucket | null {
-  if (record.status < 200 || record.status >= 300) return null;
+export function ledgerBucketFor(
+  record: Pick<RequestRecord, 'status' | 'claim'> & Partial<Pick<RequestRecord, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreateTokens'>>,
+): LedgerBucket | null {
+  if (record.status < 200 || record.status >= 300) {
+    // An answer the client left (499), or that died part way (502), spent its tokens all the same.
+    const spent = (record.inputTokens ?? 0) + (record.outputTokens ?? 0) + (record.cacheReadTokens ?? 0) + (record.cacheCreateTokens ?? 0) > 0;
+    if (!spent || (record.status !== 499 && record.status !== 502)) return null;
+  }
   const bucket = billingBucketFromClaim(record.claim);
   return bucket === 'api' || bucket === 'extra_usage' || bucket === 'credits' ? 'metered' : 'covered';
 }

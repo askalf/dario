@@ -26,7 +26,7 @@ import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
 import { AccountSync, DEFAULT_ACCOUNT_SYNC_INTERVAL_MS } from './account-sync.js';
 import { CODEX_REGISTRY } from './codex-account-sync.js';
-import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokensFailClosed, formatUsageLogLine, SUBSCRIPTION_CLAIMS, consumerFromHeader, consumerFromBody, CONSUMER_HEADER, thinkingTokensFromUsage, type RequestRecord, type RequestContinuation, CODEX_CLAIM, CODEX_API_CLAIM, CREDITS_CLAIM } from './analytics.js';
+import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokensFailClosed, estimateTokens, formatUsageLogLine, SUBSCRIPTION_CLAIMS, consumerFromHeader, consumerFromBody, CONSUMER_HEADER, thinkingTokensFromUsage, type RequestRecord, type RequestContinuation, CODEX_CLAIM, CODEX_API_CLAIM, CREDITS_CLAIM } from './analytics.js';
 import { Ledger, resolveLedgerPath, ledgerDisabledByEnv } from './ledger.js';
 import { renderPrometheus } from './metrics.js';
 import { renderSpendDonuts, renderAnalyticsView, analyticsUiPage } from './donuts.js';
@@ -622,6 +622,8 @@ export const STORED_THREAD_LEG_HEADER = 'x-dario-stored-thread-leg';
  * client that sends it only limits its own fallbacks.
  */
 export const KEY_MODELS_HEADER = 'x-dario-key-models';
+/** Set on dario's own replay of a request whose key has a daily budget: the hop's root key has none. */
+export const KEY_BUDGET_HEADER = 'x-dario-key-budget';
 /**
  * Set on the request that resumes a ChatGPT stream through dario's own front door: the seat the client's
  * named key prefers. The hop authenticates with the root key, and without it the resume would miss the
@@ -1768,6 +1770,19 @@ export function sseDataLine(frame: string): string | null {
  */
 export function analyticsFrameOfInterest(dataLine: string): boolean {
   return dataLine.includes('"message_start"') || dataLine.includes('"message_delta"') || dataLine.includes('thinking_delta');
+}
+
+/**
+ * How long the text or tool input of a delta frame is, read off the line
+ * without parsing it (this runs on every frame of a stream). The value is the
+ * last one in the frame; what JSON escapes in it counts as written.
+ */
+export function deltaLength(dataLine: string): number {
+  for (const key of ['"text":"', '"partial_json":"']) {
+    const at = dataLine.indexOf(key);
+    if (at >= 0) return Math.max(0, dataLine.trimEnd().length - at - key.length - '"}}'.length);
+  }
+  return 0;
 }
 
 export function writeLogLine(stream: WriteStream | null, entry: ProxyLogEntry): void {
@@ -3651,6 +3666,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     armCredits?: () => boolean,
     /** The request's fallback policy; see tryCodexPoolFallback. The credits rung takes it through armCredits. */
     policy?: FallbackPolicy,
+    keyHasBudget = false,
   ): Promise<'served' | 'credits' | 'none'> => {
     const allows = policy?.allows;
     const chain = selectPoolFallbackForBody(body);
@@ -3672,7 +3688,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const creditsFirst = creditsBeforePlain(chain, policy && meteredEligible(policy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m)));
     const tryCredits = (): boolean => armCredits !== undefined && !attempted.has('credits') && armCredits();
     if (creditsFirst && tryCredits()) return 'credits';
-    if (isOpenAI && plainModel && openaiBackend) {
+    // Not for a key with a daily budget: the backend's requests are not metered.
+    if (isOpenAI && plainModel && openaiBackend && !keyHasBudget) {
       const fallbackBody = buildPoolFallbackBody(body, plainModel);
       const fallbackWire = fallbackBody !== null && allows ? wireModelOf(fallbackBody) : '';
       const sendable = fallbackBody !== null && (!allows || (fallbackWire.length > 0 && allows(fallbackWire)));
@@ -4022,6 +4039,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const policyModels: readonly string[] | null = requestAuth.ok && requestAuth.key?.models?.length
       ? requestAuth.key.models
       : requestAuth.ok ? parseKeyModelsHeader(req.headers[KEY_MODELS_HEADER]) : null;
+    const keyHasBudget = requestAuth.ok && (Boolean(requestAuth.key?.budget) || req.headers[KEY_BUDGET_HEADER] !== undefined);
     const keyFallbackAllows: ModelAllows | undefined = policyModels
       ? (model: string) => policyModels.length > 0 && keyAllowsModel({ models: [...policyModels] }, model)
       : undefined;
@@ -5013,8 +5031,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       const loopbackHeaders = (): Record<string, string> => {
         const h: Record<string, string> = {};
         if (apiKey) h['x-api-key'] = apiKey;
-        const c = req.headers[CONSUMER_HEADER];
+        // A named key is the consumer of the replay too, whatever header its client sent.
+        const c = requestAuth.key?.name ?? req.headers[CONSUMER_HEADER];
         if (typeof c === 'string' && c.length > 0) h[CONSUMER_HEADER] = c;
+        if (keyHasBudget) h[KEY_BUDGET_HEADER] = '1';
         // The hop authenticates with the root key; the client's key's allowlist goes with it.
         if (policyModels) h[KEY_MODELS_HEADER] = encodeKeyModelsHeader(policyModels);
         return h;
@@ -6523,6 +6543,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           }
           if (rawModel && openaiBackend && decision.provider === 'openai') {
             if (fallbackWireRefused(() => wireModelOf(body))) return;
+            // Its requests are not written to the ledger, so a key with a daily budget would spend none of it here.
+            if (keyHasBudget) {
+              const message = `this key has a daily budget, and requests to the ${openaiBackend.name} backend are not metered; use a key without a budget for its models`;
+              res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+              res.end(JSON.stringify({ error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }));
+              return;
+            }
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → openai backend`);
             }
@@ -6723,7 +6750,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       if (!upstreamApiKey && !poolAccount && !pinnedAccount) {
         const chainForBody = selectPoolFallbackForBody(body);
         const plainModel = withoutCreditsEntries(chainForBody).find((m) => !fallbackAllows || fallbackAllows(m)) ?? null;
-        const openaiCanServe = openaiBackend !== null && isOpenAI && plainModel !== null;
+        // Not for a key with a daily budget: the backend's requests are not metered.
+        const openaiCanServe = openaiBackend !== null && isOpenAI && plainModel !== null && !keyHasBudget;
         const creditsFirst = creditsBeforePlain(chainForBody, fallbackPolicy && meteredEligible(fallbackPolicy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m)));
         if (creditsFirst && armCreditsRung('pool exhausted')) {
           // Served below, on the key.
@@ -7849,7 +7877,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // A 429 from the credits key is the key's limit, not the pool's.
           if (!creditsRung) providerCooldowns.note('claude', parseRetryAfterMs(upstream.headers.get('retry-after')));
           if (!pinnedAccount) {
-            const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy);
+            const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy, keyHasBudget);
             if (outcome === 'served') return;
             if (outcome === 'credits') {
               peekedBody = null;
@@ -7982,7 +8010,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // A 429 from the credits key is the key's limit, not the pool's.
         if (!creditsRung) providerCooldowns.note('claude', parseRetryAfterMs(upstream.headers.get('retry-after')));
         if (!pinnedAccount) {
-          const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy);
+          const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy, keyHasBudget);
           if (outcome === 'served') return;
           if (outcome === 'credits') {
             // This site has not read the 429's body; release it before the retry.
@@ -8124,6 +8152,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         let streamCacheCreateTokens = 0;
         let streamCacheCreate1hTokens = 0;
         let streamThinkingChars = 0;
+        // For an answer that ends before its final usage arrives.
+        let streamAnswerChars = 0;
+        let streamUsageFinal = false;
         // The billed count from message_delta's usage.output_tokens_details,
         // when upstream sends it; the chars/4 estimate above is the fallback.
         let streamThinkingTokens: number | undefined;
@@ -8216,7 +8247,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               analyticsBuffer = parts.pop() ?? '';
               for (const part of parts) {
                 const dataLine = sseDataLine(part);
-                if (!dataLine || !analyticsFrameOfInterest(dataLine)) continue;
+                if (!dataLine) continue;
+                if (!analyticsFrameOfInterest(dataLine)) { streamAnswerChars += deltaLength(dataLine); continue; }
                 try {
                   const e = JSON.parse(dataLine.slice(6)) as Record<string, unknown>;
                   if (e.type === 'message_start') {
@@ -8232,6 +8264,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     streamThinkingDrops = thinkingDropsFrom(e) ?? streamThinkingDrops;
                     const u = (e as { usage?: Record<string, number> }).usage;
                     if (u?.output_tokens) streamOutputTokens = u.output_tokens;
+                    if (typeof u?.output_tokens === 'number') streamUsageFinal = true;
                     const billedThinking = thinkingTokensFromUsage(u);
                     if (billedThinking !== undefined) streamThinkingTokens = billedThinking;
                   } else if (e.type === 'content_block_delta') {
@@ -8243,6 +8276,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                     const d = (e as { delta?: { type?: string; thinking?: string } }).delta;
                     if (d?.type === 'thinking_delta' && typeof d.thinking === 'string') {
                       streamThinkingChars += d.thinking.length;
+                      streamAnswerChars += d.thinking.length;
                     }
                   }
                 } catch { /* ignore malformed SSE events */ }
@@ -8307,6 +8341,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // socket is released now, not at GC (#642-audit). No-op if aborted.
           if (!upstreamAbort.signal.aborted) upstreamAbort.abort();
         }
+        if (!streamUsageFinal) streamOutputTokens = Math.max(streamOutputTokens, estimateTokens(streamAnswerChars));
         if (guard) await guard.finish(); else res.end();
         {
           const rl = poolAccount?.rateLimit ?? parseRateLimits(upstream.headers);

@@ -40,6 +40,7 @@ import {
   type ResponsesUsage,
   completedArguments,
 } from './anthropic-responses-translate.js';
+import { estimateTokens } from './analytics.js';
 import { resolveClaudeTarget, type ModelResolver, type ModelAllows, type ClaudeTarget } from './claude-model.js';
 import { parseEffortSuffix, type EffortValue } from './effort.js';
 import { BAKED_BASE_MODELS } from './model-catalog.js';
@@ -1275,6 +1276,27 @@ export function splitResponsesUsage(u: unknown): CodexTokenUsage | null {
 }
 
 /**
+ * What an answer that never delivered its usage is counted at: the client left
+ * part way, or the stream died. The seat read the request and wrote what came
+ * back, so neither is 0. Null when nothing came back and the client stayed.
+ */
+export function estimatedCodexUsage(requestChars: number, answerChars: number, clientGone: boolean): CodexTokenUsage | null {
+  if (answerChars === 0 && !clientGone) return null;
+  return { input: estimateTokens(requestChars), output: estimateTokens(answerChars), cacheRead: 0, cacheCreate: 0, reasoning: 0 };
+}
+
+/** The characters of a request body, less inline files: a data URL is not text, and its length says nothing of its tokens. */
+export function sentChars(body: unknown): number {
+  return JSON.stringify(body, (_key, v: unknown) => (typeof v === 'string' && v.startsWith('data:') ? '' : v)).length;
+}
+
+/** The characters an event adds to the answer: a text, tool-argument or reasoning delta. */
+function eventChars(event: unknown): number {
+  const delta = (event as { delta?: unknown } | null)?.delta;
+  return typeof delta === 'string' ? delta.length : 0;
+}
+
+/**
  * The `prompt_cache_key` sent with every Codex request.
  *
  * The backend caches prompt prefixes on its own (1,024 tokens and up, about
@@ -1500,6 +1522,13 @@ export function createResponsesTranslator(model: string) {
     /** The same terminal usage split for analytics (input net of cache). */
     tokens(): CodexTokenUsage | null {
       return splitResponsesUsage(rawUsage);
+    },
+
+    /** Characters of answer seen so far: text and tool-call arguments. */
+    answerChars(): number {
+      let n = text.length;
+      for (const c of toolCalls.values()) n += c.args.length;
+      return n;
     },
 
     /** Everything seen so far, as one non-streaming chat.completion body. */
@@ -1858,6 +1887,10 @@ async function forwardResponsesToCodexUntracked(
   // Caps the wait until headers, then the gap between chunks of the 2xx body.
   const timeout = upstreamDeadline(upstreamTimeoutMs, () => abort.abort());
   let usage: CodexTokenUsage | null = null;
+  let answering = false;
+  let answerChars = 0;
+  const usageOrEstimate = (): CodexTokenUsage | null =>
+    usage ?? (answering ? estimatedCodexUsage(sentChars(upstreamBody), answerChars, clientGone) : null);
   try {
     if (verbose) console.log(`[dario] → codex backend (responses passthrough): ${target} (model: ${model})`);
     let activeCreds = creds;
@@ -1932,6 +1965,7 @@ async function forwardResponsesToCodexUntracked(
     }
     if (!clientGone && upstream.body) retryPeer?.onAccepted();
     rememberTrace(traced);
+    answering = true;
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', 'Access-Control-Allow-Origin': corsOrigin, ...securityHeaders, ...splitHeaders() });
     timeout.streaming();
     const reader = upstream.body.getReader();
@@ -1941,6 +1975,7 @@ async function forwardResponsesToCodexUntracked(
     const noteResponse = body.store === false ? undefined : ownership?.noteResponse;
     const observe = (events: ReturnType<typeof parser.push>): void => {
       for (const event of events) {
+        answerChars += eventChars(event);
         const isTerminal = isTerminalResponsesEvent(event.type);
         const id = event.response?.id;
         if ((isTerminal || event.type === 'response.created' || event.type === 'response.in_progress')
@@ -1970,7 +2005,7 @@ async function forwardResponsesToCodexUntracked(
     }
     finished = true;
     if (!clientGone) res.end();
-    report(clientGone ? 499 : 200, usage);
+    report(clientGone ? 499 : 200, usageOrEstimate());
     return true;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -1983,7 +2018,7 @@ async function forwardResponsesToCodexUntracked(
         try { res.end(); } catch { /* already closed */ }
       }
     }
-    report(clientGone ? 499 : 502, usage);
+    report(clientGone ? 499 : 502, usageOrEstimate());
     return true;
   } finally {
     timeout.clear();
@@ -2336,12 +2371,16 @@ async function forwardToCodexUntracked(
     let anthropicFailed = false;
     // Reported on the abandoned-client exit as well as the normal one, so a
     // stream the client walked away from still shows what it already spent.
-    usageSoFar = isAnthropic
+    let eventAnswerChars = 0;
+    const deliveredUsage = isAnthropic
       ? () => splitResponsesUsage((terminalResponse as ResponsesResponse | null)?.usage)
       : () => translator!.tokens();
+    usageSoFar = () => deliveredUsage()
+      ?? estimatedCodexUsage(sentChars(scrubbed), isAnthropic ? eventAnswerChars : translator!.answerChars(), clientGone);
 
     const emitAnthropic = (events: ResponsesStreamEvent[]): void => {
       for (const ev of events) {
+        eventAnswerChars += eventChars(ev);
         const t = (ev as { type?: string }).type ?? '';
         if (isTerminalResponsesEvent(t)) {
           const r = (ev as { response?: ResponsesResponse }).response;
@@ -2515,7 +2554,7 @@ async function forwardToCodexUntracked(
       finished = true;
       try { await endStream(); } catch { /* already closed */ }
     }
-    report(502, null, clientWantsStream, model);
+    report(502, usageSoFar(), clientWantsStream, model);
     return true;
   } finally {
     timeout.clear();
