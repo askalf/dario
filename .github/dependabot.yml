@@ -30,6 +30,18 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # TypeScript 7 is the native compiler, and taking it is a migration, not
+      # a bump (#2170). On 7.1.2 the `typescript` package no longer exports the
+      # compiler's JavaScript API, and test/proxy-tests-no-live-capture.mjs
+      # parses the test files with it (ts.createSourceFile), so the suite
+      # fails there. tsc is also a native binary per platform, with none for
+      # 32-bit Windows. TypeScript 6 is not held: it builds the same dist as
+      # 5.9 and passes the suite. Drop this entry in the pull request that
+      # ports that test.
+      - dependency-name: typescript
+        versions:
+          - ">=7.0.0"
     commit-message:
       prefix: chore
       include: scope
