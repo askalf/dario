@@ -2452,29 +2452,6 @@ export function buildCCRequest(
     }
   }
 
-  // ── Compact conversation history ──
-  // Real CC conversations have specific patterns. Strip metadata that
-  // third-party frameworks inject into tool_result content.
-  for (const msg of messages) {
-    if (Array.isArray(msg.content)) {
-      for (const block of msg.content as Array<Record<string, unknown>>) {
-        // Truncate very long tool_result content — CC tool results are typically
-        // shorter because CC truncates file reads, command output, etc.
-        if (block.type === 'tool_result' && typeof block.content === 'string' && block.content.length > 30000) {
-          block.content = block.content.slice(0, 30000) + '\n[...truncated]';
-        }
-        // Also handle array-form tool_result content
-        if (block.type === 'tool_result' && Array.isArray(block.content)) {
-          for (const sub of block.content as Array<Record<string, unknown>>) {
-            if (sub.type === 'text' && typeof sub.text === 'string' && sub.text.length > 30000) {
-              sub.text = sub.text.slice(0, 30000) + '\n[...truncated]';
-            }
-          }
-        }
-      }
-    }
-  }
-
   // ── Merge system prompt ──
   // rawSystemForDetection holds the same text already used by the
   // up-front detector above — reuse it here so we don't reparse the
