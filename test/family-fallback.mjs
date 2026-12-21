@@ -154,13 +154,22 @@ const fetchImpl = async (url, init) => {
       status: 429, headers: { 'content-type': 'application/json', ...fable429Headers },
     });
   }
-  return new Response(JSON.stringify({
+  const message = {
     id: 'msg_1', type: 'message', role: 'assistant', model: body.model,
     content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn', stop_sequence: null,
     usage: { input_tokens: 3, output_tokens: 1 },
-  }), {
+  };
+  const events = [
+    { type: 'message_start', message: { ...message, content: [], stop_reason: null } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'OK' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } },
+    { type: 'message_stop' },
+  ];
+  return new Response(body.stream ? events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('') : JSON.stringify(message), {
     status: 200, headers: {
-      'content-type': 'application/json',
+      'content-type': body.stream ? 'text/event-stream' : 'application/json',
       'anthropic-ratelimit-unified-status': 'allowed',
       'anthropic-ratelimit-unified-5h-utilization': '0.04',
       'anthropic-ratelimit-unified-7d-utilization': '0.4',
@@ -204,6 +213,16 @@ header('request 1: Fable goes upstream, the 429 parks fable, and the same reques
   check('marked x-dario-family-fallback with the requested model', r.headers.get('x-dario-family-fallback') === 'claude-fable-5-1', r.headers.get('x-dario-family-fallback'));
   check('the answer names the model that served it', body.model === 'claude-opus-5-5', body.model);
   check('the re-send is logged', log.some((l) => l.includes('the 429 parked every seat for claude-fable-5-1 -> sent again as claude-opus-5-5')), log.slice(-6));
+}
+
+header('a chat stream served as Opus still reports the usage it asked for');
+{
+  const r = await fetch(`${BASE}/v1/chat/completions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-fable-5-1', max_tokens: 16, stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: 'hi there' }] }),
+  });
+  const text = await r.text();
+  check('the usage chunk is there', r.status === 200 && r.headers.get('x-dario-family-fallback') === 'claude-fable-5-1' && text.includes('"usage":{"prompt_tokens":3,"completion_tokens":1'), [r.status, text.slice(-400)]);
 }
 
 header('request 2: Fable is served as Opus on the same seat');
