@@ -14,6 +14,12 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.33.3] - 2026-12-21
+
+- **The bundled Fable 5.2 system prompt is the one captured from Claude Code 2.1.354.** It is 11252 characters; the bundle held a 11292-character one. Requests for Fable 5.2 models built from the bundled template carry it.
+- **The bundled template is labelled Claude Code 2.1.354.** It was labelled 2.1.353. Its `user-agent` value is `claude-cli/2.1.354 (external, sdk-cli)`.
+- **The bundle's `_serverSettings`, `_supportedMaxTested`, `_variantParagraphHashes` and `_variantShapeHashes` fields differ** in a way these notes do not break down.
+
 ## [6.33.2] - 2026-12-21
 
 - **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.353.** As captured it is 8130 characters; the bundle held a 6501-character one. The capture adds three paragraphs: one on original games and characters, one on visual content, and one telling the model to state a concern and then do the work. Its paragraph on outward-facing actions no longer opens with the rule to confirm first. Requests for Sonnet 5.5 models built from the bundled template carry this prompt with dario's own edits to it: without the paste-only sentence, with the credential rule in its memory section, and with the rule in the next note.
