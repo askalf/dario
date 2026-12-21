@@ -197,6 +197,8 @@ header('a model version within a family: its own prompt, else the family\'s');
   check('a dated Fable 5.2 id is', familyOf('claude-fable-5-2-20261001') === 'fable-5-2');
   check('claude-opus-5-5 and claude-opus-5', familyOf('claude-opus-5-5') === 'opus-5-5' && familyOf('claude-opus-5') === 'opus-5' && familyOf('claude-opus-5-20260715') === 'opus-5');
   check('claude-sonnet-5-5 and claude-sonnet-5', familyOf('claude-sonnet-5-5[1m]') === 'sonnet-5-5' && familyOf('claude-sonnet-5') === 'sonnet-5');
+  check('claude-opus-5-6 and claude-sonnet-5-6, with [1m] and dated forms', familyOf('claude-opus-5-6') === 'opus-5-6' && familyOf('claude-opus-5-6[1m]') === 'opus-5-6' && familyOf('claude-sonnet-5-6-20261201') === 'sonnet-5-6' && familyOf('claude-sonnet-5-60') === 'sonnet-5');
+  check('with no variant of their own they get the Opus 5 and Sonnet 5 prompts', variantFor(held, fam('opus-5-6')) === 'OPUS5' && variantFor({ 'sonnet-5': 'SONNET5' }, fam('sonnet-5-6')) === 'SONNET5');
   check('a two-digit minor is no family\'s', familyOf('claude-opus-5-50') === 'opus-5' && familyOf('claude-fable-5-25') === 'fable');
   check('claude-haiku-5-5 and a dated id of it', familyOf('claude-haiku-5-5') === 'haiku-5-5' && familyOf('claude-haiku-5-5-20261001') === 'haiku-5-5');
   check('Haiku 4.5 and a two-digit Haiku minor are no family\'s', familyOf('claude-haiku-4-5') === undefined && familyOf('claude-haiku-5-50') === undefined);
@@ -210,7 +212,7 @@ header('a model version within a family: its own prompt, else the family\'s');
   check('a template with no Haiku 5.5 variant misses Haiku 5.5',
     JSON.stringify(missingVariantFamilies(templateWith({ fable: 'F', 'opus-5': 'O', 'sonnet-5': 'S' }))) === JSON.stringify(['haiku-5-5']));
   check('a template with no Sonnet 5 variant misses Sonnet 5 and what sits within it',
-    JSON.stringify(missingVariantFamilies(templateWith({ fable: 'F', 'opus-5': 'O', 'haiku-5-5': 'H' }))) === JSON.stringify(['sonnet-5-5', 'sonnet-5']));
+    JSON.stringify(missingVariantFamilies(templateWith({ fable: 'F', 'opus-5': 'O', 'haiku-5-5': 'H' }))) === JSON.stringify(['sonnet-5-6', 'sonnet-5-5', 'sonnet-5']));
 
   // A family that may share the base: its own variant, else the base, and never reported missing.
   // No family in the table carries the flag between one unmeasured model and the next, so the

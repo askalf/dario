@@ -100,9 +100,9 @@ header('6. probe models — the newest of each family in the bundled list');
     check(`${family}: probes what the \`${family}\` shorthand routes to (${model})`, model === resolveAliasAgainst(family, BAKED_BASE_MODELS));
     check(`${family}: a base model, no context tag`, BAKED_BASE_MODELS.includes(model) && !model.includes('['));
   }
-  check('with the list as bundled today: Haiku 5.5, Sonnet 5.5, Opus 5.5, Fable 5.2',
-    modelOf(bundled, 'haiku') === 'claude-haiku-5-5' && modelOf(bundled, 'sonnet') === 'claude-sonnet-5-5'
-    && modelOf(bundled, 'opus') === 'claude-opus-5-5' && modelOf(bundled, 'fable') === 'claude-fable-5-2',
+  check('with the list as bundled today: Haiku 5.5, Sonnet 5.6, Opus 5.6, Fable 5.2',
+    modelOf(bundled, 'haiku') === 'claude-haiku-5-5' && modelOf(bundled, 'sonnet') === 'claude-sonnet-5-6'
+    && modelOf(bundled, 'opus') === 'claude-opus-5-6' && modelOf(bundled, 'fable') === 'claude-fable-5-2',
     JSON.stringify(bundled));
 
   const next = probeFamilies(['claude-haiku-5-5', 'claude-haiku-6', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-10']);

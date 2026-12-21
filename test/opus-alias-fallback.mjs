@@ -29,13 +29,14 @@ const catalogOf = (ids) => ({
   now: () => 1_000_000,
 });
 
-header('baked listing carries Opus 5.5 ahead of Opus 5');
+header('baked listing carries Opus 5.6 ahead of Opus 5');
 {
   const ids = OPENAI_MODELS_LIST.data.map((m) => m.id);
-  check('claude-opus-5-5 listed', ids.includes('claude-opus-5-5'));
-  check('claude-opus-5-5[1m] listed', ids.includes('claude-opus-5-5[1m]'));
+  check('claude-opus-5-6 listed', ids.includes('claude-opus-5-6'));
+  check('claude-opus-5-6[1m] listed', ids.includes('claude-opus-5-6[1m]'));
+  check('claude-opus-5-5 still listed', ids.includes('claude-opus-5-5'));
   check('claude-opus-5 still listed', ids.includes('claude-opus-5'));
-  check('5.5 precedes 5', ids.indexOf('claude-opus-5-5') !== -1 && ids.indexOf('claude-opus-5-5') < ids.indexOf('claude-opus-5'));
+  check('5.6 precedes 5', ids.indexOf('claude-opus-5-6') !== -1 && ids.indexOf('claude-opus-5-6') < ids.indexOf('claude-opus-5'));
 }
 
 header('static map: the catalog lists no opus family');
@@ -43,16 +44,16 @@ header('static map: the catalog lists no opus family');
   _resetModelCatalogForTest();
   await getModelCatalog(catalogOf(['claude-sonnet-5', 'claude-haiku-4-5']));
   check('the fake catalog is in force', !getCachedBases().some((b) => b.includes('opus')), getCachedBases().join(','));
-  check("'opus' -> claude-opus-5-5", resolveClaudeAlias('opus') === 'claude-opus-5-5', resolveClaudeAlias('opus'));
-  check("'opus1m' -> claude-opus-5-5[1m]", resolveClaudeAlias('opus1m') === 'claude-opus-5-5[1m]', resolveClaudeAlias('opus1m'));
+  check("'opus' -> claude-opus-5-6", resolveClaudeAlias('opus') === 'claude-opus-5-6', resolveClaudeAlias('opus'));
+  check("'opus1m' -> claude-opus-5-6[1m]", resolveClaudeAlias('opus1m') === 'claude-opus-5-6[1m]', resolveClaudeAlias('opus1m'));
   check("'opus5' -> claude-opus-5", resolveClaudeAlias('opus5') === 'claude-opus-5', resolveClaudeAlias('opus5'));
   check("'opus48' -> claude-opus-4-8", resolveClaudeAlias('opus48') === 'claude-opus-4-8');
 }
 
-header('opus5 stays pinned while the family floats past 5.5');
+header('opus5 stays pinned while the family floats past 5.6');
 {
   _resetModelCatalogForTest();
-  await getModelCatalog(catalogOf(['claude-opus-6', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5']));
+  await getModelCatalog(catalogOf(['claude-opus-6', 'claude-opus-5-6', 'claude-opus-5', 'claude-sonnet-5']));
   check("'opus' follows the catalog to claude-opus-6", resolveClaudeAlias('opus') === 'claude-opus-6', resolveClaudeAlias('opus'));
   check("'opus5' -> claude-opus-5", resolveClaudeAlias('opus5') === 'claude-opus-5', resolveClaudeAlias('opus5'));
   check("'opus5' with a 1m suffix is not a family shorthand", resolveClaudeAlias('opus51m') === 'opus51m');
@@ -75,7 +76,7 @@ const proxy = createServer((req, res) => {
 await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
 const port = proxy.address().port;
 
-header('doctor --obedience probes the opus family as Opus 5.5');
+header('doctor --obedience probes the opus family as Opus 5.6');
 {
   seen.length = 0;
   process.env.DARIO_TEST_URL = `http://127.0.0.1:${port}`;
@@ -83,7 +84,7 @@ header('doctor --obedience probes the opus family as Opus 5.5');
   delete process.env.DARIO_TEST_URL;
   const opus = checks.find((c) => c.label === 'Obedience (opus)');
   check('the opus row is ok', opus?.status === 'ok', JSON.stringify(opus));
-  check('the opus request named claude-opus-5-5', seen.includes('claude-opus-5-5'), JSON.stringify(seen));
+  check('the opus request named claude-opus-5-6', seen.includes('claude-opus-5-6'), JSON.stringify(seen));
   check('no request named claude-opus-5', !seen.includes('claude-opus-5'), JSON.stringify(seen));
 }
 
@@ -98,14 +99,14 @@ function run(args, env = {}) {
   });
 }
 
-header('accounts check: the default model list ends on Opus 5.5');
+header('accounts check: the default model list ends on Opus 5.6');
 {
   seen.length = 0;
   const r = await run(['accounts', 'check', 'seat1', `--port=${port}`], { DARIO_ADMIN_TOKEN: 't' });
   check('exits 0', r.code === 0, `code=${r.code} err=${r.err.slice(0, 200)}`);
-  check('probes haiku, sonnet, then claude-opus-5-5',
-    JSON.stringify(seen) === JSON.stringify(['claude-haiku-4-5', 'claude-sonnet-5', 'claude-opus-5-5']), JSON.stringify(seen));
-  check('the report names claude-opus-5-5', r.out.includes('claude-opus-5-5'), r.out.slice(0, 300));
+  check('probes haiku, sonnet, then claude-opus-5-6',
+    JSON.stringify(seen) === JSON.stringify(['claude-haiku-4-5', 'claude-sonnet-5-6', 'claude-opus-5-6']), JSON.stringify(seen));
+  check('the report names claude-opus-5-6', r.out.includes('claude-opus-5-6'), r.out.slice(0, 300));
   check('--models= still overrides the default', await (async () => {
     seen.length = 0;
     await run(['accounts', 'check', 'seat1', `--port=${port}`, '--models=claude-opus-5'], { DARIO_ADMIN_TOKEN: 't' });
@@ -117,7 +118,7 @@ header('the full help (--help --all) names the current full id');
 {
   const r = await run(['help', '--all']);
   check('exits 0', r.code === 0, `code=${r.code}`);
-  check('Full IDs line carries claude-opus-5-5', /Full IDs: claude-fable-5-2, claude-opus-5-5,/.test(r.out));
+  check('Full IDs line carries claude-opus-5-6', /Full IDs: claude-fable-5-2, claude-opus-5-6,/.test(r.out));
 }
 
 proxy.close();
