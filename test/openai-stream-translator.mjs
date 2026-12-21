@@ -70,7 +70,36 @@ header('the final chunk says whether the answer was cut short');
     return delta === null && last.endsWith('data: [DONE]\n\n') ? JSON.parse(last.split('\n')[0].slice(6)).choices[0].finish_reason : 'bad frames';
   };
   for (const s of ['schema_enforcement_failed', 'max_tokens', 'refusal', 'model_context_window_exceeded']) check(`${s} -> length`, finish(s) === 'length');
-  for (const s of ['end_turn', 'stop_sequence', 'tool_use']) check(`${s} -> stop, as before`, finish(s) === 'stop');
+  for (const s of ['end_turn', 'stop_sequence']) check(`${s} -> stop`, finish(s) === 'stop');
+  check('tool_use -> tool_calls', finish('tool_use') === 'tool_calls');
+}
+
+header('which blocks are calls the client can run');
+{
+  const t = createOpenAIStreamTranslator();
+  const ev = (type, d) => t(D({ type, ...d }));
+  const out = [
+    ev('content_block_start', { index: 0, content_block: { type: 'server_tool_use', id: 'srv', name: 'web_search', input: {} } }),
+    ev('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"x"}' } }),
+    ev('content_block_stop', { index: 0 }),
+    ev('content_block_start', { index: 1, content_block: { type: 'tool_use', id: 'a', name: 'now', input: {} } }),
+    ev('content_block_stop', { index: 1 }),
+    ev('content_block_start', { index: 2, content_block: { type: 'tool_use', id: 'b', name: 'f', input: {} } }),
+    ev('content_block_delta', { index: 2, delta: { type: 'input_json_delta', partial_json: '{"a":1}' } }),
+    ev('content_block_stop', { index: 2 }),
+  ];
+  check('a server tool is no call, and its input is not sent', out.slice(0, 3).every((l) => l === null));
+  const calls = [];
+  for (const l of out.filter(Boolean)) for (const c of JSON.parse(l.slice(6)).choices[0].delta.tool_calls) (calls[c.index] ??= []).push(c.function.arguments);
+  check('a call with no argument has {} for its arguments, the next its own', JSON.stringify(calls.map((c) => c.join(''))) === '["{}","{\\"a\\":1}"]');
+}
+
+header('usage on a stream that asked for it');
+{
+  const run = (options) => { const t = createOpenAIStreamTranslator(options); return [D({ type: 'message_start', message: { usage: { input_tokens: 2 } } }), D({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } }), D({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } }), D({ type: 'message_stop' })].map(t).filter(Boolean).join('').split('\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6))); };
+  const asked = run({ includeUsage: true });
+  check('is null on every chunk but the last', asked.slice(0, -1).every((c) => c.usage === null) && asked.at(-1).usage.total_tokens === 5 && asked.at(-1).choices.length === 0);
+  check('and absent when not asked for', run().every((c) => !('usage' in c)));
 }
 
 console.log(`\nopenai-stream-translator: ${pass} passed, ${fail} failed`);
