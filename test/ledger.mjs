@@ -91,6 +91,7 @@ header('bucket rule: 2xx only; api/extra_usage are metered, everything else cove
   check('api → metered', ledgerBucketFor({ status: 200, claim: 'api' }) === 'metered');
   check('overage (paid extra usage) → metered', ledgerBucketFor({ status: 200, claim: 'overage' }) === 'metered');
   check('the credits rung → metered (the plan\'s API credits were spent)', ledgerBucketFor({ status: 200, claim: 'anthropic_credits' }) === 'metered');
+  check('an answer the client left, or that died part way, counts when it spent tokens', [499, 502].every((status) => ledgerBucketFor({ status, claim: 'chatgpt_subscription', outputTokens: 5 }) === 'covered' && ledgerBucketFor({ status, claim: 'chatgpt_subscription', outputTokens: 0 }) === null));
   check('429 / 500 / 0 are not counted', ledgerBucketFor({ status: 429, claim: 'five_hour' }) === null && ledgerBucketFor({ status: 500, claim: 'five_hour' }) === null && ledgerBucketFor({ status: 0, claim: 'five_hour' }) === null);
 }
 

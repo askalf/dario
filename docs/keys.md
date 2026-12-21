@@ -139,9 +139,19 @@ its own headroom. `GET /analytics` lists every budgeted key under `budgets`
 with today's use; `GET /metrics` exports `dario_key_budget_usd_per_day`,
 `_used_usd`, `_tokens_per_day`, `_used_tokens` per key.
 
+An answer that began and whose final usage never arrives, because the client left or the
+stream died, is charged an estimate: what came back, at four characters a
+token (and, on a ChatGPT seat, the request at the same rate, since that
+backend reports nothing before the end). Reasoning the provider does not show
+is not in that estimate. An answer dario resumed is charged to the key in both
+parts. An OpenAI-compatible backend (`dario backend add`), like Grok and
+Antigravity, is not metered, so a key with a budget is refused there with `403`
+and `key_budget_unmetered`, and never falls back to one.
+
 Budgets are **read from the ledger**. With the ledger off (`--no-ledger`,
 `DARIO_LEDGER=0`) there is nothing to read; the proxy says so at startup
-(`budgets on aider are NOT enforced`) and the key is served as if it had none.
+(`budgets on aider are NOT enforced`) and the key has no limit, though the
+backends that are not metered still refuse it.
 Over HTTP: `budget_usd_per_day` / `budget_tokens_per_day` on
 `POST /admin/keys`, and `POST /admin/keys/<name>/budget` with the same
 fields (an empty body clears), audited as `key_budget`.

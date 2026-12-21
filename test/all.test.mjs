@@ -88,7 +88,10 @@ const suiteTemplateCache = join(suiteTmp, 'cc-template.live.json');
 // files, so two files running at once never draw the same number.
 const suitePorts = join(suiteTmp, 'ports');
 mkdirSync(suitePorts);
-const childEnv = { ...process.env, DARIO_LIVE_TEMPLATE_CACHE: suiteTemplateCache, DARIO_LEDGER_PATH: join(suiteTmp, 'ledger.json'), DARIO_CODEX_USAGE_POLL_MS: process.env.DARIO_CODEX_USAGE_POLL_MS ?? '0', DARIO_TEST_PORT_DIR: suitePorts };
+// Nor does a proxy send its session presence pulse: it goes out 5 s after the start,
+// through the test's own stand-in for the API, so on a slow runner a test counted one
+// request too many (four failed at once on 2026-12-21).
+const childEnv = { ...process.env, DARIO_LIVE_TEMPLATE_CACHE: suiteTemplateCache, DARIO_LEDGER_PATH: join(suiteTmp, 'ledger.json'), DARIO_CODEX_USAGE_POLL_MS: process.env.DARIO_CODEX_USAGE_POLL_MS ?? '0', DARIO_PRESENCE: '0', DARIO_TEST_PORT_DIR: suitePorts };
 
 // One file, one subprocess. Returns { code, out }.
 const runFile = (f) => new Promise((resolve, reject) => {
