@@ -120,7 +120,7 @@ const fetchImpl = async (_url, init) => {
   return new Response(new ReadableStream({ start(c) { for (let i = 0; i < bytes.length; i += 37) c.enqueue(bytes.subarray(i, i + 37)); c.close(); } }), { headers: { 'content-type': 'text/event-stream' } });
 };
 
-const common = { host: '127.0.0.1', upstreamApiKey: 'sk-ant-test-not-a-real-key', noClaudeAuth: true, noLiveCapture: true, pacingMinMs: 0, pacingJitterMs: 0, fetchImpl };
+const common = { host: '127.0.0.1', upstreamApiKey: 'sk-ant-test-not-a-real-key', noClaudeAuth: true, pacingMinMs: 0, pacingJitterMs: 0, fetchImpl };
 const modes = [['the default mode', {}], ['--preserve-tools', { preserveTools: true }], ['--passthrough', { passthrough: true }]];
 const tools = [fn('get_weather', schema('city')), fn('bash', schema('command'), 'Run a shell command')];
 const pathOf = (list, own, cc) => list.find((t) => t.name === own || t.name.endsWith(`__${own}`)) ?? list.find((t) => t.name === cc);
@@ -128,7 +128,7 @@ const pathOf = (list, own, cc) => list.find((t) => t.name === own || t.name.ends
 for (const [name, opts] of modes) {
   header(`through the proxy: ${name}`);
   const port = await freePort();
-  await startProxy({ ...common, ...opts, port });
+  await startProxy({ ...common, ...opts, port, noLiveCapture: true });
   const ask = async (body) => {
     const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer dario' }, body: JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 500, ...body }) });
     return { status: res.status, text: await res.text() };
