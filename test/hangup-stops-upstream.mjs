@@ -22,9 +22,10 @@ Object.assign(process.env, { HOME: home, USERPROFILE: home, DARIO_IGNORE_CC_CRED
 
 // One stand-in for both: `up` counts generations started and those whose connection dario closed.
 const up = { started: 0, closed: 0 };
-let modelsDelay = 0;
+let modelsDelay = 0, modelsAsked = 0;
 const stand = http.createServer(async (req, res) => {
   if (req.url.includes('/models')) {
+    modelsAsked++;
     await sleep(modelsDelay);
     res.setHeader('content-type', 'application/json');
     return res.end(JSON.stringify({ models: [{ slug: 'gpt-target', visibility: 'list' }] }));
@@ -74,14 +75,14 @@ for (const [path, body] of [
   ['/v1/responses', { model: 'gpt-target', stream: true, store: false, input: 'hi' }],
 ]) {
   print(`\n=== a ChatGPT seat, ${path}: the client leaves before the request is sent on ===\n`);
-  up.started = 0; up.closed = 0; modelsDelay = 600;
+  up.started = 0; up.closed = 0; modelsDelay = 600; modelsAsked = 0;
   clearCodexModelCache();
   const hangUp = send(path, body);
-  check('the request is waiting on the model list', await until(async () => (await active()) === 1, 2_000));
+  check('the request is waiting on the model list', await until(async () => modelsAsked === 1 && (await active()) === 1, 2_000), modelsAsked);
   hangUp();
   check('its slot is given back', await until(async () => (await active()) === 0, 4_000), await active());
   await sleep(150);
-  check('no generation is left running', up.started === up.closed, up);
+  check('no generation was started', up.started === 0, up);
 }
 
 stand.closeAllConnections?.(); stand.close();

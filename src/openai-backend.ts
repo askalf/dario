@@ -17,7 +17,6 @@ import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { waitForClientDrain } from './stream-drain.js';
 import { presetBaseUrl, catalogPresetForUrl, type BackendPreset, type PresetCatalog } from './backend-presets.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -217,8 +216,7 @@ export async function forwardToOpenAI(
           timeout.touch();
           if (done) break;
           if (clientGone) break;
-          // A client that reads slowly holds the upstream back, not the memory of this process.
-          if (value && res.write(Buffer.from(value)) === false) await waitForClientDrain(res, abort.signal);
+          if (value) res.write(Buffer.from(value));
         }
       } finally {
         reader.releaseLock();
