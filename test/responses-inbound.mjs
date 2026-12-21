@@ -103,6 +103,10 @@ header('anthropicMessageToResponses — buffered');
   check('usage in OpenAI terms: input includes the cached prefix, cached_tokens reports it', r.usage.input_tokens === 113 && r.usage.input_tokens_details.cached_tokens === 100 && r.usage.output_tokens === 5 && r.usage.total_tokens === 118, JSON.stringify(r.usage));
   const cut = anthropicMessageToResponses({ ...msg, stop_reason: 'max_tokens' });
   check('max_tokens → incomplete / max_output_tokens', cut.status === 'incomplete' && cut.incomplete_details.reason === 'max_output_tokens');
+  const refused = anthropicMessageToResponses({ ...msg, stop_reason: 'refusal' });
+  check('refusal → incomplete / content_filter', refused.status === 'incomplete' && refused.incomplete_details.reason === 'content_filter');
+  const unmatched = anthropicMessageToResponses({ ...msg, stop_reason: 'schema_enforcement_failed' });
+  check('schema_enforcement_failed → failed, named in error, no output to parse or run', unmatched.status === 'failed' && unmatched.error.code === 'schema_enforcement_failed' && unmatched.output.length === 0 && unmatched.usage.output_tokens === 5, JSON.stringify(unmatched));
   check('error envelope (Anthropic shape)', anthropicErrorToResponses({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }).error.message === 'Overloaded');
   check('error envelope (dario pre-upstream shape)', anthropicErrorToResponses({ error: 'Proxy error', message: 'Failed to reach upstream API' }).error.message === 'Failed to reach upstream API');
 }
@@ -156,6 +160,16 @@ header('ResponsesOutStream — Anthropic SSE → Responses SSE');
   io += inc.feed(ev('message_delta', { delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 1 } }));
   io += inc.feed(ev('message_stop', {}));
   check('max_tokens → completed event with status incomplete', parseAll(io).at(-1).response.status === 'incomplete');
+  const sf = new ResponsesOutStream('m');
+  let so = sf.feed(ev('message_start', { message: { id: 'msg_5', model: 'm', usage: { input_tokens: 4 } } }));
+  so += sf.feed(ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }));
+  so += sf.feed(ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: '{"a":' } }));
+  so += sf.feed(ev('content_block_stop', { index: 0 }));
+  so += sf.feed(ev('message_delta', { delta: { stop_reason: 'schema_enforcement_failed' }, usage: { output_tokens: 6 } }));
+  so += sf.feed(ev('message_stop', {}));
+  const se = parseAll(so);
+  const failed = se.find((x) => x.type === 'response.failed');
+  check('schema_enforcement_failed → response.failed + error event, never completed', failed && failed.response.status === 'failed' && failed.response.error.code === 'schema_enforcement_failed' && failed.response.output.length === 0 && failed.response.usage.output_tokens === 6 && se.at(-1).type === 'error' && !se.some((x) => x.type === 'response.completed') && sf.finished, so);
 }
 
 // ---------------------------------------------------------------------------

@@ -78,7 +78,9 @@ preserved), `function` tools (and `namespace` groups, flattened),
 `message`, `function_call` and `reasoning` items, the full Responses event
 sequence with sequence numbers, usage in OpenAI terms (cached prefix inside
 `input_tokens`, reported again under `cached_tokens`), `incomplete` on
-`max_tokens`, `response.failed` on an upstream error.
+`max_tokens` or a refusal, `response.failed` on an upstream error or when
+Opus 5.6 or Sonnet 5.6 could not match the requested schema
+(`error.code: schema_enforcement_failed`; send the request again).
 
 Dropped, with a line at `--verbose`: hosted tool types the pool cannot run
 (`web_search`, `file_search`, `mcp`, …), `custom` freeform tools,

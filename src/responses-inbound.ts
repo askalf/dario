@@ -290,9 +290,19 @@ function responsesUsage(u: AnthropicUsageLike | undefined): Record<string, unkno
 }
 
 function statusFor(stopReason: string | null | undefined): { status: string; incomplete_details: { reason: string } | null } {
-  if (stopReason === 'max_tokens') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
+  if (stopReason === 'refusal') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
   return { status: 'completed', incomplete_details: null };
 }
+
+/**
+ * Opus 5.6 and Sonnet 5.6 end a reply with this stop reason when the output
+ * never matched the request's schema. The reply is to be discarded and its
+ * tool calls not run, so the response is `failed` with an empty `output`, not
+ * `incomplete` with part of one. The request itself was valid.
+ */
+const SCHEMA_FAILED = 'schema_enforcement_failed';
+const SCHEMA_FAILED_ERROR = { code: SCHEMA_FAILED, message: 'the output did not match the requested schema; discard this response and send the request again' };
 
 /** Anthropic message id `msg_01AB…` → a Responses response id. */
 function responseIdFrom(messageId: unknown): string {
@@ -329,6 +339,9 @@ export function anthropicMessageToResponses(msg: Record<string, unknown>, create
       }
       default: break;   // redacted_thinking, server tool blocks: nothing a Responses client can use
     }
+  }
+  if (msg.stop_reason === SCHEMA_FAILED) {
+    return { ...baseResponse(id, createdAt, model), status: 'failed', error: { ...SCHEMA_FAILED_ERROR }, usage: responsesUsage(msg.usage as AnthropicUsageLike | undefined) };
   }
   const st = statusFor(msg.stop_reason as string | null | undefined);
   return { ...baseResponse(id, createdAt, model), status: st.status, incomplete_details: st.incomplete_details, output, usage: responsesUsage(msg.usage as AnthropicUsageLike | undefined) };
@@ -410,6 +423,10 @@ export class ResponsesOutStream {
       case 'message_stop': {
         if (!this.started) return '';
         this.done = true;
+        if (this.stopReason === SCHEMA_FAILED) {
+          const response = { ...this.snapshot('failed'), output: [], error: { ...SCHEMA_FAILED_ERROR }, usage: responsesUsage(this.usage) };
+          return this.ev('response.failed', { response }) + this.ev('error', { ...SCHEMA_FAILED_ERROR, param: null });
+        }
         const st = statusFor(this.stopReason);
         const response = { ...this.snapshot(st.status), incomplete_details: st.incomplete_details, usage: responsesUsage(this.usage) };
         return this.ev('response.completed', { response });

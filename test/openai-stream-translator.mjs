@@ -60,5 +60,18 @@ header('non-data lines and [DONE] handled');
   check('text_delta -> content frame', (t(D({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'hi' } })) || '').includes('"content":"hi"'));
 }
 
+header('the final chunk says whether the answer was cut short');
+{
+  const finish = (stop_reason) => {
+    const t = createOpenAIStreamTranslator();
+    t(D({ type: 'content_block_delta', delta: { type: 'text_delta', text: '{"a":' } }));
+    const delta = t(D({ type: 'message_delta', delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 3 } }));
+    const last = t(D({ type: 'message_stop' }));
+    return delta === null && last.endsWith('data: [DONE]\n\n') ? JSON.parse(last.split('\n')[0].slice(6)).choices[0].finish_reason : 'bad frames';
+  };
+  for (const s of ['schema_enforcement_failed', 'max_tokens', 'refusal', 'model_context_window_exceeded']) check(`${s} -> length`, finish(s) === 'length');
+  for (const s of ['end_turn', 'stop_sequence', 'tool_use']) check(`${s} -> stop, as before`, finish(s) === 'stop');
+}
+
 console.log(`\nopenai-stream-translator: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
