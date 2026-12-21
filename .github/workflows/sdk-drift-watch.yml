@@ -48,7 +48,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+      - uses: askalf/ci/actions/checkout-with-retry@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -106,7 +106,7 @@ jobs:
       # the first clean run. Exit 2 (the registry could not be read) touches nothing.
       - name: Report
         if: steps.check.outputs.exit_code == '1' || steps.check.outputs.exit_code == '0'
-        uses: askalf/ci/actions/drift-report@23bb884935e3a98b2aac97d09745872753efbe16 # main 2026-12-17, askalf/ci#320
+        uses: askalf/ci/actions/drift-report@3a67cd68a229a72aafad50c78cdb6b44259b7605 # main 2026-12-21, askalf/ci#322
         with:
           label: sdk-drift
           label-description: Agent-SDK / Stainless / CC pin drift (sdk-drift-watch.yml)
