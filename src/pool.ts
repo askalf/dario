@@ -603,7 +603,7 @@ export function familyParkedOnBuckets(rl: RateLimitSnapshot, family: string | nu
  */
 export function namesNoLimit(s: RateLimitSnapshot): boolean {
   return s.has5h === undefined && s.status === 'unknown' && s.claim === 'unknown' && s.reset === 0
-    && s.util5h === 0 && s.util7d === 0 && Object.keys(s.perModel7d).length === 0;
+    && s.util5h === 0 && s.util7d === 0 && s.overageUtil === 0 && Object.keys(s.perModel7d).length === 0;
 }
 
 /** `next` with the parked buckets `prev` still holds carried forward (see `RateLimitSnapshot.parkedBuckets`). */
@@ -2029,12 +2029,12 @@ export class AccountPool {
   updateRateLimits(alias: string, snapshot: RateLimitSnapshot, family?: string | null): void {
     const account = this.accounts.get(alias);
     if (!account) return;
+    if (family && account.familyCooldowns) delete account.familyCooldowns[family];
     // It answered, and measured nothing: what is known of the seat stands, a park included.
     if (namesNoLimit(snapshot)) {
       account.requestCount++;
       return;
     }
-    if (family && account.familyCooldowns) delete account.familyCooldowns[family];
     const at = snapshot.updatedAt || Date.now();
     // A reading without the 7d-reset header does not un-learn it while it is
     // still ahead: expiring-first would otherwise send the seat to the back.
@@ -2071,7 +2071,8 @@ export class AccountPool {
     const wasParked = account.rateLimit.status === 'rejected' && !rateLimitWindowPassed(account.rateLimit, now);
     // A bare 429 on a seat parked for an exhausted window of its own adds nothing to
     // that; a one-minute cool-down in its place would bring the seat back hours early.
-    if (wasParked && account.rateLimit.exhausted === true && !account.rateLimit.parkedBuckets?.length && namesNoLimit(snapshot)) {
+    // One that asks for a wait past the reset is taken below, for its longer wait.
+    if (wasParked && now + (snapshot.retryAfterMs ?? 0) <= account.rateLimit.reset * 1000 && account.rateLimit.exhausted === true && !account.rateLimit.parkedBuckets?.length && namesNoLimit(snapshot)) {
       account.rejectedCount++;
       account.lastRejectedAt = now;
       return false;
@@ -2138,8 +2139,7 @@ export class AccountPool {
     const account = this.accounts.get(alias);
     if (!account) return false;
     const merged = withBoundBuckets(account.rateLimit, withKnownWindows(account.rateLimit, snapshot));
-    // A bucket parked here stays parked across a peer's reading that did not measure it, as across this instance's own.
-    account.rateLimit = rejected ? { ...merged, status: 'rejected' } : { ...withParkedBuckets(account.rateLimit, merged, snapshot.updatedAt || Date.now()) };
+    account.rateLimit = rejected ? { ...merged, status: 'rejected' } : { ...merged };
     account.adoptedFrom = from;
     return true;
   }

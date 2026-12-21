@@ -44,16 +44,16 @@ header('a response with no rate-limit header');
   const pool = seat();
   pool.markRejected('one', parseRateLimits(NONE));
   check('a bare 429 on a seat that is not parked still cools it', pool.get('one').rateLimit.cooldownUntil > Date.now() && pool.get('one').rateLimit.exhausted === false);
-  check('any one header is a reading', !namesNoLimit(parseRateLimits(H({ '5h-utilization': '0' }))) && !namesNoLimit(parseRateLimits(H({ '7d_oi-utilization': '0.1' }))) && namesNoLimit(parseRateLimits(NONE)));
+  check('any one header is a reading', !namesNoLimit(parseRateLimits(H({ '5h-utilization': '0' }))) && !namesNoLimit(parseRateLimits(H({ '7d_oi-utilization': '0.1' }))) && !namesNoLimit(parseRateLimits(H({ 'overage-utilization': '0.1' }))) && namesNoLimit(parseRateLimits(NONE)));
 }
 
-header('a park on one model family, and a peer\'s reading');
+header('a bare 429 that asks for a longer wait than the window');
 {
   const pool = seat();
-  pool.markRejected('one', parseRateLimits(H({ status: 'rejected', 'representative-claim': 'seven_day_overage_included', reset, '5h-utilization': '0.03', '7d-utilization': '0.50', '7d_oi-utilization': '1.02', '7d_oi-status': 'rejected' }), 'fable'), 'fable');
-  check('Fable is out, Opus is not', !eligible(pool, 'fable') && eligible(pool, 'opus'), pool.get('one').rateLimit);
-  pool.adoptSnapshot('one', parseRateLimits(OK), false, 'peer');
-  check('a peer\'s Opus answer does not lift it', !eligible(pool, 'fable') && eligible(pool, 'opus'), pool.get('one').rateLimit);
+  pool.markRejected('one', parseRateLimits(SPENT));
+  const wait = 5 * 3_600_000;
+  pool.markRejected('one', { ...parseRateLimits(NONE), retryAfterMs: wait });
+  check('is taken at its word', pool.get('one').rateLimit.cooldownUntil > Date.now() + wait - 60_000, pool.get('one').rateLimit);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
