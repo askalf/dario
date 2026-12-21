@@ -39,6 +39,8 @@ function header(label) {
 const tmpHome = await mkdtemp(join(tmpdir(), 'dario-durable-persist-'));
 process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
+// The home does not move the system keychain: leave a login of Claude Code's there out.
+process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
 const dariDir = join(tmpHome, '.dario');
 const accountsDir = join(dariDir, 'accounts');
 const credentialsPath = join(dariDir, 'credentials.json');
@@ -236,6 +238,11 @@ header('refreshLogin (`dario refresh`) renews the `login` seat, and the stored l
     const refused = await refreshLogin().then(() => null, (err) => err);
     check('a refused renewal is an error, and leaves the seat', refused instanceof Error && (await loadAccount(MIGRATED_LOGIN_ALIAS)).refreshToken === 'seat');
     refuse = false;
+
+    await writeFile(join(accountsDir, `${MIGRATED_LOGIN_ALIAS}.json`), '{"alias":');
+    asked.length = 0;
+    const unread = await refreshLogin().then(() => null, (err) => err);
+    check('a seat that cannot be read is an error, and the stored login is not renewed for it', unread instanceof Error && asked.length === 0);
 
     await resetAccounts();
     await saveAccount({ ...seat, alias: 'work', refreshToken: 'work' });

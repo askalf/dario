@@ -1572,8 +1572,9 @@ export async function mirrorLoginToCredentials(
  * signed in to a second one). Without the seat, the stored login is.
  */
 export async function refreshLogin(): Promise<{ expiresAt: number }> {
-  const seat = (await listAccountAliases()).includes(MIGRATED_LOGIN_ALIAS) ? await loadAccount(MIGRATED_LOGIN_ALIAS) : null;
-  if (!seat) return refreshTokens();
+  if (!(await listAccountAliases()).includes(MIGRATED_LOGIN_ALIAS)) return refreshTokens();
+  const seat = await loadAccount(MIGRATED_LOGIN_ALIAS);
+  if (!seat) throw new Error(`the \`${MIGRATED_LOGIN_ALIAS}\` seat's file could not be read, and renewing the stored login instead would retire its token`);
   const renewed = await refreshAccountToken(seat);
   await mirrorLoginToCredentials(renewed).catch((err) => {
     console.error(`[dario] could not mirror the renewed login to the stored one: ${err instanceof Error ? err.message : err}`);
