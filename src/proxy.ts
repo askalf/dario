@@ -6875,7 +6875,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const effectiveOverride = selectModelOverride(incomingModel, modelOverride, fastModelOverride);
           const chatWarnings: string[] = [];
           const result = isOpenAI ? openaiToAnthropic(parsed, effectiveOverride, chatWarnings) : (effectiveOverride ? { ...parsed, model: effectiveOverride } : parsed);
-          if (verbose) for (const w of chatWarnings) console.log(`[dario] #${requestCount} chat/completions: ${w}`);
+          // The count only: the warnings quote the client's own text.
+          if (verbose && chatWarnings.length > 0) console.log(`[dario] #${requestCount} chat/completions: ${chatWarnings.length} part(s) of the request have no counterpart on Claude and were left out`);
           const r = result as Record<string, unknown>;
           // Strip orchestration tags from messages (Aider, Cursor, etc.). After the translation: a
           // chat turn that only calls tools has empty content, which this drops.
