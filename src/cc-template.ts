@@ -278,10 +278,31 @@ export function withCredentialMemoryRule(prompt: string): string {
   return `${body}\n\n${CREDENTIAL_MEMORY_RULE}${next === -1 ? '' : '\n'}${prompt.slice(end)}`;
 }
 
+const OUTWARD_ACTIONS_START = 'Sending content to an external service publishes it;';
+export const OUTWARD_CONFIRM_RULE = "For actions that are hard to reverse or outward-facing, confirm first unless durably authorized or explicitly told to proceed without asking; approval in one context doesn't extend to the next.";
+
+/**
+ * A rebuilt request can carry tools the client runs, so a prompt dario sends
+ * with the sentence on sending content to an external service also holds the
+ * rule to confirm first. The rule goes directly before that sentence, where
+ * every captured prompt that has the rule holds it. A prompt without the
+ * sentence, or one that holds the rule, is returned unchanged, so a second
+ * pass is a no-op. Applied to the exported prompts, never to the bundle, which
+ * stays as captured. The aggressive prompt mode removes the paragraph, rule
+ * included (stripBehavioralConstraints).
+ */
+export function withOutwardConfirmRule(prompt: string): string {
+  if (prompt.includes(OUTWARD_CONFIRM_RULE)) return prompt;
+  const at = prompt.indexOf(OUTWARD_ACTIONS_START);
+  if (at === -1) return prompt;
+  return `${prompt.slice(0, at)}${OUTWARD_CONFIRM_RULE} ${prompt.slice(at)}`;
+}
+
 /** The prompt as dario sends it: the capture without the paste-only sentence
- *  or the Edit note, and with the credential rule in its memory section. */
+ *  or the Edit note, with the credential rule in its memory section and the
+ *  confirm-first rule before its sentence on sending content outward. */
 export function outboundSystemPrompt(prompt: string): string {
-  return withCredentialMemoryRule(withoutEditReadNote(withoutPasteOnlyExemption(prompt)));
+  return withOutwardConfirmRule(withCredentialMemoryRule(withoutEditReadNote(withoutPasteOnlyExemption(prompt))));
 }
 
 /** CC's static system prompt (~25KB). The shared base — baked from a non-Fable
