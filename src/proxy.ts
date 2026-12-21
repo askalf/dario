@@ -715,6 +715,28 @@ function moveBetaBefore(flags: string[], flag: string, anchor: string): string[]
   return i < 0 ? flags : [...without.slice(0, i), flag, ...without.slice(i)];
 }
 
+/**
+ * Every model a request asks for, for a named key's allowlist: its own, the one
+ * an advisor tool consults, and on the OpenAI shape the `models` and `fallbacks`
+ * lists some backends (OpenRouter, LiteLLM) take their pick from.
+ */
+export function modelsNamedIn(body: Record<string, unknown>, isOpenAI: boolean): string[] {
+  const named = [typeof body.model === 'string' ? body.model : ''];
+  for (const tool of Array.isArray(body.tools) ? body.tools as unknown[] : []) {
+    const model = isAdvisorToolEntry(tool) ? (tool as { model?: unknown }).model : undefined;
+    if (typeof model === 'string') named.push(model);
+  }
+  if (isOpenAI) {
+    for (const list of [body.models, body.fallbacks]) {
+      for (const entry of Array.isArray(list) ? list as unknown[] : []) {
+        const model = typeof entry === 'string' ? entry : (entry as { model?: unknown } | null)?.model;
+        if (typeof model === 'string') named.push(model);
+      }
+    }
+  }
+  return named;
+}
+
 /** A `tools` entry for Anthropic's advisor tool: `type` is `advisor_<date>` (`advisor_20260301`). */
 function isAdvisorToolEntry(tool: unknown): boolean {
   return !!tool && typeof tool === 'object' && /^advisor_[0-9]+$/.test(String((tool as { type?: unknown }).type ?? ''));
@@ -4467,6 +4489,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       return;
     }
     if (urlPath === '/admin/resume' && req.method === 'POST') {
+      // The halt keeps the proxy off per-token billing: lifting it is the operator's call, not a named key's.
+      if (requestAuth.key) {
+        res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'permission_error', message: `key "${requestAuth.key.name}" cannot lift an overage halt; use the proxy's own key (DARIO_API_KEY), as \`dario resume\` does` } }));
+        return;
+      }
       const wasHalted = overageGuard.state() !== null;
       overageGuard.clear('manual');
       res.writeHead(200, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
@@ -5225,8 +5253,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // A named key's model allowlist (dario#1318): refused here, in the
       // request's own wire shape, before anything goes upstream.
       if (requestAuth.key?.models?.length && parsedBody) {
-        const wanted = typeof parsedBody.model === 'string' ? parsedBody.model : '';
-        if (!keyAllowsModel(requestAuth.key, wanted)) {
+        const key = requestAuth.key;
+        const wanted = modelsNamedIn(parsedBody, isOpenAI).find((model) => !keyAllowsModel(key, model));
+        if (wanted !== undefined) {
           requestCount++;
           writeLogLine(logFileStream, {
             ts: new Date().toISOString(), req: requestCount,
