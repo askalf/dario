@@ -282,27 +282,25 @@ const OUTWARD_ACTIONS_START = 'Sending content to an external service publishes 
 export const OUTWARD_CONFIRM_RULE = "For actions that are hard to reverse or outward-facing, confirm first unless durably authorized or explicitly told to proceed without asking; approval in one context doesn't extend to the next.";
 
 /**
- * Claude Code's prompts open their paragraph on outward-facing actions with
- * the rule to confirm first. The Sonnet 5.5 prompt captured from 2.1.353
- * carries that paragraph without the rule, beside a new paragraph that tells
- * the model to state a concern and do the work. A rebuilt request can carry
- * tools the client runs, so a prompt that lost the rule would have the model
- * post or send on a request it misread. When a paragraph starts with the
- * outward-actions sentence and the prompt lacks the rule, the rule is put back
- * as that paragraph's first sentence. A prompt without such a paragraph, or
- * one that holds the rule, is returned unchanged, so a second pass is a no-op.
- * Applied to the exported prompts, never to the bundle, which stays as captured.
+ * A rebuilt request can carry tools the client runs, so a prompt dario sends
+ * with the sentence on sending content to an external service also holds the
+ * rule to confirm first. The rule goes directly before that sentence, where
+ * every captured prompt that has the rule holds it. A prompt without the
+ * sentence, or one that holds the rule, is returned unchanged, so a second
+ * pass is a no-op. Applied to the exported prompts, never to the bundle, which
+ * stays as captured. The aggressive prompt mode removes the paragraph, rule
+ * included (stripBehavioralConstraints).
  */
 export function withOutwardConfirmRule(prompt: string): string {
   if (prompt.includes(OUTWARD_CONFIRM_RULE)) return prompt;
   const at = prompt.indexOf(OUTWARD_ACTIONS_START);
-  if (at === -1 || (at > 0 && prompt[at - 1] !== '\n')) return prompt;
+  if (at === -1) return prompt;
   return `${prompt.slice(0, at)}${OUTWARD_CONFIRM_RULE} ${prompt.slice(at)}`;
 }
 
 /** The prompt as dario sends it: the capture without the paste-only sentence
  *  or the Edit note, with the credential rule in its memory section and the
- *  confirm-first rule at the head of its paragraph on outward-facing actions. */
+ *  confirm-first rule before its sentence on sending content outward. */
 export function outboundSystemPrompt(prompt: string): string {
   return withOutwardConfirmRule(withCredentialMemoryRule(withoutEditReadNote(withoutPasteOnlyExemption(prompt))));
 }
