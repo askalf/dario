@@ -521,6 +521,16 @@ export type PricingProvider = 'anthropic' | 'openai';
  * `--model-alias` might name. Anything else is priced as Claude.
  */
 /**
+ * Tokens for `chars` characters, at four to a token. For an answer that began
+ * and never delivered its usage: the client left, or the stream died. The
+ * seat spent the tokens either way, so a count of 0 would be the wrong one.
+ * Reasoning the provider does not show cannot be counted this way.
+ */
+export function estimateTokens(chars: number): number {
+  return Math.ceil(Math.max(0, chars) / 4);
+}
+
+/**
  * Of a response's cache-write tokens, how many went to the one-hour cache:
  * `usage.cache_creation.ephemeral_1h_input_tokens`, the breakdown of
  * `cache_creation_input_tokens` by TTL. 0 when the usage block carries no

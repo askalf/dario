@@ -40,6 +40,7 @@ import {
   type ResponsesUsage,
   completedArguments,
 } from './anthropic-responses-translate.js';
+import { estimateTokens } from './analytics.js';
 import { resolveClaudeTarget, type ModelResolver, type ModelAllows, type ClaudeTarget } from './claude-model.js';
 import { parseEffortSuffix, type EffortValue } from './effort.js';
 import { BAKED_BASE_MODELS } from './model-catalog.js';
@@ -1260,10 +1261,12 @@ export function reasoningTokensFromResponses(u: unknown, output: number): number
  * Terminal Responses usage -> analytics accounting. Delegates the netting to
  * anthropicUsageFromResponses so the analytics row and the Anthropic-shape
  * wire body can never disagree about what "input" means. Null when the
- * stream never delivered usage.
+ * stream never delivered usage, or a block with no count in it.
  */
 export function splitResponsesUsage(u: unknown): CodexTokenUsage | null {
   if (!u || typeof u !== 'object') return null;
+  const { input_tokens, output_tokens } = u as { input_tokens?: unknown; output_tokens?: unknown };
+  if (typeof input_tokens !== 'number' && typeof output_tokens !== 'number') return null;
   const a = anthropicUsageFromResponses(u as ResponsesUsage);
   return {
     input: a.input_tokens,
@@ -1271,6 +1274,62 @@ export function splitResponsesUsage(u: unknown): CodexTokenUsage | null {
     cacheRead: a.cache_read_input_tokens ?? 0,
     cacheCreate: a.cache_creation_input_tokens ?? 0,
     reasoning: reasoningTokensFromResponses(u, a.output_tokens),
+  };
+}
+
+/**
+ * What an answer that began and never delivered its usage is counted at: the
+ * client left part way, or the stream died. The seat read the request and wrote
+ * what came back, so neither is 0. Null when no answer had begun.
+ */
+export function estimatedCodexUsage(requestChars: number, answer: { started: boolean; chars: number }): CodexTokenUsage | null {
+  if (!answer.started) return null;
+  return { input: estimateTokens(requestChars), output: estimateTokens(answer.chars), cacheRead: 0, cacheCreate: 0, reasoning: 0 };
+}
+
+/** The characters of a request body, less its attachments: the length of a data URL says nothing of its tokens. */
+export function sentChars(body: unknown): number {
+  return JSON.stringify(body, (key, v: unknown) =>
+    ((key === 'image_url' || key === 'file_data') && typeof v === 'string' && v.startsWith('data:') ? '' : v)).length;
+}
+
+/**
+ * Counts the characters of an answer from its Responses events: text, tool
+ * arguments and shown reasoning. A tool call's arguments, or a text, can come
+ * in deltas, whole in a closing event, or both; each is counted once.
+ */
+export function createAnswerCounter(): { push(event: unknown): void; seen(): { started: boolean; chars: number } } {
+  const parts = new Map<string, number>();
+  let started = false;
+  return {
+    push(event: unknown): void {
+      const e = event as {
+        type?: unknown; delta?: unknown; arguments?: unknown; text?: unknown; item_id?: unknown; output_index?: unknown; content_index?: unknown;
+        item?: { id?: unknown; type?: unknown; arguments?: unknown; content?: unknown };
+      } | null;
+      const type = typeof e?.type === 'string' ? e.type : '';
+      // `created`, `in_progress`, `queued` and the terminal events are about the response, not part of the answer.
+      if (!e || !/^response\.(output|content_part|function_call|custom_tool_call|reasoning|refusal)/.test(type)) return;
+      started = true;
+      const at = typeof e.output_index === 'number' ? e.output_index : String(e.item_id ?? e.item?.id ?? '');
+      // One message can hold several texts, each under its own content index.
+      const textAt = (i: unknown): string => `text ${at} ${typeof i === 'number' ? i : 0}`;
+      const whole = (key: string, n: number): void => { parts.set(key, Math.max(parts.get(key) ?? 0, n)); };
+      const key = type.includes('arguments') ? `arguments ${at}` : type.includes('reasoning') ? `reasoning ${at}` : textAt(e.content_index);
+      if (typeof e.delta === 'string') {
+        parts.set(key, (parts.get(key) ?? 0) + e.delta.length);
+      } else if (typeof e.arguments === 'string') {
+        whole(`arguments ${at}`, e.arguments.length);
+      } else if (type === 'response.output_text.done' && typeof e.text === 'string') {
+        whole(key, e.text.length);
+      } else if (type === 'response.output_item.done') {
+        if (typeof e.item?.arguments === 'string') whole(`arguments ${at}`, e.item.arguments.length);
+        if (e.item?.type === 'message' && Array.isArray(e.item.content)) {
+          (e.item.content as Array<{ text?: unknown } | null>).forEach((c, i) => { if (typeof c?.text === 'string') whole(textAt(i), c.text.length); });
+        }
+      }
+    },
+    seen: () => ({ started, chars: [...parts.values()].reduce((n, c) => n + c, 0) }),
   };
 }
 
@@ -1339,6 +1398,7 @@ export function createResponsesTranslator(model: string) {
   let usage: ChatCompletionsUsage | null = null;
   let rawUsage: ResponsesUsage | null = null;
   const toolCalls = new Map<string, ToolCallAccumulator>();
+  const answer = createAnswerCounter();
   let nextToolIndex = 0;
   let roleSent = false;
   let failed = false;
@@ -1407,6 +1467,7 @@ export function createResponsesTranslator(model: string) {
         return null;
       }
       const type = String(e.type ?? '');
+      answer.push(e);
 
       if (type === 'response.created') {
         const r = e.response as { id?: string } | undefined;
@@ -1501,6 +1562,9 @@ export function createResponsesTranslator(model: string) {
     tokens(): CodexTokenUsage | null {
       return splitResponsesUsage(rawUsage);
     },
+
+    /** How much of an answer has been seen; see createAnswerCounter. */
+    answerSeen: answer.seen,
 
     /** Everything seen so far, as one non-streaming chat.completion body. */
     complete(): Record<string, unknown> {
@@ -1858,6 +1922,8 @@ async function forwardResponsesToCodexUntracked(
   // Caps the wait until headers, then the gap between chunks of the 2xx body.
   const timeout = upstreamDeadline(upstreamTimeoutMs, () => abort.abort());
   let usage: CodexTokenUsage | null = null;
+  const answer = createAnswerCounter();
+  const usageOrEstimate = (): CodexTokenUsage | null => usage ?? estimatedCodexUsage(sentChars(upstreamBody), answer.seen());
   try {
     if (verbose) console.log(`[dario] → codex backend (responses passthrough): ${target} (model: ${model})`);
     let activeCreds = creds;
@@ -1941,6 +2007,7 @@ async function forwardResponsesToCodexUntracked(
     const noteResponse = body.store === false ? undefined : ownership?.noteResponse;
     const observe = (events: ReturnType<typeof parser.push>): void => {
       for (const event of events) {
+        answer.push(event);
         const isTerminal = isTerminalResponsesEvent(event.type);
         const id = event.response?.id;
         if ((isTerminal || event.type === 'response.created' || event.type === 'response.in_progress')
@@ -1970,7 +2037,7 @@ async function forwardResponsesToCodexUntracked(
     }
     finished = true;
     if (!clientGone) res.end();
-    report(clientGone ? 499 : 200, usage);
+    report(clientGone ? 499 : 200, usageOrEstimate());
     return true;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -1983,7 +2050,7 @@ async function forwardResponsesToCodexUntracked(
         try { res.end(); } catch { /* already closed */ }
       }
     }
-    report(clientGone ? 499 : 502, usage);
+    report(clientGone ? 499 : 502, usageOrEstimate());
     return true;
   } finally {
     timeout.clear();
@@ -2336,12 +2403,16 @@ async function forwardToCodexUntracked(
     let anthropicFailed = false;
     // Reported on the abandoned-client exit as well as the normal one, so a
     // stream the client walked away from still shows what it already spent.
-    usageSoFar = isAnthropic
+    const answer = createAnswerCounter();
+    const deliveredUsage = isAnthropic
       ? () => splitResponsesUsage((terminalResponse as ResponsesResponse | null)?.usage)
       : () => translator!.tokens();
+    usageSoFar = () => deliveredUsage()
+      ?? estimatedCodexUsage(sentChars(scrubbed), isAnthropic ? answer.seen() : translator!.answerSeen());
 
     const emitAnthropic = (events: ResponsesStreamEvent[]): void => {
       for (const ev of events) {
+        answer.push(ev);
         const t = (ev as { type?: string }).type ?? '';
         if (isTerminalResponsesEvent(t)) {
           const r = (ev as { response?: ResponsesResponse }).response;
@@ -2434,7 +2505,7 @@ async function forwardToCodexUntracked(
       res.writeHead(502, { 'Content-Type': 'application/json', ...securityHeaders });
       finished = true;
       res.end(errBody(`Codex backend response failed: ${detail}`, { account: creds.alias }));
-      report(502, null, clientWantsStream, model);
+      report(502, usageSoFar(), clientWantsStream, model);
       return true;
     }
 
@@ -2502,6 +2573,10 @@ async function forwardToCodexUntracked(
       // an outage from a rate limit — an unreachable backend is not quota.
       try { onDecline?.({ status: 0, retryAfterMs: null, alias: creds.alias }); }
       catch { /* as above */ }
+      // A client that did not ask for a stream has been sent nothing yet, but the seat may have
+      // written part of an answer. The next provider reports its own share, never this one's.
+      const spent = usageSoFar();
+      if (spent) report(502, spent, clientWantsStream, model);
       return false;
     }
     if (!res.headersSent) {
@@ -2515,7 +2590,7 @@ async function forwardToCodexUntracked(
       finished = true;
       try { await endStream(); } catch { /* already closed */ }
     }
-    report(502, null, clientWantsStream, model);
+    report(502, usageSoFar(), clientWantsStream, model);
     return true;
   } finally {
     timeout.clear();
