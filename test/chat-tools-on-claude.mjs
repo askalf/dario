@@ -72,6 +72,9 @@ header('tools and the choice among them');
   check('auto is not sent', !('tool_choice' in t({ tools, tool_choice: 'auto' })) && !('tool_choice' in t({ tools })) && !('tool_choice' in t({ tools, tool_choice: null })));
   check('required, none, a named function', same(t({ tools, tool_choice: 'required' }).tool_choice, { type: 'any' }) && same(t({ tools, tool_choice: 'none' }).tool_choice, { type: 'none' })
     && same(t({ tools, tool_choice: { type: 'function', function: { name: 'f' } } }).tool_choice, { type: 'tool', name: 'f' }));
+  check('strict is kept', t({ tools: [{ type: 'function', function: { name: 'f', strict: true, parameters: schema('a') } }] }).tools[0].strict === true);
+  check('a custom tool has no counterpart, one of Anthropic\'s own passes', same(t({ tools: [{ type: 'custom', name: 'c' }, { type: 'web_search_20260318', name: 'web_search' }] }).tools, [{ type: 'web_search_20260318', name: 'web_search' }]));
+  check('one call at a time, with a choice in Anthropic\'s shape', same(t({ tools, tool_choice: { type: 'any' }, parallel_tool_calls: false }).tool_choice, { type: 'any', disable_parallel_tool_use: true }));
   check('one call at a time', same(t({ tools, parallel_tool_calls: false }).tool_choice, { type: 'auto', disable_parallel_tool_use: true }));
   check('no tools: neither field', same(t({ tool_choice: 'required' }), {}) && same(t({ tools: [], tool_choice: 'none' }), {}));
   const plain = openaiToAnthropic({ model: 'claude-x', messages: [{ role: 'user', content: 'hi' }] }, null);
@@ -110,20 +113,21 @@ const fetchImpl = async (_url, init) => {
     else {
       const json = JSON.stringify(b.input);
       out += sse('content_block_start', { index, content_block: { ...b, input: {} } });
-      for (const part of [json.slice(0, 5), json.slice(5)]) out += sse('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: part } });
+      const size = json.length > 1_000 ? 50_000 : 5;
+      for (let i = 0; i < json.length; i += size) out += sse('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: json.slice(i, i + size) } });
     }
     out += sse('content_block_stop', { index });
   });
   out += sse('message_delta', { delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 9 } }) + sse('message_stop', {});
   // In small pieces, so names and arguments are split across reads.
   const bytes = Buffer.from(out);
-  return new Response(new ReadableStream({ start(c) { for (let i = 0; i < bytes.length; i += 37) c.enqueue(bytes.subarray(i, i + 37)); c.close(); } }), { headers: { 'content-type': 'text/event-stream' } });
+  return new Response(new ReadableStream({ start(c) { const step = bytes.length > 100_000 ? 16_384 : 37; for (let i = 0; i < bytes.length; i += step) c.enqueue(bytes.subarray(i, i + step)); c.close(); } }), { headers: { 'content-type': 'text/event-stream' } });
 };
 
 const common = { host: '127.0.0.1', upstreamApiKey: 'sk-ant-test-not-a-real-key', noClaudeAuth: true, pacingMinMs: 0, pacingJitterMs: 0, fetchImpl };
-const modes = [['the default mode', {}], ['--preserve-tools', { preserveTools: true }], ['--passthrough', { passthrough: true }]];
+const modes = [['the default mode', {}], ['the default mode, --no-auto-detect', { noAutoDetect: true }], ['--hybrid-tools', { hybridTools: true }], ['--merge-tools', { mergeTools: true }], ['--preserve-tools', { preserveTools: true }], ['--passthrough', { passthrough: true }]];
 const tools = [fn('get_weather', schema('city')), fn('bash', schema('command'), 'Run a shell command')];
-const pathOf = (list, own, cc) => list.find((t) => t.name === own || t.name.endsWith(`__${own}`)) ?? list.find((t) => t.name === cc);
+const pathOf = (list, own) => list.find((t) => t.name === own);
 
 for (const [name, opts] of modes) {
   header(`through the proxy: ${name}`);
@@ -140,10 +144,10 @@ for (const [name, opts] of modes) {
     { role: 'tool', tool_call_id: 'call_1', content: '17C, rain' },
   ];
 
-  pick = (list) => [{ name: pathOf(list, 'get_weather')?.name, input: { city: 'Rome' } }, { name: pathOf(list, 'bash', 'Bash')?.name, input: { command: 'uname -a' } }];
+  pick = (list) => [{ name: pathOf(list, 'get_weather')?.name, input: { city: 'Rome' } }, { name: pathOf(list, 'bash')?.name, input: { command: 'uname -a' } }];
   const buffered = await ask({ messages: history, tools });
   const offered = sent.tools ?? [];
-  check('both tools are offered to the model, with their schema', pathOf(offered, 'get_weather')?.input_schema?.properties?.city && pathOf(offered, 'bash', 'Bash')?.input_schema?.properties?.command, offered.map((t) => t.name));
+  check('both tools are offered to the model, with their schema', pathOf(offered, 'get_weather')?.input_schema?.properties?.city && pathOf(offered, 'bash')?.input_schema?.properties?.command, offered.map((t) => t.name));
   const blocks = sent.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []));
   const used = blocks.find((b) => b.type === 'tool_use');
   check('the earlier call and its result reach the model as a pair', used?.id === 'call_1' && used.input.city === 'Paris' && blocks.some((b) => b.type === 'tool_result' && b.tool_use_id === 'call_1' && JSON.stringify(b.content).includes('17C, rain')), sent.messages);
@@ -164,10 +168,24 @@ for (const [name, opts] of modes) {
   check('streamed: finish_reason tool_calls, once', same(cs.map((c) => c.choices[0]?.finish_reason).filter(Boolean), ['tool_calls']));
   check('streamed: usage last, before [DONE]', same(cs.at(-1).choices, []) && cs.at(-1).usage.prompt_tokens === 110 && cs.at(-1).usage.completion_tokens === 9 && streamed.text.trimEnd().endsWith('data: [DONE]'), cs.at(-1));
 
+  // Two functions the remap would fold onto one Claude Code tool.
+  pick = (list) => [{ name: pathOf(list, 'exec')?.name, input: { command: 'ls' } }];
+  const forced = { messages: [{ role: 'user', content: 'List the files.' }], tools: [fn('bash', schema('command')), fn('exec', schema('command'))], tool_choice: { type: 'function', function: { name: 'exec' } } };
+  const one = await ask(forced);
+  check('a forced function reaches the model, and comes back, as itself', same(sent.tool_choice, { type: 'tool', name: 'exec' }) && JSON.parse(one.text).choices[0].message.tool_calls[0].function.name === 'exec', [sent.tool_choice, one.text]);
+  check('streamed too', chunks((await ask({ ...forced, stream: true })).text).flatMap((c) => c.choices[0]?.delta?.tool_calls ?? [])[0]?.function.name === 'exec');
+
+  pick = (list) => [{ name: pathOf(list, 'bash')?.name, input: { command: 'z'.repeat(1_200_000) } }];
+  const long = await ask({ messages: history.slice(0, 1), tools, stream: true });
+  check('arguments over 1 MB in small deltas are not cut off', !long.text.includes('upstream_protocol_error') && chunks(long.text).at(-1).choices[0].finish_reason === 'tool_calls', long.text.slice(-300));
+
   pick = null;
+  await ask({ messages: [{ role: 'system', content: 'Be brief.<system-reminder>private note</system-reminder>' }, { role: 'user', content: 'hi' }] });
+  check('an orchestration tag still comes out of a system message', JSON.stringify(sent.system).includes('Be brief.') && !JSON.stringify(sent.system).includes('private note'), JSON.stringify(sent.system).slice(-300));
+
   const text = await ask({ messages: [{ role: 'user', content: [{ type: 'text', text: 'What is this?' }, { type: 'image_url', image_url: { url: `data:image/png;base64,${PNG}` } }] }], stream: true });
   check('an image reaches the model', sent.messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === 'image' && b.source.data === PNG)), sent.messages);
-  check('no usage chunk unless it was asked for', !text.text.includes('"usage"') && chunks(text.text).map((c) => c.choices[0].delta.content ?? '').join('') === 'Hello.');
+  check('no usage unless it was asked for', !text.text.includes('"usage"') && chunks(text.text).map((c) => c.choices[0].delta.content ?? '').join('') === 'Hello.');
 }
 
 rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

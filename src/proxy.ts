@@ -1076,6 +1076,8 @@ export function sanitizeMessages(body: Record<string, unknown>, preserveTags?: S
     ? (Array.isArray(tail.content) ? structuredClone(tail.content) : tail.content)
     : undefined;
   for (const msg of messages) {
+    // A chat tool result is a tool's output, not a turn: it goes as it is, like a tool_result block.
+    if (msg.role === 'tool') continue;
     if (typeof msg.content === 'string') {
       msg.content = sanitizeContent(msg.content, patterns);
     } else if (Array.isArray(msg.content)) {
@@ -1106,6 +1108,9 @@ export function sanitizeMessages(body: Record<string, unknown>, preserveTags?: S
   // decision the block filter already made, applied one level up. String
   // content scrubbed to '' is the same case in its other shape.
   const kept = messages.filter((m) => {
+    // On the chat shape a turn that only calls tools has empty content, and an empty tool result is one.
+    const calls = (m as { tool_calls?: unknown }).tool_calls;
+    if (m.role === 'tool' || (Array.isArray(calls) && calls.length > 0)) return true;
     if (Array.isArray(m.content)) return m.content.length > 0;
     if (typeof m.content === 'string') return m.content !== '';
     return true;
@@ -1204,40 +1209,53 @@ export function openaiToAnthropic(body: Record<string, unknown>, modelOverride: 
  * per request, mirroring createStreamingReverseMapper.
  */
 export function createOpenAIStreamTranslator(options: { includeUsage?: boolean } = {}): (line: string) => string | null {
-  let toolIndex = 0;
-  let toolId = '';
+  // The client's own calls, by the index of their content block: a server tool's
+  // block streams its input the same way, and is not one the client can run.
+  const calls = new Map<unknown, { index: number; args: boolean; input: unknown }>();
+  let nextCall = 0;
   let finish = 'stop';
   const usage: Record<string, unknown> = {};
+  const chunk = (choices: unknown[], counted: unknown = null): string => `data: ${JSON.stringify({
+    id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: 'claude', choices,
+    // A stream asked to report usage has the field on every chunk, null until the last.
+    ...(options.includeUsage ? { usage: counted } : {}),
+  })}\n\n`;
+  const delta = (d: Record<string, unknown>): string => chunk([{ index: 0, delta: d, finish_reason: null }]);
+  const args = (index: number, text: string): string => delta({ tool_calls: [{ index, function: { arguments: text } }] });
   return function translateStreamChunk(line: string): string | null {
     if (!line.startsWith('data: ')) return null;
     const json = line.slice(6).trim();
     if (json === '[DONE]') return 'data: [DONE]\n\n';
     try {
       const e = JSON.parse(json) as Record<string, unknown>;
-      const ts = Math.floor(Date.now() / 1000);
 
       if (e.type === 'message_start') Object.assign(usage, (e.message as { usage?: object } | undefined)?.usage);
 
       if (e.type === 'content_block_start') {
-        const block = e.content_block as { type: string; id?: string; name?: string } | undefined;
+        const block = e.content_block as { type: string; id?: string; name?: string; input?: unknown } | undefined;
         if (block?.type === 'tool_use' && block.name) {
-          toolId = block.id ?? `call_${toolIndex}`;
-          return `data: ${JSON.stringify({ id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: ts, model: 'claude', choices: [{ index: 0, delta: { tool_calls: [{ index: toolIndex, id: toolId, type: 'function', function: { name: block.name, arguments: '' } }] }, finish_reason: null }] })}\n\n`;
+          const call = { index: nextCall++, args: false, input: block.input };
+          calls.set(e.index, call);
+          return delta({ tool_calls: [{ index: call.index, id: block.id ?? `call_${call.index}`, type: 'function', function: { name: block.name, arguments: '' } }] });
         }
       }
 
       if (e.type === 'content_block_delta') {
         const d = e.delta as { type: string; text?: string; partial_json?: string } | undefined;
-        if (d?.type === 'text_delta' && d.text)
-          return `data: ${JSON.stringify({ id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: ts, model: 'claude', choices: [{ index: 0, delta: { content: d.text }, finish_reason: null }] })}\n\n`;
-        if (d?.type === 'input_json_delta' && d.partial_json)
-          return `data: ${JSON.stringify({ id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: ts, model: 'claude', choices: [{ index: 0, delta: { tool_calls: [{ index: toolIndex, function: { arguments: d.partial_json } }] }, finish_reason: null }] })}\n\n`;
+        if (d?.type === 'text_delta' && d.text) return delta({ content: d.text });
+        const call = calls.get(e.index);
+        if (d?.type === 'input_json_delta' && d.partial_json && call) {
+          call.args = true;
+          return args(call.index, d.partial_json);
+        }
       }
 
       if (e.type === 'content_block_stop') {
-        if (toolId) {
-          toolIndex++;
-          toolId = '';
+        // A call with no argument streams none: its arguments are still JSON.
+        const call = calls.get(e.index);
+        if (call && !call.args) {
+          call.args = true;
+          return args(call.index, JSON.stringify(call.input ?? {}));
         }
         return null;
       }
@@ -1250,11 +1268,7 @@ export function createOpenAIStreamTranslator(options: { includeUsage?: boolean }
       }
 
       if (e.type === 'message_stop') {
-        toolIndex = 0;
-        toolId = '';
-        const chunk = { id: 'chatcmpl-dario', object: 'chat.completion.chunk', created: ts, model: 'claude' };
-        const counted = options.includeUsage ? `data: ${JSON.stringify({ ...chunk, choices: [], usage: chatUsage(usage) })}\n\n` : '';
-        return `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: finish }] })}\n\n${counted}data: [DONE]\n\n`;
+        return `${chunk([{ index: 0, delta: {}, finish_reason: finish }])}${options.includeUsage ? chunk([], chatUsage(usage)) : ''}data: [DONE]\n\n`;
       }
     } catch {}
     return null;
@@ -5163,6 +5177,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // provider-prefix block and the template build below, so the bytes are
       // JSON.parsed once per request (#642-audit; second-read finding on #1231).
       let parsedBody: Record<string, unknown> | null = null;
+      // Read once from the body as it arrived: `parsedBody` is dropped when a fallback rewrites the body.
+      let chatIncludeUsage = false;
       {
         let invalid: string | null = null;
         if (body.length === 0) invalid = 'request body is empty';
@@ -5177,6 +5193,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             if (v === null || typeof v !== 'object' || Array.isArray(v)) invalid = 'request body must be a JSON object';
             else {
               parsedBody = v as Record<string, unknown>;
+              chatIncludeUsage = (parsedBody.stream_options as { include_usage?: unknown } | null | undefined)?.include_usage === true;
               if (!consumer) consumer = consumerFromBody(parsedBody);
             }
           } catch (err) {
@@ -6828,9 +6845,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const parsed = JSON.parse(body.toString()) as unknown;
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
           const client = parsed as Record<string, unknown>;
+          sanitizeMessages(client, opts.preserveOrchestrationTags);
           const r = (isOpenAI ? openaiToAnthropic(client, target.model) : { ...client, model: target.model }) as Record<string, unknown>;
-          // After the translation: a chat turn that only calls tools has empty content, which this drops.
-          sanitizeMessages(r, opts.preserveOrchestrationTags);
           // The credits target, whatever the translation left: a chat body with no messages comes
           // back from openaiToAnthropic as it was, client model and all.
           r.model = stripContext1mTag(target.model);
@@ -6867,6 +6883,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // back to a fresh parse when the earlier block didn't run (e.g. the body
           // was not JSON, or an OpenAI-backend reroute skipped it).
           const parsed = parsedBody ?? (JSON.parse(body.toString()) as Record<string, unknown>);
+          // Strip orchestration tags from messages (Aider, Cursor, etc.)
+          sanitizeMessages(parsed, opts.preserveOrchestrationTags);
           // Tier-aware routing: under a forced --model, a Haiku-tier sub-agent
           // request routes to --fast-model (when set) instead of the forced
           // model, so CC's cheap sub-agents aren't silently upgraded. Inert
@@ -6878,9 +6896,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // The count only: the warnings quote the client's own text.
           if (verbose && chatWarnings.length > 0) console.log(`[dario] #${requestCount} chat/completions: ${chatWarnings.length} part(s) of the request have no counterpart on Claude and were left out`);
           const r = result as Record<string, unknown>;
-          // Strip orchestration tags from messages (Aider, Cursor, etc.). After the translation: a
-          // chat turn that only calls tools has empty content, which this drops.
-          sanitizeMessages(r, opts.preserveOrchestrationTags);
           requestModel = (r.model as string || '').toLowerCase();
           // Suspended-model guard. Empty by default (Fable 5 returned globally
           // 2026-07-01, so nothing is suspended out of the box). Operators can
@@ -6985,15 +7000,19 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // resolved just above so body and header agree.
             const idSource = poolAccount ? poolAccount.identity : identity;
             const bodyIdentity = { deviceId: idSource.deviceId, accountUuid: idSource.accountUuid, sessionId: preBodySessionId };
+            // A chat client's tools go out as it defined them, one to one, whatever the tool mode:
+            // the remap folds several names onto one Claude Code tool, and an answer could then name
+            // another function than the one the model was given.
+            const chatTools = isOpenAI && r.tools !== undefined;
             let built: ReturnType<typeof buildCCRequest>;
             try {
               built = buildCCRequest(
               r, billingTag, CACHE_EPHEMERAL,
               bodyIdentity,
               {
-                preserveTools: opts.preserveTools ?? false,
-                hybridTools: opts.hybridTools ?? false,
-                mergeTools: opts.mergeTools ?? false,
+                preserveTools: chatTools || (opts.preserveTools ?? false),
+                hybridTools: !chatTools && (opts.hybridTools ?? false),
+                mergeTools: !chatTools && (opts.mergeTools ?? false),
                 noAutoDetect: opts.noAutoDetect ?? false,
                 effort: requestEffort ?? pinnedEffort ?? keyDefaultEffort,
                 maxTokens: opts.maxTokens,
@@ -7030,7 +7049,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             detectedClientForLog = detectedClient;
             // genuineCC → the client's own tool schemas went out verbatim, so
             // the response path must not rewrite tool names either.
-            preserveToolsEffective = Boolean(opts.preserveTools)
+            preserveToolsEffective = chatTools
+              || Boolean(opts.preserveTools)
               || Boolean(genuineCC)
               || (Boolean(detectedClient) && !opts.hybridTools && !opts.mergeTools);
 
@@ -8130,14 +8150,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // content_block_stop. Issue #29 fix lives here for the streaming
         // path; the non-streaming reverseMapResponse covers buffered
         // responses below.
-        const streamMapper = ccToolMap
+        const streamMapper = ccToolMap && !isOpenAI
           ? createStreamingReverseMapper(ccToolMap, reqCtx)
           : null;
         // Per-request OpenAI SSE translator — isolated tool-call state so
         // concurrent /v1/chat/completions streams don't cross-contaminate (#642-audit).
-        const openaiTranslate = isOpenAI
-          ? createOpenAIStreamTranslator({ includeUsage: (parsedBody?.stream_options as { include_usage?: unknown } | null | undefined)?.include_usage === true })
-          : null;
+        const openaiTranslate = isOpenAI ? createOpenAIStreamTranslator({ includeUsage: chatIncludeUsage }) : null;
         // Gated writer — a no-op once the downstream client has gone away
         // in drain-on-close mode. The read loop keeps consuming so the
         // upstream sees a full-length read; writes to a closed socket are
@@ -8240,8 +8258,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
 
             if (isOpenAI) {
-              // The client's tool names back first, then Anthropic SSE → OpenAI SSE
-              buffer += decoder.decode(streamMapper ? streamMapper.feed(value) : value, { stream: true });
+              // Translate Anthropic SSE → OpenAI SSE. Chat tools go out under their own names
+              // (chatTools), so there is nothing to map back.
+              buffer += decoder.decode(value, { stream: true });
               // Reject oversized SSE lines instead of silently truncating.
               // Truncation hid protocol bugs (a runaway upstream event would
               // stream indefinitely with the tail rewritten each chunk) and
@@ -8282,13 +8301,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
           }
           // Flush remaining buffer
-          if (isOpenAI) {
-            if (streamMapper) buffer += decoder.decode(streamMapper.end(), { stream: true });
-            for (const line of buffer.split('\n')) {
-              const translated = openaiTranslate!(line);
-              if (translated) writeToClient(translated);
-            }
-          } else if (streamMapper) {
+          if (isOpenAI && buffer.trim()) {
+            const translated = openaiTranslate!(buffer);
+            if (translated) writeToClient(translated);
+          }
+          if (streamMapper) {
             const tail = streamMapper.end();
             if (tail.length > 0) writeToClient(tail);
           }

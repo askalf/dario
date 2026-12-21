@@ -87,7 +87,7 @@ curl http://localhost:3456/v1/chat/completions \
 
 ## Streaming, tool use, prompt caching, extended thinking
 
-All supported. Claude backend: full Anthropic SSE format, and on `/v1/chat/completions` the OpenAI one: function tools, `tool_choice`, tool results and `image_url` parts go to the model, and its calls come back as `tool_calls`, streamed or not. Audio and file parts are dropped, with a line at `--verbose`. From Opus 5.5, Sonnet 5.5 and Fable 5.1 on, Claude refuses a forced tool (`tool_choice: "required"` or a named function) with a 400. OpenAI-compat backend: streaming body forwarded byte-for-byte. See [Wire-fidelity axes](./wire-fidelity.md) for the v3.25 `--drain-on-close` knob that matches CC's read-to-EOF stream-consumption pattern.
+All supported. Claude backend: full Anthropic SSE format, and on `/v1/chat/completions` the OpenAI one: function tools, `tool_choice`, tool results and `image_url` parts go to the model, and its calls come back as `tool_calls`, streamed or not. Audio and file parts are dropped, with a line at `--verbose`. The tools go out as the client defined them, `strict` included, in every tool mode. Claude refuses a forced tool (`tool_choice: "required"` or a named function) with a 400 while the model is thinking, which the default mode always asks for, and from Opus 5.5, Sonnet 5.5 and Fable 5.1 on in every mode. OpenAI-compat backend: streaming body forwarded byte-for-byte. See [Wire-fidelity axes](./wire-fidelity.md) for the v3.25 `--drain-on-close` knob that matches CC's read-to-EOF stream-consumption pattern.
 
 ## Provider prefix
 

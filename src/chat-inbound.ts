@@ -92,8 +92,13 @@ export function chatToolsToAnthropic(body: Record<string, unknown>, warnings: st
     const f = t?.type === 'function' ? (t.function ?? t) as Part : null;
     if (f && typeof f.name === 'string' && f.name !== '') {
       const schema = f.parameters !== null && typeof f.parameters === 'object' ? f.parameters : { type: 'object', properties: {} };
-      tools.push({ name: f.name, ...(typeof f.description === 'string' ? { description: f.description } : {}), input_schema: schema });
-    } else if (t && !f && typeof t.name === 'string') {
+      tools.push({
+        name: f.name, ...(typeof f.description === 'string' ? { description: f.description } : {}), input_schema: schema,
+        // The caller's guarantee that the arguments match its schema; Claude has the same one.
+        ...(f.strict === true ? { strict: true } : {}),
+      });
+    } else if (t && !f && typeof t.name === 'string' && (t.input_schema !== undefined || /_\d{8}$/.test(String(t.type)))) {
+      // Anthropic's shape: a tool with its input_schema, or one of Anthropic's own (`web_search_20260318`).
       tools.push(t);
     } else {
       warnings.push(`${String(t?.type)} tool dropped`);
@@ -103,7 +108,7 @@ export function chatToolsToAnthropic(body: Record<string, unknown>, warnings: st
   const c = body.tool_choice as { type?: unknown; function?: { name?: unknown } } | string | null | undefined;
   const native = c !== null && typeof c === 'object' && (c.type === 'any' || c.type === 'tool' || c.type === 'none');
   const choice = native
-    ? c as Part
+    ? { ...c, ...(body.parallel_tool_calls === false && c.type !== 'none' ? { disable_parallel_tool_use: true } : {}) } as Part
     : translateToolChoice(c !== null && typeof c === 'object' && c.function ? { type: c.type, name: c.function.name } : c ?? undefined, body.parallel_tool_calls);
   return { tools, ...(choice ? { tool_choice: choice } : {}) };
 }
