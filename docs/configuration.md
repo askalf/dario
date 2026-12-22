@@ -151,7 +151,7 @@ The pool-strategy, fallback-model, alias and upstream-proxy vars live in [`comma
 | Variable | Flag | Notes |
 |---|---|---|
 | `DARIO_SUSPENDED_MODELS` | none | Filters families from `/v1/models` so it never advertises a model that 404s. |
-| `DARIO_SKIP_FIELDS` | `--skip-fields=CSV` | Drop named fields from the outbound body. |
+| `DARIO_SKIP_FIELDS` | `--skip-fields=CSV` | Drop named fields from the outbound body: `thinking`, `context_management`, `output_config`, `stop_sequences`, or `prompt_cache` for the cache breakpoints dario puts on the conversation (those on the system prompt stay). |
 
 ## Networking and caches
 
