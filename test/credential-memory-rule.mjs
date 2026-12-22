@@ -44,12 +44,13 @@ const noMem = `intro\n# Harness\n - text${NEXT}`;
 check('a prompt without a memory section is unchanged', withCredentialMemoryRule(noMem) === noMem);
 check('empty string is safe', withCredentialMemoryRule('') === '');
 
+// The outbound prompts leave the memory section out (test/memory-section.mjs),
+// so none of them may carry a memory section, with or without the rule.
 console.log('\n=== the bundle stays as captured ===');
 const here = dirname(fileURLToPath(import.meta.url));
 const bundle = JSON.parse(readFileSync(join(here, '..', 'src', 'cc-template-data.json'), 'utf-8'));
 const builtFromBundle = outboundSystemPrompt(bundle.system_prompt);
-check('bundled prompt with a memory section carries the rule once sent',
-  !bundle.system_prompt.includes('\n# Memory\n') || builtFromBundle.includes(CREDENTIAL_MEMORY_RULE));
+check('bundled prompt goes out without a memory section', !builtFromBundle.includes('\n# Memory\n'));
 
 console.log('\n=== exported prompts with a memory section carry the rule ===');
 const hasMemory = (p) => p.includes('\n# Memory\n');
@@ -68,8 +69,8 @@ for (const m of models) {
   const r = resolveSystemPrompt(undefined, m);
   check(`resolveSystemPrompt(default, ${m}) keeps the rule`, !hasMemory(r) || r.includes(CREDENTIAL_MEMORY_RULE));
 }
-check('the base prompt keeps its memory section and the rule',
-  !hasMemory(CC_TEMPLATE.system_prompt ?? '') || (hasMemory(CC_SYSTEM_PROMPT) && CC_SYSTEM_PROMPT.includes(CREDENTIAL_MEMORY_RULE)));
+check('the base prompt goes out without its memory section',
+  !hasMemory(CC_SYSTEM_PROMPT) && (CC_TEMPLATE.system_prompt ?? '') !== CC_SYSTEM_PROMPT);
 
 console.log(`\n  ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
