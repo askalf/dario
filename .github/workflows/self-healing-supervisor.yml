@@ -24,6 +24,9 @@ name: Self-healing supervisor
 #   - Only matches conclusion=failure (not cancelled, not timed_out).
 #   - SKIP cc-drift-template-watch.yml: it refuses a re-run, and its
 #     next scheduled run does the same work.
+#   - SKIP redline.yml and redline-fix.yml: their dispatcher retries
+#     them itself and only counts runs it triggered, so a re-run from
+#     here leaves the PR waiting on a review nobody sends again.
 #
 # Cost shape: one cron tick = ~50 API reads (list runs, fetch failed-
 # job logs per candidate). Worst case under a transient storm: ~10
@@ -143,6 +146,8 @@ jobs:
               | select(.run_attempt == 1)
               | select(.name != "Self-healing supervisor")
               | select(.path != ".github/workflows/cc-drift-template-watch.yml")
+              | select(.path != ".github/workflows/redline.yml")
+              | select(.path != ".github/workflows/redline-fix.yml")
               | {id, name, workflow_id, head_branch, head_sha,
                  created_at, html_url}]')"
 
