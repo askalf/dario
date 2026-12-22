@@ -14,7 +14,7 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
-## [6.34.0] - 2026-12-22
+## [6.34.1] - 2026-12-22
 
 - **The bundled template holds a system prompt for Opus 5.6.** It is 6781 characters, and requests for Opus 5.6 models built from the bundled template carry it in place of the Opus 5 prompt.
 - **The bundled template holds a system prompt for Sonnet 5.6.** It is 7953 characters, and requests for Sonnet 5.6 models built from the bundled template carry it in place of the Sonnet 5 prompt.
