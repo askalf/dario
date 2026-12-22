@@ -60,7 +60,7 @@ header('the flag is added only for an advisor entry, where the bundle has it');
   const OPUS = 'claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24';
   check('after mid-conversation-tool-changes when inline-tools is absent',
     withAdvisorToolBeta(OPUS, [advisor]) === 'claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,advisor-tool-2026-03-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24');
-  const SONNET = betaForModel(OPUS, 'claude-sonnet-5-5');
+  const SONNET = betaForModel(OPUS, 'claude-sonnet-5');
   check('after context-management on a family that sends neither tool flag',
     withAdvisorToolBeta(SONNET, [advisor]) === 'claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,advisor-tool-2026-03-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24');
   check('after inline-tools when it is there',

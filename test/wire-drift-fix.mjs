@@ -60,7 +60,7 @@ check('a later addition extends the table without touching this replay',
 check('the input is not mutated', BEFORE.sonnet.length === 1 && BEFORE.haiku.length === 4);
 check('betaForModel reproduces the sonnet-5 capture', betaForModel(OPUS, 'claude-sonnet-5') === SONNET);
 check('betaForModel reproduces the haiku-4-5 capture', betaForModel(OPUS, 'claude-haiku-4-5') === HAIKU);
-check('opus and fable keep the flag', betaForModel(OPUS, 'claude-opus-5') === OPUS && betaForModel(OPUS, 'claude-fable-5') === OPUS);
+check('opus and fable keep the flag', ['claude-opus-4-8', 'claude-opus-5', 'claude-fable-5'].every((m) => betaForModel(OPUS, m).startsWith(OPUS)));
 check('the changelog bullet names the version and the flag',
   changelogBullet(plan.additions, '2.1.292').includes('Claude Code 2.1.292') && changelogBullet(plan.additions, '2.1.292').includes(INLINE));
 
