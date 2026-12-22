@@ -1,1 +1,0 @@
-- **`dario refresh` no longer strands the `login` seat.** It renewed the stored login, which retires the refresh token the seat also held, so a proxy beside it failed the seat's next renewal. With a `login` seat, that seat is now renewed from its own record and the stored login follows, as on the proxy's own timer.
