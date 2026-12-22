@@ -298,11 +298,51 @@ export function withOutwardConfirmRule(prompt: string): string {
   return `${prompt.slice(0, at)}${OUTWARD_CONFIRM_RULE} ${prompt.slice(at)}`;
 }
 
-/** The prompt as dario sends it: the capture without the paste-only sentence
- *  or the Edit note, with the credential rule in its memory section and the
- *  confirm-first rule before its sentence on sending content outward. */
+/**
+ * Removes the `# Memory` section, heading included, up to the next top-level
+ * heading or the end of the prompt. The section points the agent at Claude
+ * Code's memory directory and its Write tool, and Claude Code reloads that
+ * index each session. A rebuilt request comes from a client that is not Claude
+ * Code (a genuine Claude Code request keeps its own prompt), so neither the
+ * store nor the reload can be assumed. A prompt without the section is
+ * returned unchanged, so a second pass is a no-op. Applied to the exported
+ * prompts, never to the bundle, which stays as captured.
+ */
+export function withoutMemorySection(prompt: string): string {
+  const start = prompt.indexOf(MEMORY_HEADING);
+  if (start === -1) return prompt;
+  const next = prompt.indexOf('\n# ', start + MEMORY_HEADING.length);
+  if (next === -1) return prompt.slice(0, start).replace(/\s+$/, '');
+  return prompt.slice(0, start) + prompt.slice(next);
+}
+
+const PROCEED_DESPITE_CONCERN = 'When something about a request concerns you,';
+export const OUTWARD_CONFIRM_PRECEDENCE = 'The rule to confirm first for actions that are hard to reverse or outward-facing takes precedence over this paragraph.';
+
+/**
+ * A prompt that holds the confirm-first rule and also tells the agent to state
+ * a concern and then do the work must say which one wins: an outward-facing
+ * action can be routine, reversible and safe, so the second paragraph's
+ * exceptions do not cover it. The precedence sentence closes the paragraph
+ * that holds the proceed instruction. A prompt without either, or one that
+ * already holds the sentence, is returned unchanged. The aggressive prompt
+ * mode removes the sentence along with the rule.
+ */
+export function withOutwardConfirmPrecedence(prompt: string): string {
+  if (!prompt.includes(OUTWARD_CONFIRM_RULE) || prompt.includes(OUTWARD_CONFIRM_PRECEDENCE)) return prompt;
+  const at = prompt.indexOf(PROCEED_DESPITE_CONCERN);
+  if (at === -1) return prompt;
+  const nl = prompt.indexOf('\n', at);
+  const end = nl === -1 ? prompt.length : nl;
+  return `${prompt.slice(0, end)} ${OUTWARD_CONFIRM_PRECEDENCE}${prompt.slice(end)}`;
+}
+
+/** The prompt as dario sends it: the capture without the paste-only sentence,
+ *  the Edit note or the memory section, with the confirm-first rule before its
+ *  sentence on sending content outward and placed above any instruction to
+ *  proceed after stating a concern. */
 export function outboundSystemPrompt(prompt: string): string {
-  return withOutwardConfirmRule(withCredentialMemoryRule(withoutEditReadNote(withoutPasteOnlyExemption(prompt))));
+  return withOutwardConfirmPrecedence(withOutwardConfirmRule(withCredentialMemoryRule(withoutMemorySection(withoutEditReadNote(withoutPasteOnlyExemption(prompt))))));
 }
 
 /** CC's static system prompt (~25KB). The shared base — baked from a non-Fable
@@ -495,6 +535,7 @@ function stripBehavioralConstraints(input: string, level: 'partial' | 'aggressiv
     s = s.replace(/^# Executing actions with care[\s\S]*?(?:\n(?=# )|(?![\s\S]))/m, '');
     // Compact prompt: the caution guidance is a single unheaded paragraph.
     s = s.replace(/^For actions that are hard to reverse or outward-facing,[^\n]*\n/m, '');
+    s = s.replace(` ${OUTWARD_CONFIRM_PRECEDENCE}`, '');
   }
 
   return s;

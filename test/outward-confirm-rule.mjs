@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Prompts dario builds keep the rule to confirm before an outward-facing action, also where the captured prompt dropped it.
 // The edit is checked on fixed samples, so the test holds whichever Sonnet 5.5 prompt the bundle carries.
-import { buildCCRequest, withOutwardConfirmRule, outboundSystemPrompt, resolveSystemPrompt, OUTWARD_CONFIRM_RULE } from '../dist/cc-template.js';
+import { buildCCRequest, withOutwardConfirmRule, withOutwardConfirmPrecedence, outboundSystemPrompt, resolveSystemPrompt, OUTWARD_CONFIRM_RULE, OUTWARD_CONFIRM_PRECEDENCE } from '../dist/cc-template.js';
 
 let pass = 0, fail = 0;
 function check(label, cond, detail) {
@@ -48,6 +48,23 @@ const aggressive = resolveSystemPrompt('aggressive', 'claude-sonnet-5-5');
 check('aggressive mode: the Sonnet 5.5 prompt has neither the rule nor the sentence', !aggressive.includes(OUTWARD_CONFIRM_RULE) && !aggressive.includes(START));
 
 check('a prompt given with --system-prompt is not edited', systemText(build('claude-sonnet-5-5', { systemPrompt: dropped, preserveTools: true })).includes(dropped));
+
+// A prompt that also says to state a concern and do the work says the confirm-first rule wins.
+const PROCEED = 'The user knows their situation better than you do. When something about a request concerns you, state the specific consequence in a sentence or two and do the work. Do what they asked.';
+const withProceed = `${BEFORE}\n\n${REST}\n\n${PROCEED}\n\nLast paragraph.`;
+check('the precedence sentence closes the proceed paragraph',
+  outboundSystemPrompt(withProceed) === `${BEFORE}\n\n${OUTWARD_CONFIRM_RULE} ${REST}\n\n${PROCEED} ${OUTWARD_CONFIRM_PRECEDENCE}\n\nLast paragraph.`, outboundSystemPrompt(withProceed));
+check('a proceed paragraph that ends the prompt gets it', withOutwardConfirmPrecedence(`${OUTWARD_CONFIRM_RULE}\n\n${PROCEED}`) === `${OUTWARD_CONFIRM_RULE}\n\n${PROCEED} ${OUTWARD_CONFIRM_PRECEDENCE}`);
+check('a second pass changes nothing', outboundSystemPrompt(outboundSystemPrompt(withProceed)) === outboundSystemPrompt(withProceed));
+check('a prompt without the rule is not given it', withOutwardConfirmPrecedence(PROCEED) === PROCEED);
+check('a prompt without the proceed paragraph is unchanged', withOutwardConfirmPrecedence(kept) === kept);
+for (const model of ['claude-sonnet-5-6', 'claude-sonnet-5-5']) {
+  const text = systemText(build(model, { preserveTools: true }));
+  if (!text.includes('When something about a request concerns you,')) continue;
+  check(`${model}: the request says the rule takes precedence, once`, text.includes(OUTWARD_CONFIRM_RULE) && text.split(OUTWARD_CONFIRM_PRECEDENCE).length === 2);
+  check(`${model} aggressive: neither the rule nor the precedence sentence`, !resolveSystemPrompt('aggressive', model).includes(OUTWARD_CONFIRM_PRECEDENCE) && !resolveSystemPrompt('aggressive', model).includes(OUTWARD_CONFIRM_RULE));
+}
+check('the bundled Sonnet 5.6 prompt is checked', systemText(build('claude-sonnet-5-6', { preserveTools: true })).includes(OUTWARD_CONFIRM_PRECEDENCE));
 
 console.log(`\noutward-confirm-rule: ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);
