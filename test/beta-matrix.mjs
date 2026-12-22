@@ -10,7 +10,8 @@
 // base drives the whole matrix (the periodic re-bake keeps the base
 // current; these transforms hold regardless of afk-mode's remote-config state).
 
-import { betaForModel } from '../dist/proxy.js';
+import { betaForModel, DROPS } from './helpers/beta-drops.mjs';
+import { FAMILY_BETA_DROPS } from '../dist/beta-family-drops.js';
 
 let pass = 0, fail = 0;
 function eq(label, got, want) {
@@ -36,6 +37,11 @@ const OPUS_1M = 'claude-code-20250219,context-1m-2025-08-07,interleaved-thinking
 const FABLE_1M = 'claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,advisor-tool-2026-03-01,effort-2025-11-24,fallback-credit-2026-06-01,afk-mode-2026-01-31';
 
 const GOLDEN_BASE = OPUS;
+
+console.log('\n=== the repository table still holds every removal in helpers/beta-drops.mjs ===');
+for (const [family, flags] of Object.entries(DROPS)) {
+  eq(family, flags.filter((f) => !(FAMILY_BETA_DROPS[family] ?? []).includes(f)).join(), '');
+}
 
 console.log('\n=== betaForModel — reproduces the live CC matrix ===');
 // opus-5 takes the SAME transform as fable (live capture CC 2.1.220, and again

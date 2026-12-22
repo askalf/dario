@@ -597,7 +597,8 @@ export const FABLE_FALLBACK_CREDIT_BETA = 'fallback-credit-2026-06-01';
 /**
  * The models CC sends that flag on, from captures of CC 2.1.356 on 2026-12-22:
  * fable-5 / 5-1 / 5-2, opus-5 / 5-5 / 5-6 and sonnet-5-5 / 5-6 carry it;
- * opus-4-8, sonnet-5, haiku-4-5 and haiku-5-5 do not.
+ * opus-4-8, sonnet-5, haiku-4-5 and haiku-5-5 do not. A later Opus 5.x or Fable
+ * matches too, which is a guess until it is captured.
  */
 const FALLBACK_CREDIT_MODELS = /fable|opus-5(?!\d)|sonnet-5-[56](?!\d)/;
 
@@ -800,9 +801,8 @@ export function withAdvisorToolBeta(beta: string, tools: unknown): string {
  * it, ORDER included:
  *
  *   opus-4-8    = base                                    (unchanged)
- *   opus-5      = base + fallback-credit-2026-06-01 at the tail, before afk-mode
- *                 when the base has it (2.1.220 to 2.1.281 sent it there,
- *                 2.1.282 dropped it, and the 2026-12-22 captures have it back)
+ *   opus-5      = base + fallback-credit-2026-06-01 at the tail, or before
+ *                 afk-mode when the base has it
  *   fable-5     = the same as opus-5; FALLBACK_CREDIT_MODELS lists every model
  *                 that gets the flag
  *   sonnet-5    = base                                    (== opus — wire-drift
@@ -840,9 +840,15 @@ export function withAdvisorToolBeta(beta: string, tools: unknown): string {
  * The removals themselves are data: FAMILY_BETA_DROPS (src/beta-family-drops.ts),
  * which the wire-drift watcher extends when Claude Code stops sending a flag on
  * a family. They run after fallback-credit is added, so that covers it too.
- * Order changes stay here.
+ * Order changes stay here. `drops` is a parameter so that tests can hold a fixed
+ * table while the watcher edits that one.
  */
-export function betaForModel(base: string, model: string | null | undefined, skipContext1m = false): string {
+export function betaForModel(
+  base: string,
+  model: string | null | undefined,
+  skipContext1m = false,
+  drops: Readonly<Record<string, readonly string[]>> = FAMILY_BETA_DROPS,
+): string {
   const m = (model ?? '').toLowerCase();
   let flags = base.split(',').map((s) => s.trim()).filter(Boolean);
 
@@ -854,7 +860,7 @@ export function betaForModel(base: string, model: string | null | undefined, ski
   // reaches the whole Sonnet line (only sonnet-5 is captured, and the sonnet-4
   // line has never carried a flag sonnet-5 lacks), `sonnet-4` adds the
   // mid-conversation-system drop that Sonnet 5 does not take.
-  const drop = new Set(Object.entries(FAMILY_BETA_DROPS).filter(([key]) => m.includes(key)).flatMap(([, flags]) => flags));
+  const drop = new Set(Object.entries(drops).filter(([key]) => m.includes(key)).flatMap(([, flags]) => flags));
   flags = flags.filter((f) => !drop.has(f));
   if (m.includes('haiku')) {
     flags = moveBetaBefore(flags, CLAUDE_CODE_BETA, ADVISOR_TOOL_BETA);
