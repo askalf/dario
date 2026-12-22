@@ -1,6 +1,8 @@
 // fuzz/run.mjs scheduling: FUZZ_JOBS concurrency and its normalisation, the serial default, no new
 // target after a failure while running ones finish, the exit status of the first failure, and a
 // held output block that reaches a piped stdout in full when the run fails.
+// The three-way overlap and the first-failure exit status allow seconds between processes: on a
+// busy runner one can start most of a second after another.
 //
 // Each case copies run.mjs into a scratch tree with a stand-in for Jazzer's CLI. The stand-in reads
 // its behaviour from the target name, split on '_': `s<ms>` sleeps that long (default 200),
@@ -102,7 +104,7 @@ for (const jobs of ['abc', '0', '-2']) {
   check(`FUZZ_JOBS=${jobs}: counts as 1`, r.peak === 1 && r.ended.length === 3, `peak ${r.peak}, ended ${r.ended.join()}`);
 }
 {
-  const r = await run(['a_s400', 'b_s400', 'c_s400'], '9');
+  const r = await run(['a_s2000', 'b_s2000', 'c_s2000'], '9');
   check('FUZZ_JOBS=9 with three targets: all three at once', r.peak === 3 && r.ended.length === 3, `peak ${r.peak}`);
   check('FUZZ_JOBS=9: exit 0', r.code === 0, `exit ${r.code}`);
 }
@@ -119,9 +121,9 @@ for (const jobs of ['abc', '0', '-2']) {
   check('two jobs, a failure: exit 3', r.code === 3, `exit ${r.code}`);
 }
 {
-  const r = await run(['a_x7_s500', 'b_x3_s50'], '2');
+  const r = await run(['a_x7_s3000', 'b_x3_s50'], '2');
   check('two failures: exit status of the first to fail', r.code === 3, `exit ${r.code}`);
-  check('two failures: both are named', r.stderr.includes('a_x7_s500: jazzer exited with 7') && r.stderr.includes('b_x3_s50: jazzer exited with 3'), r.stderr);
+  check('two failures: both are named', r.stderr.includes('a_x7_s3000: jazzer exited with 7') && r.stderr.includes('b_x3_s50: jazzer exited with 3'), r.stderr);
 }
 {
   const r = await run(['a_s50', 'b_big_x5_s300'], '2');
