@@ -269,11 +269,13 @@ header('no-`<` fast path — output identical to the full regex loop');
   const loopThenNormalize = (text) => {
     let r = text;
     for (const p of patterns) { p.lastIndex = 0; r = r.replace(p, ''); }
-    return r.replace(/\n{3,}/g, '\n\n').trim();
+    // White space is tidied only where a tag came out.
+    return r === text ? (text.trim() === '' ? '' : text) : r.replace(/\n{3,}/g, '\n\n').trim();
   };
   const samples = [
     'plain prose with no angle brackets at all',
-    '  leading and trailing whitespace, three\n\n\nblank lines collapse  ',
+    '  leading and trailing whitespace, three\n\n\nblank lines stay  ',
+    ' \n\n ',
     'code with generics: Array<Item> and a comparison a < b > c',
     'line1\n\n\n\nline2\n\n\n\nline3',
     '<system-reminder>drop me</system-reminder>keep',

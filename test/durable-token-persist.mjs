@@ -39,6 +39,8 @@ function header(label) {
 const tmpHome = await mkdtemp(join(tmpdir(), 'dario-durable-persist-'));
 process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
+// The home does not move the system keychain: leave a login of Claude Code's there out.
+process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
 const dariDir = join(tmpHome, '.dario');
 const accountsDir = join(dariDir, 'accounts');
 const credentialsPath = join(dariDir, 'credentials.json');
@@ -51,6 +53,7 @@ const {
   removeAccount,
   refreshAccountToken,
   resyncLoginFromCredentialsIfStale,
+  refreshLogin,
   MIGRATED_LOGIN_ALIAS,
 } = await import('../dist/accounts.js');
 const { _clearCredentialsCacheForTest } = await import('../dist/oauth.js');
@@ -183,6 +186,73 @@ header('resyncLoginFromCredentialsIfStale — login updates a stale pool snapsho
   check('login snapshot now holds the FRESH access token', synced.accessToken === 'ak-fresh');
   check('login snapshot now holds the FRESH refresh token', synced.refreshToken === 'rt-fresh');
   check('pool identity preserved (deviceId/accountUuid not rotated)', synced.deviceId === 'dev-9' && synced.accountUuid === 'acct-9');
+}
+
+// ----------------------------------------------------------------------
+header('refreshLogin (`dario refresh`) renews the `login` seat, and the stored login follows');
+// ----------------------------------------------------------------------
+{
+  const originalFetch = globalThis.fetch;
+  const asked = [];
+  let refuse = false;
+  globalThis.fetch = async (_url, init) => {
+    const token = new URLSearchParams(String(init?.body ?? '')).get('refresh_token');
+    asked.push(token);
+    return refuse
+      ? new Response('{"error":"invalid_grant"}', { status: 400 })
+      : new Response(JSON.stringify({ access_token: `ak-of-${token}`, refresh_token: `next-${token}`, expires_in: 8 * 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const store = async (refreshToken, expiresAt) => {
+    await writeFile(credentialsPath, JSON.stringify({ claudeAiOauth: { accessToken: `ak-${refreshToken}`, refreshToken, expiresAt, scopes: ['user:inference'] } }));
+    _clearCredentialsCacheForTest();
+    asked.length = 0;
+  };
+  const stored = async () => JSON.parse(await readFile(credentialsPath, 'utf8')).claudeAiOauth;
+  const seat = {
+    alias: MIGRATED_LOGIN_ALIAS, accessToken: 'ak-seat', refreshToken: 'seat', expiresAt: NOW + HOUR, scopes: ['user:inference'],
+    deviceId: 'dev-2', accountUuid: 'uuid-2', identityFrom: 'claude-code', accountId: 'account-2', rateLimitTier: 'tier-2', seatTier: 'max',
+  };
+  const withoutTokens = ({ accessToken, refreshToken, expiresAt, ...rest }) => JSON.stringify(rest);
+  try {
+    await resetAccounts();
+    await saveAccount(seat);
+    await store('seat', NOW + HOUR);
+    const { expiresAt } = await refreshLogin();
+    let now = await loadAccount(MIGRATED_LOGIN_ALIAS);
+    check('one renewal, answered with its expiry', asked.join() === 'seat' && expiresAt > NOW + 7 * HOUR);
+    check('the seat holds the new pair', now.accessToken === 'ak-of-seat' && now.refreshToken === 'next-seat' && now.expiresAt === expiresAt);
+    check('and the rest of its record', withoutTokens(now) === withoutTokens(seat));
+    check('the stored login holds it too', (await stored()).refreshToken === 'next-seat');
+
+    // The freshest stored login can be another account's: Claude Code signed in to a second one.
+    await saveAccount(seat);
+    await store('other-account', NOW + 24 * HOUR);
+    await refreshLogin();
+    now = await loadAccount(MIGRATED_LOGIN_ALIAS);
+    check('a fresher login of another account is neither renewed nor put in the seat', asked.join() === 'seat' && now.refreshToken === 'next-seat');
+    check('and stays as it was', (await stored()).refreshToken === 'other-account');
+
+    await saveAccount(seat);
+    refuse = true;
+    await store('seat', NOW + HOUR);
+    const refused = await refreshLogin().then(() => null, (err) => err);
+    check('a refused renewal is an error, and leaves the seat', refused instanceof Error && (await loadAccount(MIGRATED_LOGIN_ALIAS)).refreshToken === 'seat');
+    refuse = false;
+
+    await writeFile(join(accountsDir, `${MIGRATED_LOGIN_ALIAS}.json`), '{"alias":');
+    asked.length = 0;
+    const unread = await refreshLogin().then(() => null, (err) => err);
+    check('a seat that cannot be read is an error, and the stored login is not renewed for it', unread instanceof Error && asked.length === 0);
+
+    await resetAccounts();
+    await saveAccount({ ...seat, alias: 'work', refreshToken: 'work' });
+    await store('alone', NOW + HOUR);
+    await refreshLogin();
+    check('without a `login` seat the stored login is renewed, and no other seat', asked.join() === 'alone' && (await stored()).refreshToken === 'next-alone'
+      && (await loadAccount('work')).refreshToken === 'work' && (await loadAccount(MIGRATED_LOGIN_ALIAS)) === null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 // ----------------------------------------------------------------------

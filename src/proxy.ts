@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID, randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { readFileSync, readdirSync, createWriteStream, lstatSync, unlinkSync, chmodSync, openSync, writeSync, closeSync, type WriteStream } from 'node:fs';
@@ -1049,8 +1050,45 @@ function sanitizeContent(text: string, patterns: RegExp[]): string {
       result = result.replace(pattern, '');
     }
   }
+  // Tidy up only where a tag came out: blank lines and indentation in what the user wrote are
+  // theirs (two blank lines between Python functions, say). Text of nothing but white space is
+  // emptied, for the caller to drop: the API refuses it.
+  if (result === text) return text.trim() === '' ? '' : text;
   return result.replace(/\n{3,}/g, '\n\n').trim();
 }
+
+/** Request fields a client may set that the Claude Code-shaped request does not carry, or carries with dario's own value. */
+const CLIENT_FIELDS_NOT_CARRIED = [
+  'stop_sequences', 'temperature', 'top_p', 'top_k', 'mcp_servers', 'context_management', 'thinking',
+  'output_config', 'service_tier', 'container', 'fallbacks', 'inference_geo', 'speed',
+] as const;
+
+/** The fields of `CLIENT_FIELDS_NOT_CARRIED` in a client's body, copied before dario works on it. A chat body's `stop` is one. */
+export function clientFieldsToTrack(client: Record<string, unknown>): Record<string, unknown> {
+  const { stop } = client;
+  return structuredClone({
+    ...(stop === undefined || stop === null ? {} : { stop: Array.isArray(stop) ? stop : [stop] }),
+    ...Object.fromEntries(CLIENT_FIELDS_NOT_CARRIED.filter((f) => client[f] !== undefined && client[f] !== null).map((f) => [f, client[f]])),
+  });
+}
+
+/**
+ * Those of the fields in `asked` that `sent` lacks or holds another value for, by the client's own
+ * names. An object is sent as asked when each of its keys is, whatever dario added beside them.
+ */
+export function fieldsNotCarried(asked: Record<string, unknown>, sent: Record<string, unknown>): string[] {
+  const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+  return Object.keys(asked).filter((f) => {
+    const want = asked[f];
+    const got = sent[f === 'stop' ? 'stop_sequences' : f];
+    return !(isObject(want) && isObject(got)
+      ? Object.keys(want).every((k) => isDeepStrictEqual(want[k], got[k]))
+      : isDeepStrictEqual(want, got));
+  });
+}
+
+/** Names the client's fields that did not go upstream as it set them; see `fieldsNotCarried`. */
+export const FIELDS_NOT_SENT_HEADER = 'x-dario-fields-not-sent';
 
 // Memoize the compiled preserve-tag pattern set by Set reference (#642-audit):
 // opts.preserveOrchestrationTags is a single Set instance passed on every
@@ -1198,6 +1236,17 @@ export function sanitizeMessages(body: Record<string, unknown>, preserveTags?: S
   ) {
     tail.content = tailContentBeforeScrub;
     kept.push(tail);
+  }
+
+  // A last assistant turn is a prefill, on the models that take one, and the API refuses a
+  // prefill that ends in white space.
+  const last = kept[kept.length - 1];
+  if (last?.role === 'assistant') {
+    if (typeof last.content === 'string') last.content = last.content.trimEnd();
+    else if (Array.isArray(last.content)) {
+      const block = last.content[last.content.length - 1] as { type?: string; text?: unknown } | undefined;
+      if (block?.type === 'text' && typeof block.text === 'string') block.text = block.text.trimEnd();
+    }
   }
 
   body.messages = kept;
@@ -1606,7 +1655,8 @@ interface ProxyOptions {
   passthroughBetas?: string[];
   /**
    * CC body fields to NOT inject into outbound requests. Allowed values:
-   * `thinking`, `context_management`, `output_config`. Sourced from
+   * `thinking`, `context_management`, `output_config`, `stop_sequences` (the
+   * client's own) and `prompt_cache` (dario's cache breakpoints on the conversation). Sourced from
    * `--skip-fields=name1,name2` or `DARIO_SKIP_FIELDS`. Used when an
    * upstream model 400s on a CC-shaped body field with "Extra inputs are
    * not permitted" (observed 2026-05-18 with a non-CC SDK client routed
@@ -2168,6 +2218,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const thinkingDropsLogged = new OncePerKey();
   // One-shot log for the genuine-CC byte-faithful passthrough path.
   let ccPassthroughLogged = false;
+  /** Sets of client fields already reported as not sent. Drawn from a fixed list, so it stays small. */
+  const fieldsNotSentLogged = new Set<string>();
   // Body-dump mode: set via --verbose=2 / -vv or DARIO_LOG_BODIES=1.
   // When on, every request emits a redacted JSON body to stderr so
   // operators can see exactly what dario forwards upstream. Default
@@ -2196,10 +2248,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     console.log(`  Beta passthrough: ${[...passthroughBetas].sort().join(', ')} (always forwarded; per-account rejection cache still applies)`);
   }
 
-  // CC body fields to suppress. Allowed values: thinking, context_management,
-  // output_config. Anything else is silently ignored after a warn (so a typo
+  // Body fields to suppress: the names in ALLOWED_SKIP_FIELDS.
+  // Anything else is silently ignored after a warn (so a typo
   // doesn't quietly disable nothing). See ProxyOptions.skipFields.
-  const ALLOWED_SKIP_FIELDS = new Set(['thinking', 'context_management', 'output_config']);
+  const ALLOWED_SKIP_FIELDS = new Set(['thinking', 'context_management', 'output_config', 'stop_sequences', 'prompt_cache']);
   const skipFields = new Set<string>();
   for (const raw of [
     ...(opts.skipFields ?? []),
@@ -6963,8 +7015,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // back to a fresh parse when the earlier block didn't run (e.g. the body
           // was not JSON, or an OpenAI-backend reroute skipped it).
           const parsed = parsedBody ?? (JSON.parse(body.toString()) as Record<string, unknown>);
-          // Strip orchestration tags from messages (Aider, Cursor, etc.)
-          sanitizeMessages(parsed, opts.preserveOrchestrationTags);
+          const askedFields = clientFieldsToTrack(parsed);
+          // Strip orchestration tags from messages (Aider, Cursor, etc.). Not in passthrough, where a
+          // Messages body goes out as the client wrote it; a chat body is translated there all the same.
+          if (!passthrough || isOpenAI) sanitizeMessages(parsed, opts.preserveOrchestrationTags);
           // Tier-aware routing: under a forced --model, a Haiku-tier sub-agent
           // request routes to --fast-model (when set) instead of the forced
           // model, so CC's cheap sub-agents aren't silently upgraded. Inert
@@ -7135,6 +7189,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               || (Boolean(detectedClient) && !opts.hybridTools && !opts.mergeTools);
 
             genuineCCRequest = Boolean(genuineCC);
+            const notCarried = fieldsNotCarried(askedFields, ccBody);
+            if (notCarried.length > 0) {
+              const names = notCarried.join(',');
+              res.setHeader(FIELDS_NOT_SENT_HEADER, names);
+              // A browser client reads a header of this kind only when it is exposed.
+              res.setHeader('Access-Control-Expose-Headers', FIELDS_NOT_SENT_HEADER);
+              if (!fieldsNotSentLogged.has(names)) {
+                fieldsNotSentLogged.add(names);
+                console.log(`[dario] a client sets ${notCarried.join(', ')}: not sent upstream as set, because the request goes out in Claude Code's shape (each response says so in ${FIELDS_NOT_SENT_HEADER}; --passthrough sends these fields as set)`);
+              }
+            }
             if (genuineCC && !ccPassthroughLogged) {
               ccPassthroughLogged = true;
               console.log('[dario] genuine Claude Code client — system + tools forwarded verbatim (byte-faithful passthrough)');
@@ -7565,6 +7630,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           return false;
         }
         finalBody = thin;
+        // This body is the client's own: what the first one left out is in it.
+        res.removeHeader(FIELDS_NOT_SENT_HEADER);
+        res.removeHeader('Access-Control-Expose-Headers');
         ccToolMap = null;
         preserveToolsEffective = true;
         bodyIdentityOwned = false;

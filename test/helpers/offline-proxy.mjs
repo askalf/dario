@@ -1,10 +1,15 @@
 const INHERITED_PREFIXES = ['DARIO_', 'ANTHROPIC_', 'OPENAI_', 'CLAUDE_'];
 const ANTHROPIC_ORIGIN = 'https://api.anthropic.com';
 
+// Not an operator's setting but the suite's: where all.test.mjs has its files reserve their ports.
+const KEPT = 'DARIO_TEST_PORT_DIR';
+
 export function isolateProxyEnv() {
   for (const key of Object.keys(process.env)) {
-    if (INHERITED_PREFIXES.some((prefix) => key.startsWith(prefix))) delete process.env[key];
+    if (key !== KEPT && INHERITED_PREFIXES.some((prefix) => key.startsWith(prefix))) delete process.env[key];
   }
+  // The session presence pulse goes through a test's stand-in for the API, which would count it as a request.
+  process.env.DARIO_PRESENCE = '0';
 }
 
 export function refuseOutboundFetch({ claudeModels = ['claude-sonnet-5'] } = {}) {

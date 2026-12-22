@@ -57,7 +57,7 @@ import { startAutoOAuthFlow, startManualOAuthFlow, detectHeadlessEnvironment, ge
 import { startProxy, sanitizeError, parseModelAliasSpecs } from './proxy.js';
 import { VALID_EFFORT_VALUES, type EffortValue } from './cc-template.js';
 import { grantAge, describeGrantAge } from './refresh-grant.js';
-import { listAccountAliases, loadAllAccounts, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS, isLoginSeatAlias } from './accounts.js';
+import { listAccountAliases, loadAllAccounts, refreshLogin, addAccountViaOAuth, addAccountViaManualOAuth, addAccountFromKeychain, KeychainImportError, AccountReauthMismatchError, AccountReauthUnconfirmedError, removeAccount, loadAccount, ensureLoginCredentialsInPool, resyncLoginFromCredentialsIfStale, MIGRATED_LOGIN_ALIAS, isLoginSeatAlias } from './accounts.js';
 import { removeAccountEverywhere, type SharedRemovalResult } from './account-sync.js';
 import { removeCodexAccountEverywhere } from './codex-account-sync.js';
 import { listCodexAccountAliases, pausedCodexSeats, setCodexSeatPaused, loadAllCodexAccounts, loadCodexAccount, startAddCodexAccount, completeAddCodexAccount, CodexReauthAccountMismatchError, CodexReauthUnconfirmedError, compareCodexIdentity, removeCodexAccount, parseCodexManualPaste } from './codex-accounts.js';
@@ -265,7 +265,7 @@ async function status() {
 async function refresh() {
   console.log('[dario] Refreshing token...');
   try {
-    const tokens = await refreshTokens();
+    const tokens = await refreshLogin();
     const expiresIn = Math.round((tokens.expiresAt - Date.now()) / 60000);
     console.log(`[dario] Token refreshed. Expires in ${expiresIn} minutes.`);
   } catch (err) {
@@ -3168,7 +3168,8 @@ export const FULL_HELP = `
 
     --skip-fields=CSV        CC body fields to NOT inject into outbound
                              requests. Allowed: thinking,
-                             context_management, output_config. Headers
+                             context_management, output_config,
+                             stop_sequences, prompt_cache. Headers
                              and metadata stay intact (Max billing
                              unchanged). Use when an upstream model 400s
                              "Extra inputs are not permitted" on one of
