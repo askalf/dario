@@ -116,6 +116,8 @@ function mockReqRes(body) {
       captured.ended = true;
     },
     headersSent: false,
+    on() {},
+    removeListener() {},
   };
   return { req, res, captured };
 }

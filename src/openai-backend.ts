@@ -163,6 +163,17 @@ export async function forwardToOpenAI(
   const abort = new AbortController();
   // Caps the wait until headers, then the gap between chunks of a 2xx body.
   const timeout = upstreamDeadline(upstreamTimeoutMs, () => abort.abort());
+  // A client that leaves stops the generation, as on the Claude and ChatGPT routes: nobody
+  // reads the rest, and this backend bills for it. It may have left before this point, and
+  // then no 'close' is coming.
+  let clientGone = false;
+  const onClientClose = (): void => {
+    if (res.writableEnded) return;
+    clientGone = true;
+    abort.abort();
+  };
+  res.on('close', onClientClose);
+  if (res.destroyed) onClientClose();
 
   try {
     if (verbose) {
@@ -204,6 +215,7 @@ export async function forwardToOpenAI(
           const { done, value } = await reader.read();
           timeout.touch();
           if (done) break;
+          if (clientGone) break;
           if (value) res.write(Buffer.from(value));
         }
       } finally {
@@ -213,6 +225,10 @@ export async function forwardToOpenAI(
     res.end();
   } catch (err) {
     timeout.clear();
+    if (clientGone) {
+      if (verbose) console.log(`[dario] openai backend (${backend.name}): the client left, upstream aborted`);
+      return;
+    }
     // Log error details server-side only. Responding with err.message
     // exposes internal stack / path / module information (CodeQL
     // js/stack-trace-exposure). The client gets a generic 502.
@@ -230,5 +246,6 @@ export async function forwardToOpenAI(
     return;
   } finally {
     timeout.clear();
+    res.removeListener('close', onClientClose);
   }
 }
