@@ -322,13 +322,41 @@ jobs:
             echo ""
             cat "$new"
             echo ""
-            echo "Claude Code fetches these settings per model, and they can switch parts of its system prompt off, remove paragraphs, or add text, with no release. A new name can mean the server steers something it did not before. The next bake records the name in \`_serverSettingNames\`, so it is reported once. [Run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            echo "Claude Code fetches these settings per model, and they can switch parts of its system prompt off, remove paragraphs, or add text, with no release. A new name can mean the server steers something it did not before. The next bake records the name in \`_serverSettingNames\`, so it is reported once, and the first watch run after that closes this issue. [Run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
           } > "$body"
           if [ -n "$num" ]; then
             gh issue comment "$num" --body-file "$body"
           else
             gh issue create --title "$title" --label cc-drift --body-file "$body"
           fi
+
+      - name: Close the server settings issue once the bundle records them
+        # The bundle in the checkout is master's here. The issue stays open
+        # while it names a setting that bundle lacks, one this run posted
+        # included. A failed close does not stop the rebake steps.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          title="Claude Code server settings dario has not seen"
+          bot="github-actions[bot]"
+          num=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=cc-drift&creator=${bot}&per_page=100" \
+            --jq ".[] | select(.pull_request == null and .user.login == \"${bot}\" and .title == \"${title}\") | .number" | sed -n 1p)
+          if [ -z "$num" ]; then
+            echo "no open server settings issue"
+            exit 0
+          fi
+          posts=$(mktemp)
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${num}" --jq '{author: .user.login, body: .body}' > "$posts"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${num}/comments?per_page=100" --jq '.[] | {author: .user.login, body: .body}' >> "$posts"
+          left=$(node scripts/server-settings-recorded.mjs "$posts" "$bot" src/cc-template-data.json)
+          if [ -n "$left" ]; then
+            echo "#${num} stays open, the bundle does not record:"
+            echo "$left"
+            exit 0
+          fi
+          gh issue close "$num" --comment "Resolved: the bundled template records every setting named here (\`_serverSettingNames\` in \`src/cc-template-data.json\`). [Run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
 
       - name: Check the open rebake PR against live
         # A bake is a snapshot, and Claude Code's remote configuration changes

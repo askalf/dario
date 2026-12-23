@@ -99,6 +99,21 @@ export function linesToPost(lines, posts, author) {
   });
 }
 
+/**
+ * The setting lines in posts by `author` whose name `recordedNames` (the
+ * bundle's `_serverSettingNames`) lacks for that family. Null when no such post
+ * holds a setting line. `posts` are `{ author, body }`, as in `linesToPost`.
+ */
+export function unrecordedLines(posts, author, recordedNames) {
+  const named = (posts ?? [])
+    .filter((p) => p && p.author === author)
+    .flatMap((p) => String(p.body ?? '').split('\n'))
+    .map((line) => ({ line, key: /^- `([^`]+)` has `([^`]+)`/.exec(line) }))
+    .filter(({ key }) => key);
+  if (named.length === 0) return null;
+  return named.filter(({ key }) => !(recordedNames?.[key[1]] ?? []).includes(key[2])).map(({ line }) => line);
+}
+
 /** The drift summary section: per drifted family, how its server settings differ from those of the last bake. */
 export function settingsSummaryLines(families, baked, captured) {
   const lines = ['', '**Server settings since the last bake** (Claude Code fetches these per model; a change here can change the prompt with no release):'];

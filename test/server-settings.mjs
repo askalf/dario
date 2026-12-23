@@ -8,7 +8,7 @@ import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   claudeConfigFile, settingFingerprint, readServerSettings, unseenByFamily, mergeServerSettings,
-  diffServerSettings, noticeLines, linesToPost, settingsSummaryLines,
+  diffServerSettings, noticeLines, linesToPost, unrecordedLines, settingsSummaryLines,
 } from '../scripts/_server-settings.mjs';
 
 let pass = 0, fail = 0;
@@ -24,6 +24,7 @@ const config = (slots, account = { organizationUuid: ORG }) => {
   return f;
 };
 const SECRET = 'a-value-that-must-not-appear';
+const RECORDED_SCRIPT = fileURLToPath(new URL('../scripts/server-settings-recorded.mjs', import.meta.url));
 const NOTICE_SCRIPT = fileURLToPath(new URL('../scripts/server-settings-notice.mjs', import.meta.url));
 
 try {
@@ -107,6 +108,27 @@ try {
   const fresh = spawnSync(process.execPath, [NOTICE_SCRIPT, noticeFile, postsFile, BOT], { encoding: 'utf8' });
   check('with no issue yet, every line', fresh.status === 0 && fresh.stdout === notice.join('\n') + '\n', JSON.stringify([fresh.status, fresh.stdout]));
 
+  header('when the issue closes');
+  const comment = { author: BOT, body: 'More:\n\n- `base` has `per_turn_effort` (boolean)' };
+  const both = [ownPost, comment];
+  check('every name recorded for its family: nothing left', same(unrecordedLines(both, BOT, { base: ['per_turn_effort'], 'opus-5-5': ['a', 'fresh_one'] }), []));
+  check('a name from a comment that is not recorded is left', same(unrecordedLines(both, BOT, { 'opus-5-5': ['fresh_one'] }), ['- `base` has `per_turn_effort` (boolean)']));
+  check('recorded for another family is not recorded', same(unrecordedLines([ownPost], BOT, { base: ['fresh_one'] }), ['- `opus-5-5` has `fresh_one` (string)']));
+  check('no names recorded at all: every line left', unrecordedLines(both, BOT, undefined).length === 2);
+  check('a line from anyone else does not hold the issue open', same(unrecordedLines([ownPost, outsider], BOT, { 'opus-5-5': ['fresh_one'] }), []));
+  check('no setting line by the bot: null, not "all recorded"', unrecordedLines([{ author: BOT, body: 'text' }, outsider], BOT, {}) === null && unrecordedLines([], BOT, {}) === null);
+  const bundleFile = join(dir, 'bundle.json');
+  const recorded = (posts, names) => {
+    writeFileSync(postsFile, posts.map((p) => JSON.stringify(p)).join('\n') + '\n');
+    writeFileSync(bundleFile, JSON.stringify({ _serverSettingNames: names }));
+    return spawnSync(process.execPath, [RECORDED_SCRIPT, postsFile, BOT, bundleFile], { encoding: 'utf8' });
+  };
+  const allIn = recorded(both, { base: ['per_turn_effort'], 'opus-5-5': ['fresh_one'] });
+  check('the script prints nothing when all are recorded', allIn.status === 0 && allIn.stdout === '', JSON.stringify([allIn.status, allIn.stdout, allIn.stderr]));
+  const oneLeft = recorded(both, { base: ['per_turn_effort'] });
+  check('and the lines left when not', oneLeft.status === 0 && oneLeft.stdout === '- `opus-5-5` has `fresh_one` (string)\n', JSON.stringify([oneLeft.status, oneLeft.stdout]));
+  check('it fails on an issue that names no setting', recorded([{ author: BOT, body: 'text' }], {}).status === 1);
+
   header('what a bake writes');
   const prevSettings = { base: { a: s('boolean', '111111111111') }, 'fable-5-2': { old: s('string') } };
   const prevNames = { base: ['a', 'retired'], 'fable-5-2': ['old'] };
@@ -166,10 +188,17 @@ try {
   check('right after the drift check, before the next capture removes the file',
     report > watch.indexOf('- name: Run drift check') && report < watch.indexOf('- name: Check the open rebake PR against live'));
   check('a failed post does not stop the rebake', /Report server settings dario has not seen[\s\S]*?continue-on-error: true[\s\S]*?- name: Check the open rebake PR against live/.test(watch));
-  const step = watch.slice(report, watch.indexOf('- name: Check the open rebake PR against live'));
+  const close = watch.indexOf('- name: Close the server settings issue once the bundle records them');
+  const step = watch.slice(report, close);
   check('the issue is one the bot opened', step.includes('bot="github-actions[bot]"') && step.includes('creator=${bot}') && step.includes('.user.login == \\"${bot}\\"'));
   check('the posts carry their author, and only the bot\'s count', (step.match(/\{author: \.user\.login, body: \.body\}/g) ?? []).length === 2
     && step.includes('node scripts/server-settings-notice.mjs server-settings-notice.md "$posts" "$bot"'));
+  const closeStep = watch.slice(close, watch.indexOf('- name: Check the open rebake PR against live'));
+  check('the close step comes after the report, on every run, before the PR check swaps the bundle',
+    close > report && close < watch.indexOf('- name: Check the open rebake PR against live') && !/^ {8}if:/m.test(closeStep));
+  check('it closes only when the script leaves nothing, and a failure stops only this step',
+    closeStep.includes('continue-on-error: true') && closeStep.includes('set -o pipefail')
+    && /left=\$\(node scripts\/server-settings-recorded\.mjs "\$posts" "\$bot" src\/cc-template-data\.json\)\n {10}if \[ -n "\$left" \]; then[\s\S]*?exit 0\n {10}fi\n {10}gh issue close "\$num"/.test(closeStep));
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
