@@ -75,6 +75,8 @@ const long = newParagraphLines([{ text: `${'word '.repeat(60)}\n\n\`\`\`code\`\`
 check('a long paragraph is cut to 160 characters', long.length === 4 + 160 && long.endsWith('…'), String(long.length));
 const fenced = newParagraphLines([{ text: 'a\n  ```js\nx\n```  b', tools: [] }])[2];
 check('whitespace collapsed and no run of three backticks left', fenced === "    a '''js x ''' b", fenced);
+const dashed = newParagraphLines([{ text: 'one \u2014 two, 1\u20132', tools: [] }])[2];
+check('a hyphen for each en or em dash', dashed === '    one - two, 1-2', dashed);
 const two = newParagraphLines([{ text: 'x', tools: ['Edit'] }, { text: 'y', tools: ['Bash', 'Edit'] }]);
 check('two marked paragraphs: each tool named once', two[two.length - 1].startsWith('  - **Check the marked paragraphs:** they name `Edit` and `Bash`.'), two[two.length - 1]);
 

@@ -875,9 +875,14 @@ export function newParagraphsOf(prev, now, key, { promptParagraphs, paragraphHas
     .map((p) => ({ text: p, tools: toolNames.filter((name) => namesTool(p, name)) }));
 }
 
-/** One line of a paragraph for a list: whitespace collapsed, at most 160 characters, no run of three backticks. */
+/**
+ * One line of a paragraph for a list: whitespace collapsed, at most 160
+ * characters, no run of three backticks, and a hyphen for each en or em dash.
+ * The repo's public-text check counts dashes in a PR's description, and a
+ * failed check keeps the rebake PR from merging.
+ */
 function paragraphExcerpt(text) {
-  const flat = text.replace(/\s+/g, ' ').trim().replace(/`{3,}/g, "'''");
+  const flat = text.replace(/\s+/g, ' ').trim().replace(/`{3,}/g, "'''").replace(/[\u2013\u2014]/g, '-');
   return flat.length > 160 ? `${flat.slice(0, 159)}…` : flat;
 }
 

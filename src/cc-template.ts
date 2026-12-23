@@ -276,7 +276,8 @@ export const CREDENTIAL_MEMORY_RULE = 'Never save a password, token or key; save
 export function withCredentialMemoryRule(prompt: string): string {
   const section = SAVING_SECTION.exec(prompt);
   if (!section || prompt.includes(CREDENTIAL_MEMORY_RULE)) return prompt;
-  const next = prompt.indexOf('\n# ', section.index + section[0].length);
+  // From the line break that ends the heading: it also starts the next one when the section is empty.
+  const next = prompt.indexOf('\n# ', section.index + section[0].length - 1);
   const end = next === -1 ? prompt.length : next;
   const body = prompt.slice(0, end).replace(/\s+$/, '');
   return `${body}\n\n${CREDENTIAL_MEMORY_RULE}${next === -1 ? '' : '\n'}${prompt.slice(end)}`;
@@ -296,7 +297,8 @@ export function withCredentialMemoryRule(prompt: string): string {
 export function withoutMemorySection(prompt: string): string {
   const start = prompt.indexOf(MEMORY_HEADING);
   if (start === -1) return prompt;
-  const next = prompt.indexOf('\n# ', start + MEMORY_HEADING.length);
+  // From the line break that ends the heading: it also starts the next one when the section is empty.
+  const next = prompt.indexOf('\n# ', start + MEMORY_HEADING.length - 1);
   if (next === -1) return prompt.slice(0, start).replace(/\s+$/, '');
   return prompt.slice(0, start) + prompt.slice(next);
 }
