@@ -12,7 +12,7 @@ function check(label, cond, detail) {
 const START = "The Edit tool's description says you must Read a file before editing it.";
 const NOTE = `${START} That no longer holds for files inside the working directory: Edit works there without a prior Read. When you already know the exact text to replace, for example from grep or cat output, edit directly.`;
 const BEFORE = 'This does not override the need for confirmation on risky or destructive actions.';
-const AFTER = '# Memory, notes and feedback\nThis adds to the Memory section.';
+const AFTER = '# Context management\nWhen the conversation grows long, it is summarized.';
 const sample = `# Doing tasks\n${BEFORE}\n\n${NOTE}\n\n${AFTER}`;
 const without = `# Doing tasks\n${BEFORE}\n\n${AFTER}`;
 
