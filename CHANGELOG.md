@@ -16,6 +16,9 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [6.34.2] - 2026-12-23
 
+- **Claude Code's memory instructions no longer go to other clients.** Most bundled prompts have a `# Memory` section that tells the model to save notes to a Claude Code directory with Claude Code's Write tool. A client other than Claude Code has neither, so dario leaves that section out of the requests it rebuilds. Memory instructions in the client's own system prompt go out as written. Fable 5.2's separate section on what to save stays, and now says never to save a password, token or key.
+- **The rule to confirm first wins over "state your concern and do the work".** The Opus 5, Fable 5.1 and Sonnet 5.5 prompts hold both. For those, dario adds a sentence saying that an action that is hard to reverse or outward-facing still waits for confirmation.
+
 - **Claude Code 2.1.357 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.356.
 - **The bundled template is labelled Claude Code 2.1.357.** It was labelled 2.1.356. Its `user-agent` value is `claude-cli/2.1.357 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.354, the release `dario doctor` and proxy startup name when they use the bundle.
 
