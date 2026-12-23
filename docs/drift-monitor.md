@@ -391,8 +391,9 @@ and not from the `--check` log:
   which prefers a fresh live capture, sets some headers itself and manages some
   beta flags per request.
   Under each prompt that changed, the list shows the paragraphs it adds to the
-  prompt the bundle held, one line each, whether or not a capture brought them
-  before: a paragraph that comes back is new to requests. A paragraph that names
+  prompt the bundle held, one line each with a hyphen for each en or em dash,
+  whether or not a capture brought them before: a paragraph that comes back is
+  new to requests. A paragraph that names
   one of the bundled tools ("the Edit tool", or a tool name in backticks) is
   marked, with a note to check it. dario sends these prompts to clients that
   run their own tools, and text about Claude Code's tools may not hold for them.

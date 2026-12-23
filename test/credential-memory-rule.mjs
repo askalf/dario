@@ -47,6 +47,7 @@ check('empty string is safe', withCredentialMemoryRule('') === '');
 // Fable 5.2 has a second section on what to save. It stays when `# Memory` goes, so it needs the rule.
 const NOTES = '# Memory, notes and feedback\nThis adds to the Memory section. Save only what is durable.';
 check('the notes and feedback section gets the rule', withCredentialMemoryRule(`intro\n${NOTES}${NEXT}`) === `intro\n${NOTES}\n\n${CREDENTIAL_MEMORY_RULE}${NEXT}`);
+check('an empty section gets the rule, not the section after it', withCredentialMemoryRule('intro\n# Memory\n# Context\ntext') === `intro\n# Memory\n\n${CREDENTIAL_MEMORY_RULE}\n\n# Context\ntext`);
 check('a heading that only starts like a memory section is not one', withCredentialMemoryRule(`intro\n# Memory limits\ntext${NEXT}`) === `intro\n# Memory limits\ntext${NEXT}`);
 check('outbound: the memory section goes, the notes section stays with the rule',
   outboundSystemPrompt(`intro\n${MEM}\n\n${NOTES}${NEXT}`) === `intro\n${NOTES}\n\n${CREDENTIAL_MEMORY_RULE}${NEXT}`);

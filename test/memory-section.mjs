@@ -20,6 +20,7 @@ const without = `intro\n\n${BEFORE}\n\n${AFTER}`;
 check('the section is removed, nothing else', withoutMemorySection(sample) === without, withoutMemorySection(sample));
 check('a second pass changes nothing', withoutMemorySection(without) === without);
 check('a section that ends the prompt is removed with the blank lines before it', withoutMemorySection(`intro\n\n${BEFORE}\n\n${MEM}\n`) === `intro\n\n${BEFORE}`);
+check('an empty section goes without the section after it', withoutMemorySection('intro\n# Memory\n# Context\ntext') === 'intro\n# Context\ntext', withoutMemorySection('intro\n# Memory\n# Context\ntext'));
 const notes = 'intro\n\n# Memory, notes and feedback\nThis adds to the Memory section.';
 check('a heading that only starts with Memory is left alone', withoutMemorySection(notes) === notes);
 check('a prompt without the section is returned unchanged', withoutMemorySection('One.\n\nTwo.') === 'One.\n\nTwo.');
