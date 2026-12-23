@@ -14,11 +14,20 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
-## [6.34.2] - 2026-12-22
+## [6.34.1] - 2026-12-23
 
 - **The bundled template holds a system prompt for Opus 5.6.** It is 6781 characters, and requests for Opus 5.6 models built from the bundled template carry it in place of the Opus 5 prompt.
 - **The bundled template holds a system prompt for Sonnet 5.6.** It is 7953 characters, and requests for Sonnet 5.6 models built from the bundled template carry it in place of the Sonnet 5 prompt.
 - **The bundle's `_serverSettingNames`, `_serverSettings`, `_variantParagraphHashes` and `_variantShapeHashes` fields differ** in a way these notes do not break down.
+- **Claude Code's memory instructions no longer go to other clients.** Every bundled prompt but Sonnet 5's has a `# Memory` section that tells the model to save notes to a Claude Code directory with Claude Code's Write tool. A client other than Claude Code has neither, so dario now leaves that section out of the requests it rebuilds. Memory instructions in the client's own system prompt go out as written.
+- **The rule to confirm first wins over "state your concern and do the work".** The Opus 5, Fable 5.1, Sonnet 5.5 and Sonnet 5.6 prompts hold both. For those, dario adds a sentence saying that an action that is hard to reverse or outward-facing still waits for confirmation.
+
+## [6.34.0] - 2026-12-22
+
+- **Opus 5, Fable 5 and the 5.5 and 5.6 models carry `fallback-credit-2026-06-01` again.** Claude Code sends that beta once more on Fable 5, 5.1 and 5.2, Opus 5, 5.5 and 5.6, and Sonnet 5.5 and 5.6, so dario's `anthropic-beta` header for them does too (#2196).
+
+- **Claude Code 2.1.356 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.353.
+- **The bundled template is labelled Claude Code 2.1.356.** It was labelled 2.1.354. Its `user-agent` value is `claude-cli/2.1.356 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.354, the release `dario doctor` and proxy startup name when they use the bundle.
 
 - **Claude Opus 5.6 and Claude Sonnet 5.6 are priced, and `opus` and `sonnet` name them offline.** The live catalog already listed both, so requests for them were served, but dario had no price for either and costed them at the Sonnet 4.6 rate ($3 / $15 per million tokens in / out). `dario usage`, `/analytics`, the ledger and key budgets now use the published prices: $4 / $20 with $0.20 cache reads for Opus 5.6, $2 / $10 with $0.10 cache reads for Sonnet 5.6. The bundled model list and the static aliases, used until the live catalog answers and by `--model=opus` / `--model=sonnet` at startup, now start at 5.6 for both families, and `dario accounts check` probes Opus 5.6 and Sonnet 5.6 by default. The template watcher now captures each model for a system prompt of its own; until a rebake stores one, they get the Opus 5 and Sonnet 5 prompts, as before.
 - **Tools and images work on `/v1/chat/completions` when a Claude model answers.** The request translation copied the message text only: function tools were left out without a word, so an agent's model could not call any, and a tool result or an `image_url` part was a 400. Function tools (`strict` included), `tool_choice`, `parallel_tool_calls`, tool calls in the history, tool results and images now go to the model, and its calls come back as `tool_calls` with `finish_reason: "tool_calls"`, streamed and buffered. The tools go out as the client defined them in every tool mode. `developer` messages join the system prompt. `prompt_tokens` counts the cached prompt, with `prompt_tokens_details.cached_tokens` beside it, and a stream that asks for `stream_options.include_usage` reports usage.
