@@ -19,6 +19,10 @@ name: SDK drift watch
 # page or churn the issue. A genuine crash (exit 1 with NO valid JSON report)
 # still fails the run so it surfaces red rather than as a false drift issue.
 #
+# It also runs when a push to master changes the bundle, so the issue closes
+# when the bundle catches up with npm and not on the next daily run, which
+# GitHub starts hours late.
+#
 # Metadata-only: no `npm ci`, no build. check-sdk-drift.mjs imports only
 # node builtins, reads src/cc-template-data.json directly, and shells out to
 # `npm view`.
@@ -26,6 +30,10 @@ name: SDK drift watch
 on:
   schedule:
     - cron: '17 6 * * *'   # daily 06:17 UTC, offset from the other watchers
+  push:
+    branches: [master]
+    paths:
+      - src/cc-template-data.json
   workflow_dispatch:
 
 permissions:
@@ -99,7 +107,7 @@ jobs:
             cat sdk-drift.json
             echo '```'
             echo ""
-            echo "This is a **metadata-only early signal** — it does not auto-patch. If the drift is real, fold the new pins into the next template rebake / release. If it's noise (e.g. a pre-release SDK bump dario intentionally doesn't track yet), close this issue; it reopens only if drift is still present on the next daily run."
+            echo "This is a **metadata-only early signal** — it does not auto-patch. If the drift is real, fold the new pins into the next template rebake / release. If it's noise (e.g. a pre-release SDK bump dario intentionally doesn't track yet), close this issue; it reopens only if drift is still present on the next run."
           } > issue-body.md
 
       # One issue under sdk-drift, refreshed with the day's report while the drift lasts, closed on
