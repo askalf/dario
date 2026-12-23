@@ -1,1 +1,0 @@
-- **Opus 5, Fable 5 and the 5.5 and 5.6 models carry `fallback-credit-2026-06-01` again.** Claude Code sends that beta once more on Fable 5, 5.1 and 5.2, Opus 5, 5.5 and 5.6, and Sonnet 5.5 and 5.6, so dario's `anthropic-beta` header for them does too (#2196).
