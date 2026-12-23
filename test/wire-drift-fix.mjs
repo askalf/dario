@@ -60,7 +60,19 @@ check('a later addition extends the table without touching this replay',
 check('the input is not mutated', BEFORE.sonnet.length === 1 && BEFORE.haiku.length === 4);
 check('betaForModel reproduces the sonnet-5 capture', betaForModel(OPUS, 'claude-sonnet-5') === SONNET);
 check('betaForModel reproduces the haiku-4-5 capture', betaForModel(OPUS, 'claude-haiku-4-5') === HAIKU);
-check('opus and fable keep the flag', betaForModel(OPUS, 'claude-opus-5') === OPUS && betaForModel(OPUS, 'claude-fable-5') === OPUS);
+check('opus and fable keep the flag', ['claude-opus-4-8', 'claude-opus-5', 'claude-fable-5'].every((m) => betaForModel(OPUS, m).startsWith(OPUS)));
+
+console.log('\n=== Claude Code stops sending fallback-credit again ===');
+{
+  // betaForModel adds this flag itself; it is not in the base. The fix must reach it all the same.
+  const credited = ['claude-opus-5', 'claude-fable-5'];
+  const report = { ccVersion: '2.1.400', findings: credited.map((m) => finding(m, OPUS, betaForModel(OPUS, m, false, AFTER_292))) };
+  const dropped = planWireDriftFix(report, AFTER_292);
+  check('it is fixable', dropped.fixable === true);
+  const table = applyAdditions(AFTER_292, dropped.additions);
+  check('with the additions, both models get the base set', credited.every((m) => betaForModel(OPUS, m, false, table) === OPUS));
+}
+
 check('the changelog bullet names the version and the flag',
   changelogBullet(plan.additions, '2.1.292').includes('Claude Code 2.1.292') && changelogBullet(plan.additions, '2.1.292').includes(INLINE));
 
