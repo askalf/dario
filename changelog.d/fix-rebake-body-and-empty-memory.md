@@ -1,1 +1,0 @@
-- **An empty `# Memory` section no longer takes the next section with it.** When dario leaves that section out of a prompt, it now stops at the next heading even if the two headings are on consecutive lines. No bundled prompt has such a section today.

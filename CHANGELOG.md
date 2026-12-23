@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.34.4] - 2026-12-23
+
+- **An empty `# Memory` section no longer takes the next section with it.** When dario leaves that section out of a prompt, it now stops at the next heading even if the two headings are on consecutive lines. No bundled prompt has such a section today.
+
 ## [6.34.3] - 2026-12-23
 
 - **The bundled template holds a system prompt for Opus 5.6.** It is 6781 characters, and requests for Opus 5.6 models built from the bundled template carry it in place of the Opus 5 prompt.
