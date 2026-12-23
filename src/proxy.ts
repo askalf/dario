@@ -587,13 +587,20 @@ function filterBillableBetas(betas: string): string {
  * returns 200 with `stop_reason: "refusal"` and empty content, while the
  * same request on opus/sonnet answers normally. CC 2.1.220 extended it to
  * opus-5; CC 2.1.282 stopped sending it on EVERY family (wire-drift live
- * capture 2026-09-25: opus-5 and fable-5 now equal the opus-4-8 base), so
- * betaForModel adds it for no family. Kept exported: drift-report.mjs still
- * treats it as model-conditional, so a capture that carries it again reads
- * as a transform change, not base drift.
+ * capture 2026-09-25). On 2026-12-22 CC sends it again, on the models of
+ * FALLBACK_CREDIT_MODELS. drift-report.mjs treats it as model-conditional, so
+ * it never reads as base drift.
  * Exported for tests.
  */
 export const FABLE_FALLBACK_CREDIT_BETA = 'fallback-credit-2026-06-01';
+
+/**
+ * The models CC sends that flag on, from captures of CC 2.1.356 on 2026-12-22:
+ * fable-5 / 5-1 / 5-2, opus-5 / 5-5 / 5-6 and sonnet-5-5 / 5-6 carry it;
+ * opus-4-8, sonnet-5, haiku-4-5 and haiku-5-5 do not. A later Opus 5.x or Fable
+ * matches too, which is a guess until it is captured.
+ */
+const FALLBACK_CREDIT_MODELS = /fable|opus-5(?!\d)|sonnet-5-[56](?!\d)/;
 
 /**
  * Marks the request the family fallback sends again through dario's own front
@@ -707,6 +714,13 @@ function insertBetaAfter(flags: string[], flag: string, anchor: string): string[
   return i < 0 ? [...flags, flag] : [...flags.slice(0, i + 1), flag, ...flags.slice(i + 1)];
 }
 
+/** As insertBetaAfter, but places `flag` immediately BEFORE the first `anchor`. */
+function insertBetaBefore(flags: string[], flag: string, anchor: string): string[] {
+  if (flags.includes(flag)) return flags;
+  const i = flags.indexOf(anchor);
+  return i < 0 ? [...flags, flag] : [...flags.slice(0, i), flag, ...flags.slice(i)];
+}
+
 /**
  * Move an already-present `flag` to immediately before the first `anchor`.
  * No-op when either is absent. Used for haiku, where CC emits
@@ -787,10 +801,10 @@ export function withAdvisorToolBeta(beta: string, tools: unknown): string {
  * it, ORDER included:
  *
  *   opus-4-8    = base                                    (unchanged)
- *   opus-5      = base                                    (CC 2.1.282 dropped
- *                 fallback-credit-2026-06-01, which 2.1.220 to 2.1.281 inserted
- *                 before afk-mode; wire-drift live capture 2026-09-25)
- *   fable-5     = base                                    (same drop as opus-5)
+ *   opus-5      = base + fallback-credit-2026-06-01 at the tail, or before
+ *                 afk-mode when the base has it
+ *   fable-5     = the same as opus-5; FALLBACK_CREDIT_MODELS lists every model
+ *                 that gets the flag
  *   sonnet-5    = base                                    (== opus — wire-drift
  *                 live capture, CC 2.1.204: mid-conversation-system included)
  *                 CC 2.1.265 does NOT send mid-conversation-tool-changes here,
@@ -824,25 +838,34 @@ export function withAdvisorToolBeta(beta: string, tools: unknown): string {
  * position adjustments keep the per-family order correct.
  *
  * The removals themselves are data: FAMILY_BETA_DROPS (src/beta-family-drops.ts),
- * which the wire-drift watcher extends when Claude Code stops sending a base
- * flag on a family. Order changes stay here.
+ * which the wire-drift watcher extends when Claude Code stops sending a flag on
+ * a family. They run after fallback-credit is added, so that covers it too.
+ * Order changes stay here. `drops` is a parameter so that tests can hold a fixed
+ * table while the watcher edits that one.
  */
-export function betaForModel(base: string, model: string | null | undefined, skipContext1m = false): string {
+export function betaForModel(
+  base: string,
+  model: string | null | undefined,
+  skipContext1m = false,
+  drops: Readonly<Record<string, readonly string[]>> = FAMILY_BETA_DROPS,
+): string {
   const m = (model ?? '').toLowerCase();
   let flags = base.split(',').map((s) => s.trim()).filter(Boolean);
+
+  if (FALLBACK_CREDIT_MODELS.test(m)) {
+    flags = insertBetaBefore(flags, FABLE_FALLBACK_CREDIT_BETA, AFK_MODE_BETA);
+  }
 
   // Every family key the model id contains contributes its removals: `sonnet`
   // reaches the whole Sonnet line (only sonnet-5 is captured, and the sonnet-4
   // line has never carried a flag sonnet-5 lacks), `sonnet-4` adds the
   // mid-conversation-system drop that Sonnet 5 does not take.
-  const drop = new Set(Object.entries(FAMILY_BETA_DROPS).filter(([key]) => m.includes(key)).flatMap(([, flags]) => flags));
+  const drop = new Set(Object.entries(drops).filter(([key]) => m.includes(key)).flatMap(([, flags]) => flags));
   flags = flags.filter((f) => !drop.has(f));
   if (m.includes('haiku')) {
     flags = moveBetaBefore(flags, CLAUDE_CODE_BETA, ADVISOR_TOOL_BETA);
   }
-  // opus, fable + unknown families keep the base set unchanged. fable-5 and
-  // opus-5 carried fallback-credit-2026-06-01 from CC 2.1.220 to 2.1.281; CC
-  // 2.1.282 sends neither with it (wire-drift capture 2026-09-25).
+  // opus-4-x + unknown families keep the base set unchanged.
 
   if (/\[1m\]$/.test(m) && !skipContext1m) {
     flags = insertBetaAfter(flags, CONTEXT_1M_BETA, CLAUDE_CODE_BETA);
@@ -7398,7 +7421,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // skip context-1m entirely (dario#36).
         const acctKey = accountKeyNow();
         const skipContext1m = context1mUnavailable.has(acctKey);
-        // Model-conditional betas (fable fallback-credit; [1m] context-1m),
+        // Model-conditional betas (fallback-credit; [1m] context-1m),
         // mirroring real CC — see betaForModel. betaWithoutContext1m still
         // strips a base-set context-1m for legacy bundles that carry it.
         beta = betaForModel(skipContext1m ? betaWithoutContext1m : betaBase, requestModel, skipContext1m);

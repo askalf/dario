@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// betaForModel: the retired fable/opus-5 `fallback-credit-2026-06-01` beta.
+// betaForModel: the `fallback-credit-2026-06-01` beta, sent on some models only.
 //
 // Live captures (2026-06-09, CC v2.1.170): real CC appends
 // `fallback-credit-2026-06-01` to the anthropic-beta set on FABLE requests
@@ -9,10 +9,12 @@
 // while opus/sonnet answer normally (isolated on the live proxy 2026-06-09).
 // CC 2.1.220 extended it to opus-5. CC 2.1.282 stopped sending it on every
 // family (wire-drift live capture 2026-09-25: opus-5 and fable-5 == the
-// opus-4-8 base), so dario mirrors CC and adds it for no family. A base
-// that already carries it is passed through untouched.
+// opus-4-8 base). Captures of 2026-12-22 (CC 2.1.354 to 2.1.356) have it back,
+// on the models listed below. A base that already carries it is passed through
+// untouched.
 
-import { betaForModel, FABLE_FALLBACK_CREDIT_BETA, CONTEXT_1M_BETA, MID_CONVERSATION_SYSTEM_BETA, EFFORT_BETA, CLAUDE_CODE_BETA, stripContext1mTag } from '../dist/proxy.js';
+import { betaForModel } from './helpers/beta-drops.mjs';
+import { FABLE_FALLBACK_CREDIT_BETA, CONTEXT_1M_BETA, MID_CONVERSATION_SYSTEM_BETA, EFFORT_BETA, CLAUDE_CODE_BETA, stripContext1mTag } from '../dist/proxy.js';
 import { buildCCRequest } from '../dist/cc-template.js';
 
 let pass = 0;
@@ -24,28 +26,30 @@ function check(name, cond) {
 
 const BASE = 'claude-code-20250219,context-1m-2025-08-07,effort-2025-11-24';
 
-console.log('\n=== betaForModel: fable gets no fallback-credit beta (CC 2.1.282) ===');
-check('fable full id → base unchanged',
-  betaForModel(BASE, 'claude-fable-5') === BASE);
-check('fable [1m] id → base unchanged',
-  betaForModel(BASE, 'claude-fable-5[1m]') === BASE);
-check('uppercase model → base unchanged',
-  betaForModel(BASE, 'CLAUDE-FABLE-5') === BASE);
+console.log('\n=== betaForModel: fable gets the fallback-credit beta (captures of 2026-12-22) ===');
+const WITH_CREDIT = `${BASE},${FABLE_FALLBACK_CREDIT_BETA}`;
+check('fable full id → appended',
+  betaForModel(BASE, 'claude-fable-5') === WITH_CREDIT);
+check('fable [1m] id → appended',
+  betaForModel(BASE, 'claude-fable-5[1m]') === WITH_CREDIT);
+check('uppercase model → appended',
+  betaForModel(BASE, 'CLAUDE-FABLE-5') === WITH_CREDIT);
 check('already present → unchanged (no dup)',
   betaForModel(`${BASE},${FABLE_FALLBACK_CREDIT_BETA}`, 'claude-fable-5') === `${BASE},${FABLE_FALLBACK_CREDIT_BETA}`);
-check('empty base + fable → empty',
-  betaForModel('', 'claude-fable-5') === '');
+check('empty base + fable → the flag alone',
+  betaForModel('', 'claude-fable-5') === FABLE_FALLBACK_CREDIT_BETA);
 
-console.log('\n=== betaForModel: fallback-credit is added for no family ===');
+console.log('\n=== betaForModel: which models carry fallback-credit (CC 2.1.356 captures) ===');
+for (const m of ['claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6', 'claude-fable-5-1', 'claude-fable-5-2',
+  'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-opus-5[1m]', 'claude-opus-5-20260724']) {
+  check(`${m} → carries it`, betaForModel(BASE, m) === WITH_CREDIT);
+}
+for (const m of ['claude-sonnet-5', 'claude-sonnet-5-20260630', 'claude-haiku-5-5', 'claude-opus-4-5']) {
+  check(`${m} → does not`, !betaForModel(BASE, m).includes(FABLE_FALLBACK_CREDIT_BETA));
+}
 // BASE carries no mid-conversation-system, so the per-model omissions below
 // are no-ops here EXCEPT effort-2025-11-24 for haiku (which BASE does carry).
 check('opus-4-8 → no fallback-credit',   !betaForModel(BASE, 'claude-opus-4-8').includes(FABLE_FALLBACK_CREDIT_BETA));
-// Opus 5 carried it from CC 2.1.220 (2026-07-25) to 2.1.281; 2.1.282 dropped it
-// together with fable's.
-check('opus-5 → no fallback-credit (CC 2.1.282)',
-  betaForModel(BASE, 'claude-opus-5') === BASE);
-check('opus-5[1m] → no fallback-credit either',
-  !betaForModel(BASE, 'claude-opus-5[1m]').includes(FABLE_FALLBACK_CREDIT_BETA));
 check('opus-5 is not double-inserted',
   betaForModel(`${BASE},${FABLE_FALLBACK_CREDIT_BETA}`, 'claude-opus-5') === `${BASE},${FABLE_FALLBACK_CREDIT_BETA}`);
 check('sonnet → no fallback-credit', !betaForModel(BASE, 'claude-sonnet-4-6').includes(FABLE_FALLBACK_CREDIT_BETA));
@@ -58,7 +62,8 @@ console.log('\n=== betaForModel — per-model transforms (CC live wire) ===');
 // Sonnet 4.6 (CC 2.1.201, live capture #667) drops mid-conversation-system;
 // Sonnet 5 keeps it — CC 2.1.204 wire-drift capture shows sonnet-5 == opus.
 // Haiku drops mid-conversation-system + effort + afk-mode AND emits
-// claude-code-20250219 in position 5 (before advisor-tool), not first. Fable == opus.
+// claude-code-20250219 in position 5 (before advisor-tool), not first. Fable == opus
+// plus fallback-credit before afk-mode.
 {
   const FULL = 'claude-code-20250219,interleaved-thinking-2025-05-14,mid-conversation-system-2026-04-07,advisor-tool-2026-03-01,effort-2025-11-24,afk-mode-2026-01-31';
   const sonnet46Out = betaForModel(FULL, 'claude-sonnet-4-6');
@@ -71,8 +76,8 @@ console.log('\n=== betaForModel — per-model transforms (CC live wire) ===');
   check('haiku → drops effort', !haikuOut.includes(EFFORT_BETA));
   check('haiku → drops afk-mode', !haikuOut.includes('afk-mode-2026-01-31'));
   check('opus → keeps everything', betaForModel(FULL, 'claude-opus-4-8') === FULL);
-  check('fable → base unchanged (CC 2.1.282)',
-    betaForModel(FULL, 'claude-fable-5') === FULL);
+  check('fable → fallback-credit goes before afk-mode',
+    betaForModel(FULL, 'claude-fable-5') === FULL.replace('afk-mode-2026-01-31', `${FABLE_FALLBACK_CREDIT_BETA},afk-mode-2026-01-31`));
   check('haiku → claude-code-20250219 moved to position 5 (before advisor-tool)',
     haikuOut === 'interleaved-thinking-2025-05-14,claude-code-20250219,advisor-tool-2026-03-01');
 }
@@ -86,12 +91,12 @@ console.log('\n=== betaForModel — context-1m rides on [1m] requests at positio
     betaForModel(LEAN, 'claude-sonnet-5[1m]') === `${CLAUDE_CODE_BETA},${CONTEXT_1M_BETA},effort-2025-11-24`);
   check('plain model → no context-1m',
     betaForModel(LEAN, 'claude-sonnet-5') === LEAN);
-  check('fable[1m] → context-1m at position 2, no fallback-credit',
-    betaForModel(LEAN, 'claude-fable-5[1m]') === `${CLAUDE_CODE_BETA},${CONTEXT_1M_BETA},effort-2025-11-24`);
+  check('fable[1m] → context-1m at position 2, fallback-credit at the tail',
+    betaForModel(LEAN, 'claude-fable-5[1m]') === `${CLAUDE_CODE_BETA},${CONTEXT_1M_BETA},effort-2025-11-24,${FABLE_FALLBACK_CREDIT_BETA}`);
   check('skipContext1m suppresses the [1m] insert (billing-cache fallback)',
     betaForModel(LEAN, 'claude-sonnet-5[1m]', true) === LEAN);
-  check('skipContext1m on fable[1m] → base unchanged',
-    betaForModel(LEAN, 'claude-fable-5[1m]', true) === LEAN);
+  check('skipContext1m on fable[1m] → fallback-credit only',
+    betaForModel(LEAN, 'claude-fable-5[1m]', true) === `${LEAN},${FABLE_FALLBACK_CREDIT_BETA}`);
   check('base already carrying context-1m → no dup / no move',
     betaForModel(`${LEAN},${CONTEXT_1M_BETA}`, 'claude-opus-4-7[1m]') === `${LEAN},${CONTEXT_1M_BETA}`);
 }
