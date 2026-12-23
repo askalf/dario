@@ -12,14 +12,14 @@ import { compareRelease, isRelease, parseRelease, replayToken } from './_cc-rele
  * Betas that `betaForModel()` (src/proxy.ts) appends to the base set per-request
  * based on the model — they are deliberately NOT part of the baked base set. A
  * live `--check` capture carries them depending on which model the capture used
- * (e.g. `context-1m` rides `[1m]` requests, `fallback-credit` rides fable), so
+ * (e.g. `context-1m` rides `[1m]` requests, `fallback-credit` rides opus-5 and fable), so
  * comparing them against the base would false-positive on every run forever
  * (issue #484). Excluded from the anthropic_beta drift comparison on both sides.
  * Keep in sync with CONTEXT_1M_BETA / FABLE_FALLBACK_CREDIT_BETA in src/proxy.ts.
  */
 export const MODEL_CONDITIONAL_BETAS = new Set([
   'context-1m-2025-08-07',      // CONTEXT_1M_BETA — appended for [1m]-labelled requests only
-  'fallback-credit-2026-06-01', // FABLE_FALLBACK_CREDIT_BETA — appended for fable requests only
+  'fallback-credit-2026-06-01', // FABLE_FALLBACK_CREDIT_BETA — appended for FALLBACK_CREDIT_MODELS only
 ]);
 
 /**
