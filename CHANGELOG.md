@@ -14,6 +14,12 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.34.3] - 2026-12-23
+
+- **The bundled template holds a system prompt for Opus 5.6.** It is 6781 characters, and requests for Opus 5.6 models built from the bundled template carry it in place of the Opus 5 prompt.
+- **The bundled template holds a system prompt for Sonnet 5.6.** It is 7953 characters, and requests for Sonnet 5.6 models built from the bundled template carry it in place of the Sonnet 5 prompt.
+- **The bundle's `_serverSettingNames`, `_serverSettings`, `_variantParagraphHashes` and `_variantShapeHashes` fields differ** in a way these notes do not break down.
+
 ## [6.34.2] - 2026-12-23
 
 - **Claude Code's memory instructions no longer go to other clients.** Most bundled prompts have a `# Memory` section that tells the model to save notes to a Claude Code directory with Claude Code's Write tool. A client other than Claude Code has neither, so dario leaves that section out of the requests it rebuilds. Memory instructions in the client's own system prompt go out as written. Fable 5.2's separate section on what to save stays, and now says never to save a password, token or key.
