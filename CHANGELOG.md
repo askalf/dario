@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.34.1] - 2026-12-23
+
+- **Claude Code 2.1.357 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.356.
+- **The bundled template is labelled Claude Code 2.1.357.** It was labelled 2.1.356. Its `user-agent` value is `claude-cli/2.1.357 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.354, the release `dario doctor` and proxy startup name when they use the bundle.
+
 ## [6.34.0] - 2026-12-22
 
 - **Opus 5, Fable 5 and the 5.5 and 5.6 models carry `fallback-credit-2026-06-01` again.** Claude Code sends that beta once more on Fable 5, 5.1 and 5.2, Opus 5, 5.5 and 5.6, and Sonnet 5.5 and 5.6, so dario's `anthropic-beta` header for them does too (#2196).
