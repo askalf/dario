@@ -194,8 +194,11 @@ try {
   check('the posts carry their author, and only the bot\'s count', (step.match(/\{author: \.user\.login, body: \.body\}/g) ?? []).length === 2
     && step.includes('node scripts/server-settings-notice.mjs server-settings-notice.md "$posts" "$bot"'));
   const closeStep = watch.slice(close, watch.indexOf('- name: Check the open rebake PR against live'));
-  check('the close step comes after the report, on every run, before the PR check swaps the bundle',
-    close > report && close < watch.indexOf('- name: Check the open rebake PR against live') && !/^ {8}if:/m.test(closeStep));
+  check('the close step comes after the report, before the PR check swaps the bundle',
+    close > report && close < watch.indexOf('- name: Check the open rebake PR against live'));
+  check('it runs only on master, whose bundle it reads', (closeStep.match(/^ {8}if:.*$/gm) ?? []).join() === "        if: github.ref == 'refs/heads/master'");
+  check('runs do not overlap, and a running one is not cancelled, so no post lands between a read and a close',
+    /\n    concurrency:\n      group: cc-drift-template-watch\n      cancel-in-progress: false\n    steps:\n/.test(watch));
   check('it closes only when the script leaves nothing, and a failure stops only this step',
     closeStep.includes('continue-on-error: true') && closeStep.includes('set -o pipefail')
     && /left=\$\(node scripts\/server-settings-recorded\.mjs "\$posts" "\$bot" src\/cc-template-data\.json\)\n {10}if \[ -n "\$left" \]; then[\s\S]*?exit 0\n {10}fi\n {10}gh issue close "\$num"/.test(closeStep));

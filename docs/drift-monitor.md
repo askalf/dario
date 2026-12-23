@@ -164,9 +164,11 @@ They are used three times:
   *Claude Code server settings dario has not seen* (label `cc-drift`). Each name
   is posted once: only the workflow's own issue and comments count as posted
   (`scripts/server-settings-notice.mjs`), so a comment from anyone else cannot
-  stop a notice. Two runs that overlap can post a name twice. A new name can
-  mean the server steers something it did not before. The next bake records
-  it, and the first watch run after that bake merges closes the issue
+  stop a notice. Watch runs do not overlap (one concurrency group, a running
+  one is never cancelled). A new name can mean the server steers something it
+  did not before. The next bake records it. A watch run on master closes the
+  issue once master's bundle records every name posted on it; while one is
+  missing, a name reported after the bake included, the issue stays open
   (`scripts/server-settings-recorded.mjs`).
 - **`dario doctor`** has a *Server settings* row. It reads the settings Claude
   Code fetched on the machine it runs on, from the newest entry of any

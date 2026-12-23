@@ -89,6 +89,12 @@ jobs:
     # and reads the seat pool directory.
     runs-on: [self-hosted, dario-build]
     timeout-minutes: 15
+    # One run at a time, and a running one is never cancelled. The server
+    # settings issue is read, posted to and closed by separate steps, so a run
+    # must not post to it between another run's read and close.
+    concurrency:
+      group: cc-drift-template-watch
+      cancel-in-progress: false
     steps:
       # A re-run keeps its run number, and the prompt shape counts below go from
       # one run number to the next. A re-run would take up a count that a later
@@ -322,7 +328,7 @@ jobs:
             echo ""
             cat "$new"
             echo ""
-            echo "Claude Code fetches these settings per model, and they can switch parts of its system prompt off, remove paragraphs, or add text, with no release. A new name can mean the server steers something it did not before. The next bake records the name in \`_serverSettingNames\`, so it is reported once, and the first watch run after that closes this issue. [Run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            echo "Claude Code fetches these settings per model, and they can switch parts of its system prompt off, remove paragraphs, or add text, with no release. A new name can mean the server steers something it did not before. The next bake records the name in \`_serverSettingNames\`, so it is reported once. The watch closes this issue once master's bundle records every name posted here. [Run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
           } > "$body"
           if [ -n "$num" ]; then
             gh issue comment "$num" --body-file "$body"
@@ -331,9 +337,11 @@ jobs:
           fi
 
       - name: Close the server settings issue once the bundle records them
-        # The bundle in the checkout is master's here. The issue stays open
-        # while it names a setting that bundle lacks, one this run posted
-        # included. A failed close does not stop the rebake steps.
+        # Only on master, so the bundle in the checkout is master's: a run
+        # dispatched on another branch reads a bundle that has not merged. The
+        # issue stays open while it names a setting that bundle lacks, one this
+        # run posted included. A failed close does not stop the rebake steps.
+        if: github.ref == 'refs/heads/master'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
