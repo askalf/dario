@@ -26,7 +26,7 @@ const backend = (baseUrl, provider = 'openai') => ({ provider, name: 'x', apiKey
 
 check('every recognised prefix routes where it did', () => {
   const routes = {
-    openai: 'openai', openrouter: 'openai', groq: 'openai', minimax: 'openai', aimlapi: 'openai', compat: 'openai', local: 'openai',
+    openai: 'openai', openrouter: 'openai', groq: 'openai', minimax: 'openai', aimlapi: 'openai', bf16: 'openai', compat: 'openai', local: 'openai',
     codex: 'codex', chatgpt: 'codex', claude: 'claude', anthropic: 'claude',
   };
   for (const [prefix, provider] of Object.entries(routes)) {
@@ -48,6 +48,7 @@ check('dario backend add saves the same default base URL per name', () => {
     openai: OPENAI, OpenAI: OPENAI, minimax: 'https://api.minimax.io/v1', MiniMax: 'https://api.minimax.io/v1',
     'minimax-cn': 'https://api.minimax.cn/v1', 'MINIMAX-CN': 'https://api.minimax.cn/v1',
     aimlapi: 'https://api.aimlapi.com/v1', AIMLAPI: 'https://api.aimlapi.com/v1',
+    bf16: 'https://api.bf16.ai/v1', BF16: 'https://api.bf16.ai/v1',
     groq: OPENAI, openrouter: OPENAI, compat: OPENAI, local: OPENAI, codex: OPENAI, claude: OPENAI, 'my-gateway': OPENAI,
   };
   for (const [name, url] of Object.entries(urls)) assert.equal(defaultBackendBaseUrl(name), url, name);
@@ -104,6 +105,7 @@ check('dario backend add without a name prints the same usage', () => {
     '    dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1',
     '    dario backend add minimax --key=<api-key>  (global; minimax-cn for China)',
     '    dario backend add aimlapi --key=<api-key>  (AI/ML API, https://api.aimlapi.com/v1)',
+    '    dario backend add bf16 --key=<api-key>  (bf16.ai, https://api.bf16.ai/v1)',
     '',
     '',
   ].join('\n'));

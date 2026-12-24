@@ -88,6 +88,11 @@ export const BACKEND_PRESETS: readonly BackendPreset[] = [
     baseUrl: 'https://api.aimlapi.com/v1',
     example: 'dario backend add aimlapi --key=<api-key>  (AI/ML API, https://api.aimlapi.com/v1)',
   },
+  {
+    name: 'bf16',
+    baseUrl: 'https://api.bf16.ai/v1',
+    example: 'dario backend add bf16 --key=<api-key>  (bf16.ai, https://api.bf16.ai/v1)',
+  },
 ];
 
 /** Prefixes that are not compatible-backend presets: the Claude pool and the Codex engine. */

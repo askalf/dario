@@ -44,6 +44,17 @@ assert(router?.provider === 'openai' && router.model === 'meta-llama/llama-3.1-7
 const aiml = parseProviderPrefix('aimlapi:openai/gpt-5-mini');
 assert(aiml?.provider === 'openai' && aiml.model === 'openai/gpt-5-mini', 'aimlapi:vendor/model → openai backend / slash preserved');
 
+const bf16Auto = parseProviderPrefix('bf16:bf16/auto');
+assert(bf16Auto?.provider === 'openai' && bf16Auto.model === 'bf16/auto', 'bf16:bf16/auto -> openai backend / slash preserved');
+
+const bf16Coding = parseProviderPrefix('bf16:bf16/auto:coding');
+assert(bf16Coding?.provider === 'openai' && bf16Coding.model === 'bf16/auto:coding', 'bf16:bf16/auto:coding -> openai backend / inner colon preserved');
+
+const bf16Model = parseProviderPrefix('bf16:deepseek/deepseek-v4.1-flash-uncensored');
+assert(bf16Model?.provider === 'openai' && bf16Model.model === 'deepseek/deepseek-v4.1-flash-uncensored', 'bf16:vendor/model -> openai backend / slash preserved');
+
+assert(parseProviderPrefix('bf16/auto:coding') === null, 'unprefixed bf16/auto:coding -> null');
+
 // Bare names — no prefix, must return null
 assert(parseProviderPrefix('gpt-4o') === null, 'bare gpt-4o → null');
 assert(parseProviderPrefix('claude-opus-4-6') === null, 'bare claude-opus-4-6 → null');

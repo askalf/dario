@@ -91,6 +91,28 @@ not publish a fixed AI/ML API catalog in `/v1/models`. This API-key route
 supports Chat Completions, not Messages.
 See the [AI/ML API docs](https://docs.aimlapi.com/).
 
+## bf16.ai API-key backend
+
+`dario backend add bf16 --key=<api-key>` uses `https://api.bf16.ai/v1`
+(keys at https://bf16.ai/docs/api-keys); `--base-url` still wins. The proxy
+uses one compatible backend: running the add command again under the same
+name overwrites the saved key and URL, and adding it under another name next
+to an existing backend leaves which of them the proxy picks unspecified, so
+remove the other backend (`dario backend remove <name>`) first.
+Restart the proxy after changing its backend. With no subscription account,
+start it with `dario proxy --no-claude-auth`.
+
+Model IDs are bf16.ai's own IDs from `GET https://api.bf16.ai/v1/models`, sent
+with the `bf16:` prefix, for example `bf16:bf16/auto`, `bf16:bf16/auto:coding`,
+or `bf16:deepseek/deepseek-v4.1-flash-uncensored`. The prefix only sends the
+request to the configured compatible backend; it does not select the bf16.ai
+host, so it reaches bf16.ai only when that is the configured backend. dario
+removes the leading `bf16:` from `model` (keeping any later `:` in the model
+ID) and forwards the other fields, including `tools` and `stream`, as sent.
+dario does not publish a fixed bf16.ai catalog in `/v1/models`. This API-key
+route supports Chat Completions, not Messages.
+See the [bf16.ai API keys guide](https://bf16.ai/docs/api-keys).
+
 ---
 
 [← README](../README.md) · [all reference docs](../README.md#reference)
