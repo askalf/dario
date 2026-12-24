@@ -14,6 +14,11 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.34.5] - 2026-12-24
+
+- **Claude Code 2.1.358 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.357.
+- **The bundled template is labelled Claude Code 2.1.358.** It was labelled 2.1.357. Its `user-agent` value is `claude-cli/2.1.358 (external, sdk-cli)`. Its contents are still the ones captured on Claude Code 2.1.357, the release `dario doctor` and proxy startup name when they use the bundle.
+
 ## [6.34.4] - 2026-12-23
 
 - **An empty `# Memory` section no longer takes the next section with it.** When dario leaves that section out of a prompt, it now stops at the next heading even if the two headings are on consecutive lines. No bundled prompt has such a section today.
