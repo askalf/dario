@@ -68,6 +68,20 @@ An entry for a provider whose model ids are its own and that publishes no fixed 
 
 `test/backend-presets.mjs` checks every entry: names, aliases and regions unique, lower case and not a built-in prefix (`claude`, `anthropic`, `codex`, `chatgpt`); URLs `https` with no trailing slash; a catalog non-empty, with a `bareModel` that every listed model matches and that carries no `g` or `y` flag (one regex serves every request, so it must keep no `lastIndex`), and reached from the entry's own URLs. Add the new prefix to its routing pins, and its usage line to the usage pin, then a doc section like the MiniMax one above. Accounts that sign in instead of taking a key (Codex, [Grok](grok.md), [Antigravity](antigravity.md)) are routes of their own, not presets.
 
+### Which providers get a preset
+
+A preset puts a provider's name and URL in `dario backend add`'s usage text and on this page, where it reads as a recommendation. So the list is the maintainer's own: a provider is added when the maintainer can vouch for it, and a pull request that adds one is not merged on passing CI alone. The presets already in the table stay.
+
+Before writing a preset, open an issue that names the provider, and say so if you work for it. That costs less than the entry, its docs and its tests (#2217 was closed with all three written).
+
+A provider without a preset takes one more flag, and its models go by the `compat:` prefix:
+
+```
+dario backend add <name> --key=<api-key> --base-url=https://api.example.com/v1
+```
+
+A request for `compat:<model>` reaches that backend as `<model>`. Pass `--base-url`: without it the name saves OpenAI's URL.
+
 ## AI/ML API API-key backend
 
 `dario backend add aimlapi --key=<api-key>` uses `https://api.aimlapi.com/v1`
