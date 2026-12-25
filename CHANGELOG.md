@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.35.0] - 2026-12-25
+
+- **`dario backend add` warns when it saves OpenAI's URL for a name that has no base URL of its own.** `dario backend add <name> --key=<key>` without `--base-url` saves `https://api.openai.com/v1` for every name but `openai`, `minimax`, `minimax-cn` and `aimlapi`, so a key for another provider (`groq` and `openrouter` included) was sent to OpenAI's host with nothing said. The backend is saved as before; the command now names that host on stderr and says to pass `--base-url=<url>`. The default is deprecated: the next major release requires `--base-url` for such a name. An OpenAI key under another name keeps working with `--base-url=https://api.openai.com/v1`.
+
 ## [6.34.5] - 2026-12-24
 
 - **Claude Code 2.1.358 is in the supported range.** `dario doctor` and proxy startup no longer warn that it is untested, as they did for anything newer than 2.1.357.
