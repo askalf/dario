@@ -308,6 +308,7 @@ header('the workflow that runs it');
   check('and once an hour', /\non:\n  schedule:\n    - cron: '\d+ \* \* \* \*'\n  workflow_dispatch:/.test(code));
   // A write made from an earlier read can overwrite an edit saved in between,
   // so no PR event may start one (review on #2065).
+  check('the schedule runs in this repository only, a dispatch anywhere', code.includes("\n    if: github.event_name != 'schedule' || github.repository == 'askalf/dario'\n"));
   check('and on nothing else: no PR event, no push', eventsOf(code).join() === 'schedule,workflow_dispatch', eventsOf(code));
   const withEvent = (line) => code.replace('\non:\n', `\non:\n${line}\n`);
   check('an event key in quotes is still read as an event', eventsOf(withEvent("  'push': {}")).join() === 'push,schedule,workflow_dispatch');

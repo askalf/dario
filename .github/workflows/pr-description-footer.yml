@@ -49,8 +49,9 @@ permissions:
 
 jobs:
   strip:
-    # A fork inherits the schedule and has no cloud session's descriptions to clean.
-    if: github.repository == 'askalf/dario'
+    # A fork inherits the schedule and has no cloud session's descriptions to
+    # clean. A dispatch in a fork is its owner's own ask and runs there.
+    if: github.event_name != 'schedule' || github.repository == 'askalf/dario'
     permissions:
       contents: read
       pull-requests: write
