@@ -279,8 +279,15 @@ header('main: the hourly sweep finds the pull requests itself');
 
   r = await run({ 1: own(footed('One.')), 2: own(footed('Two.')) }, { ...hourly, PR_NUMBERS: '2' });
   check('numbers win over the schedule: only the one named, no list', r.code === 0 && r.writes.map((w) => w.number).join() === '2' && r.lists.length === 0, r);
-  r = await run({ 1: own(footed('One.')) }, { GITHUB_EVENT_NAME: 'workflow_dispatch' });
-  check('a dispatch with no number still fails, and lists nothing', r.code === 1 && r.lists.length === 0 && r.reads.length === 0, r);
+  // The host's kick is a dispatch with no number: the same sweep as the cron's.
+  r = await run({ 1: own(footed('One.')), 2: own(footed('Old.'), { closed_at: at(-30 * day) }), 3: own(footed('Busy.'), { updated_at: at(-60_000) }) }, { GITHUB_EVENT_NAME: 'workflow_dispatch' });
+  check('a dispatch with no number sweeps: the list is read, the eligible one written, the busy one left without failing', r.code === 0 && r.lists.length === 1 && r.writes.map((w) => w.number).join() === '1', r);
+  r = await run({ 1: own(footed('One.')) }, { GITHUB_EVENT_NAME: 'workflow_dispatch', PR_NUMBERS: ' ' });
+  check('so does one whose numbers are blank', r.code === 0 && r.writes.length === 1, r);
+  for (const event of [undefined, '', 'push', 'pull_request', 'pull_request_target']) {
+    r = await run({ 1: own(footed('One.')) }, event === undefined ? {} : { GITHUB_EVENT_NAME: event });
+    check(`no number and ${event === undefined ? 'no event' : `event ${JSON.stringify(event)}`}: fails, lists nothing, writes nothing`, r.code === 1 && r.lists.length === 0 && r.reads.length === 0 && r.writes.length === 0, r);
+  }
   r = await run({ 1: own(footed('One.')) }, { GITHUB_EVENT_NAME: 'schedule', PR_NUMBERS: '  ' });
   check('blank numbers on the schedule are a sweep', r.code === 0 && r.writes.length === 1, r);
 }
@@ -297,7 +304,7 @@ header('the workflow that runs it');
 {
   const yml = readFileSync(new URL('../.github/workflows/pr-description-footer.yml', import.meta.url), 'utf8');
   const code = yml.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
-  check('runs by dispatch over PR numbers', /\n  workflow_dispatch:\n    inputs:\n      prs:\n(?: {8}.*\n)*? {8}required: true\n/.test(code));
+  check('runs by dispatch, over PR numbers or none', /\n  workflow_dispatch:\n    inputs:\n      prs:\n(?: {8}.*\n)*? {8}required: false\n/.test(code));
   check('and once an hour', /\non:\n  schedule:\n    - cron: '\d+ \* \* \* \*'\n  workflow_dispatch:/.test(code));
   // A write made from an earlier read can overwrite an edit saved in between,
   // so no PR event may start one (review on #2065).
