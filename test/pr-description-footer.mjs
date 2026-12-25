@@ -11,7 +11,7 @@ function check(label, cond, detail) {
 }
 const header = (label) => console.log(`\n=== ${label} ===`);
 
-const { isFooter, stripFooter, parseNumbers, notDone, QUIET_MS, main } = await import('../scripts/pr-description-footer.mjs');
+const { isFooter, stripFooter, parseNumbers, notDone, QUIET_MS, SWEEP_DAYS, SWEEP_PAGES, recentlyClosedWithFooter, main } = await import('../scripts/pr-description-footer.mjs');
 
 // The two lines as they stand at the end of real descriptions, written out
 // here and not taken from the script: a typo in the script's pattern must
@@ -125,10 +125,17 @@ header('notDone: only a closed PR nothing has touched for ten minutes is written
 }
 
 // Runs main() over `pulls` (number -> PR object, or an Error to throw on read)
-// and returns { code, reads, writes }.
-async function run(pulls, env = {}, { failWrite = new Set() } = {}) {
-  const reads = [], writes = [];
+// and returns { code, reads, writes, lists }. `listed` is what the list of closed pull requests
+// answers, a page at a time (an Error to throw); by default every closed one of `pulls`, in one page.
+async function run(pulls, env = {}, { failWrite = new Set(), listed } = {}) {
+  const reads = [], writes = [], lists = [];
+  const pages = listed ?? [Object.entries(pulls).filter(([, pr]) => pr?.state === 'closed').map(([number, pr]) => ({ number: Number(number), ...pr }))];
   const api = {
+    async closed(repo, page) {
+      lists.push(page);
+      if (pages instanceof Error) throw pages;
+      return pages[page - 1] ?? [];
+    },
     async pull(repo, number) {
       reads.push(number);
       const pr = pulls[number];
@@ -149,7 +156,7 @@ async function run(pulls, env = {}, { failWrite = new Set() } = {}) {
   } finally {
     console.log = log; console.error = error;
   }
-  return { code, reads, writes };
+  return { code, reads, writes, lists };
 }
 
 // A PR of this repository, closed and untouched for an hour unless `over` says otherwise.
@@ -219,6 +226,55 @@ header('main: a sweep');
   check('no number named fails with nothing read', r.code === 1 && r.reads.length === 0, r);
 }
 
+header('main: the hourly sweep finds the pull requests itself');
+{
+  const hourly = { GITHUB_EVENT_NAME: 'schedule' };
+  const day = 86_400_000;
+  let r = await run({ 1: own(footed('One.')), 2: own('Two.'), 3: own(footed('Three.'), { state: 'open' }), 4: own(footed('Four.')) }, hourly);
+  check('the closed ones with a footer are written, each read again first', r.code === 0 && r.writes.map((w) => w.number).join() === '1,4' && r.reads.join() === '1,4', r);
+  check('one list call when the page is short', r.lists.join() === '1', r.lists);
+
+  r = await run({ 1: own(footed('One.'), { updated_at: at(-3 * 60 * 1000) }), 2: own(footed('Two.')) }, hourly);
+  check('one touched three minutes ago is left for the next hour, and the run does not fail', r.code === 0 && r.writes.map((w) => w.number).join() === '2', r);
+
+  // Closed when listed, reopened by the time it is read again: left, no failure.
+  r = await run({ 1: own(footed('One.'), { state: 'open' }) }, hourly, { listed: [[{ number: 1, ...own(footed('One.')) }]] });
+  check('one reopened between the list and the read is left, and the run does not fail', r.code === 0 && r.writes.length === 0 && r.reads.join() === '1', r);
+
+  r = await run({ 1: own(footed('One.'), { head: { repo: { full_name: 'someone/dario' } } }) }, hourly);
+  check('a fork PR is not even read', r.code === 0 && r.reads.length === 0 && r.writes.length === 0, r);
+
+  r = await run({ 1: own(footed('One.'), { updated_at: at(-(SWEEP_DAYS * day + 60_000)) }) }, hourly);
+  check('one last touched before the window is not read', r.code === 0 && r.reads.length === 0, r);
+  r = await run({ 1: own(footed('One.'), { updated_at: at(-(SWEEP_DAYS * day - 60_000)) }) }, hourly);
+  check('one touched just inside the window is written', r.code === 0 && r.writes.length === 1, r);
+
+  // The list is newest touch first: the first one out of the window ends the reading.
+  const full = (from) => Array.from({ length: 100 }, (_, i) => ({ number: from + i, ...own('Text.') }));
+  const old = { number: 900, ...own(footed('Old.'), { updated_at: at(-(SWEEP_DAYS + 1) * day) }) };
+  let n = await recentlyClosedWithFooter({ closed: async (repo, page) => [full(1), [{ number: 201, ...own(footed('Two oh one.')) }, old, { number: 901, ...own(footed('Past it.')) }]][page - 1] ?? [] }, 'askalf/dario', NOW);
+  check('a full page reads the next, and the reading stops at the first one out of the window', n.join() === '201', n);
+  let asked = 0;
+  n = await recentlyClosedWithFooter({ closed: async (repo, page) => { asked = page; return full(page * 1000); } }, 'askalf/dario', NOW);
+  check(`no more than ${SWEEP_PAGES} pages are listed`, asked === SWEEP_PAGES && n.length === 0, asked);
+
+  r = await run({}, hourly, { listed: new Error('502') });
+  check('a list that cannot be read fails the run with nothing written', r.code === 1 && r.writes.length === 0, r);
+  r = await run({}, hourly, { listed: [{ message: 'not a list' }] });
+  check('a list that is not a list fails the run', r.code === 1, r.code);
+  r = await run({ 1: own(footed('One.')), 2: own(footed('Two.')) }, hourly, { failWrite: new Set([1]) });
+  check('a write that fails fails the run, and the next PR is still written', r.code === 1 && r.writes.map((w) => w.number).join() === '2', r);
+  r = await run({ 1: own(footed('One.')) }, { ...hourly, DRY_RUN: '1' });
+  check('DRY_RUN: found, nothing written', r.code === 0 && r.writes.length === 0 && r.reads.join() === '1', r);
+
+  r = await run({ 1: own(footed('One.')), 2: own(footed('Two.')) }, { ...hourly, PR_NUMBERS: '2' });
+  check('numbers win over the schedule: only the one named, no list', r.code === 0 && r.writes.map((w) => w.number).join() === '2' && r.lists.length === 0, r);
+  r = await run({ 1: own(footed('One.')) }, { GITHUB_EVENT_NAME: 'workflow_dispatch' });
+  check('a dispatch with no number still fails, and lists nothing', r.code === 1 && r.lists.length === 0 && r.reads.length === 0, r);
+  r = await run({ 1: own(footed('One.')) }, { GITHUB_EVENT_NAME: 'schedule', PR_NUMBERS: '  ' });
+  check('blank numbers on the schedule are a sweep', r.code === 0 && r.writes.length === 1, r);
+}
+
 // The events a workflow runs on: every key of its block-style `on:` mapping,
 // quotes dropped. A workflow with no such block (a one-line `on:`) gives none.
 function eventsOf(code) {
@@ -231,14 +287,15 @@ header('the workflow that runs it');
 {
   const yml = readFileSync(new URL('../.github/workflows/pr-description-footer.yml', import.meta.url), 'utf8');
   const code = yml.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
-  check('runs by dispatch over PR numbers', /\non:\n  workflow_dispatch:\n    inputs:\n      prs:/.test(code));
+  check('runs by dispatch over PR numbers', /\n  workflow_dispatch:\n    inputs:\n      prs:\n(?: {8}.*\n)*? {8}required: true\n/.test(code));
+  check('and once an hour', /\non:\n  schedule:\n    - cron: '\d+ \* \* \* \*'\n  workflow_dispatch:/.test(code));
   // A write made from an earlier read can overwrite an edit saved in between,
   // so no PR event may start one (review on #2065).
-  check('and on nothing else: no PR event, no schedule, no push', eventsOf(code).join() === 'workflow_dispatch', eventsOf(code));
+  check('and on nothing else: no PR event, no push', eventsOf(code).join() === 'schedule,workflow_dispatch', eventsOf(code));
   const withEvent = (line) => code.replace('\non:\n', `\non:\n${line}\n`);
-  check('an event key in quotes is still read as an event', eventsOf(withEvent("  'push': {}")).join() === 'push,workflow_dispatch');
-  check('so is one in double quotes', eventsOf(withEvent('  "pull_request_target":')).join() === 'pull_request_target,workflow_dispatch');
-  check('a one-line event list is not read as dispatch only', eventsOf(code.replace('\non:\n', '\non: [push, workflow_dispatch]\n')).join() !== 'workflow_dispatch');
+  check('an event key in quotes is still read as an event', eventsOf(withEvent("  'push': {}")).join() === 'push,schedule,workflow_dispatch');
+  check('so is one in double quotes', eventsOf(withEvent('  "pull_request_target":')).join() === 'pull_request_target,schedule,workflow_dispatch');
+  check('a one-line event list is not read as these two', eventsOf(code.replace('\non:\n', '\non: [push, workflow_dispatch]\n')).join() !== 'schedule,workflow_dispatch');
   check('the workflow token reads only', /\npermissions:\n  contents: read\n\n/.test(code));
   check('the job alone may edit a PR', /\n    permissions:\n      contents: read\n      pull-requests: write\n/.test(code));
   check('the checkout holds this one script', code.includes('sparse-checkout: scripts/pr-description-footer.mjs'));

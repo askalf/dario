@@ -21,7 +21,9 @@
 // description shows the older text, and only its edit history on GitHub
 // still holds the newer one (review on #2065). So nothing here runs when a
 // PR opens or is edited. pr-description-footer.yml runs this when somebody
-// dispatches it with PR numbers.
+// dispatches it with PR numbers, and once an hour on its own schedule, over
+// the PRs closed in the last SWEEP_DAYS days whose description ends with the
+// footer.
 //
 // WHY ONLY A CLOSED, QUIET PR. A dispatch narrows that overlap and does not
 // close it, so "done being edited" is checked and not taken on trust: a
@@ -29,9 +31,12 @@
 // the PR for ten minutes (no edit, comment, push, label or review, by
 // GitHub's updated_at). A footer on a PR that is open, or was touched since,
 // is reported and left, and the run fails so the miss is seen; run it again
-// later. What remains is somebody saving an edit to a closed, quiet PR in
-// the instant between this script's read and its write, and the
-// description's edit history keeps what such a write replaced.
+// later. The hourly sweep lists closed PRs only, reads each one again before
+// it writes, and leaves one touched since without failing: the next hour
+// takes it. Each description is written once, so the sweep adds no write a
+// dispatch would not have made. What remains is somebody saving an edit to
+// a closed, quiet PR in the instant between this script's read and its
+// write, and the description's edit history keeps what such a write replaced.
 //
 // Rule: a PR whose head is a branch of this repository, whose description
 // ends with the footer line, loses that line, and the `---` rule above it
@@ -47,14 +52,16 @@
 //
 // Inputs via env so it is trivially runnable by hand:
 //   GITHUB_REPOSITORY  owner/repo
-//   PR_NUMBERS         PR numbers, separated by spaces or commas
+//   PR_NUMBERS         PR numbers, separated by spaces or commas. With none
+//                      and GITHUB_EVENT_NAME=schedule (the runner sets it),
+//                      the script finds the PRs itself
 //   GITHUB_TOKEN       needs pull-requests:write to edit a description
 //   DRY_RUN            any non-empty value reports and writes nothing
 //
 // Exit 0 when every PR named was read and left right, 1 when any was not: a
 // read or a write failed, or a footer was left because the PR is open or
 // was just touched. Also 1 when PR_NUMBERS names none or holds anything but
-// numbers.
+// numbers. A sweep exits 1 only when a read or a write failed.
 import { pathToFileURL } from 'node:url';
 
 // The line the proxy appends. Its link is the plain one on a public
@@ -130,6 +137,33 @@ export function notDone(pr, now) {
   return null;
 }
 
+/** How far back the hourly sweep looks, by a closed pull request's updated_at. */
+export const SWEEP_DAYS = 7;
+/** The most pages of 100 closed pull requests a sweep lists. */
+export const SWEEP_PAGES = 5;
+
+/**
+ * The numbers of `repo`'s own closed pull requests, touched in the last SWEEP_DAYS days, whose
+ * description ends with the footer, newest touch first. The list comes sorted by updated_at, so
+ * the first one older than the window ends the reading. Exported for the unit test.
+ */
+export async function recentlyClosedWithFooter(api, repo, now) {
+  const numbers = [];
+  for (let page = 1; page <= SWEEP_PAGES; page++) {
+    const pulls = await api.closed(repo, page);
+    if (!Array.isArray(pulls)) throw new Error(`the list of closed pull requests, page ${page}, is not a list`);
+    for (const pr of pulls) {
+      const touched = Date.parse(pr?.updated_at ?? '');
+      if (Number.isFinite(touched) && now - touched > SWEEP_DAYS * 86_400_000) return numbers;
+      if (pr?.head?.repo?.full_name !== repo) continue;
+      const body = pr.body ?? '';
+      if (stripFooter(body) !== body) numbers.push(pr.number);
+    }
+    if (pulls.length < 100) break;
+  }
+  return numbers;
+}
+
 /** The live GitHub calls, in one object so the test can replace them. */
 function restApi(env) {
   const headers = {
@@ -147,6 +181,7 @@ function restApi(env) {
   };
   return {
     pull: (repo, number) => call('GET', `/repos/${repo}/pulls/${number}`),
+    closed: (repo, page) => call('GET', `/repos/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=${page}`),
     setBody: (repo, number, body) => call('PATCH', `/repos/${repo}/pulls/${number}`, { body }),
   };
 }
@@ -154,13 +189,16 @@ function restApi(env) {
 /** 0 when every PR named was read and left right, 1 when any was not. */
 export async function main(env = process.env, api = restApi(env), now = Date.now) {
   const repo = env.GITHUB_REPOSITORY || '';
+  // The hourly run names no PR and finds them itself. A dispatch always names them.
+  const sweep = String(env.PR_NUMBERS ?? '').trim() === '' && env.GITHUB_EVENT_NAME === 'schedule';
   let numbers;
   try {
-    numbers = parseNumbers(env.PR_NUMBERS);
+    numbers = sweep ? await recentlyClosedWithFooter(api, repo, now()) : parseNumbers(env.PR_NUMBERS);
   } catch (err) {
     console.error(`::error::${err.message}`);
     return 1;
   }
+  if (sweep) console.log(`${numbers.length} closed PR(s) of the last ${SWEEP_DAYS} days end with the footer.`);
 
   let failed = 0;
   for (const number of numbers) {
@@ -178,6 +216,10 @@ export async function main(env = process.env, api = restApi(env), now = Date.now
         continue;
       }
       const held = notDone(pr, now());
+      if (held && sweep) {
+        console.log(`#${number}: footer found and left for a later sweep: ${held}.`);
+        continue;
+      }
       if (held) {
         failed++;
         console.error(`::error::#${number}: footer found and left: ${held}. Run this again once the PR is closed and ${QUIET_MS / 60000} minutes quiet.`);
