@@ -18,11 +18,10 @@ name: PR description footer
 # The script writes only where a description is done being edited: the PR is
 # closed and nothing has touched it for ten minutes.
 #
-# The hourly run was added 2026-12-25: a dispatch nobody sends left the line
-# on every description until somebody remembered. It lists closed PRs only,
-# and one touched in the last ten minutes waits for the next hour. A dispatch
-# still cleans the ones it names at once, and fails when one of them is open
-# or just touched, so the miss is seen.
+# The hourly run takes only PRs closed in the last week, and one touched in
+# the last ten minutes waits for the next hour. A dispatch cleans the ones it
+# names at once, whenever they closed, and fails when one of them is open or
+# just touched, so the miss is seen.
 #
 #   gh workflow run pr-description-footer.yml -f prs="2063 2064"
 #

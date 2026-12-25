@@ -160,7 +160,7 @@ async function run(pulls, env = {}, { failWrite = new Set(), listed } = {}) {
 }
 
 // A PR of this repository, closed and untouched for an hour unless `over` says otherwise.
-const own = (body, over = {}) => ({ body, state: 'closed', updated_at: at(-60 * 60 * 1000), head: { repo: { full_name: 'askalf/dario' } }, ...over });
+const own = (body, over = {}) => ({ body, state: 'closed', updated_at: at(-60 * 60 * 1000), closed_at: at(-60 * 60 * 1000), head: { repo: { full_name: 'askalf/dario' } }, ...over });
 const footed = (text) => `${text}\n\n---\n${PLAIN}`;
 
 header('main: one pull request');
@@ -248,6 +248,16 @@ header('main: the hourly sweep finds the pull requests itself');
   check('one last touched before the window is not read', r.code === 0 && r.reads.length === 0, r);
   r = await run({ 1: own(footed('One.'), { updated_at: at(-(SWEEP_DAYS * day - 60_000)) }) }, hourly);
   check('one touched just inside the window is written', r.code === 0 && r.writes.length === 1, r);
+
+  // The window is by the close. A comment brings an older pull request back to the top of the list.
+  r = await run({ 1: own(footed('Old.'), { closed_at: at(-30 * day) }), 2: own(footed('Two.')) }, hourly);
+  check('one closed a month ago and touched an hour ago is not read, and the one after it is written', r.code === 0 && r.reads.join() === '2' && r.writes.map((w) => w.number).join() === '2', r);
+  r = await run({ 1: own(footed('One.'), { closed_at: at(-(SWEEP_DAYS * day + 60_000)) }), 2: own(footed('Two.'), { closed_at: at(-(SWEEP_DAYS * day - 60_000)) }) }, hourly);
+  check('closed just outside the window is passed over, just inside is written', r.code === 0 && r.writes.map((w) => w.number).join() === '2' && r.reads.join() === '2', r);
+  r = await run({ 1: own(footed('One.'), { closed_at: null }), 2: own(footed('Two.'), { closed_at: 'soon' }), 3: own(footed('Three.'), { closed_at: undefined }) }, hourly);
+  check('a close time that is missing or cannot be read is passed over', r.code === 0 && r.reads.length === 0 && r.writes.length === 0, r);
+  r = await run({ 1: own(footed('Old.'), { closed_at: at(-30 * day) }) }, { PR_NUMBERS: '1' });
+  check('a dispatch still cleans one closed a month ago', r.code === 0 && r.writes.length === 1, r);
 
   // The list is newest touch first: the first one out of the window ends the reading.
   const full = (from) => Array.from({ length: 100 }, (_, i) => ({ number: from + i, ...own('Text.') }));

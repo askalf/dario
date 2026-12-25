@@ -33,10 +33,12 @@
 // is reported and left, and the run fails so the miss is seen; run it again
 // later. The hourly sweep lists closed PRs only, reads each one again before
 // it writes, and leaves one touched since without failing: the next hour
-// takes it. Each description is written once, so the sweep adds no write a
-// dispatch would not have made. What remains is somebody saving an edit to
-// a closed, quiet PR in the instant between this script's read and its
-// write, and the description's edit history keeps what such a write replaced.
+// takes it. A description that has lost its footer is not written again. A
+// sweep and a dispatch that both read a quiet PR before either writes both
+// write it, the same text, as two dispatches could before. What remains is
+// somebody saving an edit to a closed, quiet PR in the instant between this
+// script's read and its write, and the description's edit history keeps
+// what such a write replaced.
 //
 // Rule: a PR whose head is a branch of this repository, whose description
 // ends with the footer line, loses that line, and the `---` rule above it
@@ -137,15 +139,17 @@ export function notDone(pr, now) {
   return null;
 }
 
-/** How far back the hourly sweep looks, by a closed pull request's updated_at. */
+/** How far back the hourly sweep looks, by when a pull request closed. */
 export const SWEEP_DAYS = 7;
 /** The most pages of 100 closed pull requests a sweep lists. */
 export const SWEEP_PAGES = 5;
 
 /**
- * The numbers of `repo`'s own closed pull requests, touched in the last SWEEP_DAYS days, whose
- * description ends with the footer, newest touch first. The list comes sorted by updated_at, so
- * the first one older than the window ends the reading. Exported for the unit test.
+ * The numbers of `repo`'s own pull requests, closed in the last SWEEP_DAYS days, whose description
+ * ends with the footer, newest touch first. The list comes sorted by updated_at, and a pull request
+ * is touched when it closes, so the first one last touched before the window ends the reading. A
+ * comment on an older pull request brings it back to the top of that list: it closed before the
+ * window, so it is passed over and still takes a dispatch. Exported for the unit test.
  */
 export async function recentlyClosedWithFooter(api, repo, now) {
   const numbers = [];
@@ -155,6 +159,8 @@ export async function recentlyClosedWithFooter(api, repo, now) {
     for (const pr of pulls) {
       const touched = Date.parse(pr?.updated_at ?? '');
       if (Number.isFinite(touched) && now - touched > SWEEP_DAYS * 86_400_000) return numbers;
+      const closedAt = Date.parse(pr?.closed_at ?? '');
+      if (!Number.isFinite(closedAt) || now - closedAt > SWEEP_DAYS * 86_400_000) continue;
       if (pr?.head?.repo?.full_name !== repo) continue;
       const body = pr.body ?? '';
       if (stripFooter(body) !== body) numbers.push(pr.number);
