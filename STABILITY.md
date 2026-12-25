@@ -92,6 +92,7 @@ All `@experimental` items graduate to `@stable` after at least one minor release
 ### `@deprecated`
 
 - **Env vars:** `DARIO_MIN_INTERVAL_MS` (since v3.24), `DARIO_PACE_MIN_MS` and `DARIO_PACE_JITTER_MS`. Use `--pace-min` and `--pace-jitter`, or the `pacingMinMs` and `pacingJitterMs` options of `startProxy`.
+- **CLI:** `dario backend add <name> --key=<key>` without `--base-url`, for a name that has no base URL of its own (any name but `openai`, `minimax`, `minimax-cn` and `aimlapi`). It saves OpenAI's URL and warns. Pass `--base-url=<url>`; for an OpenAI key under another name, `--base-url=https://api.openai.com/v1`.
 
 ## Reporting a stability incident
 

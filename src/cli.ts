@@ -68,7 +68,7 @@ import { listAntigravityAccountAliases, loadAntigravityAccount, addAntigravityAc
 import { startAntigravitySignIn, exchangeAntigravityCode, ANTIGRAVITY_CLIENT_ID } from './antigravity-oauth.js';
 import { loadAntigravityProject } from './antigravity-backend.js';
 import { listBackends, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
-import { presetExamples } from './backend-presets.js';
+import { presetExamples, presetExample, ownBaseUrl, UNLISTED_BASE_URL } from './backend-presets.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
 import { usageStatusline } from './usage-report.js';
@@ -2520,6 +2520,16 @@ async function backend() {
     console.log(`  Backend "${name}" added (openai-compat, ${baseUrl}).`);
     console.log('  Restart \`dario proxy\` to pick up the new routing.');
     console.log('');
+    // The name has no base URL of its own and none was given, so OpenAI's was saved: a key for
+    // any other provider now goes to OpenAI's host. The default is deprecated (STABILITY.md).
+    if (!baseUrlArg && ownBaseUrl(name) === null) {
+      console.error(`[dario] Warning: "${name}" has no base URL of its own, so OpenAI's was saved (${UNLISTED_BASE_URL}) and requests send this key there.`);
+      console.error('[dario] If the key is for another provider, run the command again with --base-url=<url>.');
+      const example = presetExample(name);
+      if (example) console.error(`[dario]   ${example}`);
+      console.error('[dario] Deprecated: the next major release requires --base-url for a name that has no base URL of its own.');
+      console.error('');
+    }
     return;
   }
 
