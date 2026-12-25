@@ -21,24 +21,25 @@
 // description shows the older text, and only its edit history on GitHub
 // still holds the newer one (review on #2065). So nothing here runs when a
 // PR opens or is edited. pr-description-footer.yml runs this when somebody
-// dispatches it with PR numbers, and once an hour on its own schedule, over
-// the PRs closed in the last SWEEP_DAYS days whose description ends with the
-// footer.
+// dispatches it with PR numbers, and once an hour over the PRs closed in the
+// last SWEEP_DAYS days whose description ends with the footer. The hour comes
+// from a dispatch that names no number, sent by the deployment host's kick
+// timer (askalf/platform's tools/watch-kick.sh), with the workflow's own cron
+// behind it.
 //
-// WHY ONLY A CLOSED, QUIET PR. A dispatch narrows that overlap and does not
-// close it, so "done being edited" is checked and not taken on trust: a
+// WHY ONLY A CLOSED, QUIET PR. Naming the PRs narrows that overlap and does
+// not close it, so "done being edited" is checked and not taken on trust: a
 // description is written only when its PR is closed and nothing has touched
 // the PR for ten minutes (no edit, comment, push, label or review, by
-// GitHub's updated_at). A footer on a PR that is open, or was touched since,
-// is reported and left, and the run fails so the miss is seen; run it again
-// later. The hourly sweep lists closed PRs only, reads each one again before
-// it writes, and leaves one touched since without failing: the next hour
-// takes it. A description that has lost its footer is not written again. A
-// sweep and a dispatch that both read a quiet PR before either writes both
-// write it, the same text, as two dispatches could before. What remains is
-// somebody saving an edit to a closed, quiet PR in the instant between this
-// script's read and its write, and the description's edit history keeps
-// what such a write replaced.
+// GitHub's updated_at). A named PR that is open, or was touched since, has
+// its footer reported and left, and the run fails so the miss is seen; run
+// it again later. The hourly sweep lists closed PRs only, reads each one
+// again before it writes, and leaves one touched since without failing: the
+// next hour takes it. A description that has lost its footer is not written
+// again. Two runs that both read a quiet PR before either writes both write
+// it, the same text. What remains is somebody saving an edit to a closed,
+// quiet PR in the instant between this script's read and its write, and the
+// description's edit history keeps what such a write replaced.
 //
 // Rule: a PR whose head is a branch of this repository, whose description
 // ends with the footer line, loses that line, and the `---` rule above it
@@ -143,13 +144,16 @@ export function notDone(pr, now) {
 export const SWEEP_DAYS = 7;
 /** The most pages of 100 closed pull requests a sweep lists. */
 export const SWEEP_PAGES = 5;
+/** The workflow events whose run, given no number, sweeps. */
+export const SWEEP_EVENTS = ['schedule', 'workflow_dispatch'];
 
 /**
  * The numbers of `repo`'s own pull requests, closed in the last SWEEP_DAYS days, whose description
  * ends with the footer, newest touch first. The list comes sorted by updated_at, and a pull request
  * is touched when it closes, so the first one last touched before the window ends the reading. A
  * comment on an older pull request brings it back to the top of that list: it closed before the
- * window, so it is passed over and still takes a dispatch. Exported for the unit test.
+ * window, so it is passed over and still takes a dispatch that names it. Exported for the
+ * unit test.
  */
 export async function recentlyClosedWithFooter(api, repo, now) {
   const numbers = [];
@@ -195,8 +199,10 @@ function restApi(env) {
 /** 0 when every PR named was read and left right, 1 when any was not. */
 export async function main(env = process.env, api = restApi(env), now = Date.now) {
   const repo = env.GITHUB_REPOSITORY || '';
-  // The hourly run names no PR and finds them itself. A dispatch always names them.
-  const sweep = String(env.PR_NUMBERS ?? '').trim() === '' && env.GITHUB_EVENT_NAME === 'schedule';
+  // A workflow run that names no PR finds them itself: the cron's, or a
+  // dispatch with no number. Outside a workflow run nothing is found: a run
+  // by hand names its numbers.
+  const sweep = String(env.PR_NUMBERS ?? '').trim() === '' && SWEEP_EVENTS.includes(env.GITHUB_EVENT_NAME);
   let numbers;
   try {
     numbers = sweep ? await recentlyClosedWithFooter(api, repo, now()) : parseNumbers(env.PR_NUMBERS);
