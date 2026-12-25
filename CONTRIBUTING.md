@@ -58,6 +58,10 @@ Every PR goes through at least one review round. The bar for merge is:
 
 PRs that don't meet the bar get comments explaining why, not a silent block. If the bar seems arbitrary in a specific case, argue it in the PR — every bar item has been negotiated before.
 
+### Provider presets
+
+A named backend preset is not merged on a green PR alone: the list is kept to providers the maintainer can vouch for. Open an issue before writing one. [docs/routing.md](docs/routing.md#which-providers-get-a-preset) has the rule, and what a provider without a preset does instead.
+
 ### Linking an issue you didn't file
 
 Write **`Addresses #N`**, not `Fixes #N`. A closing keyword ends the thread the moment the PR merges, and the reporter — who may still be mid-question — reads the close as the answer rather than as a keyword firing. That is what happened on #1244: it closed under the reporter while he was asking follow-ups, and had to be reopened and explained. The person who filed an issue is the one who closes it, once the fix reads right to them.
