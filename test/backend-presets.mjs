@@ -6,8 +6,8 @@
 // producing, and checks the table itself.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseProviderPrefix, compatBackendKind, presetShorthand } from '../dist/proxy.js';
@@ -107,6 +107,45 @@ check('dario backend add without a name prints the same usage', () => {
     '',
     '',
   ].join('\n'));
+});
+
+check('dario backend add warns when it saves OpenAI\'s URL for a name that has none of its own', () => {
+  const home = mkdtempSync(join(tmpdir(), 'dario-presets-'));
+  const add = (...args) => {
+    const r = spawnSync(process.execPath, ['dist/cli.js', 'backend', 'add', ...args], {
+      env: { ...process.env, HOME: home, USERPROFILE: home, DARIO_NO_BUN: '1' }, encoding: 'utf8',
+    });
+    const saved = JSON.parse(readFileSync(join(home, '.dario', 'backends', `${args[0]}.json`), 'utf8'));
+    return { status: r.status, stderr: r.stderr, stdout: r.stdout, url: saved.baseUrl };
+  };
+  const warning = (name, example) => [
+    `[dario] Warning: "${name}" has no base URL of its own, so OpenAI's was saved (${OPENAI}) and requests send this key there.`,
+    '[dario] If the key is for another provider, run the command again with --base-url=<url>.',
+    ...(example ? [`[dario]   ${example}`] : []),
+    '[dario] Deprecated: the next major release requires --base-url for a name that has no base URL of its own.',
+    '', '',
+  ].join('\n');
+
+  // A name the table does not list: saved as before, exit 0, and the warning names the host.
+  const unlisted = add('my-gateway', '--key=fixture-key');
+  assert.deepEqual([unlisted.status, unlisted.url, unlisted.stderr], [0, OPENAI, warning('my-gateway')]);
+  // A preset with no base URL: the warning carries its own usage line, which has the URL.
+  const groq = add('groq', '--key=fixture-key');
+  assert.deepEqual([groq.status, groq.url, groq.stderr],
+    [0, OPENAI, warning('groq', 'dario backend add groq   --key=gsk_... --base-url=https://api.groq.com/openai/v1')]);
+  // A name with a URL of its own, and any name with --base-url, say nothing on stderr.
+  for (const [args, url] of [
+    [['openai', '--key=fixture-key'], OPENAI],
+    [['aimlapi', '--key=fixture-key'], 'https://api.aimlapi.com/v1'],
+    [['minimax-cn', '--key=fixture-key'], 'https://api.minimax.cn/v1'],
+    [['my-gateway', '--key=fixture-key', '--base-url=https://gateway.example.invalid/v1'], 'https://gateway.example.invalid/v1'],
+    [['work', '--key=fixture-key', `--base-url=${OPENAI}`], OPENAI],
+  ]) {
+    const r = add(...args);
+    assert.deepEqual([r.status, r.url, r.stderr], [0, url, ''], args.join(' '));
+  }
+  // The key is on neither stream.
+  assert.equal(`${unlisted.stdout}${unlisted.stderr}`.includes('fixture-key'), false);
 });
 
 // The table itself. Anything added to it has to pass these.

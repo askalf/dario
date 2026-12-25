@@ -17,7 +17,8 @@
  *   prefixAliases  more prefixes with the same route.
  *   baseUrl        what `dario backend add <name>` saves when no --base-url is
  *                  given (defaultBackendBaseUrl). Without one the name saves
- *                  OpenAI's URL, as any unlisted name does.
+ *                  OpenAI's URL, as any unlisted name does, and the command
+ *                  warns that it did (UNLISTED_BASE_URL below).
  *   regions        more `backend add` names for the same provider at another
  *                  endpoint (minimax-cn). A region name is not a prefix.
  *   catalog        models a direct endpoint of this provider serves: listed in
@@ -107,17 +108,35 @@ export const PROVIDER_PREFIXES: Readonly<Record<string, ProviderRoute>> = (() =>
   return Object.freeze({ ...out, ...CORE_PREFIXES });
 })();
 
-const FALLBACK_BASE_URL = 'https://api.openai.com/v1';
+/**
+ * What `dario backend add <name>` saves, without --base-url, for a name that has no base URL
+ * of its own: OpenAI's. A key for any other provider is then sent to OpenAI's host.
+ *
+ * @deprecated The default goes in the next major release, where such a name needs --base-url.
+ * Until then the command still saves this URL and warns that it did (src/cli.ts).
+ */
+export const UNLISTED_BASE_URL = 'https://api.openai.com/v1';
 
-/** The base URL `dario backend add <name>` saves when no --base-url is given. */
-export function presetBaseUrl(name: string): string {
+/** The base URL a name has of its own, a preset's or a region's, or null when it has none. */
+export function ownBaseUrl(name: string): string | null {
   const n = name.toLowerCase();
   for (const preset of BACKEND_PRESETS) {
     if (preset.name === n && preset.baseUrl) return preset.baseUrl;
     const region = preset.regions?.find((r) => r.name === n);
     if (region) return region.baseUrl;
   }
-  return FALLBACK_BASE_URL;
+  return null;
+}
+
+/** The base URL `dario backend add <name>` saves when no --base-url is given. */
+export function presetBaseUrl(name: string): string {
+  return ownBaseUrl(name) ?? UNLISTED_BASE_URL;
+}
+
+/** The usage line of the preset with this name, for a preset that prints one. */
+export function presetExample(name: string): string | null {
+  const n = name.toLowerCase();
+  return BACKEND_PRESETS.find((p) => p.name === n)?.example ?? null;
 }
 
 /** The preset whose catalog a saved base URL carries, or null for any other endpoint. */

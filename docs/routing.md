@@ -45,13 +45,13 @@ See the [MiniMax API reference](https://platform.minimax.io/docs/api-reference/t
 
 ## Adding a provider
 
-An OpenAI-compatible provider is one entry in `BACKEND_PRESETS` (`src/backend-presets.ts`). Four things are read from the entry: the `<name>:` prefix, the base URL `dario backend add <name>` saves, the `/v1/models` catalog and the line in `dario backend add`'s usage. Two stay outside it. A preset with no `baseUrl`, and any name the table does not list, saves OpenAI's URL from `FALLBACK_BASE_URL` in the same file, not from the `openai` entry. And `dario backend list` with nothing configured prints its own examples, OpenRouter and Groq among them.
+An OpenAI-compatible provider is one entry in `BACKEND_PRESETS` (`src/backend-presets.ts`). Four things are read from the entry: the `<name>:` prefix, the base URL `dario backend add <name>` saves, the `/v1/models` catalog and the line in `dario backend add`'s usage. Two stay outside it. A preset with no `baseUrl`, and any name the table does not list, saves OpenAI's URL from `UNLISTED_BASE_URL` in the same file, not from the `openai` entry, and `dario backend add` warns that the key will go to OpenAI's host. That default is deprecated: the next major release requires `--base-url` for such a name. And `dario backend list` with nothing configured prints its own examples, OpenRouter and Groq among them.
 
 | Field | Gives |
 |---|---|
 | `name` | `dario backend add <name>` and the `<name>:<model>` prefix. The prefix sends a request to the saved compatible backend; it does not pick the host |
 | `prefixAliases` | more prefixes with the same route |
-| `baseUrl` | the URL `dario backend add <name>` saves without `--base-url`. Leave it out and the name saves OpenAI's URL, as any unlisted name does |
+| `baseUrl` | the URL `dario backend add <name>` saves without `--base-url`. Leave it out and the name saves OpenAI's URL with a warning, as any unlisted name does (deprecated) |
 | `regions` | more `backend add` names for another endpoint of the same provider (`minimax-cn`). A region name is not a prefix |
 | `catalog` | models a direct endpoint serves: listed in `/v1/models` under `owner`, routed bare when they match `bareModel`, and with `shorthand` the bare model `<name>` picks the first. It applies only on `baseUrl`, a region's URL or one in `alsoDirect`, so a custom gateway keeps its own model ids |
 | `example` | the line `dario backend add` prints in its usage |
