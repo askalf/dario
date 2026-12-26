@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.35.1] - 2026-12-26
+
+- **Each Claude Code session gets a seat binding of its own.** A conversation's binding was keyed on the first text block of its first user message. With a global `CLAUDE.md`, Claude Code puts the same `<system-reminder>` there in every session, so every session followed one binding and a new session did not reach the seat the pool strategy picks: under `expiring-first` it kept going to the seat bound earlier after that seat's week had rolled over. The key is now the session id the request carries in `metadata.user_id` (Claude Code's JSON form, or `user_<hash>_account_<uuid>_session_<uuid>`), on `/v1/messages` and `/v1/chat/completions`, for the Claude pool and for ChatGPT seats alike, so a session's requests share one seat and two sessions are placed separately. A request that names no session is keyed on its first user message as before, and `--passthrough` binds no Claude seat, as before. With `--pool-shared-state`, a session that is running through the upgrade is placed once more under its new key (#2226).
+
 ## [6.35.0] - 2026-12-25
 
 - **`dario backend add` warns when it saves OpenAI's URL for a name that has no base URL of its own.** `dario backend add <name> --key=<key>` without `--base-url` saves `https://api.openai.com/v1` for every name but `openai`, `minimax`, `minimax-cn` and `aimlapi`, so a key for another provider (`groq` and `openrouter` included) was sent to OpenAI's host with nothing said. The backend is saved as before; the command now names that host on stderr and says to pass `--base-url=<url>`. The default is deprecated: the next major release requires `--base-url` for such a name. An OpenAI key under another name keeps working with `--base-url=https://api.openai.com/v1`.
