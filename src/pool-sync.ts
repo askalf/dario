@@ -23,8 +23,9 @@
  * exactly as it does with the feature off, and says so once per outage.
  *
  * What crosses the wire is rate-limit snapshots and sticky-key → alias
- * bindings. No token, no message content: the sticky key is a hash of the
- * first user message, the same one the proxy already keeps in memory.
+ * bindings. No token, no message content: the sticky key is a hash (of the
+ * client's session id, else of the first user message), the same one the
+ * proxy already keeps in memory.
  */
 
 import { randomUUID } from 'node:crypto';

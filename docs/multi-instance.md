@@ -32,7 +32,7 @@ With `--pool-shared-state` every instance reports each reading it takes to the l
 
 ### 3. Session stickiness — **solved with shared state**
 
-`computeStickyKey()` hashes the first user message and pins that conversation to one account, so its prompt cache stays warm. The binding lives in process memory.
+`stickyKeyForBody()` hashes the client's session id (the first user message when the request names no session) and pins that conversation to one account, so its prompt cache stays warm. The binding lives in process memory.
 
 With two instances behind one Service, the same conversation can land on either, and get a different account each time. The prefix is re-cached per account, so you pay cache writes instead of reads. See [`docs/multi-account-pool.md`](./multi-account-pool.md) for why that costs real money.
 
