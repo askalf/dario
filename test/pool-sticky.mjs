@@ -9,6 +9,8 @@
  *
  * Covers:
  *   - computeStickyKey: stable hash, empty/whitespace null-return, collision shape
+ *   - stickyKeyForBody: a session id in metadata.user_id keys the binding,
+ *     the first user message when the request names no session
  *   - selectSticky: first call binds to headroom winner, second call returns
  *     the same account even when a different one has better headroom now
  *   - selectSticky: rebinds on rejected account
@@ -21,7 +23,7 @@
  * Runs in-process. No proxy, no OAuth, no network.
  */
 
-import { AccountPool, computeStickyKey, EMPTY_SNAPSHOT } from '../dist/pool.js';
+import { AccountPool, computeStickyKey, stickyKeyForBody, EMPTY_SNAPSHOT } from '../dist/pool.js';
 
 let pass = 0;
 let fail = 0;
@@ -431,6 +433,72 @@ header('selectExcluding: keepOrganizationOf prefers the leaving seat\'s organiza
   check('a tried seat is not offered again', pool.selectExcluding(new Set(['home', 'peer']), null, 'home')?.alias === 'other');
   check('an alias the pool does not hold changes nothing', pool.selectExcluding(new Set(['home']), null, 'nobody')?.alias === 'other');
   check('nobody left is still null', pool.selectExcluding(new Set(['home', 'peer', 'other']), null, 'home') === null);
+}
+
+// ======================================================================
+//  stickyKeyForBody (dario#2226)
+// ======================================================================
+// Claude Code's first user message as a session with a global CLAUDE.md
+// sends it: the reminder first, the same bytes in every session, then the prompt.
+const REMINDER = '<system-reminder>\nAs you answer the user\'s questions, you can use the following context:\n# claudeMd\nthe same global CLAUDE.md in every session\n</system-reminder>';
+const userIdOf = (sessionId) => JSON.stringify({ device_id: 'dev-1', account_uuid: 'acct-1', session_id: sessionId });
+const ccBody = (sessionId, prompt, later = []) => ({
+  metadata: { user_id: userIdOf(sessionId) },
+  messages: [{ role: 'user', content: [{ type: 'text', text: REMINDER }, { type: 'text', text: prompt }] }, ...later],
+});
+const SESSION_ONE = stickyKeyForBody(ccBody('sess-1', 'fix the failing test'));
+const SESSION_TWO = stickyKeyForBody(ccBody('sess-2', 'write the release notes'));
+
+header('stickyKeyForBody: the session id, else the first user message');
+{
+  check('a key is 16 hex chars', /^[0-9a-f]{16}$/.test(SESSION_ONE ?? ''), SESSION_ONE);
+  check('two sessions with the same first text block get two keys', SESSION_ONE !== SESSION_TWO);
+  check('...neither is the hash of that block', SESSION_ONE !== computeStickyKey(REMINDER) && SESSION_TWO !== computeStickyKey(REMINDER));
+  check('a session keeps its key on a later turn',
+    stickyKeyForBody(ccBody('sess-1', 'fix the failing test', [{ role: 'assistant', content: 'done' }, { role: 'user', content: 'thanks' }])) === SESSION_ONE);
+  check('...and on a request of its own with another first message', stickyKeyForBody(ccBody('sess-1', 'a subagent prompt')) === SESSION_ONE);
+  check('...and with no user message at all', stickyKeyForBody({ metadata: { user_id: userIdOf('sess-1') }, messages: [] }) === SESSION_ONE);
+
+  const plain = { messages: [{ role: 'user', content: 'hello there' }] };
+  check('no metadata, string content: the first user message', stickyKeyForBody(plain) === computeStickyKey('hello there'));
+  check('no metadata, blocks: the first text block of the first user message',
+    stickyKeyForBody({ messages: [
+      { role: 'assistant', content: 'earlier' },
+      { role: 'user', content: [{ type: 'image' }, { type: 'text', text: 'first' }, { type: 'text', text: 'second' }] },
+      { role: 'user', content: 'later' },
+    ] }) === computeStickyKey('first'));
+  for (const [name, userId] of [
+    ['an opaque user id', 'user-1234'],
+    ['JSON with no session_id', '{"device_id":"dev-1"}'],
+    ['an empty session_id', userIdOf('')],
+    ['a blank session_id', userIdOf('  ')],
+    ['a session_id that is no string', '{"session_id":7}'],
+    ['JSON null', 'null'],
+    ['a user_id that is no string', 42],
+  ]) {
+    check(`${name} names no session: the first user message`, stickyKeyForBody({ ...plain, metadata: { user_id: userId } }) === computeStickyKey('hello there'));
+  }
+  check('metadata that is no object: the first user message', stickyKeyForBody({ ...plain, metadata: 'x' }) === computeStickyKey('hello there'));
+  check('no session and no user message: null', stickyKeyForBody({}) === null && stickyKeyForBody({ messages: [] }) === null && stickyKeyForBody({ messages: 'x' }) === null);
+}
+
+header('expiring-first: a new session takes the seat that resets soonest, the running one stays');
+{
+  // The steps of dario#2226: session one binds seat a while it resets
+  // soonest, a's week rolls over, then session two starts.
+  const SECS = Math.floor(Date.now() / 1000);
+  const H = 3600;
+  const pool = new AccountPool('expiring-first');
+  addAccount(pool, 'a');
+  addAccount(pool, 'b');
+  const reading = (alias, reset7d) => pool.updateRateLimits(alias, { ...EMPTY_SNAPSHOT, util5h: 0.1, util7d: 0.1, reset7d, status: 'ok', updatedAt: Date.now() });
+  reading('a', SECS + 10 * H);
+  reading('b', SECS + 100 * H);
+  check('session one binds a, which resets soonest', pool.selectSticky(SESSION_ONE)?.alias === 'a');
+  reading('a', SECS + 168 * H);
+  check('after a\'s week rolls over, session one stays on a', pool.selectSticky(SESSION_ONE)?.alias === 'a');
+  check('session two, with the same first text block, binds b', pool.selectSticky(SESSION_TWO)?.alias === 'b');
+  check('each keeps its seat', pool.selectSticky(SESSION_ONE)?.alias === 'a' && pool.selectSticky(SESSION_TWO)?.alias === 'b');
 }
 
 // ======================================================================

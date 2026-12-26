@@ -132,7 +132,7 @@ older than six hours, so nothing here needs a TTL. The service keeps only the ne
 
 `POST /pool/sticky/<key>/bind` `{alias, ttlMs?}` → `{ok: true}` and
 `POST /pool/sticky/<key>/get` `{}` → `{alias}` or `{alias: null}` — which seat a conversation
-(keyed by dario's 16-hex sticky key, a hash of its first user message) is bound to.
+(keyed by dario's 16-hex sticky key, a hash of its session id or its first user message) is bound to.
 
 Nothing here is a credential: readings, aliases and hashed keys only. Every call fails open on
 the dario side — a service outage leaves each instance on its own state, as before.

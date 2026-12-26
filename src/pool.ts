@@ -8,11 +8,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 /**
- * Compute a stable stickiness key from a conversation's first user
- * message. Multi-turn agent sessions carry the same first user message
- * on every turn, so hashing it gives a stable per-conversation key that
- * doesn't require client cooperation. Empty / whitespace-only inputs
- * return null so callers bypass stickiness on unhashable requests.
+ * Compute a stable stickiness key from the text that names a conversation
+ * (stickyKeyForBody chooses it). Empty / whitespace-only inputs return null
+ * so callers bypass stickiness on unhashable requests.
  *
  * Uses SHA-256 truncated to 16 hex chars (64 bits) — plenty of collision
  * headroom for a pool of at most a few hundred active conversations per
@@ -22,6 +20,55 @@ export function computeStickyKey(firstUserMessage: string | null | undefined): s
   const trimmed = (firstUserMessage ?? '').trim();
   if (trimmed.length === 0) return null;
   return createHash('sha256').update(trimmed).digest('hex').slice(0, 16);
+}
+
+/**
+ * The session id in a request's `metadata.user_id`, or null. Claude Code
+ * sends a JSON object there (device_id, account_uuid, session_id); any other
+ * value, an opaque end-user id included, names no session.
+ */
+function clientSessionId(body: Record<string, unknown>): string | null {
+  const meta = body.metadata;
+  const userId = meta && typeof meta === 'object' ? (meta as Record<string, unknown>).user_id : undefined;
+  if (typeof userId !== 'string') return null;
+  try {
+    const session = (JSON.parse(userId) as { session_id?: unknown } | null)?.session_id;
+    return typeof session === 'string' && session.trim().length > 0 ? session : null;
+  } catch { return null; }
+}
+
+/** The first text of a request's first user message: its string content, or its first text block. */
+function firstUserMessageText(body: Record<string, unknown>): string {
+  const messages = body.messages as Array<{ role?: string; content?: unknown }> | undefined;
+  if (!Array.isArray(messages)) return '';
+  const userMsg = messages.find(m => m.role === 'user');
+  if (!userMsg) return '';
+  if (typeof userMsg.content === 'string') return userMsg.content;
+  if (Array.isArray(userMsg.content)) {
+    const textBlock = (userMsg.content as Array<{ type?: string; text?: string }>).find(b => b.type === 'text');
+    return textBlock?.text ?? '';
+  }
+  return '';
+}
+
+/**
+ * The key a request's seat binding is kept under, from the request body as
+ * the client sent it.
+ *
+ * A request that names its session (clientSessionId) is keyed on the session:
+ * every turn of it carries the same id, and two sessions never share one.
+ * The first user message cannot tell Claude Code's sessions apart. Its first
+ * text block there can be a `<system-reminder>` that is the same bytes in
+ * every session (the user's CLAUDE.md), with the prompt in a later block, so
+ * all of them hashed to one key and followed one binding (dario#2226).
+ *
+ * A request that names no session is keyed on its first user message, which
+ * a multi-turn conversation repeats on every turn. Null when there is neither,
+ * so the caller bypasses stickiness.
+ */
+export function stickyKeyForBody(body: Record<string, unknown>): string | null {
+  const session = clientSessionId(body);
+  return computeStickyKey(session !== null ? `session:${session}` : firstUserMessageText(body));
 }
 
 export interface AccountIdentity {
@@ -1286,8 +1333,8 @@ export function bucketsBindingFamily(snapshot: RateLimitSnapshot, family: string
 }
 
 /**
- * Session stickiness binding — ties a conversation key (derived from the
- * first user message) to one account so multi-turn agent sessions don't
+ * Session stickiness binding — ties a conversation key (stickyKeyForBody:
+ * the client's session id, else the first user message) to one account so multi-turn agent sessions don't
  * rotate accounts mid-conversation and destroy the Anthropic prompt cache.
  *
  * Prompt cache on Claude Max is scoped to `{account × cache_control key}`.

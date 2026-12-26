@@ -22,7 +22,7 @@ import { stampCch, hasCchSeed } from './cch.js';
 import { rebindBodyIdentity, buildMetadataUserId } from './body-identity.js';
 import { foldTiming, timingHeaders, timingLogFields, type RequestTiming } from './timing.js';
 import { describeTemplate, detectDrift, checkCCCompat, probeInstalledCCVersion } from './live-fingerprint.js';
-import { AccountPool, type PoolHeadroomFloorMode, computeStickyKey, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, weeklyWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, describeCreditsRefusal, isCreditsRefusal, maskEmail } from './pool.js';
+import { AccountPool, type PoolHeadroomFloorMode, stickyKeyForBody, parseRateLimits, usageLimitSignals, modelFamily, isInAuthCooldown, authCooldownMs, accountIneligibility, reportedAccountStatus, activeParkedBuckets, reconcilePoolAccounts, resolvePoolStrategy, resolvePoolHeadroomFloor, parsePoolHeadroomFloor, describePoolStrategy, utilFreshness, rateLimitWindow, weeklyWindow, describeRateLimitSnapshot, accountAction, type PoolAccount, accountPeers, distinctAccounts, describeRejection, describeCreditsRefusal, isCreditsRefusal, maskEmail } from './pool.js';
 import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
 import { AccountSync, DEFAULT_ACCOUNT_SYNC_INTERVAL_MS } from './account-sync.js';
@@ -211,30 +211,17 @@ function detectCliVersion(): string {
   }
 }
 
-/** Extract first user message text from a request body for billing tag computation. */
-function extractFirstUserMessage(body: Record<string, unknown>): string {
-  const messages = body.messages as Array<{ role?: string; content?: unknown }> | undefined;
-  if (!messages) return '';
-  const userMsg = messages.find(m => m.role === 'user');
-  if (!userMsg) return '';
-  if (typeof userMsg.content === 'string') return userMsg.content;
-  if (Array.isArray(userMsg.content)) {
-    const textBlock = (userMsg.content as Array<{ type?: string; text?: string }>).find(b => b.type === 'text');
-    return textBlock?.text ?? '';
-  }
-  return '';
-}
-
 /**
  * The conversation key for Codex seat stickiness, from raw request bytes.
  *
- * The same hash the Claude pool binds on (computeStickyKey over the first user
- * message), so a conversation stays on one ChatGPT seat across turns and keeps
+ * The same key the Claude pool binds on (stickyKeyForBody), so a conversation
+ * stays on one ChatGPT seat across turns and keeps
  * the prompt-cache prefix it built there — rotating per request would trade a
  * rate-limit problem for a cache problem.
  *
- * Null for a body that is not a JSON object or carries no user message; those
- * requests bypass stickiness rather than sharing one bucket. Used by the two
+ * Null for a body that is not a JSON object, or one that names no session and
+ * carries no user message; those requests bypass stickiness rather than
+ * sharing one bucket. Used by the two
  * codex entries that hold no parsed body of their own (the pool-exhausted
  * fallback and the mid-stream continuation target), and to name the
  * conversation in a report where routing bound no key.
@@ -243,7 +230,7 @@ function codexStickyKeyForBody(body: Buffer): string | null {
   try {
     const parsed = JSON.parse(body.toString('utf-8')) as unknown;
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return computeStickyKey(extractFirstUserMessage(parsed as Record<string, unknown>));
+    return stickyKeyForBody(parsed as Record<string, unknown>);
   } catch { return null; }
 }
 
@@ -6051,7 +6038,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const resumesStoredThread = requestDepth > 0 && req.headers[STORED_THREAD_LEG_HEADER] !== undefined;
           if (mayJoinStoredThread || resumesStoredThread) storedThreadRequests.add(req);
           const keySeatAlias = keySeats.get(req);
-          const codexStickyKey = codexRouteKeyFor(req, parsedBody ? computeStickyKey(extractFirstUserMessage(parsedBody)) : null, keySeatAlias);
+          const codexStickyKey = codexRouteKeyFor(req, parsedBody ? stickyKeyForBody(parsedBody) : null, keySeatAlias);
           const requestedModel = codexRequestModel || rawModel;
           const listedCodexModels = (seat: CodexAccountCredentials): readonly string[] | null => {
             const catalog = cachedCodexCatalog(seat);
@@ -6936,12 +6923,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // requestModel / detectedClientForLog / preserveToolsEffective are
       // declared at the outer try-scope above so the catch block can
       // include them in the request log line.
-      // Session stickiness key — hash of the first user message in this
-      // conversation. Populated inside the template-replay block below
-      // after the first user message is extracted for the build tag, then
+      // Session stickiness key of this conversation (stickyKeyForBody).
+      // Populated inside the template-replay block below, then
       // used to rebind the sticky slot on in-request 429 failover and on
       // the eventual request bookkeeping. Null when body isn't JSON, when
-      // there's no user message, or when we're in passthrough mode (the
+      // it names no session and has no user message, or when we're in passthrough mode (the
       // fingerprint work doesn't run, so there's no point biasing account
       // selection toward one we already paid cache cost on — passthrough
       // users aren't doing template replay anyway).
@@ -7084,7 +7070,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // from CC's exact template and inject only the conversation content.
             // The upstream sees a genuine CC request structure.
 
-            const userMsg = extractFirstUserMessage(r);
             // Emit a cch token only for versions we hold a calibrated seed for
             // (stampCch overwrites this placeholder with the deterministic value
             // at serialize time). Uncalibrated versions omit cch, matching
@@ -7106,7 +7091,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // an existing conversation the key resolves to the account
             // that already has the Anthropic prompt cache warmed for it.
             // Rotating off mid-session costs cache-create on every turn.
-            stickyKey = computeStickyKey(userMsg);
+            // Read here, from the client's own body: the template build
+            // below replaces metadata.user_id with dario's.
+            stickyKey = stickyKeyForBody(r);
             if (stickyKey && keySeatTaken && poolAccount) {
               // A named key's seat is the binding (dario#1318): the
               // developer's conversation stays on their own subscription, and
@@ -7603,9 +7590,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       let recoveryPasses = 0;
       // Say once per conversation, seat and set of reasons that the upstream
       // left thinking blocks out of a request. The request log line carries
-      // the count every time. The conversation is the first user message's
-      // hash: the sticky key where routing bound one, and the same hash read
-      // from the request bytes where it did not (passthrough, the credits
+      // the count every time. The conversation is its sticky key
+      // (stickyKeyForBody): the one routing bound, and the same key read
+      // from the request bytes where it bound none (passthrough, the credits
       // rung), so two conversations on one seat are reported separately.
       const noteThinkingDrops = (drops: ThinkingDrops | null): void => {
         if (!drops || drops.total === 0) return;
