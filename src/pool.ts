@@ -24,17 +24,21 @@ export function computeStickyKey(firstUserMessage: string | null | undefined): s
 
 /**
  * The session id in a request's `metadata.user_id`, or null. Claude Code
- * sends a JSON object there (device_id, account_uuid, session_id); any other
- * value, an opaque end-user id included, names no session.
+ * names its session there in one of two forms: a JSON object (device_id,
+ * account_uuid, session_id), or the string
+ * `user_<hash>_account_<uuid>_session_<uuid>` that consumerFromBody
+ * (analytics.ts) reads too. Any other value, an opaque end-user id included,
+ * names no session.
  */
 function clientSessionId(body: Record<string, unknown>): string | null {
   const meta = body.metadata;
   const userId = meta && typeof meta === 'object' ? (meta as Record<string, unknown>).user_id : undefined;
   if (typeof userId !== 'string') return null;
-  try {
-    const session = (JSON.parse(userId) as { session_id?: unknown } | null)?.session_id;
-    return typeof session === 'string' && session.trim().length > 0 ? session : null;
-  } catch { return null; }
+  let session: unknown = userId.match(/^user_[0-9a-f]+_account_[0-9a-f-]+_session_(.+)$/i)?.[1];
+  if (session === undefined) {
+    try { session = (JSON.parse(userId) as { session_id?: unknown } | null)?.session_id; } catch { return null; }
+  }
+  return typeof session === 'string' && session.trim().length > 0 ? session : null;
 }
 
 /** The first text of a request's first user message: its string content, or its first text block. */
@@ -52,8 +56,10 @@ function firstUserMessageText(body: Record<string, unknown>): string {
 }
 
 /**
- * The key a request's seat binding is kept under, from the request body as
- * the client sent it.
+ * The key a request's seat binding is kept under. `body` is the request in
+ * Messages shape; `sent` is the body the client sent, when `body` is a
+ * translation of it: a chat request turned into a Messages one has lost its
+ * metadata, and the session is named there.
  *
  * A request that names its session (clientSessionId) is keyed on the session:
  * every turn of it carries the same id, and two sessions never share one.
@@ -66,9 +72,12 @@ function firstUserMessageText(body: Record<string, unknown>): string {
  * a multi-turn conversation repeats on every turn. Null when there is neither,
  * so the caller bypasses stickiness.
  */
-export function stickyKeyForBody(body: Record<string, unknown>): string | null {
-  const session = clientSessionId(body);
-  return computeStickyKey(session !== null ? `session:${session}` : firstUserMessageText(body));
+export function stickyKeyForBody(body: Record<string, unknown>, sent: Record<string, unknown> = body): string | null {
+  const session = clientSessionId(sent);
+  if (session === null) return computeStickyKey(firstUserMessageText(body));
+  // The byte 0xff is in no UTF-8 text, so no first user message, whatever it
+  // says, is hashed from the bytes a session id is.
+  return createHash('sha256').update(Buffer.from([0xff])).update(session).digest('hex').slice(0, 16);
 }
 
 export interface AccountIdentity {

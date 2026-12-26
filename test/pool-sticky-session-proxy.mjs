@@ -10,7 +10,8 @@
  * the reminder holding the file, the same bytes in every session, so every
  * session followed one binding and a new one never reached the seat the
  * strategy would pick. The key is now the session id Claude Code sends in
- * metadata.user_id.
+ * metadata.user_id. A chat/completions request that names a session there
+ * is keyed on it too: its translation to a Messages request has no metadata.
  *
  * A real proxy on a HOME of its own with two seats; fetchImpl stands in for
  * Anthropic and reports the seat that served the first session as the fuller
@@ -54,6 +55,8 @@ const textOf = (init) => (typeof init?.body === 'string' ? init.body : init?.bod
 const servedBy = new Map();
 // The seat that served the first session; from then on its reading is the fuller one.
 let fuller = null;
+// A 7-day reading the test sets for a seat, over the one above.
+const reading = {};
 const reset = Math.floor(Date.now() / 1000) + 3600;
 const fetchImpl = async (url, init) => {
   const target = String(url);
@@ -78,7 +81,7 @@ const fetchImpl = async (url, init) => {
     'content-type': 'application/json',
     'anthropic-ratelimit-unified-status': 'allowed',
     'anthropic-ratelimit-unified-5h-utilization': '0.05',
-    'anthropic-ratelimit-unified-7d-utilization': seat === fuller ? '0.60' : '0.10',
+    'anthropic-ratelimit-unified-7d-utilization': reading[seat] ?? (seat === fuller ? '0.60' : '0.10'),
     'anthropic-ratelimit-unified-representative-claim': 'seven_day',
     'anthropic-ratelimit-unified-reset': String(reset),
   } });
@@ -105,8 +108,8 @@ const ccRequest = (sessionId, prompt, later = []) => ({
   metadata: { user_id: JSON.stringify({ device_id: 'client-device', account_uuid: 'client-account', session_id: sessionId }) },
   messages: [{ role: 'user', content: [{ type: 'text', text: REMINDER }, { type: 'text', text: prompt }] }, ...later],
 });
-const send = async (body) => {
-  const res = await fetch(`${base}/v1/messages`, {
+const send = async (body, path = '/v1/messages') => {
+  const res = await fetch(`${base}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' }, body: JSON.stringify(body),
   });
   const text = await res.text();
@@ -124,10 +127,31 @@ check('session two is served', two.status === 200 && servedBy.has('marker-two-1'
 check('session two, with the same first text block, goes to the seat with more headroom',
   servedBy.get('marker-two-1') === other, `one on ${first}, two on ${servedBy.get('marker-two-1')}`);
 
-await send(ccRequest('session-one', 'fix the failing test marker-one-1', turnTwo('marker-one-2')));
-check('session one stays on its seat for its next turn', servedBy.get('marker-one-2') === first, servedBy.get('marker-one-2'));
-await send(ccRequest('session-two', 'write the release notes marker-two-1', turnTwo('marker-two-2')));
-check('session two stays on its own', servedBy.get('marker-two-2') === other, servedBy.get('marker-two-2'));
+const oneAgain = await send(ccRequest('session-one', 'fix the failing test marker-one-1', turnTwo('marker-one-2')));
+check('session one stays on its seat for its next turn', oneAgain.status === 200 && servedBy.get('marker-one-2') === first,
+  `${oneAgain.status} ${servedBy.get('marker-one-2')}`);
+const twoAgain = await send(ccRequest('session-two', 'write the release notes marker-two-1', turnTwo('marker-two-2')));
+check('session two stays on its own', twoAgain.status === 200 && servedBy.get('marker-two-2') === other,
+  `${twoAgain.status} ${servedBy.get('marker-two-2')}`);
+
+// chat/completions: two sessions with the same opening message. The pool
+// now reads `first` at 60% and `other` at 10%, so the first chat session
+// binds `other`; that seat then reports 85%, and a new session belongs on `first`.
+const chatRequest = (sessionId, later = []) => ({
+  model: 'claude-sonnet-5', max_tokens: 16,
+  metadata: { user_id: JSON.stringify({ device_id: 'client-device', account_uuid: 'client-account', session_id: sessionId }) },
+  messages: [{ role: 'user', content: 'the same opening for both chat sessions marker-chat' }, ...later],
+});
+reading[other] = '0.85';
+const chatOne = await send(chatRequest('chat-one'), '/v1/chat/completions');
+check('chat session one is served by the seat with more headroom', chatOne.status === 200 && servedBy.get('marker-chat') === other,
+  `${chatOne.status} ${servedBy.get('marker-chat')} ${chatOne.text.slice(0, 200)}`);
+const chatTwo = await send(chatRequest('chat-two'), '/v1/chat/completions');
+check('chat session two, with the same opening, goes to the seat that now has more headroom',
+  chatTwo.status === 200 && servedBy.get('marker-chat') === first, `${chatTwo.status} ${servedBy.get('marker-chat')}`);
+const chatOneAgain = await send(chatRequest('chat-one', turnTwo('marker-chat-2')), '/v1/chat/completions');
+check('chat session one stays on its seat for its next turn', chatOneAgain.status === 200 && servedBy.get('marker-chat-2') === other,
+  `${chatOneAgain.status} ${servedBy.get('marker-chat-2')}`);
 
 console.log(`\npool-sticky-session-proxy: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

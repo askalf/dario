@@ -7091,9 +7091,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // an existing conversation the key resolves to the account
             // that already has the Anthropic prompt cache warmed for it.
             // Rotating off mid-session costs cache-create on every turn.
-            // Read here, from the client's own body: the template build
-            // below replaces metadata.user_id with dario's.
-            stickyKey = stickyKeyForBody(r);
+            // The session is read from the client's own body (`parsed`):
+            // a chat request's translation carries no metadata, and the
+            // template build below replaces metadata.user_id with dario's.
+            stickyKey = stickyKeyForBody(r, parsed);
             if (stickyKey && keySeatTaken && poolAccount) {
               // A named key's seat is the binding (dario#1318): the
               // developer's conversation stays on their own subscription, and

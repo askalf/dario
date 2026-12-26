@@ -456,7 +456,30 @@ header('stickyKeyForBody: the session id, else the first user message');
   check('...neither is the hash of that block', SESSION_ONE !== computeStickyKey(REMINDER) && SESSION_TWO !== computeStickyKey(REMINDER));
   check('a session keeps its key on a later turn',
     stickyKeyForBody(ccBody('sess-1', 'fix the failing test', [{ role: 'assistant', content: 'done' }, { role: 'user', content: 'thanks' }])) === SESSION_ONE);
-  check('...and on a request of its own with another first message', stickyKeyForBody(ccBody('sess-1', 'a subagent prompt')) === SESSION_ONE);
+  check('...and on a request of its own with another first text block',
+    stickyKeyForBody({ metadata: { user_id: userIdOf('sess-1') }, messages: [{ role: 'user', content: 'a subagent prompt' }] }) === SESSION_ONE);
+  check('a first user message that spells a session id shares no key with that session',
+    stickyKeyForBody({ messages: [{ role: 'user', content: 'sess-1' }] }) !== SESSION_ONE
+    && stickyKeyForBody({ messages: [{ role: 'user', content: 'session:sess-1' }] }) !== SESSION_ONE);
+
+  // The other form Claude Code names a session in.
+  const olderBody = (session, prompt) => ({
+    metadata: { user_id: `user_3f9a1c_account_7c1e2b3a-0000-4000-8000-000000000001_session_${session}` },
+    messages: [{ role: 'user', content: [{ type: 'text', text: REMINDER }, { type: 'text', text: prompt }] }],
+  });
+  const olderOne = stickyKeyForBody(olderBody('11111111-1111-4111-8111-111111111111', 'fix the failing test'));
+  const olderTwo = stickyKeyForBody(olderBody('22222222-2222-4222-8222-222222222222', 'write the release notes'));
+  check('user_..._session_ form: two sessions with the same first text block get two keys',
+    olderOne !== null && olderTwo !== null && olderOne !== olderTwo && olderOne !== computeStickyKey(REMINDER));
+  check('...and a session keeps its key with another first text block',
+    stickyKeyForBody({ ...olderBody('11111111-1111-4111-8111-111111111111', 'x'), messages: [{ role: 'user', content: 'a subagent prompt' }] }) === olderOne);
+
+  // A translated body has no metadata: the session comes from the body as sent.
+  const translated = { messages: [{ role: 'user', content: 'the same opening' }] };
+  check('the session is read from the body as sent when one is given',
+    stickyKeyForBody(translated, { metadata: { user_id: userIdOf('sess-1') }, messages: translated.messages }) === SESSION_ONE);
+  check('...and with no session there, the key is the first user message of the translation',
+    stickyKeyForBody(translated, { messages: [{ role: 'user', content: 'other text' }] }) === computeStickyKey('the same opening'));
   check('...and with no user message at all', stickyKeyForBody({ metadata: { user_id: userIdOf('sess-1') }, messages: [] }) === SESSION_ONE);
 
   const plain = { messages: [{ role: 'user', content: 'hello there' }] };
@@ -469,6 +492,7 @@ header('stickyKeyForBody: the session id, else the first user message');
     ] }) === computeStickyKey('first'));
   for (const [name, userId] of [
     ['an opaque user id', 'user-1234'],
+    ['a user_..._session_ form with no session', 'user_3f9a1c_account_7c1e2b3a-0000-4000-8000-000000000001_session_'],
     ['JSON with no session_id', '{"device_id":"dev-1"}'],
     ['an empty session_id', userIdOf('')],
     ['a blank session_id', userIdOf('  ')],
