@@ -199,7 +199,6 @@ dario is the routing layer of **[Own Your Stack](https://github.com/askalf)**, o
 - **[browser-bridge](https://github.com/askalf/browser-bridge)**: own your browser
 - **[redstamp](https://github.com/askalf/redstamp)**: own your agent security
 - **[truecopy](https://github.com/askalf/truecopy)**: own your agent skills · [truecopy-action](https://github.com/askalf/truecopy-action) gates them in CI
-- **[cordon](https://github.com/askalf/cordon)**: own your prompts · [pair it with dario](./docs/integrations/cordon.md)
 - **[amnesia](https://github.com/askalf/amnesia)**: own your search
 - **[ci](https://github.com/askalf/ci)**: own your CI · gating review in CI and [retrying checkouts](https://github.com/askalf/ci/tree/main/actions/checkout-with-retry)
 
