@@ -196,7 +196,6 @@ MIT. See [LICENSE](LICENSE) and [DISCLAIMER.md](DISCLAIMER.md). The embedded REA
 dario is the routing layer of **[Own Your Stack](https://github.com/askalf)**, open tools for owning your AI infrastructure instead of renting it by the token. One subscription. Your box. Your terms.
 
 - **[dario](https://github.com/askalf/dario)**: own your routing _(you are here)_
-- **[browser-bridge](https://github.com/askalf/browser-bridge)**: own your browser
 - **[redstamp](https://github.com/askalf/redstamp)**: own your agent security
 - **[truecopy](https://github.com/askalf/truecopy)**: own your agent skills · [truecopy-action](https://github.com/askalf/truecopy-action) gates them in CI
 - **[amnesia](https://github.com/askalf/amnesia)**: own your search
