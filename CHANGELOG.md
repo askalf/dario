@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.35.2] - 2026-12-28
+
+- **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.358.** It is 6501 characters; the bundle held a 8130-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.
+
 ## [6.35.1] - 2026-12-26
 
 - **Each Claude Code session gets a seat binding of its own.** A conversation's binding was keyed on the first text block of its first user message. With a global `CLAUDE.md`, Claude Code puts the same `<system-reminder>` there in every session, so every session followed one binding and a new session did not reach the seat the pool strategy picks: under `expiring-first` it kept going to the seat bound earlier after that seat's week had rolled over. The key is now the session id the request carries in `metadata.user_id` (Claude Code's JSON form, or `user_<hash>_account_<uuid>_session_<uuid>`), on `/v1/messages` and `/v1/chat/completions`, for the Claude pool and for ChatGPT seats alike, so a session's requests share one seat and two sessions are placed separately. A request that names no session is keyed on its first user message as before, and `--passthrough` binds no Claude seat, as before. With `--pool-shared-state`, a session that is running through the upgrade is placed once more under its new key (#2226).
