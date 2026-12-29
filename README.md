@@ -4,7 +4,7 @@
 
 # `dario`
 
-### One local endpoint for every AI coding tool.<br/>dario spends what you already pay for **first**, fails over along the chain you set, and keeps the receipt.
+### One local endpoint for your Anthropic- and OpenAI-compatible coding tools.<br/>dario puts the Claude and ChatGPT plans you already pay for behind them, fails over along the chain you set, and keeps the receipt.
 
 <p>
   <a href="https://www.npmjs.com/package/@askalf/dario"><img src="https://img.shields.io/npm/v/@askalf/dario?color=6f42c1&label=npm&logo=npm" alt="npm version"></a>
@@ -15,9 +15,9 @@
   <a href="https://github.com/askalf/dario/blob/master/LICENSE"><img src="https://img.shields.io/npm/l/@askalf/dario?color=6f42c1" alt="License"></a>
 </p>
 
-<p><strong>One URL for your tools. Your plans and API keys behind it. A daily budget on any key, and a ledger of who paid for what.</strong></p>
+<p><strong>One URL for your tools. Your Claude and ChatGPT plans behind it, with API-key backends beside them. Named keys that can carry a daily budget on Claude and ChatGPT traffic, and a ledger of what those plans absorbed.</strong></p>
 
-<p>In plain words: dario is a proxy you run on your own machine. Your coding tools send their API requests to it, and it answers from the backends you set up: a Claude or ChatGPT plan, an API key, or a local model. A request goes to the backend that serves the model it names. When a plan is out of room, the fallback chain you set takes over, and the ledger records what every request would have cost at API rates. Each Claude or ChatGPT plan account it holds is a <em>seat</em>.</p>
+<p>In plain words: dario is a proxy you run on your own machine. Tools that speak the Anthropic Messages or OpenAI Chat Completions API send their requests to it, and it answers from the backends you set up: a Claude or ChatGPT plan, an API key, or a local model behind an OpenAI-compatible server. A request goes to the backend that serves the model it names. When a plan is out of room, the fallback chain you set takes over. The ledger prices Claude and ChatGPT traffic at API rates; a request forwarded to an OpenAI-compatible backend is not metered. Each Claude or ChatGPT plan account it holds is a <em>seat</em>.</p>
 
 <sub><code>npm i -g @askalf/dario</code> or <code>brew install askalf/tap/dario</code> · <strong>0</strong> runtime deps · <a href="https://www.npmjs.com/package/@askalf/dario">SLSA-attested</a> every release · nothing phones home · ~55k lines of TypeScript across 107 files · independent, unofficial, third-party (<a href="DISCLAIMER.md">DISCLAIMER.md</a>)</sub>
 

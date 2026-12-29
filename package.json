@@ -1,7 +1,7 @@
 {
   "name": "@askalf/dario",
   "version": "6.35.2",
-  "description": "One local Anthropic- and OpenAI-compatible endpoint for Claude Code, Grok Build (formerly Cursor), Cline, Aider and the SDKs. It answers from your Claude and ChatGPT plans and your API keys, with opt-in failover along the chain you set, a daily budget on any key and a ledger of what each one paid. A Grok plan can be added alongside them, for /v1/chat/completions only.",
+  "description": "One local Anthropic- and OpenAI-compatible endpoint for Claude Code, Grok Build (formerly Cursor), Cline, Aider and the SDKs. It answers from your Claude and ChatGPT plans, with API-key backends beside them, opt-in failover along the chain you set, named keys that can carry a daily budget on Claude and ChatGPT traffic, and a ledger of what those plans absorbed. A Grok plan can be added alongside them, for /v1/chat/completions only.",
   "type": "module",
   "bin": {
     "dario": "./dist/cli.js"

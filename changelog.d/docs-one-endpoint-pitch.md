@@ -1,1 +1,1 @@
-- **The README, the landing page and the npm description open with what dario is: one local endpoint for your coding tools, with a budget on any key and a ledger of who paid.** The plans it runs on follow as one kind of backend beside API keys and local models. Words only: no behaviour changes.
+- **The README, the landing page and the npm description describe dario as one local endpoint for Anthropic- and OpenAI-compatible coding tools, answered by your Claude and ChatGPT plans with API-key backends beside them.** Words only: no behaviour changes.
