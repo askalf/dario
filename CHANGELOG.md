@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.35.3] - 2026-12-29
+
+- **The README, the landing page and the npm description describe dario as one local endpoint for Anthropic- and OpenAI-compatible coding tools, answered by your Claude and ChatGPT plans with API-key backends beside them.** Words only: no behaviour changes.
+
 ## [6.35.2] - 2026-12-28
 
 - **The bundled Sonnet 5.5 system prompt is the one captured from Claude Code 2.1.358.** It is 6501 characters; the bundle held a 8130-character one. Requests for Sonnet 5.5 models built from the bundled template carry it.

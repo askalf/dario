@@ -1,1 +1,0 @@
-- **The README, the landing page and the npm description describe dario as one local endpoint for Anthropic- and OpenAI-compatible coding tools, answered by your Claude and ChatGPT plans with API-key backends beside them.** Words only: no behaviour changes.
