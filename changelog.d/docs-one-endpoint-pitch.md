@@ -1,0 +1,1 @@
+- **The README, the landing page and the npm description open with what dario is: one local endpoint for your coding tools, with a budget on any key and a ledger of who paid.** The plans it runs on follow as one kind of backend beside API keys and local models. Words only: no behaviour changes.

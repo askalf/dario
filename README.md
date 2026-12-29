@@ -4,7 +4,7 @@
 
 # `dario`
 
-### Your Claude and ChatGPT subscriptions each live inside their own apps.<br/>dario makes them work **everywhere**, spends the plan before the meter, and keeps the receipt.
+### One local endpoint for every AI coding tool.<br/>dario spends what you already pay for **first**, fails over along the chain you set, and keeps the receipt.
 
 <p>
   <a href="https://www.npmjs.com/package/@askalf/dario"><img src="https://img.shields.io/npm/v/@askalf/dario?color=6f42c1&label=npm&logo=npm" alt="npm version"></a>
@@ -15,9 +15,9 @@
   <a href="https://github.com/askalf/dario/blob/master/LICENSE"><img src="https://img.shields.io/npm/l/@askalf/dario?color=6f42c1" alt="License"></a>
 </p>
 
-<p><strong>One local endpoint. Every AI tool you own. Your Claude seats first, your ChatGPT plan and a metered key as the rungs you chain behind them, and a ledger of who paid for what.</strong></p>
+<p><strong>One URL for your tools. Your plans and API keys behind it. A daily budget on any key, and a ledger of who paid for what.</strong></p>
 
-<p>In plain words: dario is a proxy you run on your own machine that answers your coding tools' API requests with the plans you already pay for. Each Claude or ChatGPT plan account it holds is a <em>seat</em>.</p>
+<p>In plain words: dario is a proxy you run on your own machine. Your coding tools send their API requests to it, and it answers from the backends you set up: a Claude or ChatGPT plan, an API key, or a local model. A request goes to the backend that serves the model it names. When a plan is out of room, the fallback chain you set takes over, and the ledger records what every request would have cost at API rates. Each Claude or ChatGPT plan account it holds is a <em>seat</em>.</p>
 
 <sub><code>npm i -g @askalf/dario</code> or <code>brew install askalf/tap/dario</code> · <strong>0</strong> runtime deps · <a href="https://www.npmjs.com/package/@askalf/dario">SLSA-attested</a> every release · nothing phones home · ~55k lines of TypeScript across 107 files · independent, unofficial, third-party (<a href="DISCLAIMER.md">DISCLAIMER.md</a>)</sub>
 
@@ -68,10 +68,10 @@ Prefer Homebrew? `brew install askalf/tap/dario` installs the same npm release t
 
 ## Why people pick it
 
-- **Every tool, one URL, either plan.** No per-tool keys and no second bill: anything with a base-URL setting runs on the plan you already pay for, your ChatGPT plan behind Claude Code and the Anthropic SDKs, Codex CLI on your Claude plan. [Per-tool setup](docs/tools.md) · [Two plans](docs/two-plans.md)
-- **Spends the plan before the meter, and finishes the answer.** Seats with headroom first, then the `--pool-fallback` chain you configure: the other plan on a 429, a metered rung last (your Max plan's API credits through a Console key, or an openai-compat backend). No chain means no substitution: a drained pool returns its honest 429. When one model family is parked but the seat still has room, `--family-fallback=fable=claude-opus-5-5` serves it as another Claude model instead of a 429 ([how](docs/multi-account-pool.md#family-fallback)). A stream that dies mid-answer is completed on the same model first, chain or not. Nothing is swapped silently: every substituted response says so in a header. [Failover](docs/two-plans.md#failover-between-subscriptions)
 - **Knows who paid, and stops before it costs you.** A ledger prices every request at API rates and splits it by plan, by key and by model: what the seats absorbed, what went to extra usage or an API key. In the TUI, the dashboard at `/analytics/ui`, `/analytics`, Prometheus `/metrics` and `dario usage` ([analytics](docs/pool-keys-and-analytics.md#what-it-would-have-cost)). The overage guard halts the proxy the moment a response bills outside your subscription ([guardrails](docs/guardrails.md)), and shadow compare benchmarks your own traffic against another model, read with `dario compare` ([shadow compare](docs/two-plans.md#shadow-compare)).
 - **Many seats, one key per tool.** Per-model headroom routing, session-sticky prompt cache, in-flight 429 failover across every seat you hold. New conversations go to the seat with the most headroom by default; `--pool-strategy=fill-first` fills seats in alias order, `expiring-first` spends the seat whose weekly window resets soonest, and `headroom-by-plan` counts each seat's headroom by its plan size, shown in the startup banner, `GET /status`, `dario doctor` and `dario accounts list` ([the pool](docs/pool-keys-and-analytics.md)). Named keys carry a preferred seat, a model allowlist and a daily budget; a CI job or a sandboxed agent can be a key with no secret to hold, through `--key-socket` ([key sockets](docs/keys.md#a-key-with-no-secret-key-sockets), [keys](docs/pool-keys-and-analytics.md#one-key-per-tool)).
+- **Spends the plan before the meter, and finishes the answer.** Seats with headroom first, then the `--pool-fallback` chain you configure: the other plan on a 429, a metered rung last (your Max plan's API credits through a Console key, or an openai-compat backend). No chain means no substitution: a drained pool returns its honest 429. When one model family is parked but the seat still has room, `--family-fallback=fable=claude-opus-5-5` serves it as another Claude model instead of a 429 ([how](docs/multi-account-pool.md#family-fallback)). A stream that dies mid-answer is completed on the same model first, chain or not. Nothing is swapped silently: every substituted response says so in a header. [Failover](docs/two-plans.md#failover-between-subscriptions)
+- **Every tool, one URL, either plan.** No per-tool keys and no second bill: anything with a base-URL setting runs on the plan you already pay for, your ChatGPT plan behind Claude Code and the Anthropic SDKs, Codex CLI on your Claude plan. [Per-tool setup](docs/tools.md) · [Two plans](docs/two-plans.md)
 - **Tracks Claude Code on its own.** Ten unattended watchers run on a schedule: six watch what Claude Code sends, its remote config, how it bills and how it behaves at run time, and four watch the ChatGPT backend, Anthropic's prices, whether the running deploy matches the release, and the watchers themselves. The fix usually ships the same day. [Drift](docs/tracking-claude-code.md)
 
 ## What it does with a request

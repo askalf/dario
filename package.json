@@ -1,7 +1,7 @@
 {
   "name": "@askalf/dario",
   "version": "6.35.2",
-  "description": "Use your Claude and ChatGPT subscriptions in Grok Build (formerly Cursor), Cline, Aider, Claude Code and the Agent SDK at subscription pricing, not per-token API bills. One local Anthropic + OpenAI-compatible endpoint: either plan answers either wire shape, opt-in failover when one hits its limit, and a ledger of what each plan absorbed. A Grok plan can be added alongside them, for /v1/chat/completions only.",
+  "description": "One local Anthropic- and OpenAI-compatible endpoint for Claude Code, Grok Build (formerly Cursor), Cline, Aider and the SDKs. It answers from your Claude and ChatGPT plans and your API keys, with opt-in failover along the chain you set, a daily budget on any key and a ledger of what each one paid. A Grok plan can be added alongside them, for /v1/chat/completions only.",
   "type": "module",
   "bin": {
     "dario": "./dist/cli.js"
