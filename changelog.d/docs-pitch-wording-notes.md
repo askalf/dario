@@ -1,1 +1,0 @@
-- **The README and the landing page name the OpenAI Responses API beside Messages and Chat Completions, and say a fallback chain holds only the rungs you name.** Words only: no behaviour changes.

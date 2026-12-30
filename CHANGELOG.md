@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.35.4] - 2026-12-30
+
+- **The README and the landing page name the OpenAI Responses API beside Messages and Chat Completions, and say a fallback chain holds only the rungs you name.** Words only: no behaviour changes.
+
 ## [6.35.3] - 2026-12-29
 
 - **The README, the landing page and the npm description describe dario as one local endpoint for Anthropic- and OpenAI-compatible coding tools, answered by your Claude and ChatGPT plans with API-key backends beside them.** Words only: no behaviour changes.
