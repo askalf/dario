@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>dario: one local endpoint for Anthropic- and OpenAI-compatible coding tools</title>
-<meta name="description" content="dario is one local endpoint for Claude Code, Grok Build (formerly Cursor), Aider, Cline, Codex CLI, the SDKs and other tools that speak the Anthropic Messages or OpenAI Chat Completions API. It answers from the Claude and ChatGPT plans you already pay for, with API-key backends beside them. With a fallback chain configured, the other plan takes a request on a 429 and a metered key is the last rung. Named keys can carry a daily budget on Claude and ChatGPT traffic, and a ledger shows what those plans absorbed. Zero runtime dependencies, nothing phones home.">
+<meta name="description" content="dario is one local endpoint for Claude Code, Grok Build (formerly Cursor), Aider, Cline, Codex CLI, the SDKs and other tools that speak the Anthropic Messages, OpenAI Chat Completions or OpenAI Responses API. It answers from the Claude and ChatGPT plans you already pay for, with API-key backends beside them. Failover is opt-in: on a 429 or a 5xx, a request moves along the chain you name, which can hold the other plan, a metered key, or both. Named keys can carry a daily budget on Claude and ChatGPT traffic, and a ledger shows what those plans absorbed. Zero runtime dependencies, nothing phones home.">
 <link rel="canonical" href="https://askalf.github.io/dario/">
 <meta name="theme-color" content="#0a0a0f" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
