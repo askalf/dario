@@ -284,14 +284,22 @@ jobs:
 
       - name: Delete the sessions old checks saved
         # Each check starts claude with the prompt "hi", and claude saves every session under
-        # /root/.claude/projects, in a folder named for this checkout. Nothing deleted them: 24,030 files,
-        # 4.6 GB, on 2026-12-30. The path names the build rows' dario checkouts only, so no other session of
-        # this account is touched. The claude flag that saves no session is not used: this check measures the
-        # request claude sends as people run it.
+        # $HOME/.claude/projects, in a folder named for the working directory with every character
+        # that is not a letter or digit turned into "-". Nothing deleted them: 24,030 files, 4.6 GB, on
+        # 2026-12-30. This step deletes every session older than 48 hours in the folder of this job's
+        # checkout ($GITHUB_WORKSPACE), whichever workflow saved it: other workflows that run claude in
+        # the same checkout (the template watcher's bake) share that folder and lose their old sessions
+        # too. Sessions of any other folder are left alone. The claude flag that saves no session is not
+        # used: this check measures the request claude sends as people run it.
         if: always()
         run: |
-          find /root/.claude/projects -mindepth 2 -maxdepth 2 -type f -mtime +2 \
-            -path '/root/.claude/projects/-srv-gha-dario-build-e*--work-dario-dario/*.jsonl' -delete \
+          if [ -z "$GITHUB_WORKSPACE" ] || [ -z "$HOME" ]; then
+            echo "::warning::no workspace or home directory; old sessions were not deleted"
+            exit 0
+          fi
+          dir="$HOME/.claude/projects/$(printf '%s' "$GITHUB_WORKSPACE" | sed 's/[^A-Za-z0-9]/-/g')"
+          [ -d "$dir" ] || { echo "no saved sessions for this checkout"; exit 0; }
+          find "$dir" -mindepth 1 -maxdepth 1 -type f -name '*.jsonl' -mmin +2880 -delete \
             || echo "::warning::old check sessions were not all deleted"
 
       - name: Set job status
