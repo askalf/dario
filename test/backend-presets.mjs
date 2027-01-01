@@ -168,7 +168,7 @@ check('names, prefix aliases and region names are unique, lower case and valid b
 check('URLs are https with no trailing slash, and no endpoint belongs to two presets', () => {
   const owners = new Map();
   for (const preset of BACKEND_PRESETS) {
-    const urls = [preset.baseUrl, ...(preset.regions ?? []).map((r) => r.baseUrl), ...(preset.catalog?.alsoDirect ?? [])].filter(Boolean);
+    const urls = [preset.baseUrl, preset.endpoint, ...(preset.regions ?? []).map((r) => r.baseUrl), ...(preset.catalog?.alsoDirect ?? [])].filter(Boolean);
     for (const url of urls) {
       assert.match(url, /^https:\/\/[^/\s]+(\/[^\s]*)?$/, `${preset.name}: ${url}`);
       assert.ok(!url.endsWith('/'), `${preset.name}: ${url} ends with /`);
@@ -177,6 +177,8 @@ check('URLs are https with no trailing slash, and no endpoint belongs to two pre
         owners.set(url, preset.name);
       }
     }
+    assert.ok(!(preset.baseUrl && preset.endpoint), `${preset.name}: endpoint is for a preset without a base URL`);
+    if (preset.endpoint) assert.ok(preset.example?.includes(`--base-url=${preset.endpoint}`), `${preset.name}: its example saves its own endpoint`);
     if (preset.regions?.length) assert.ok(preset.baseUrl, `${preset.name}: regions need a default base URL`);
   }
 });

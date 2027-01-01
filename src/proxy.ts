@@ -39,7 +39,7 @@ import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-p
 import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
-import { listCompatBackends, backendForPrefix, backendForBareModel, noBackendMessage, apiKeyRung, parseProviderPrefix, isOpenAIModel, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
+import { listCompatBackends, backendForPrefix, backendForBareModel, noBackendMessage, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
 import { SHORTHAND_PRESETS } from './backend-presets.js';
 
 export { parseProviderPrefix } from './openai-backend.js';
@@ -641,15 +641,14 @@ function wireModelOf(body: Buffer): string {
 }
 
 /**
- * Whether the policy lets a chain entry's own rung send it: a credits entry through the credits
- * rung's resolution and test, a plain entry as the openai-compat backend sends it.
+ * Whether the credits rung is asked before the API-key one: a credits entry the policy lets that
+ * rung send stands before the entry `rung` serves. True also when there is no API-key rung.
+ * Exported for tests.
  */
-function meteredEligible(policy: FallbackPolicy, resolve: (m: string) => string): (entry: string) => boolean {
-  return (entry: string) => {
-    const model = creditsEntryModel(entry);
-    if (model === null) return policy.allows(entry);
-    return pickCreditsTarget([entry], getCachedBases(), resolve, policy.credits) !== null;
-  };
+export function creditsFirstIn(chain: readonly string[], rung: ApiKeyRung | null, policy: FallbackPolicy | undefined, resolve: (m: string) => string): boolean {
+  return creditsBeforePlain(chain, (entry) => (creditsEntryModel(entry) === null
+    ? entry === rung?.entry
+    : !policy || pickCreditsTarget([entry], getCachedBases(), resolve, policy.credits) !== null));
 }
 
 /**
@@ -2421,7 +2420,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     if (rung) metered.push(`${rung.backend.name} as ${rung.model}, OpenAI shape only`);
     else if (backends.length > 1 && plainFallbackModel) console.warn('[dario] --pool-fallback has no API-key rung: no entry says which saved backend it is for. Name one in the chain, as in ' + `${backends[0]!.name}:<model>.`);
     if (creditsArmed) {
-      if (creditsBeforePlain(poolFallbackModels)) metered.unshift(creditsLine!);
+      if (creditsFirstIn(poolFallbackModels, rung, undefined, resolveClaudeAlias)) metered.unshift(creditsLine!);
       else metered.push(creditsLine!);
     }
     targets.push(...metered);
@@ -3793,7 +3792,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // asked twice in one request: a 429 from the key falls through to the
     // openai-compat backend or to the honest 429.
     const rung = apiKeyRung(chain, backends, allows);
-    const creditsFirst = creditsBeforePlain(chain, policy && meteredEligible(policy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m)));
+    const creditsFirst = creditsFirstIn(chain, rung, policy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m));
     const tryCredits = (): boolean => armCredits !== undefined && !attempted.has('credits') && armCredits();
     if (creditsFirst && tryCredits()) return 'credits';
     // Not for a key with a daily budget: the backend's requests are not metered.
@@ -5607,7 +5606,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // The Antigravity route's own prefix is binding too, so a name that carries it is not
         // resolved as an alias for the Grok route: an alias of that very name whose target is a
         // Grok model would otherwise send an Antigravity-bound conversation to xAI.
-        return parseAntigravityModel(name) !== null ? null : parseGrokModel(applyModelAlias(name, modelAliases) ?? name);
+        if (parseAntigravityModel(name) !== null) return null;
+        const aimed = applyModelAlias(name, modelAliases) ?? name;
+        // `grok-desk:qwen` with a backend saved as grok-desk is that backend's, not a grok-* model.
+        return parseProviderPrefix(aimed, backends) === null ? parseGrokModel(aimed) : null;
       };
       const grokTargets = grokNames.map(grokTargetOf);
       const grokTarget = grokTargets.find((t) => t?.prefixed) ?? grokTargets[0] ?? null;
@@ -5909,8 +5911,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // saved legacy ids) use the compatible backend unchanged. Gateway ids still
             // need a prefix, and so does an id two saved backends serve.
             forcedProvider = 'openai';
-            const serving = backends.filter((b) => catalogPresetFor(b)?.catalog.bareModel?.test(rawModel));
-            namedBackend = serving.length === 1 ? serving[0]! : null;
+            namedBackend = backendForBareModel(rawModel, backends);
           } else if (previousResponseId === null && !isOpenAIModel(rawModel) && forcedProvider !== 'openai') {
             // dario#419 — bare Claude model name carrying an effort suffix with no
             // provider prefix (e.g. Cursor's `claude-opus-4-8-high`). OpenAI-bound
@@ -6759,6 +6760,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         return;
       }
 
+      // An API-key backend takes Chat Completions only, and naming one is binding: under the
+      // stripped name alone, `desk:claude-sonnet-5` would be Claude's.
+      if (!isOpenAI && forcedProvider === 'openai' && backends.length > 0) {
+        requestCount++;
+        const message = `"${askedModel}" names an API-key backend, which takes /v1/chat/completions requests only`;
+        res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } }));
+        return;
+      }
+
       // Claude Desktop's third-party inference mode on a plan login
       // (dario#1363): refused by name before a seat is picked, so nothing goes
       // upstream. The mode is built for API keys, and `isGenuineCCClient`
@@ -6884,13 +6895,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // The metered rungs come after the subscription, in the chain's own
       // order: the credits rung (both wire shapes, since it rides the Claude
       // path) and the openai-compat backend (OpenAI shape only). A `credits:`
-      // entry is no model for that backend, so its rung is the first other
-      // entry that settles on a saved backend (apiKeyRung).
+      // entry is no model for that backend; apiKeyRung picks the entry it serves.
       if (!upstreamApiKey && !poolAccount && !pinnedAccount) {
         const chainForBody = selectPoolFallbackForBody(body);
         // Not for a key with a daily budget: the backend's requests are not metered.
         const rung = isOpenAI && !keyHasBudget ? apiKeyRung(chainForBody, backends, fallbackAllows) : null;
-        const creditsFirst = creditsBeforePlain(chainForBody, fallbackPolicy && meteredEligible(fallbackPolicy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m)));
+        const creditsFirst = creditsFirstIn(chainForBody, rung, fallbackPolicy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m));
         if (creditsFirst && armCreditsRung('pool exhausted')) {
           // Served below, on the key.
         } else if (rung) {

@@ -12,7 +12,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { freePort } from './helpers/free-port.mjs';
-import { isolateProxyEnv } from './helpers/offline-proxy.mjs';
+import { isolateProxyEnv, refuseOutboundFetch } from './helpers/offline-proxy.mjs';
 
 isolateProxyEnv();
 const home = await mkdtemp(join(tmpdir(), 'dario-many-backends-'));
@@ -23,12 +23,13 @@ process.env.DARIO_CODEX_USAGE_POLL_MS = '0';
 process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
 process.env.DARIO_NO_BUN = '1';
 
+const refused = refuseOutboundFetch();
 let pass = 0;
 const check = async (label, fn) => { await fn(); console.log(`  OK ${label}`); pass++; };
 
 const { backendForPrefix, backendForBareModel, apiKeyRung, parseProviderPrefix, saveBackend, removeBackend } = await import('../dist/openai-backend.js');
 const { failoverReadiness } = await import('../dist/doctor-core.js');
-const { startProxy } = await import('../dist/proxy.js');
+const { startProxy, creditsFirstIn } = await import('../dist/proxy.js');
 
 const b = (name, baseUrl = `https://${name.toLowerCase()}.example.invalid/v1`) => ({ provider: 'openai', name, apiKey: `key-${name}`, baseUrl });
 const OPENAI = 'https://api.openai.com/v1';
@@ -53,6 +54,8 @@ await check('with several, a prefix reaches the backend of that name and no othe
 await check('a provider is found under a region name or its own URL, and its name decides before its URL', () => {
   assert.equal(name(backendForPrefix('minimax', [b('desk'), b('minimax-cn', 'https://api.minimax.cn/v1')])), 'minimax-cn');
   assert.equal(name(backendForPrefix('openai', [b('desk'), b('work', `${OPENAI}/`)])), 'work');
+  assert.equal(name(backendForPrefix('openrouter', [b('desk'), b('work', 'https://openrouter.ai/api/v1')])), 'work');
+  assert.equal(name(backendForPrefix('groq', [b('desk'), b('work', 'https://api.groq.com/openai/v1')])), 'work');
   // `dario backend add groq` without --base-url saves OpenAI's URL: that is no OpenAI backend.
   assert.equal(backendForPrefix('openai', [b('desk'), b('groq', OPENAI)]), null);
 });
@@ -68,6 +71,9 @@ await check('with several, only OpenAI\'s own names go without a prefix, and onl
   assert.equal(name(backendForBareModel('gpt-4o', saved)), 'openai');
   assert.equal(backendForBareModel('private-model', saved), null);
   assert.equal(backendForBareModel('gpt-4o', [b('desk'), b('groq')]), null);
+  const mini = [b('desk'), b('minimax', 'https://api.minimax.io/v1')];
+  assert.equal(name(backendForBareModel('MiniMax-M4', mini)), 'minimax');
+  assert.equal(backendForBareModel('MiniMax-M4', [...mini, b('minimax-cn', 'https://api.minimax.cn/v1')]), null, 'two list it');
 });
 
 await check('a saved name is a prefix, dario\'s own prefixes stay its own, and a tagged model id is no prefix', () => {
@@ -81,16 +87,30 @@ await check('a saved name is a prefix, dario\'s own prefixes stay its own, and a
   assert.equal(parseProviderPrefix('__proto__:x', saved), null);
 });
 
-await check('the API-key rung of a chain is the first entry that settles on a backend the key allows', () => {
+await check('the API-key rung of a chain is the first entry that names a backend, else the first that settles on one', () => {
   const two = [b('desk'), b('groq')];
-  assert.deepEqual(apiKeyRung(['gpt-5.6-sol', 'credits:opus', 'groq:llama-3.3'], two), { backend: two[1], model: 'llama-3.3' });
+  assert.deepEqual(apiKeyRung(['gpt-5.6-sol', 'credits:opus', 'groq:llama-3.3'], two), { entry: 'groq:llama-3.3', backend: two[1], model: 'llama-3.3' });
+  const router = [b('openrouter')];
+  assert.equal(apiKeyRung(['gpt-5.6-sol', 'openrouter:moonshotai/kimi-k2'], router).model, 'moonshotai/kimi-k2', 'also when it is the only one saved');
+  assert.equal(apiKeyRung(['gpt-5.6-sol', 'openrouter:moonshotai/kimi-k2'], [...router, b('openai', OPENAI)]).backend.name, 'openrouter', 'and beside OpenAI');
   assert.equal(apiKeyRung(['gpt-5.6-sol'], two), null, 'an entry that names no backend is no rung');
   assert.equal(apiKeyRung(['groq:llama-3.3'], two, (m) => m === 'qwen'), null);
-  assert.deepEqual(apiKeyRung(['groq:llama-3.3', 'desk:qwen'], two, (m) => m === 'qwen'), { backend: two[0], model: 'qwen' });
+  assert.deepEqual(apiKeyRung(['groq:llama-3.3', 'desk:qwen'], two, (m) => m === 'qwen'), { entry: 'desk:qwen', backend: two[0], model: 'qwen' });
   const one = [b('stub')];
-  assert.deepEqual(apiKeyRung(['gpt-4.1', 'gpt-4o-mini'], one), { backend: one[0], model: 'gpt-4.1' }, 'one backend: the first entry, as before');
+  assert.deepEqual(apiKeyRung(['gpt-4.1', 'gpt-4o-mini'], one), { entry: 'gpt-4.1', backend: one[0], model: 'gpt-4.1' }, 'one backend: the first entry, as before');
   const verdict = failoverReadiness({ chain: ['gpt-5.6-sol', 'groq:llama-3.3'], codexAccounts: 0, backends: ['groq'], backendModel: 'llama-3.3' });
   assert.match(verdict.detail, /groq as llama-3\.3/);
+});
+
+await check('credits come before the API-key rung when they stand before the entry it serves, not before some other', () => {
+  const two = [b('desk'), b('groq')];
+  const order = (chain, policy) => creditsFirstIn(chain, apiKeyRung(chain, two, policy?.allows), policy, (m) => m);
+  assert.equal(order(['gpt-4o', 'credits:claude-sonnet-5', 'groq:llama']), true, 'gpt-4o settles on no backend, so it holds no place');
+  assert.equal(order(['groq:llama', 'credits:claude-sonnet-5', 'gpt-4o']), false);
+  const allows = (m) => m === 'llama' || m === 'claude-sonnet-5';
+  assert.equal(order(['groq:llama', 'credits:claude-sonnet-5'], { allows, claude: allows, credits: allows }), false, 'the key is asked about llama, not groq:llama');
+  assert.equal(order(['gpt-4o', 'credits:claude-sonnet-5']), true, 'no API-key rung at all');
+  assert.equal(order(['groq:llama']), false, 'no credits entry');
 });
 
 // ── the real proxy ──
@@ -163,6 +183,44 @@ try {
     }
     for (const model of ['nosuch:model', 'private-model']) assert.equal((await ask(base, model)).status, 400, model);
     assert.deepEqual(counts(), before);
+  });
+
+  await check('a Messages or Responses request that names a backend does not reach Claude under the name that is left', async () => {
+    // With an upstream API key Claude can be reached: the base URL is refused and recorded by the test.
+    process.env.ANTHROPIC_UPSTREAM_API_KEY = 'claude-key';
+    const withClaude = await start();
+    delete process.env.ANTHROPIC_UPSTREAM_API_KEY;
+    const post = (path, body) => fetch(`${withClaude}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    await (await post('/v1/messages', { model: 'claude-sonnet-5', messages, max_tokens: 9 })).text();
+    const reached = refused.filter((u) => u.includes('/v1/messages')).length;
+    assert(reached > 0, 'Claude is reachable in this setup');
+    const before = counts();
+    for (const model of ['desk:claude-sonnet-5', 'DESK:claude-opus-5-6', 'openai:claude-sonnet-5', 'groq:claude-sonnet-5']) {
+      const sent = await post('/v1/messages', { model, messages, max_tokens: 9 });
+      assert.deepEqual([sent.status, sent.headers.get('x-dario-upstream-rejection')], [400, 'model_unroutable'], model);
+      assert((await sent.text()).includes(model), 'the refusal quotes the model as asked for');
+    }
+    const responses = await post('/v1/responses', { model: 'desk:claude-sonnet-5', input: 'hi' });
+    assert.equal(responses.status, 400, await responses.text());
+    assert.equal(refused.filter((u) => u.includes('/v1/messages')).length, reached);
+    assert.deepEqual(counts(), before);
+  });
+
+  await check('a backend whose name starts with grok- is reached by it, with a Grok account stored too', async () => {
+    await mkdir(join(home, '.dario', 'grok-accounts'), { recursive: true });
+    await writeFile(join(home, '.dario', 'grok-accounts', 'g.json'), JSON.stringify({ alias: 'g', accessToken: 'grok-at', refreshToken: 'grok-rt', expiresAt: Date.now() + 3_600_000 }));
+    await saveBackend({ provider: 'openai', name: 'grok-desk', apiKey: 'desk-key', baseUrl: deskUrl });
+    const withGrok = await start();
+    await ask(withGrok, 'grok-4');
+    const xai = refused.filter((u) => u.includes('api.x.ai')).length;
+    assert(xai > 0, 'a grok-* model goes to the Grok account in this setup');
+    const before = counts();
+    assert.equal((await ask(withGrok, 'grok-desk:qwen')).status, 200);
+    assert.equal(seen.desk.at(-1).body.model, 'qwen');
+    assert.deepEqual(counts(), [before[0] + 1, before[1]]);
+    assert.equal(refused.filter((u) => u.includes('api.x.ai')).length, xai);
+    await removeBackend('grok-desk');
+    await rm(join(home, '.dario', 'grok-accounts'), { recursive: true });
   });
 
   await check('a backend that fails is not replaced by the other', async () => {
