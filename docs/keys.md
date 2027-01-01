@@ -148,14 +148,16 @@ is not in that estimate. An answer dario resumed is charged to the key in both
 parts.
 
 On an API-key backend (`dario backend add`) the budget works the same way, at
-the backend's own price. Plain text with an output limit is held at
-that price for every byte as a token and for the whole limit. Anything else (no
-limit, an image, a file, a web search), and every request to OpenRouter, which
-sets its own price, holds the whole budget: the key runs one of those at a time. The `-usd` figures are what the backend
-charges. A budget in dollars needs a [price](routing.md#what-a-backend-costs):
-without one the key is refused with `403` (`code: "key_budget_unpriced"` in the
-OpenAI shape), and a
-fallback chain passes that backend over. A budget in tokens needs none.
+the backend's own price, and the `-usd` figures are what it charges. While a
+request is out it holds the whole budget, so such a key runs one at a time
+there, and the next one gets `retry-after: 5`: dario cannot know beforehand
+what a backend will bill, since a model's name alone can buy a search. A backend
+you priced as `free` holds no dollars, only tokens.
+
+A budget in dollars needs a [price](routing.md#what-a-backend-costs): without one
+the key is refused with `403` (`code: "key_budget_unpriced"` in the OpenAI
+shape), and a fallback chain passes that backend over. A budget in tokens needs
+none.
 
 Grok and Antigravity are not metered, so a key with a budget is refused there
 with `403` and `key_budget_unmetered`, and never falls back to one.

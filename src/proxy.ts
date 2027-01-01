@@ -3581,8 +3581,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   interface BackendRoute {
     /** The rung of a fallback chain this request may take, or null. */
     rung(chain: readonly string[]): ApiKeyRung | null;
-    /** Sends a Chat Completions body, or answers the client when the key's budget does not cover it. */
-    send(backend: BackendCredentials, body: Buffer, headers?: Record<string, string>): Promise<void>;
+    /** Sends a Chat Completions body that asks for `model`, or answers the client when the key's budget does not cover it. */
+    send(backend: BackendCredentials, model: string, body: Buffer, headers?: Record<string, string>): Promise<void>;
   }
 
   /**
@@ -3852,7 +3852,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       const sendable = fallbackBody !== null && (!allows || (fallbackWire.length > 0 && allows(fallbackWire)));
       if (fallbackBody && sendable) {
         console.log(`[dario] #${requestCount} pool exhausted mid-flight (429, no peer) → ${rung.backend.name} as ${rung.model}`);
-        await backendRoute.send(rung.backend, fallbackBody, { 'x-dario-pool-fallback': rung.model });
+        await backendRoute.send(rung.backend, rung.model, fallbackBody, { 'x-dario-pool-fallback': rung.model });
         return 'served';
       }
     }
@@ -5604,12 +5604,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       }
 
       /**
-       * A budgeted key's request about to go to an API-key backend, held from here on at what that
-       * backend's own price and the client's own output limit make of it: the check above ran before
-       * routing and held it at a plan's. False when the budget does not cover it beside the key's
-       * other requests, and the client has been told.
+       * A budgeted key's request about to go to an API-key backend. The check above ran before
+       * routing and held it at a plan's price; from here on it holds the key's whole budget
+       * (backendReservation). False when the key has another request out or is over its budget,
+       * and the client has been told.
        */
-      const admitOnBackend = (backend: BackendCredentials, sent: Record<string, unknown>): boolean => {
+      const admitOnBackend = (backend: BackendCredentials, model: string): boolean => {
         const key = requestAuth.key;
         if (!key?.budget || !ledger || budgetInflightKey === null) return true;
         const others = subtractReservation(keyInflight.get(key.name) ?? budgetReserved, budgetReserved);
@@ -5619,7 +5619,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           refuseOverBudget(verdict, key.name);
           return false;
         }
-        budgetReserved = backendReservation(backend, String(sent.model), sent, key.budget);
+        budgetReserved = backendReservation(backend, model, key.budget);
         keyInflight.set(key.name, addReservation(others, budgetReserved));
         return true;
       };
@@ -5630,14 +5630,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       });
       const backendRoute: BackendRoute = {
         rung: (chain) => apiKeyRung(chain, backends, fallbackAllows, backendPriced),
-        send: async (backend, chatBody, headers = {}) => {
-          const judged = JSON.parse(chatBody.toString()) as Record<string, unknown>;
-          if (!admitOnBackend(backend, judged)) return;
-          // Under a budget what was judged is what is sent: a body may name a field twice, and the backend may read the other one.
-          const sent = budgetInflightKey === null ? chatBody : Buffer.from(JSON.stringify(judged));
+        send: async (backend, model, chatBody, headers = {}) => {
+          if (!admitOnBackend(backend, model)) return;
           const reqNo = requestCount++;
           await forwardToOpenAI(
-            req, res, sent, backend, corsOrigin, { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...headers },
+            req, res, chatBody, backend, corsOrigin, { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...headers },
             upstreamTimeoutMs, verbose, false, {}, reportBackend(reqNo),
           );
         },
@@ -6811,7 +6808,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: err.message } }));
                 return;
               }
-              if (!admitOnBackend(openaiBackend, chat.body)) return;
+              if (!admitOnBackend(openaiBackend, rawModel)) return;
               const thinking = (parsedBody!.thinking as { type?: unknown } | undefined)?.type;
               await forwardMessagesToBackend(res, chat, openaiBackend, {
                 thinking: thinking === 'enabled' || thinking === 'adaptive',
@@ -6820,7 +6817,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               });
               return;
             }
-            await backendRoute.send(openaiBackend, body);
+            await backendRoute.send(openaiBackend, rawModel, body);
             return;
           }
           // dario#1236 — the Claude adapter claims by default, so a model NO
@@ -7040,7 +7037,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           console.log(`[dario] #${requestCount} pool exhausted, /v1/chat/completions → ${rung.backend.name} as ${rung.model}`);
-          await backendRoute.send(rung.backend, fallbackBody, { 'x-dario-pool-fallback': rung.model });
+          await backendRoute.send(rung.backend, rung.model, fallbackBody, { 'x-dario-pool-fallback': rung.model });
           return;
         } else if (!creditsFirst) {
           armCreditsRung('pool exhausted');
