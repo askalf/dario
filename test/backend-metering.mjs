@@ -214,6 +214,26 @@ await check('what a reply reports part of is estimated for the rest', () => {
   assert.deepEqual([partly.used(sent).outputTokens, partly.used(sent).estimated, partly.used(sent).reportedCost], [900, false, null], 'nor does it stand for a later count');
   partly.see({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 901, cost: 0 } });
   assert.equal(partly.used(sent).reportedCost, 0, 'and 0 is an amount');
+  // However the last report counts, the amount of an earlier one does not stand for it.
+  for (const counts of [{ prompt_tokens: 7, completion_tokens: 1000 }, { completion_tokens: 1000 }, { total_tokens: 1007 }, { prompt_tokens: 7, total_tokens: 1007 }]) {
+    for (const [stated, want] of [[{ cost: 0.1 }, 0.1], [{ cost: 0 }, 0], [{}, null], [{ cost: 0.1, is_byok: true }, null]]) {
+      const late = new ReplyMeter(false);
+      late.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8, cost: 0.001 } }));
+      late.see(say(4000));
+      late.see({ choices: [], usage: { ...counts, ...stated } });
+      const { inputTokens, outputTokens, reportedCost, estimated } = late.used(sent);
+      assert.deepEqual([inputTokens, outputTokens, reportedCost, estimated], [7, 1000, want, false], JSON.stringify({ ...counts, ...stated }));
+    }
+  }
+  const more = new ReplyMeter(false);
+  more.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.001 } }));
+  more.see({ choices: [], usage: { prompt_tokens: 9000 } });
+  assert.equal(more.used(sent).reportedCost, null, 'a longer prompt costs more as well');
+  more.see({ choices: [], usage: { cost: 0.1 } });
+  assert.equal(more.used(sent).reportedCost, 0.1, 'an amount may come by itself');
+  more.see({ choices: [], usage: { prompt_tokens: 0, completion_tokens: '1', total_tokens: null, cost: 0 } });
+  const { inputTokens, outputTokens, reportedCost } = more.used(sent);
+  assert.deepEqual([inputTokens, outputTokens, reportedCost], [9000, 1, 0.1], 'and a report of nothing undoes neither');
   const old = new ReplyMeter(false);
   old.see({ choices: [{ message: { content: null, function_call: { name: 'read', arguments: 'z'.repeat(396) } } }] });
   assert.equal(old.used(sent).outputTokens, 100, 'a call in the form from before tool_calls');

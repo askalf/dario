@@ -303,14 +303,16 @@ export class ReplyMeter {
     const choices = Array.isArray(chunk.choices) ? chunk.choices.filter(isObj) : [];
     for (const choice of choices) this.chars += choiceChars(choice);
     if (isObj(chunk.usage)) {
-      // A 0 or a null says nothing was counted, and replaces no count.
-      for (const field of USAGE_COUNTS) if (chunk.usage[field]) this.reported[field] = chunk.usage[field];
-      const counts = count(chunk.usage.completion_tokens) + count(chunk.usage.total_tokens) > 0;
-      if (counts && (readChatUsage(this.reported)?.outputTokens ?? 0) > 0) this.counted = this.chars;
-      // An amount belongs to the counts it came with: newer ones without it leave none, and 0 is an amount.
-      if (count(chunk.usage.prompt_tokens) + count(chunk.usage.completion_tokens) > 0) {
-        this.reported.cost = chunk.usage.cost;
-        this.reported.is_byok = chunk.usage.is_byok;
+      const said = chunk.usage;
+      // A 0, a null or a text says nothing was counted, and replaces no count.
+      for (const field of USAGE_COUNTS) if (count(said[field]) > 0 || isObj(said[field])) this.reported[field] = said[field];
+      const output = count(said.completion_tokens) + count(said.total_tokens);
+      if (output > 0 && (readChatUsage(this.reported)?.outputTokens ?? 0) > 0) this.counted = this.chars;
+      // An amount belongs to the counts it came with: newer ones, in any field, without it leave none, and 0 is an amount.
+      // It may also come after them by itself.
+      if (output + count(said.prompt_tokens) + count(said.cost) > 0) {
+        this.reported.cost = said.cost;
+        this.reported.is_byok = said.is_byok;
       }
     }
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
