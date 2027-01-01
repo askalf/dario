@@ -1,6 +1,7 @@
 // What a key with a daily budget is charged when the usual count is missing: a client that
-// leaves before the final usage, a stream that dies, an answer dario resumed, and a backend
-// whose requests are not metered at all. Each of these used to cost the key nothing.
+// leaves before the final usage, a stream that dies, and an answer dario resumed. Each of these
+// used to cost the key nothing. And a backend nobody has priced, which a budget in dollars cannot
+// be held to (test/backend-metering.mjs has the ones that are priced).
 
 import { createServer, request } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -223,11 +224,11 @@ header('an answer dario resumed');
   check('and to no name the client sent', !u.consumers?.['someone-else'], u.consumers);
 }
 
-header('a backend whose requests are not metered');
+header('a backend without a price');
 {
   const body = { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] };
   const refused = await post('/v1/chat/completions', keys.capped, body);
-  check('refused for a key with a budget', refused.status === 403 && (await refused.json()).error.code === 'key_budget_unmetered' && backendHits === 0, { status: refused.status, backendHits });
+  check('refused for a key with a budget in dollars', refused.status === 403 && (await refused.json()).error.code === 'key_budget_unpriced' && backendHits === 0, { status: refused.status, backendHits });
   check('served for a key without one', (await post('/v1/chat/completions', keys.free, body)).status === 200 && backendHits === 1, backendHits);
   mode = 'spent';
   const claude = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] };

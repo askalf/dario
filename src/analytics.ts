@@ -56,6 +56,11 @@ export interface RequestRecord {
    */
   cacheCreate1hTokens?: number;
   thinkingTokens: number;
+  /**
+   * What the request cost, USD, on an API-key backend: null when nobody has said what that backend
+   * charges. Absent on every other row, which is priced from the published tables.
+   */
+  costUsd?: number | null;
   claim: string;
   util5h: number;
   util7d: number;
@@ -194,6 +199,7 @@ export function billingBucketFromClaim(claim: string | null | undefined): Billin
       return 'extra_usage';
     case 'api':
     case CODEX_API_CLAIM:
+    case BACKEND_CLAIM:
       return 'api';
     case CREDITS_CLAIM:
       return 'credits';
@@ -223,6 +229,13 @@ export const SUBSCRIPTION_CLAIMS: ReadonlySet<string> = new Set([
   // pay-as-you-go and halts the proxy after the first GPT request.
   'chatgpt_subscription',
 ]);
+
+/**
+ * The claim the proxy stamps on a request an API-key backend served (src/backend-meter.ts). Its
+ * bucket is `api` and the ledger files it as metered, a local server's requests too: what they
+ * cost is the backend's own price, which may be nothing.
+ */
+export const BACKEND_CLAIM = 'api_key_backend';
 
 /** The claim the proxy stamps on codex-engine requests (see above). */
 export const CODEX_CLAIM = 'chatgpt_subscription';
@@ -351,6 +364,8 @@ export function isNonSubscriptionBilling(claim: string | null | undefined): bool
   if (claim === CREDITS_CLAIM) return false;
   // Same for the OpenAI API key DARIO_CODEX_API_FALLBACK sends GPT requests to.
   if (claim === CODEX_API_CLAIM) return false;
+  // And for a backend the request named.
+  if (claim === BACKEND_CLAIM) return false;
   return !SUBSCRIPTION_CLAIMS.has(claim);
 }
 
@@ -663,7 +678,7 @@ export function costOfTokensFailClosed(
 ): number {
   const id = model.toLowerCase();
   if (hasPublishedRate(id)) return costOfRequest(id, atMs, t);
-  return usdAt(highestPublishedRate(), t);
+  return costAtRate(highestPublishedRate(), t);
 }
 
 /**
@@ -671,7 +686,7 @@ export function costOfTokensFailClosed(
  * priced at the one-hour rate and the rest at the five-minute rate; a share
  * larger than the writes it is a share of is held to them.
  */
-function usdAt(p: Rate, t: PricedTokens): number {
+export function costAtRate(p: Rate, t: PricedTokens): number {
   const raw = t.cacheCreate1hTokens;
   const write1h = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.min(raw, t.cacheCreateTokens) : 0;
   return (
@@ -695,10 +710,11 @@ export function costOfTokens(
   atMs: number,
   t: PricedTokens,
 ): number {
-  return usdAt(pricingRateFor(model, atMs), t);
+  return costAtRate(pricingRateFor(model, atMs), t);
 }
 
 function estimateCost(record: RequestRecord): number {
+  if (record.costUsd !== undefined) return record.costUsd ?? 0;
   // Price each record at the rate effective at ITS OWN timestamp, so a window
   // that spans a pricing cutover (no model currently has one — Sonnet 5's
   // scheduled increase was cancelled and its $2/$10 made permanent)
@@ -830,7 +846,8 @@ export class Analytics extends EventEmitter {
       perAccount: this.perAccountStats(recent),
       perConsumer: this.perConsumerStats(recent),
       perModel: this.perModelStats(recent),
-      utilization: this.currentUtilization(recent),
+      // An API-key backend has no window, and its row must not read as an empty one.
+      utilization: this.currentUtilization(recent.filter((r) => r.costUsd === undefined)),
       predictions: this.predict(recent),
     };
   }
@@ -1029,7 +1046,8 @@ export class Analytics extends EventEmitter {
     const totalTokenBurnRate = allTokens / durationMin;
     const costBurnRate = (totalCost / durationMin) * 60;
 
-    const currentUtil = last.util5h;
+    const seated = sorted.filter((r) => r.costUsd === undefined);
+    const currentUtil = seated.at(-1)?.util5h ?? 0;
     if (currentUtil >= 0.95) {
       return {
         estimatedExhaustionMinutes: 0,
@@ -1039,7 +1057,7 @@ export class Analytics extends EventEmitter {
       };
     }
 
-    const utilGrowthRate = (last.util5h - first.util5h) / durationMin;
+    const utilGrowthRate = (currentUtil - (seated[0]?.util5h ?? 0)) / durationMin;
     if (utilGrowthRate <= 0) {
       return {
         estimatedExhaustionMinutes: null,

@@ -67,7 +67,8 @@ import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
 import { listAntigravityAccountAliases, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias } from './antigravity-accounts.js';
 import { startAntigravitySignIn, exchangeAntigravityCode, ANTIGRAVITY_CLIENT_ID } from './antigravity-oauth.js';
 import { loadAntigravityProject } from './antigravity-backend.js';
-import { listBackends, listCompatBackends, backendForPrefix, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
+import { ANY_MODEL, formatBackendPrice, isOpenAIHost, parseBackendPrice, reportsCost } from './backend-meter.js';
+import { listBackends, listCompatBackends, backendForPrefix, saveBackend, setBackendPrice, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
 import { presetExamples, presetExample, ownBaseUrl, RESERVED_PREFIXES, UNLISTED_BASE_URL } from './backend-presets.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
@@ -2457,6 +2458,14 @@ function severalBackendsLines(all: BackendCredentials[]): string[] {
   ];
 }
 
+/** What a saved backend charges, for `dario backend list`: one line for each price, or where its price comes from. */
+function backendPriceLines(b: BackendCredentials): string[] {
+  const saved = Object.entries(b.prices ?? {}).map(([model, price]) => `${model === ANY_MODEL ? 'any other model' : model}: ${formatBackendPrice(price)}`);
+  if (isOpenAIHost(b)) return [...saved, "OpenAI's list price"];
+  if (reportsCost(b)) return [...saved, 'the cost it reports with each reply'];
+  return saved.length > 0 ? saved : [`no price: dario backend price ${b.name} <in>/<out>, or free`];
+}
+
 async function backend() {
   const sub = args[1];
 
@@ -2486,6 +2495,7 @@ async function backend() {
       // it's right: partial disclosure is still disclosure. Name and
       // baseUrl together are enough to identify a backend.
       console.log(`    ${b.name.padEnd(16)} ${b.provider.padEnd(10)} ${b.baseUrl.padEnd(40)} ***`);
+      for (const line of backendPriceLines(b)) console.log(`      ${line}`);
     }
     if (all.length > 1) {
       console.log('');
@@ -2521,11 +2531,14 @@ async function backend() {
       process.exit(1);
     }
 
+    // A new key for the same server keeps the prices set for it.
+    const before = (await listBackends()).find((b) => b.name === name && b.baseUrl === baseUrl);
     const creds: BackendCredentials = {
       provider: 'openai',  // v3.6.0: only openai-compat backends are supported
       name,
       apiKey,
       baseUrl,
+      ...(before?.prices ? { prices: before.prices } : {}),
     };
 
     await saveBackend(creds);
@@ -2552,6 +2565,33 @@ async function backend() {
     return;
   }
 
+  if (sub === 'price') {
+    const words = args.slice(2).filter((a) => !a.startsWith('--'));
+    const clear = args.includes('--clear');
+    const model = args.find((a) => a.startsWith('--model='))?.slice('--model='.length) ?? ANY_MODEL;
+    const price = words[1] === undefined ? null : parseBackendPrice(words[1]);
+    if (!words[0] || model === '' || clear === (price !== null) || words.length > (clear ? 1 : 2)) {
+      console.error('');
+      console.error('  Usage: dario backend price <name> <in>/<out>[/<cached in>] [--model=<id>]');
+      console.error('         dario backend price <name> free [--model=<id>]');
+      console.error('         dario backend price <name> --clear [--model=<id>]');
+      console.error('');
+      console.error('  USD per million tokens. Without --model it is the price of every model that has none of its own.');
+      console.error('');
+      console.error('    dario backend price groq 0.59/0.79 --model=llama-3.3-70b-versatile');
+      console.error('    dario backend price desk free');
+      console.error('');
+      process.exit(1);
+    }
+    if (!(await setBackendPrice(words[0], price, model))) {
+      console.error(`[dario] No backend "${words[0]}" found.`);
+      process.exit(1);
+    }
+    console.log(`[dario] ${words[0]}, ${model === ANY_MODEL ? 'every model without a price of its own' : model}: ${price ? formatBackendPrice(price) : 'no price'}.`);
+    console.log('  Restart `dario proxy` to use it. Requests already in the ledger keep the cost they were filed with.');
+    return;
+  }
+
   if (sub === 'remove' || sub === 'rm') {
     const name = args[2];
     if (!name) {
@@ -2571,7 +2611,7 @@ async function backend() {
   }
 
   console.error(`[dario] Unknown backend subcommand: ${sub}`);
-  console.error('Usage: dario backend [list|add <name> --key=...|remove <name>]');
+  console.error('Usage: dario backend [list|add <name> --key=...|price <name> <in>/<out>|remove <name>]');
   process.exit(1);
 }
 
@@ -2725,6 +2765,10 @@ export const FULL_HELP = `
     dario backend add NAME --key=sk-... [--base-url=...]
                              Add an OpenAI-compat backend (OpenAI, OpenRouter, Groq, etc.)
                              Every saved backend is live at once: ask for NAME:<model>
+    dario backend price N IN/OUT
+                             What it charges, USD per million tokens (or: free), for
+                             the ledger and for keys with a budget in dollars.
+                             --model=ID for one model, --clear to forget it
     dario backend remove N   Remove an OpenAI-compat backend
     dario subagent install   Register ~/.claude/agents/dario.md so Claude Code
                              can delegate dario diagnostics / template-refresh

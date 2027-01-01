@@ -8,7 +8,7 @@ You point every tool at one URL. dario reads each request, decides which plan or
 | Anthropic Messages | a slug your ChatGPT account lists | Codex engine | Messages→Responses translation, subscription auth |
 | Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; an API-key backend is reached by its name, as in the next row |
 | Anthropic Messages | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend | Translated to Chat Completions and back ([Claude Code on any backend](#claude-code-on-an-api-key-backend)) |
-| OpenAI Chat | `gpt-*` / `o1-*` / `o3-*` / `o4-*` | OpenAI-compat backend | Auth swap, body forwarded byte-for-byte |
+| OpenAI Chat | `gpt-*` / `o1-*` / `o3-*` / `o4-*` | OpenAI-compat backend | Auth swap, body forwarded as sent ([one field is added to a stream](#what-a-backend-costs)) |
 | OpenAI Chat | `<saved backend>:<model>` | That backend | Auth swap, the prefix taken off `model`, the other fields as sent ([several at once](#api-key-backends-several-at-once)) |
 | OpenAI Chat | a slug your ChatGPT account lists | Codex engine | chat/completions→Responses translation, subscription auth |
 | OpenAI Chat | `grok-*`, with a Grok account stored | Grok subscription | Auth swap, body forwarded byte-for-byte to `api.x.ai` ([grok.md](grok.md)) |
@@ -42,13 +42,35 @@ On `/v1/chat/completions`, `desk:qwen3:8b` reaches the first as `qwen3:8b` and `
 
 A request that settles on none, or on two, is refused with `400` and `x-dario-upstream-rejection: model_unroutable`; the message lists the saved names. No backend is sent anything: with `desk` and `openai` saved, a `local:` request is refused, not handed to OpenAI. A prefix that is neither dario's nor a saved name is part of the model's name, as in `llama3:8b`. A backend that fails answers with its own error: dario does not try the next one.
 
-`--model=<name>:<model>` sends a request that names no provider to that one. In a `--pool-fallback` chain, the API-key rung is the first entry that names a backend, or, when none does, the first one that settles on a backend without a prefix. So `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
+`--model=<name>:<model>` sends a `/v1/chat/completions` or `/v1/messages` request that names no provider to that one; a `/v1/responses` request is refused then. In a `--pool-fallback` chain, the API-key rung is the first entry that names a backend, or, when none does, the first one that settles on a backend without a prefix. So `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
 
 dario's own prefixes stay its own: a backend saved as `claude`, `anthropic`, `codex`, `chatgpt`, `grok`, `xai`, `antigravity` or `credits` is not reached by that name, and `dario backend add` says so.
 
 `/v1/messages` goes by the last column, without the names that carry no prefix. `/v1/responses` reaches no API-key backend.
 
-Requests to an API-key backend are not in the ledger, so a key with a daily budget is refused there.
+### What a backend costs
+
+Every request to an API-key backend is in the ledger, in `/analytics`, `/metrics` and the request log, under `<saved name>:<model>`, and counts against its key's [daily budget](keys.md#budgets).
+
+Tokens are the ones the backend reports. A cost needs a price somebody stated; dario guesses none:
+
+| Backend | Price |
+|---|---|
+| any | what you set with `dario backend price` |
+| `api.openai.com` | else OpenAI's list price, for the models dario has one for |
+| `openrouter.ai` | the cost OpenRouter reports with each reply, ahead of a price you set |
+
+```bash
+dario backend price groq 0.59/0.79 --model=llama-3.3-70b-versatile   # input/output, USD per million tokens
+dario backend price openrouter 3/15/0.3                              # every other model; the third is cached input
+dario backend price desk free                                        # a model on your own machine
+```
+
+Restart the proxy afterwards. A price holds for the requests that follow it; rows already in the ledger keep the cost they were filed with. `dario backend list` shows the prices, and `dario usage` says how many requests had none.
+
+Without a price the tokens still count, so a budget in tokens holds on any backend. A budget in dollars cannot: the key is refused with `403` and `key_budget_unpriced` before anything is sent. That goes for OpenRouter too, whose cost is known only afterwards: set a price for it, and the reported cost replaces it where there is one.
+
+A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that does not ask, and keeps the extra chunk to itself, so the client gets the stream it asked for. A backend that refuses the field is sent the request without it from then on. Where no usage comes, the count is an estimate at four characters a token, and the request log says `tokens_estimated`.
 
 ## Claude Code on an API-key backend
 
@@ -82,7 +104,7 @@ The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach on
 - An output schema goes as `response_format`, and holds as well as the backend enforces it.
 - OpenAI's newer reasoning models refuse tools on Chat Completions unless reasoning is off. dario asks again with `reasoning_effort: "none"` and remembers it until it restarts.
 
-A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. When the output limit ends the reply inside a tool call, the error says so: a `400`, or an `error` event for a client that is streaming already. A backend that reports no usage reads as 0 tokens. A backend's redirect is not followed on this route.
+A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. When the output limit ends the reply inside a tool call, the error says so: a `400`, or an `error` event for a client that is streaming already. A backend that reports no usage reads as 0 tokens in the reply; the ledger [estimates them](#what-a-backend-costs). A backend's redirect is not followed on this route.
 
 Claude Code 2.1.358 asks for up to 32,000 output tokens from a model it does not know, and for 128,000 under one of its own model names. A server that refuses more than its model's limit says so in its `400`; set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a number it takes.
 

@@ -27,11 +27,11 @@ import { backfillIdentity } from './accounts.js';
 import { PoolSync, DEFAULT_POOL_SYNC_INTERVAL_MS } from './pool-sync.js';
 import { AccountSync, DEFAULT_ACCOUNT_SYNC_INTERVAL_MS } from './account-sync.js';
 import { CODEX_REGISTRY } from './codex-account-sync.js';
-import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokensFailClosed, estimateTokens, formatUsageLogLine, SUBSCRIPTION_CLAIMS, consumerFromHeader, consumerFromBody, CONSUMER_HEADER, thinkingTokensFromUsage, type RequestRecord, type RequestContinuation, CODEX_CLAIM, CODEX_API_CLAIM, CREDITS_CLAIM } from './analytics.js';
+import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokensFailClosed, estimateTokens, formatUsageLogLine, SUBSCRIPTION_CLAIMS, consumerFromHeader, consumerFromBody, CONSUMER_HEADER, thinkingTokensFromUsage, type RequestRecord, type RequestContinuation, CODEX_CLAIM, CODEX_API_CLAIM, BACKEND_CLAIM, CREDITS_CLAIM } from './analytics.js';
 import { Ledger, resolveLedgerPath, ledgerDisabledByEnv } from './ledger.js';
 import { renderPrometheus } from './metrics.js';
 import { renderSpendDonuts, renderAnalyticsView, analyticsUiPage } from './donuts.js';
-import { KeyStore, keyAllowsModel, resolveKeysPath, looksLikeNamedKey, budgetVerdict, budgetHeaders, formatBudget, requestBudgetReservation, addReservation, subtractReservation, EMPTY_RESERVATION, type KeyRecord, type KeyBudgetReservation, type KeySocket } from './keys.js';
+import { KeyStore, keyAllowsModel, resolveKeysPath, looksLikeNamedKey, budgetVerdict, budgetHeaders, formatBudget, requestBudgetReservation, addReservation, subtractReservation, EMPTY_RESERVATION, type KeyRecord, type KeyBudgetReservation, type KeyBudgetVerdict, type KeySocket } from './keys.js';
 import { OverageGuard, buildHaltErrorBody, type HaltState } from './overage-guard.js';
 import { notify as osNotify } from './notify.js';
 import { grantAge, grantThresholds, worstGrantLevel, describeGrantAge, type GrantLevel } from './refresh-grant.js';
@@ -64,6 +64,7 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
 }
 import { applyClaudeFormat, toOutputFormat } from './claude-output-format.js';
 import { anthropicToOpenai, chatFinishReason, chatMessagesToAnthropic, chatToolsToAnthropic, chatUsage } from './chat-inbound.js';
+import { backendReservation, rateOn, type BackendOutcome } from './backend-meter.js';
 import { forwardMessagesToBackend, messagesToChat, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
@@ -613,7 +614,7 @@ export const STORED_THREAD_LEG_HEADER = 'x-dario-stored-thread-leg';
  * client that sends it only limits its own fallbacks.
  */
 export const KEY_MODELS_HEADER = 'x-dario-key-models';
-/** Set on dario's own replay of a request whose key has a daily budget: the hop's root key has none. */
+/** What the daily budget of the client's key caps, `usd` or `tokens`, on dario's own replay of a request: the hop's root key has none. */
 export const KEY_BUDGET_HEADER = 'x-dario-key-budget';
 /**
  * Set on the request that resumes a ChatGPT stream through dario's own front door: the seat the client's
@@ -1788,6 +1789,10 @@ export interface ProxyLogEntry {
   cache_create?: number;
   /** Of cache_create, the tokens written to the one-hour cache. Present when there were any. */
   cache_create_1h?: number;
+  /** An API-key backend's request: what it cost, null when that backend has no known price. */
+  cost_usd?: number | null;
+  /** An API-key backend gave no usage, and the token counts are estimates. */
+  tokens_estimated?: boolean;
   claim?: string;
   bucket?: string;
   account?: string;
@@ -3536,6 +3541,50 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     if (cacheTraceLines && o.cache) console.log(formatCacheTraceLine(ctx.codexReq, o.cache.key, o.cache, o, o.alias));
   };
 
+  interface BackendReportContext {
+    consumer: string | undefined;
+    reqNo: number;
+    method: string;
+    urlPath: string;
+    isOpenAI: boolean;
+    queueMs: number;
+    arrivedAt: number;
+    continuationLeg: { continuation_depth: number; continuation_of?: number } | Record<string, never>;
+  }
+
+  /** The /analytics row, request-log line and usage line of one request an API-key backend took. One function for every route to one. */
+  const reportBackendOutcome = (o: BackendOutcome, ctx: BackendReportContext): void => {
+    const model = `${o.backend.name}:${o.model}`;
+    const tokens = {
+      inputTokens: o.used?.inputTokens ?? 0, outputTokens: o.used?.outputTokens ?? 0,
+      cacheReadTokens: o.used?.cacheReadTokens ?? 0, cacheCreateTokens: o.used?.cacheCreateTokens ?? 0,
+    };
+    analytics.record({
+      timestamp: Date.now(), consumer: ctx.consumer, account: o.backend.name, model, ...tokens,
+      thinkingTokens: o.used?.reasoningTokens ?? 0, costUsd: o.costUsd,
+      claim: BACKEND_CLAIM, util5h: 0, util7d: 0, overageUtil: 0,
+      latencyMs: o.ms, status: o.status, isStream: o.stream, isOpenAI: ctx.isOpenAI,
+      timing: { queueMs: ctx.queueMs, pacingMs: 0, upstreamTtfbMs: o.ttfbMs, upstreamMs: o.ms, totalMs: Math.max(0, Date.now() - ctx.arrivedAt) },
+    });
+    writeLogLine(logFileStream, {
+      ts: new Date().toISOString(), req: ctx.reqNo, method: ctx.method, path: ctx.urlPath, model,
+      status: o.status, latency_ms: o.ms, in_tokens: tokens.inputTokens, out_tokens: tokens.outputTokens,
+      cache_read: tokens.cacheReadTokens, cache_create: tokens.cacheCreateTokens,
+      cost_usd: o.costUsd, ...(o.used?.estimated ? { tokens_estimated: true } : {}),
+      claim: BACKEND_CLAIM, bucket: 'api', account: o.backend.name, consumer: ctx.consumer, stream: o.stream,
+      ...ctx.continuationLeg,
+    });
+    if (verbose) console.log(formatUsageLogLine(ctx.reqNo, tokens, ctx.consumer));
+  };
+
+  /** One request's way to an API-key backend: made in the request handler, which knows the key and its budget. */
+  interface BackendRoute {
+    /** The rung of a fallback chain this request may take, or null. */
+    rung(chain: readonly string[]): ApiKeyRung | null;
+    /** Sends a Chat Completions body, or answers the client when the key's budget does not cover it. */
+    send(backend: BackendCredentials, body: Buffer, headers?: Record<string, string>): Promise<void>;
+  }
+
   /**
    * Serve a pool-exhausted request from the ChatGPT subscription (v6.0.0).
    *
@@ -3572,9 +3621,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
      * The request's fallback policy (fallbackPolicy in the handler): a chain entry it refuses is never
      * served, and a rung with no entry it allows is no next option. Absent when the key names no models.
      */
-    policy?: FallbackPolicy,
-    /** The key has a daily budget: the openai-compat backend, not metered, is no next option for it. */
-    keyHasBudget = false,
+    policy: FallbackPolicy | undefined,
+    /** The API-key rung this request has in `fallbackModels`, or null. */
+    backendRung: BackendRoute['rung'],
   ): Promise<boolean> => {
     const allows = policy?.allows;
     if (fallbackModels.length === 0) return false;
@@ -3609,7 +3658,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // An armed credits rung is a next option on both wire shapes.
     // Under a key's allowlist a rung counts only when it holds an entry the key allows: otherwise this
     // seat would decline its own 429 for a rung that then sends nothing.
-    const hasNextOption = (!keyHasBudget && shape === 'openai' && apiKeyRung(fallbackModels, backends, allows) !== null)
+    const hasNextOption = (shape === 'openai' && backendRung(fallbackModels) !== null)
       || (creditsApiKey.length > 0 && (policy
         ? pickCreditsTarget(fallbackModels, getCachedBases(), (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m), policy.credits) !== null
         : creditsEntries(fallbackModels).length > 0));
@@ -3770,10 +3819,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
      * once the request is re-pointed at the key, and the caller re-enters its
      * dispatch loop. Absent on a site that cannot re-dispatch.
      */
-    armCredits?: () => boolean,
+    armCredits: (() => boolean) | undefined,
     /** The request's fallback policy; see tryCodexPoolFallback. The credits rung takes it through armCredits. */
-    policy?: FallbackPolicy,
-    keyHasBudget = false,
+    policy: FallbackPolicy | undefined,
+    /** The way to the API-key rung, for this request and its key. */
+    backendRoute: BackendRoute,
   ): Promise<'served' | 'credits' | 'none'> => {
     const allows = policy?.allows;
     const chain = selectPoolFallbackForBody(body);
@@ -3785,30 +3835,24 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       timing,
       onDone,
       policy,
-      keyHasBudget,
+      backendRoute.rung,
     )) {
       return 'served';
     }
     // The metered rungs, in the chain's own order. The credits rung is never
     // asked twice in one request: a 429 from the key falls through to the
     // openai-compat backend or to the honest 429.
-    const rung = apiKeyRung(chain, backends, allows);
+    const rung = backendRoute.rung(chain);
     const creditsFirst = creditsFirstIn(chain, rung, policy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m));
     const tryCredits = (): boolean => armCredits !== undefined && !attempted.has('credits') && armCredits();
     if (creditsFirst && tryCredits()) return 'credits';
-    // Not for a key with a daily budget: the backend's requests are not metered.
-    if (isOpenAI && rung && !keyHasBudget) {
+    if (isOpenAI && rung) {
       const fallbackBody = buildPoolFallbackBody(body, rung.model);
       const fallbackWire = fallbackBody !== null && allows ? wireModelOf(fallbackBody) : '';
       const sendable = fallbackBody !== null && (!allows || (fallbackWire.length > 0 && allows(fallbackWire)));
       if (fallbackBody && sendable) {
         console.log(`[dario] #${requestCount} pool exhausted mid-flight (429, no peer) → ${rung.backend.name} as ${rung.model}`);
-        requestCount++;
-        await forwardToOpenAI(
-          req, res, fallbackBody, rung.backend, corsOrigin,
-          { ...SECURITY_HEADERS, 'x-dario-pool-fallback': rung.model },
-          upstreamTimeoutMs, verbose,
-        );
+        await backendRoute.send(rung.backend, fallbackBody, { 'x-dario-pool-fallback': rung.model });
         return 'served';
       }
     }
@@ -4147,7 +4191,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const policyModels: readonly string[] | null = requestAuth.ok && requestAuth.key?.models?.length
       ? requestAuth.key.models
       : requestAuth.ok ? parseKeyModelsHeader(req.headers[KEY_MODELS_HEADER]) : null;
-    const keyHasBudget = requestAuth.ok && (Boolean(requestAuth.key?.budget) || req.headers[KEY_BUDGET_HEADER] !== undefined);
+    // What the key's daily budget caps, its own or the one a replay carries; null without a budget.
+    // Anything but `tokens` in the header is read as dollars, which asks more of a backend.
+    const keyBudgetCap: 'usd' | 'tokens' | null = !requestAuth.ok ? null
+      : requestAuth.key?.budget ? (requestAuth.key.budget.usdPerDay !== undefined ? 'usd' : 'tokens')
+        : req.headers[KEY_BUDGET_HEADER] === undefined ? null : req.headers[KEY_BUDGET_HEADER] === 'tokens' ? 'tokens' : 'usd';
     const keyFallbackAllows: ModelAllows | undefined = policyModels
       ? (model: string) => policyModels.length > 0 && keyAllowsModel({ models: [...policyModels] }, model)
       : undefined;
@@ -5150,7 +5198,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // A named key is the consumer of the replay too, whatever header its client sent.
         const c = requestAuth.key?.name ?? req.headers[CONSUMER_HEADER];
         if (typeof c === 'string' && c.length > 0) h[CONSUMER_HEADER] = c;
-        if (keyHasBudget) h[KEY_BUDGET_HEADER] = '1';
+        if (keyBudgetCap !== null) h[KEY_BUDGET_HEADER] = keyBudgetCap;
         // The hop authenticates with the root key; the client's key's allowlist goes with it.
         if (policyModels) h[KEY_MODELS_HEADER] = encodeKeyModelsHeader(policyModels);
         return h;
@@ -5497,6 +5545,26 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // `retry-after` is the UTC day boundary. Served responses carry the same
       // x-dario-budget-* headers so a client can watch its own headroom.
       let keyBudgetHeaders: Record<string, string> = {};
+      const refuseOverBudget = (verdict: KeyBudgetVerdict, keyName: string): void => {
+        requestCount++;
+        writeLogLine(logFileStream, {
+          ts: new Date().toISOString(), req: requestCount,
+          method: req.method ?? '', path: urlPath, status: 429, reject: `key-budget-${verdict.reason}`, consumer: keyName,
+        });
+        const inflightNote = verdict.inflight.count > 0
+          ? (verdict.reason === 'usd' ? ` + $${verdict.inflight.usd.toFixed(2)} reserved for ${verdict.inflight.count} in flight` : ` + ${verdict.inflight.tokens} reserved for ${verdict.inflight.count} in flight`)
+          : '';
+        const cap = verdict.reason === 'usd'
+          ? `$${verdict.budget.usdPerDay} API-equivalent per day (used $${verdict.usage.usd.toFixed(2)}${inflightNote})`
+          : `${verdict.budget.tokensPerDay} tokens per day (used ${verdict.usage.tokens}${inflightNote})`;
+        const msg = `key "${keyName}" is over its daily budget of ${cap}; resets at ${new Date(verdict.resetAt).toISOString()} (UTC midnight)`;
+        res.writeHead(429, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'retry-after': String(verdict.retryAfterSec), ...keyBudgetHeaders });
+        res.end(JSON.stringify(
+          isOpenAI
+            ? { error: { message: msg, type: 'rate_limit_error', param: null, code: 'key_budget_exceeded' } }
+            : { type: 'error', error: { type: 'rate_limit_error', message: msg } },
+        ));
+      };
       if (requestAuth.key?.budget && ledger) {
         const inflightNow = keyInflight.get(requestAuth.key.name) ?? EMPTY_RESERVATION;
         const verdict = budgetVerdict(requestAuth.key.budget, ledger.consumerToday(requestAuth.key.name), Date.now(), inflightNow);
@@ -5529,27 +5597,47 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           keyInflight.set(budgetInflightKey, addReservation(inflightNow, budgetReserved));
         }
         if (verdict.over) {
-          requestCount++;
-          writeLogLine(logFileStream, {
-            ts: new Date().toISOString(), req: requestCount,
-            method: req.method ?? '', path: urlPath, status: 429, reject: `key-budget-${verdict.reason}`, consumer: requestAuth.key.name,
-          });
-          const inflightNote = verdict.inflight.count > 0
-            ? (verdict.reason === 'usd' ? ` + $${verdict.inflight.usd.toFixed(2)} reserved for ${verdict.inflight.count} in flight` : ` + ${verdict.inflight.tokens} reserved for ${verdict.inflight.count} in flight`)
-            : '';
-          const cap = verdict.reason === 'usd'
-            ? `$${verdict.budget.usdPerDay} API-equivalent per day (used $${verdict.usage.usd.toFixed(2)}${inflightNote})`
-            : `${verdict.budget.tokensPerDay} tokens per day (used ${verdict.usage.tokens}${inflightNote})`;
-          const msg = `key "${requestAuth.key.name}" is over its daily budget of ${cap}; resets at ${new Date(verdict.resetAt).toISOString()} (UTC midnight)`;
-          res.writeHead(429, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'retry-after': String(verdict.retryAfterSec), ...keyBudgetHeaders });
-          res.end(JSON.stringify(
-            isOpenAI
-              ? { error: { message: msg, type: 'rate_limit_error', param: null, code: 'key_budget_exceeded' } }
-              : { type: 'error', error: { type: 'rate_limit_error', message: msg } },
-          ));
+          refuseOverBudget(verdict, requestAuth.key.name);
           return;
         }
       }
+
+      /**
+       * A budgeted key's request about to go to an API-key backend, held from here on at what that
+       * backend's own price and the client's own output limit make of it: the check above ran before
+       * routing and held it at a plan's. False when the budget does not cover it beside the key's
+       * other requests, and the client has been told.
+       */
+      const admitOnBackend = (backend: BackendCredentials, sent: Record<string, unknown>, bytes: number): boolean => {
+        const key = requestAuth.key;
+        if (!key?.budget || !ledger || budgetInflightKey === null) return true;
+        const others = subtractReservation(keyInflight.get(key.name) ?? budgetReserved, budgetReserved);
+        const verdict = budgetVerdict(key.budget, ledger.consumerToday(key.name), Date.now(), others);
+        keyBudgetHeaders = budgetHeaders(verdict, key.name);
+        if (verdict.over) {
+          refuseOverBudget(verdict, key.name);
+          return false;
+        }
+        budgetReserved = backendReservation(backend, String(sent.model), sent, bytes);
+        keyInflight.set(key.name, addReservation(others, budgetReserved));
+        return true;
+      };
+      /** A budget in dollars needs a price that is known before the request is sent. */
+      const backendPriced = (backend: BackendCredentials, model: string): boolean => keyBudgetCap !== 'usd' || rateOn(backend, model) !== null;
+      const reportBackend = (reqNo: number) => (o: BackendOutcome): void => reportBackendOutcome(o, {
+        consumer, reqNo, method: req.method ?? '', urlPath, isOpenAI, queueMs, arrivedAt, continuationLeg,
+      });
+      const backendRoute: BackendRoute = {
+        rung: (chain) => apiKeyRung(chain, backends, fallbackAllows, backendPriced),
+        send: async (backend, chatBody, headers = {}) => {
+          if (!admitOnBackend(backend, JSON.parse(chatBody.toString()) as Record<string, unknown>, chatBody.length)) return;
+          const reqNo = requestCount++;
+          await forwardToOpenAI(
+            req, res, chatBody, backend, corsOrigin, { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...headers },
+            upstreamTimeoutMs, verbose, false, {}, reportBackend(reqNo),
+          );
+        },
+      };
 
       // Responses shape → Messages shape, once, before any routing peeks at
       // the body. The translated body is what a continuation re-issues too:
@@ -6686,20 +6774,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 : { type: 'error', error: { type: 'invalid_request_error', message } }));
               return;
             }
-            // Its requests are not written to the ledger, so a key with a daily budget would spend none of it here.
-            if (keyHasBudget) {
-              const message = `this key has a daily budget, and requests to the ${openaiBackend.name} backend are not metered; use a key without a budget for its models`;
+            if (!backendPriced(openaiBackend, rawModel)) {
+              const message = `this key has a daily budget in dollars, and nobody has said what ${openaiBackend.name} charges for this model: `
+                + `set it with \`dario backend price ${openaiBackend.name} <in>/<out>\` (USD per million tokens, or \`free\`), or give the key a budget in tokens`;
               res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
               res.end(JSON.stringify(isOpenAI
-                ? { error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }
+                ? { error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unpriced' } }
                 : { type: 'error', error: { type: 'permission_error', message } }));
               return;
             }
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → openai backend`);
             }
-            requestCount++;
             if (!isOpenAI) {
+              const reqNo = requestCount++;
               if (isResponses) {
                 // Its Messages form (responsesRequestToAnthropic) is made for Claude and has left out what
                 // Claude cannot take, with a log line at most: a backend would answer without having seen it.
@@ -6712,25 +6800,23 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               }
               let chat: ChatTranslation;
               try {
-                chat = messagesToChat(parsedBody!, openaiBackend.baseUrl);
+                chat = messagesToChat(parsedBody!, openaiBackend);
               } catch (err) {
                 if (!(err instanceof NotOnBackendError)) throw err;
                 res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
                 res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: err.message } }));
                 return;
               }
+              if (!admitOnBackend(openaiBackend, chat.body, body.length)) return;
               const thinking = (parsedBody!.thinking as { type?: unknown } | undefined)?.type;
               await forwardMessagesToBackend(res, chat, openaiBackend, {
                 thinking: thinking === 'enabled' || thinking === 'adaptive',
-                headers: { 'Access-Control-Allow-Origin': corsOrigin, ...SECURITY_HEADERS },
-                timeoutMs: upstreamTimeoutMs, verbose,
+                headers: { 'Access-Control-Allow-Origin': corsOrigin, ...SECURITY_HEADERS, ...keyBudgetHeaders },
+                timeoutMs: upstreamTimeoutMs, verbose, onDone: reportBackend(reqNo),
               });
               return;
             }
-            await forwardToOpenAI(
-              req, res, body, openaiBackend, corsOrigin, SECURITY_HEADERS,
-              upstreamTimeoutMs, verbose,
-            );
+            await backendRoute.send(openaiBackend, body);
             return;
           }
           // dario#1236 — the Claude adapter claims by default, so a model NO
@@ -6912,7 +6998,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         { queueMs, arrivedAt },
         reportFallbackCodex,
         fallbackPolicy,
-        keyHasBudget,
+        backendRoute.rung,
       )) {
         return;
       }
@@ -6935,8 +7021,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // entry is no model for that backend; apiKeyRung picks the entry it serves.
       if (!upstreamApiKey && !poolAccount && !pinnedAccount) {
         const chainForBody = selectPoolFallbackForBody(body);
-        // Not for a key with a daily budget: the backend's requests are not metered.
-        const rung = isOpenAI && !keyHasBudget ? apiKeyRung(chainForBody, backends, fallbackAllows) : null;
+        const rung = isOpenAI ? backendRoute.rung(chainForBody) : null;
         const creditsFirst = creditsFirstIn(chainForBody, rung, fallbackPolicy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m));
         if (creditsFirst && armCreditsRung('pool exhausted')) {
           // Served below, on the key.
@@ -6951,12 +7036,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             return;
           }
           console.log(`[dario] #${requestCount} pool exhausted, /v1/chat/completions → ${rung.backend.name} as ${rung.model}`);
-          requestCount++;
-          await forwardToOpenAI(
-            req, res, fallbackBody, rung.backend, corsOrigin,
-            { ...SECURITY_HEADERS, 'x-dario-pool-fallback': rung.model },
-            upstreamTimeoutMs, verbose,
-          );
+          await backendRoute.send(rung.backend, fallbackBody, { 'x-dario-pool-fallback': rung.model });
           return;
         } else if (!creditsFirst) {
           armCreditsRung('pool exhausted');
@@ -8087,7 +8167,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // A 429 from the credits key is the key's limit, not the pool's.
           if (!creditsRung) providerCooldowns.note('claude', parseRetryAfterMs(upstream.headers.get('retry-after')));
           if (!pinnedAccount) {
-            const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy, keyHasBudget);
+            const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy, backendRoute);
             if (outcome === 'served') return;
             if (outcome === 'credits') {
               peekedBody = null;
@@ -8220,7 +8300,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // A 429 from the credits key is the key's limit, not the pool's.
         if (!creditsRung) providerCooldowns.note('claude', parseRetryAfterMs(upstream.headers.get('retry-after')));
         if (!pinnedAccount) {
-          const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy, keyHasBudget);
+          const outcome = await attemptPoolFallbackOn429(req, res, body, isOpenAI, attemptedProviders, { queueMs, arrivedAt }, reportFallbackCodex, rearmOnCredits, fallbackPolicy, backendRoute);
           if (outcome === 'served') return;
           if (outcome === 'credits') {
             // This site has not read the 429's body; release it before the retry.

@@ -19,6 +19,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 import { withoutCreditsEntries } from './credits-rung.js';
 import type { ModelAllows } from './claude-model.js';
 import { keyAllowsModel } from './keys.js';
+import { ANY_MODEL, ReplyMeter, askForUsage, outcomeOf, type BackendOutcome, type BackendPrice } from './backend-meter.js';
 import { presetBaseUrl, catalogPresetForUrl, presetNameOf, PROVIDER_PREFIXES, RESERVED_PREFIXES, type ProviderRoute, type BackendPreset, type PresetCatalog } from './backend-presets.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -54,6 +55,8 @@ export interface BackendCredentials {
   name: string;          // "openai", "groq", "openrouter", etc.
   apiKey: string;
   baseUrl: string;       // "https://api.openai.com/v1"
+  /** What it charges, by model id, `*` for every other one (`dario backend price`). */
+  prices?: Record<string, BackendPrice>;
 }
 
 async function ensureDir(): Promise<void> {
@@ -83,6 +86,16 @@ export async function saveBackend(creds: BackendCredentials): Promise<void> {
   if (!path) throw new Error(`invalid backend name: ${creds.name}`);
   await ensureDir();
   await writeFile(path, JSON.stringify(creds, null, 2), { mode: 0o600 });
+}
+
+/** Saves what a backend charges for `model`, or with null forgets it. False when no such backend is saved. */
+export async function setBackendPrice(name: string, price: BackendPrice | null, model: string = ANY_MODEL): Promise<boolean> {
+  const creds = (await listBackends()).find((b) => b.name === name);
+  if (!creds) return false;
+  const prices = Object.entries(creds.prices ?? {}).filter(([id]) => id !== model);
+  if (price) prices.push([model, price]);
+  await saveBackend({ ...creds, prices: prices.length > 0 ? Object.fromEntries(prices) : undefined });
+  return true;
 }
 
 export async function removeBackend(name: string): Promise<boolean> {
@@ -166,15 +179,18 @@ export interface ApiKeyRung { entry: string; backend: BackendCredentials; model:
  * The API-key rung of a chain, or null: the first entry with a backend prefix, else the first
  * without one, that settles on one saved backend and that `allows` (a named key's model list)
  * admits. An entry that names a backend is meant for this rung; one that names none is first of
- * all a model for a plan.
+ * all a model for a plan. `usable` passes over a backend that cannot take the request.
  */
-export function apiKeyRung(chain: readonly string[], saved: readonly BackendCredentials[], allows?: ModelAllows): ApiKeyRung | null {
+export function apiKeyRung(
+  chain: readonly string[], saved: readonly BackendCredentials[], allows?: ModelAllows,
+  usable: (backend: BackendCredentials, model: string) => boolean = () => true,
+): ApiKeyRung | null {
   const rungs = withoutCreditsEntries(chain).map((entry) => {
     const prefix = parseProviderPrefix(entry, saved);
     return prefix?.provider === 'openai'
       ? { entry, named: true, model: prefix.model, backend: backendForPrefix(entry.slice(0, entry.indexOf(':')), saved) }
       : { entry, named: false, model: entry, backend: backendForBareModel(entry, saved) };
-  }).filter((r) => r.backend !== null && (!allows || allows(r.model)));
+  }).filter((r) => r.backend !== null && (!allows || allows(r.model)) && usable(r.backend, r.model));
   const found = rungs.find((r) => r.named) ?? rungs[0];
   return found ? { entry: found.entry, backend: found.backend!, model: found.model } : null;
 }
@@ -218,9 +234,37 @@ export function isOpenAIModel(model: string): boolean {
 }
 
 /**
+ * Backends that refused `stream_options`, by URL. A stream from one of them is metered from what
+ * its chunks say, or estimated.
+ */
+const WITHOUT_STREAM_OPTIONS = new Set<string>();
+
+/**
+ * Sends a request dario added `stream_options` to, and once more without it when the backend
+ * refuses the field. It refuses before it generates, so nothing is paid for twice.
+ */
+export async function sendAskingForUsage(target: string, asking: boolean, send: (ask: boolean) => Promise<Response>): Promise<{ upstream: Response; asked: boolean }> {
+  const ask = asking && !WITHOUT_STREAM_OPTIONS.has(target);
+  const upstream = await send(ask);
+  if (!ask || (upstream.status !== 400 && upstream.status !== 422)) return { upstream, asked: ask };
+  const said = await upstream.text();
+  if (said.includes('stream_options')) {
+    const again = await send(false);
+    // Only a backend that takes the request without the field was refusing the field.
+    if (again.ok) WITHOUT_STREAM_OPTIONS.add(target);
+    return { upstream: again, asked: false };
+  }
+  return { upstream: new Response(said, { status: upstream.status, headers: upstream.headers }), asked: ask };
+}
+
+/**
  * Forward a client request to the configured OpenAI-compat backend.
  * Pass-through: the client is already speaking OpenAI format, we just swap
  * the API key and the target URL. No template, no identity, no scrubbing.
+ *
+ * With `onDone` the request is metered: a stream that does not ask for its
+ * usage is sent with `stream_options.include_usage`, and the chunk that adds
+ * is kept from the client. Nothing else of the reply changes.
  */
 export async function forwardToOpenAI(
   req: IncomingMessage,
@@ -233,6 +277,7 @@ export async function forwardToOpenAI(
   verbose: boolean,
   subscription: boolean = false,
   extraHeaders: Record<string, string> = {},
+  onDone?: (outcome: BackendOutcome) => void,
 ): Promise<void> {
   const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const clientBeta = req.headers['anthropic-beta'];
@@ -273,18 +318,29 @@ export async function forwardToOpenAI(
   res.on('close', onClientClose);
   if (res.destroyed) onClientClose();
 
+  // The route that meters has parsed this body to pick the backend.
+  const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
+  const withUsage = askForUsage(sent);
+  let meter = new ReplyMeter(false);
+  const whole: Buffer[] = [];
+  const startedAt = Date.now();
+  let ttfbMs = 0;
+  let status = 502;
+
   try {
     if (verbose) {
       console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
-    const upstream = await fetch(target, {
+    const { upstream, asked } = await sendAskingForUsage(target, withUsage !== null, (ask) => fetch(target, {
       method: 'POST',
       headers,
-      body: body.length > 0 ? new Uint8Array(body) : undefined,
+      body: body.length > 0 ? new Uint8Array(ask ? withUsage! : body) : undefined,
       signal: abort.signal,
       // A subscription route does not repeat the conversation at an address its upstream redirects to.
       ...(subscription ? { redirect: 'error' as const } : {}),
-    });
+    }));
+    ttfbMs = Date.now() - startedAt;
+    meter = new ReplyMeter(asked);
 
     const respHeaders: Record<string, string> = {
       'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
@@ -307,6 +363,8 @@ export async function forwardToOpenAI(
 
     if (upstream.body) {
       if (upstream.ok) timeout.streaming();
+      const metered = onDone !== undefined && upstream.ok;
+      const sse = (upstream.headers.get('content-type') ?? '').includes('text/event-stream');
       const reader = upstream.body.getReader();
       try {
         while (true) {
@@ -314,12 +372,21 @@ export async function forwardToOpenAI(
           timeout.touch();
           if (done) break;
           if (clientGone) break;
-          if (value) res.write(Buffer.from(value));
+          if (!value) continue;
+          let bytes: Buffer = Buffer.from(value);
+          if (metered && sse) bytes = meter.stream(bytes);
+          else if (metered) whole.push(bytes);
+          if (bytes.length > 0) res.write(bytes);
+        }
+        if (metered && sse) {
+          const rest = meter.streamEnd();
+          if (rest.length > 0) res.write(rest);
         }
       } finally {
         reader.releaseLock();
       }
     }
+    status = upstream.status;
     res.end();
   } catch (err) {
     timeout.clear();
@@ -345,5 +412,7 @@ export async function forwardToOpenAI(
   } finally {
     timeout.clear();
     res.removeListener('close', onClientClose);
+    if (whole.length > 0) meter.whole(Buffer.concat(whole).toString());
+    onDone?.(outcomeOf(backend, sent, meter, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }

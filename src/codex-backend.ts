@@ -1290,7 +1290,7 @@ export function estimatedCodexUsage(requestChars: number, answer: { started: boo
 /** The characters of a request body, less its attachments: the length of a data URL says nothing of its tokens. */
 export function sentChars(body: unknown): number {
   return JSON.stringify(body, (key, v: unknown) =>
-    ((key === 'image_url' || key === 'file_data') && typeof v === 'string' && v.startsWith('data:') ? '' : v)).length;
+    ((key === 'image_url' || key === 'url' || key === 'file_data') && typeof v === 'string' && v.startsWith('data:') ? '' : v)).length;
 }
 
 /**

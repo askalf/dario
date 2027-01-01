@@ -3,7 +3,7 @@
  * Completions and the reply comes back as Messages.
  *
  * The backend speaks Chat Completions only (src/openai-backend.ts), and /v1/chat/completions
- * clients reach it byte for byte. This is the way in for Claude Code and the Anthropic SDKs.
+ * clients reach it as they are. This is the way in for Claude Code and the Anthropic SDKs.
  *
  * What the backend cannot be told is never dropped in silence. Content it would have to have seen
  * to answer (a PDF, a hosted tool's results) refuses the request by name. A setting with no Chat
@@ -13,7 +13,8 @@
 import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
-import type { BackendCredentials } from './openai-backend.js';
+import { sendAskingForUsage, type BackendCredentials } from './openai-backend.js';
+import { ReplyMeter, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome } from './backend-meter.js';
 import {
   createAnthropicMessageAssembler, formatResponsesAnthropicSSE,
   type AnthropicStopReason, type ResponsesAnthropicStreamEvent as MessagesEvent,
@@ -114,8 +115,8 @@ export interface ChatTranslation {
   notSent: string[];
 }
 
-/** A Messages request as the Chat Completions request `baseUrl` is sent. Throws NotOnBackendError. */
-export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
+/** A Messages request as the Chat Completions request `backend` is sent. Throws NotOnBackendError. */
+export function messagesToChat(request: Obj, backend: BackendCredentials): ChatTranslation {
   const notSent = Object.keys(request).filter((f) => !CARRIED.has(f) && f !== 'output_config');
   const messages: Obj[] = [];
   // The Messages API reads user turns in a row as one, and some templates refuse them apart: the
@@ -169,7 +170,7 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
   }
 
   // OpenAI's own reasoning models refuse `max_tokens`; the servers that copy its API know that name best.
-  if (typeof request.max_tokens === 'number') body[isOpenAIHost(baseUrl) ? 'max_completion_tokens' : 'max_tokens'] = request.max_tokens;
+  if (typeof request.max_tokens === 'number') body[isOpenAIHost(backend) ? 'max_completion_tokens' : 'max_tokens'] = request.max_tokens;
   if (Array.isArray(request.stop_sequences) && request.stop_sequences.length > 0) body.stop = request.stop_sequences;
   for (const f of ['temperature', 'top_p']) if (typeof request[f] === 'number') body[f] = request[f];
 
@@ -182,13 +183,8 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
 
   if (request.stream === true) {
     body.stream = true;
-    body.stream_options = { include_usage: true };
   }
   return { body, notSent };
-}
-
-function isOpenAIHost(baseUrl: string): boolean {
-  try { return new URL(baseUrl).hostname === 'api.openai.com'; } catch { return false; }
 }
 
 // ── reply ──
@@ -282,15 +278,15 @@ export class ChatReplyReader {
     const stop: AnthropicStopReason = this.finish === 'length' ? 'max_tokens'
       : this.finish === 'content_filter' ? 'refusal'
         : calls.length > 0 ? 'tool_use' : 'end_turn';
-    const count = (v: unknown): number => (typeof v === 'number' && v > 0 ? v : 0);
-    const cached = count(isObj(this.usage?.prompt_tokens_details) ? this.usage.prompt_tokens_details.cached_tokens : 0);
+    const used = readChatUsage(this.usage);
     events.push({
       type: 'message_delta',
       delta: { stop_reason: stop, stop_sequence: null },
       usage: {
-        input_tokens: Math.max(0, count(this.usage?.prompt_tokens) - cached),
-        output_tokens: count(this.usage?.completion_tokens),
-        cache_read_input_tokens: cached,
+        input_tokens: used?.inputTokens ?? 0,
+        output_tokens: used?.outputTokens ?? 0,
+        cache_read_input_tokens: used?.cacheReadTokens ?? 0,
+        ...(used !== null && used.cacheCreateTokens > 0 ? { cache_creation_input_tokens: used.cacheCreateTokens } : {}),
       },
     }, { type: 'message_stop' });
     return events;
@@ -397,7 +393,7 @@ export async function forwardMessagesToBackend(
   res: ServerResponse,
   chat: ChatTranslation,
   backend: BackendCredentials,
-  opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean },
+  opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean; onDone?: (outcome: BackendOutcome) => void },
 ): Promise<void> {
   const streaming = chat.body.stream === true;
   // The names are the client's: a header takes no line break and no character past ASCII.
@@ -423,19 +419,25 @@ export async function forwardMessagesToBackend(
   res.on('close', onClose);
   if (res.destroyed) onClose();
 
+  // dario builds the whole reply itself here, so there is no chunk to keep from the client.
+  const meter = new ReplyMeter(false);
+  const startedAt = Date.now();
+  let ttfbMs = 0;
+  let status = 502;
+
   try {
     const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
     let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
-    const send = (): Promise<Response> => fetch(target, {
+    const send = async (): Promise<Response> => (await sendAskingForUsage(target, streaming, (ask) => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
-      body: JSON.stringify(reasoningOff ? { ...chat.body, reasoning_effort: 'none' } : chat.body),
+      body: JSON.stringify({ ...chat.body, ...(ask ? { stream_options: { include_usage: true } } : {}), ...(reasoningOff ? { reasoning_effort: 'none' } : {}) }),
       signal: abort.signal,
       // The conversation goes to the address saved for this backend and to no other.
       redirect: 'error',
-    });
+    }))).upstream;
     let upstream = await send();
     let said = upstream.ok ? null : await errorBody(upstream);
     if (upstream.status === 400 && chat.body.tools && !reasoningOff && isObj(said) && isObj(said.error) && said.error.param === 'reasoning_effort') {
@@ -445,7 +447,9 @@ export async function forwardMessagesToBackend(
       upstream = await send();
       said = upstream.ok ? null : await errorBody(upstream);
     }
+    ttfbMs = Date.now() - startedAt;
     if (!upstream.ok) {
+      status = upstream.status;
       const retryAfter = upstream.headers.get('retry-after');
       answerError(upstream.status, errorText(said), retryAfter ? { 'retry-after': retryAfter } : {});
       return;
@@ -474,7 +478,11 @@ export async function forwardMessagesToBackend(
         const event = data.join('\n').trim();
         data = [];
         if (event === '[DONE]') complete = true;
-        else if (event !== '') deliver(reader.push(JSON.parse(event)));
+        else if (event !== '') {
+          const chunk: unknown = JSON.parse(event);
+          meter.see(chunk);
+          deliver(reader.push(chunk));
+        }
       };
       for await (const bytes of upstream.body) {
         deadline.touch();
@@ -488,10 +496,14 @@ export async function forwardMessagesToBackend(
       line('');
     } else {
       // A whole reply: what was asked for, or a server that does not stream.
-      deliver(reader.push(JSON.parse(await upstream.text())));
+      const reply: unknown = JSON.parse(await upstream.text());
+      meter.see(reply);
+      deliver(reader.push(reply));
       complete = true;
     }
     deliver(reader.end(complete));
+    // A reply that could not be used keeps the 502: the backend was paid for it all the same.
+    if (reader.failure === null) status = upstream.status;
 
     if (reader.failure !== null) {
       // Asked again as it is, a request with too small a limit ends the same way: that is a 400.
@@ -510,5 +522,6 @@ export async function forwardMessagesToBackend(
     deadline.clear();
     abort.abort();
     res.removeListener('close', onClose);
+    opts.onDone?.(outcomeOf(backend, chat.body, meter, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }

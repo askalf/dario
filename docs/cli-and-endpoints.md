@@ -9,7 +9,7 @@
 | `dario add altman` / `dario add amodei` | Attach a ChatGPT plan / a Claude account, by whose it is |
 | `dario accounts list` / `add` / `remove` / `check <alias>` | Pool management; `add <alias> --force-reauth` signs a seat in again in place; `check` sends one pinned request per model through the running proxy (admin API on) |
 | `dario keys create <name>` / `list` / `revoke` / `rotate` | One credential per tool or script: attributed by key, optional preferred seat and model allowlist, hashes on disk ([keys.md](keys.md)) |
-| `dario backend list` / `add` / `remove` | OpenAI-compatible API-key backends |
+| `dario backend list` / `add` / `price` / `remove` | OpenAI-compatible API-key backends |
 | `dario codex list` / `add` / `remove` / `pause` / `resume` | ChatGPT accounts (the long form of `dario add altman`); `add <alias> --force-reauth` signs a seat in again in place; `pause <alias>` sends a seat no request until `resume <alias>` ([pausing a ChatGPT seat](pool-keys-and-analytics.md#pausing-a-chatgpt-seat)) |
 | `dario add grok [NAME]` · `dario grok list` / `remove` | A Grok subscription, served on `/v1/chat/completions` ([grok.md](grok.md)) |
 | `dario add antigravity [NAME] --accept-risk` · `dario antigravity list` / `remove` | An Antigravity account, against Google's terms; without `--accept-risk` the command prints the warning and stops ([antigravity.md](antigravity.md)) |

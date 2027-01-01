@@ -84,7 +84,7 @@ try {
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
       const body = { model: 'MiniMax-M3.1-Flash', messages, thinking: { type: 'adaptive' }, reasoning_effort: effort, stream: true,
         tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }] };
-      assert.deepEqual((await ask(base, body)).body, body);
+      assert.deepEqual((await ask(base, body)).body, { ...body, stream_options: { include_usage: true } });
     }
     for (const model of ['MiniMax-M3', 'MiniMax-M2.7', 'minimax:custom-model-high', 'saved']) {
       const body = { model, messages, thinking: { type: 'disabled' }, reasoning_effort: 'high', custom_setting: true };

@@ -79,7 +79,8 @@ try {
   assert.equal(sent.url, `${AIMLAPI}/chat/completions`);
   assert.equal(new URL(sent.url).host, 'api.aimlapi.com');
   assert.equal(sent.headers.Authorization, 'Bearer fixture-key');
-  assert.deepEqual(sent.body, { ...body, model: 'openai/gpt-5-mini' });
+  // A metered stream is asked for its usage (docs/routing.md, "What a backend costs").
+  assert.deepEqual(sent.body, { ...body, model: 'openai/gpt-5-mini', stream_options: { include_usage: true } });
 
   // A redirect to another origin does not carry the key.
   const seen = [];

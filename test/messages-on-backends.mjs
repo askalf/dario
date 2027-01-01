@@ -30,7 +30,7 @@ const { saveBackend, removeBackend } = await import('../dist/openai-backend.js')
 const { startProxy } = await import('../dist/proxy.js');
 
 const LOCAL = 'http://127.0.0.1:11434/v1';
-const toChat = (body, url = LOCAL) => messagesToChat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], ...body }, url);
+const toChat = (body, url = LOCAL) => messagesToChat({ model: 'm', messages: [{ role: 'user', content: 'hi' }], ...body }, { name: 'desk', baseUrl: url });
 const refuses = (body, pattern) => assert.throws(() => toChat(body), (e) => e instanceof NotOnBackendError && pattern.test(e.message));
 const readTool = { name: 'Read', description: 'read a file', input_schema: { type: 'object', properties: { path: { type: 'string' } } } };
 const PNG = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } };
@@ -112,8 +112,8 @@ await check('a long run of user turns and a long tool list take time in proporti
 await check('tools, the choice among them and the settings go in Chat Completions\' words', () => {
   const { body } = toChat({ tools: [readTool], tool_choice: { type: 'any', disable_parallel_tool_use: true }, max_tokens: 50, stop_sequences: ['END'], temperature: 0.2, top_p: 0.9, stream: true });
   assert.deepEqual(body.tools, [{ type: 'function', function: { name: 'Read', description: 'read a file', parameters: readTool.input_schema } }]);
-  assert.deepEqual([body.tool_choice, body.parallel_tool_calls, body.max_tokens, body.stop, body.temperature, body.top_p, body.stream, body.stream_options],
-    ['required', false, 50, ['END'], 0.2, 0.9, true, { include_usage: true }]);
+  assert.deepEqual([body.tool_choice, body.parallel_tool_calls, body.max_tokens, body.stop, body.temperature, body.top_p, body.stream],
+    ['required', false, 50, ['END'], 0.2, 0.9, true]);
   assert.deepEqual(toChat({ tools: [readTool], tool_choice: { type: 'tool', name: 'Read' } }).body.tool_choice, { type: 'function', function: { name: 'Read' } });
   assert.equal(toChat({ tools: [readTool], tool_choice: { type: 'none' } }).body.tool_choice, 'none');
   const plain = toChat({}).body;

@@ -6,10 +6,12 @@
  * caps at 10k records, so the one number a subscription user actually wants
  * — "what has this saved me" — was never answerable past the last few hours.
  * The ledger keeps one small row per (UTC day, model, bucket): a request
- * count and the four token buckets. It never stores a price. Rows are priced
- * at read time through `costOfTokens` at the day's own timestamp, so a
- * pricing correction (#1047, #1048 — both happened) reprices history instead
- * of freezing the wrong number in. The one price that depends on a single
+ * count and the four token buckets. It stores no price for a plan's model. Rows
+ * are priced at read time through `costOfTokens` at the day's own timestamp, so
+ * a pricing correction (#1047, #1048 — both happened) reprices history instead
+ * of freezing the wrong number in. An API-key backend has no published table
+ * to go back to, so its rows keep what they cost when they were served
+ * (`LedgerCell.usd`), under `<backend>:<model>`. The one price that depends on a single
  * request, a model's long-prompt row, is kept by filing those requests under
  * the model's `[long]` key (analytics' pricingModelForRequest).
  *
@@ -63,6 +65,24 @@ export interface LedgerCell {
    * backend returns; rows written before the field existed read as 0.
    */
   thinkingTokens: number;
+  /**
+   * What the row cost, USD: on rows of an API-key backend only, whose price is
+   * the backend's own and was applied as each request was served.
+   */
+  usd?: number;
+  /** Of `requests`, how many had no known price. Their tokens count and `usd` holds nothing for them. */
+  unpriced?: number;
+}
+
+/** One API-key backend's share of the ledger. */
+export interface LedgerBackendSummary {
+  requests: number;
+  /** Every token of its requests: input, output, cache reads and writes. */
+  tokens: number;
+  /** What the requests with a known price cost, USD. */
+  cost: number;
+  /** Requests whose price nobody has stated. */
+  unpriced: number;
 }
 
 export type LedgerRow = Partial<Record<LedgerBucket, LedgerCell>>;
@@ -108,7 +128,7 @@ export interface LedgerConsumerSummary {
 }
 
 export interface LedgerModelSummary {
-  provider: PricingProvider;
+  provider: PricingProvider | 'backend';
   requests: number;
   inputTokens: number;
   outputTokens: number;
@@ -147,6 +167,8 @@ export interface LedgerSummary {
   thinkingCost: number;
   perProvider: Record<PricingProvider, { requests: number; apiEquivalentCost: number }>;
   perModel: Record<string, LedgerModelSummary>;
+  /** The API-key backends, by the name each is saved under. Their cost is part of meteredCost. */
+  perBackend: Record<string, LedgerBackendSummary>;
   /** apiEquivalentCost over the trailing windows, UTC days. */
   recent: { today: number; last7d: number; last30d: number };
 }
@@ -210,6 +232,18 @@ export function ledgerBucketFor(
   return bucket === 'api' || bucket === 'extra_usage' || bucket === 'credits' ? 'metered' : 'covered';
 }
 
+/** What a cell cost: kept on a backend's row, and from the price list on every other. */
+function costOfCell(model: string, at: number, cell: LedgerCell): number {
+  return cell.usd ?? costOfTokens(model, at, cell);
+}
+
+/** What a cell's thinking cost. A backend's row keeps one sum, which does not say. */
+function thinkingCostOfCell(model: string, at: number, cell: LedgerCell): number {
+  return cell.usd === undefined ? costOfTokens(model, at, thinkingOnly(cell)) : 0;
+}
+
+const tokensOfCell = (c: LedgerCell): number => c.inputTokens + c.outputTokens + c.cacheReadTokens + c.cacheCreateTokens;
+
 function isCell(v: unknown): v is LedgerCell {
   if (!v || typeof v !== 'object') return false;
   const c = v as Record<string, unknown>;
@@ -229,9 +263,12 @@ function cleanCell(c: LedgerCell): LedgerCell {
   const thinking = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.min(raw, c.outputTokens) : 0;
   const raw1h = (c as Partial<LedgerCell>).cacheCreate1hTokens;
   const write1h = typeof raw1h === 'number' && Number.isFinite(raw1h) && raw1h > 0 ? Math.min(raw1h, c.cacheCreateTokens) : 0;
+  const usd = typeof c.usd === 'number' && Number.isFinite(c.usd) && c.usd >= 0 ? c.usd : undefined;
+  const unpriced = typeof c.unpriced === 'number' && c.unpriced > 0 ? Math.min(c.unpriced, c.requests) : 0;
   return { requests: c.requests, inputTokens: c.inputTokens, outputTokens: c.outputTokens,
            cacheReadTokens: c.cacheReadTokens, cacheCreateTokens: c.cacheCreateTokens,
-           ...(write1h > 0 ? { cacheCreate1hTokens: write1h } : {}), thinkingTokens: thinking };
+           ...(write1h > 0 ? { cacheCreate1hTokens: write1h } : {}), thinkingTokens: thinking,
+           ...(usd !== undefined ? { usd, ...(unpriced > 0 ? { unpriced } : {}) } : {}) };
 }
 
 /** One record's one-hour cache writes: 0 when absent, and never above its cache writes. */
@@ -300,6 +337,10 @@ function addCell(row: LedgerRow, bucket: LedgerBucket, record: RequestRecord): v
   if (write1h > 0) cell.cacheCreate1hTokens = (cell.cacheCreate1hTokens ?? 0) + write1h;
   const thinking = Number.isFinite(record.thinkingTokens) && record.thinkingTokens > 0 ? record.thinkingTokens : 0;
   cell.thinkingTokens = (cell.thinkingTokens ?? 0) + Math.min(thinking, record.outputTokens);
+  if (record.costUsd !== undefined) {
+    cell.usd = (cell.usd ?? 0) + (record.costUsd ?? 0);
+    if (record.costUsd === null) cell.unpriced = (cell.unpriced ?? 0) + 1;
+  }
 }
 
 /** Add one record's tokens to the file in place. Returns false when it was not counted. */
@@ -310,7 +351,7 @@ export function addToLedger(file: LedgerFile, record: RequestRecord): boolean {
   // A model priced by prompt length keeps its long-prompt requests in a row of
   // their own (`claude-haiku-5-5[long]`): a row is a day's sum, and the sum
   // cannot say which of its requests were over the threshold.
-  const model = pricingModelForRequest(record.model || 'unknown', record);
+  const model = record.costUsd === undefined ? pricingModelForRequest(record.model || 'unknown', record) : record.model;
   const models = (file.days[day] ??= {});
   addCell((models[model] ??= {}), bucket, record);
   if (record.consumer) {
@@ -347,9 +388,9 @@ export function summarizeLedgerConsumers(file: LedgerFile, now: number = Date.no
       if (day > c.lastDay) c.lastDay = day;
       for (const [model, row] of Object.entries(models)) {
         if (row.covered) {
-          const cost = costOfTokens(model, at, row.covered);
+          const cost = costOfCell(model, at, row.covered);
           c.apiEquivalentCost += cost;
-          c.thinkingCost += costOfTokens(model, at, thinkingOnly(row.covered));
+          c.thinkingCost += thinkingCostOfCell(model, at, row.covered);
           c.requests += row.covered.requests;
           addTokens(c, row.covered);
           c._models[model] = (c._models[model] ?? 0) + row.covered.requests;
@@ -358,8 +399,8 @@ export function summarizeLedgerConsumers(file: LedgerFile, now: number = Date.no
           if (day >= cutoff30) c.recent.last30d += cost;
         }
         if (row.metered) {
-          c.meteredCost += costOfTokens(model, at, row.metered);
-          c.thinkingCost += costOfTokens(model, at, thinkingOnly(row.metered));
+          c.meteredCost += costOfCell(model, at, row.metered);
+          c.thinkingCost += thinkingCostOfCell(model, at, row.metered);
           c.requests += row.metered.requests;
           addTokens(c, row.metered);
           c._models[model] = (c._models[model] ?? 0) + row.metered.requests;
@@ -403,8 +444,8 @@ export function consumerDayUsage(file: LedgerFile, consumer: string, now: number
   for (const [model, row] of Object.entries(models)) {
     for (const cell of [row.covered, row.metered]) {
       if (!cell) continue;
-      out.usd += costOfTokens(model, at, cell);
-      out.tokens += cell.inputTokens + cell.outputTokens + cell.cacheReadTokens + cell.cacheCreateTokens;
+      out.usd += costOfCell(model, at, cell);
+      out.tokens += tokensOfCell(cell);
       out.requests += cell.requests;
     }
   }
@@ -452,6 +493,7 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
   const cutoff7 = dayKey(now - 6 * 86_400_000);
   const cutoff30 = dayKey(now - 29 * 86_400_000);
   const perModel: Record<string, LedgerModelSummary> = {};
+  const perBackend: LedgerSummary['perBackend'] = {};
   const perProvider: LedgerSummary['perProvider'] = {
     anthropic: { requests: 0, apiEquivalentCost: 0 },
     openai: { requests: 0, apiEquivalentCost: 0 },
@@ -467,14 +509,14 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
     const at = dayMs(day);
     for (const [model, row] of Object.entries(models)) {
       const m = (perModel[model] ??= {
-        provider: providerOfModel(model), requests: 0,
+        provider: row.metered?.usd !== undefined ? 'backend' : providerOfModel(model), requests: 0,
         inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, cacheCreate1hTokens: 0, thinkingTokens: 0,
         apiEquivalentCost: 0, meteredCost: 0,
       });
       if (row.covered) {
-        const cost = costOfTokens(model, at, row.covered);
+        const cost = costOfCell(model, at, row.covered);
         covered += cost;
-        thinkingCost += costOfTokens(model, at, thinkingOnly(row.covered));
+        thinkingCost += thinkingCostOfCell(model, at, row.covered);
         m.apiEquivalentCost += cost;
         m.requests += row.covered.requests;
         m.inputTokens += row.covered.inputTokens;
@@ -489,19 +531,29 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
         tokens.cacheCreate += row.covered.cacheCreateTokens;
         tokens.cacheCreate1h += row.covered.cacheCreate1hTokens ?? 0;
         tokens.thinking += row.covered.thinkingTokens ?? 0;
-        perProvider[m.provider].requests += row.covered.requests;
-        perProvider[m.provider].apiEquivalentCost += cost;
+        const p = perProvider[providerOfModel(model)];
+        p.requests += row.covered.requests;
+        p.apiEquivalentCost += cost;
         requests += row.covered.requests;
         if (day === today) recent.today += cost;
         if (day >= cutoff7) recent.last7d += cost;
         if (day >= cutoff30) recent.last30d += cost;
       }
       if (row.metered) {
-        const cost = costOfTokens(model, at, row.metered);
+        const cost = costOfCell(model, at, row.metered);
         metered += cost;
         m.meteredCost += cost;
         m.requests += row.metered.requests;
         requests += row.metered.requests;
+        if (row.metered.usd !== undefined) {
+          // A backend's model has no covered traffic to keep these apart from.
+          addTokens(m, row.metered);
+          const b = (perBackend[model.slice(0, model.indexOf(':'))] ??= { requests: 0, tokens: 0, cost: 0, unpriced: 0 });
+          b.requests += row.metered.requests;
+          b.tokens += tokensOfCell(row.metered);
+          b.cost += cost;
+          b.unpriced += row.metered.unpriced ?? 0;
+        }
       }
     }
   }
@@ -510,6 +562,7 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
     m.meteredCost = round(m.meteredCost);
   }
   for (const p of Object.values(perProvider)) p.apiEquivalentCost = round(p.apiEquivalentCost);
+  for (const b of Object.values(perBackend)) b.cost = round(b.cost);
 
   return {
     path,
@@ -522,6 +575,7 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
     thinkingCost: round(thinkingCost),
     perProvider,
     perModel,
+    perBackend,
     recent: { today: round(recent.today), last7d: round(recent.last7d), last30d: round(recent.last30d) },
     perConsumer: summarizeLedgerConsumers(file, now),
   };
@@ -545,8 +599,8 @@ export function priceLedger(file: LedgerFile): PricedLedger {
   const priceRow = (day: string, model: string, row: LedgerRow): PricedLedgerRow => {
     const at = dayMs(day);
     const out: PricedLedgerRow = {};
-    if (row.covered) out.covered = round(costOfTokens(model, at, row.covered));
-    if (row.metered) out.metered = round(costOfTokens(model, at, row.metered));
+    if (row.covered) out.covered = round(costOfCell(model, at, row.covered));
+    if (row.metered) out.metered = round(costOfCell(model, at, row.metered));
     return out;
   };
   const days: PricedLedger['days'] = {};
@@ -705,10 +759,13 @@ export function formatLedgerSummary(s: LedgerSummary): string[] {
   const since = s.since.slice(0, 10);
   const lines: string[] = [];
   lines.push(`  API-equivalent spend (since ${since}, ${s.days} day${s.days === 1 ? '' : 's'}, ${s.requests.toLocaleString('en-US')} request${s.requests === 1 ? '' : 's'}):`);
-  lines.push(`    ${formatUsd(s.apiEquivalentCost)} would have been billed on the metered API — covered by subscriptions`);
   const providers = (Object.entries(s.perProvider) as [PricingProvider, { requests: number; apiEquivalentCost: number }][])
     .filter(([, p]) => p.requests > 0)
     .sort((a, b) => b[1].apiEquivalentCost - a[1].apiEquivalentCost);
+  const backends = Object.entries(s.perBackend).sort((a, b) => b[1].cost - a[1].cost || b[1].tokens - a[1].tokens);
+  // Without a plan there is nothing a plan covered.
+  const plans = providers.length > 0 || backends.length === 0;
+  if (plans) lines.push(`    ${formatUsd(s.apiEquivalentCost)} would have been billed on the metered API — covered by subscriptions`);
   for (const [provider, p] of providers) {
     const models = Object.entries(s.perModel)
       .filter(([, m]) => m.provider === provider && m.apiEquivalentCost > 0)
@@ -717,8 +774,12 @@ export function formatLedgerSummary(s: LedgerSummary): string[] {
       .map(([id, m]) => `${shortModelName(id)} ${formatUsd(m.apiEquivalentCost)}`);
     lines.push(`      ${providerLabel[provider].padEnd(8)} ${formatUsd(p.apiEquivalentCost).padStart(9)}   ${p.requests.toLocaleString('en-US')} req${p.requests === 1 ? '' : 's'}${models.length > 0 ? `   (${models.join(' · ')})` : ''}`);
   }
-  lines.push(`    Today ${formatUsd(s.recent.today)} · Last 7d ${formatUsd(s.recent.last7d)} · Last 30d ${formatUsd(s.recent.last30d)}`);
-  if (s.meteredCost > 0) lines.push(`    Paid per token on top (API key / extra usage): ${formatUsd(s.meteredCost)}`);
+  if (plans) lines.push(`    Today ${formatUsd(s.recent.today)} · Last 7d ${formatUsd(s.recent.last7d)} · Last 30d ${formatUsd(s.recent.last30d)}`);
+  if (s.meteredCost > 0) lines.push(`    Paid per token${plans ? ' on top' : ''} (API key / extra usage): ${formatUsd(s.meteredCost)}`);
+  for (const [name, b] of backends) {
+    const cost = b.unpriced === b.requests ? 'no price' : formatUsd(b.cost);
+    lines.push(`      ${name.padEnd(8)} ${cost.padStart(9)}   ${b.requests.toLocaleString('en-US')} req${b.requests === 1 ? '' : 's'}, ${formatTokenCount(b.tokens)} tokens${b.unpriced > 0 ? `   (${b.unpriced.toLocaleString('en-US')} without a price: dario backend price ${name} <in>/<out>)` : ''}`);
+  }
   if (s.tokens.thinking > 0) lines.push(`    Thinking: ${formatTokenCount(s.tokens.thinking)} of ${formatTokenCount(s.tokens.output)} output tokens (${thinkingPercent(s.tokens.thinking, s.tokens.output)}%) · ${formatUsd(s.thinkingCost)} of the number above`);
   return lines;
 }

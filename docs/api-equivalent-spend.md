@@ -13,12 +13,17 @@ set it up. The ledger is the persistent half. It is deliberately small: one
 row per UTC day, per model, per billing bucket, holding a request count and
 the four token buckets (input, output, cache read, cache write). Nothing else.
 
-It never stores a price. Rows are priced when read, at the rate in effect on
+It stores no price for a plan's model. Those rows are priced when read, at the rate in effect on
 the row's day, from the same tables the rolling window uses (`PRICING` for
 Claude, `OPENAI_PRICING` for the ChatGPT leg, both in `src/analytics.ts`).
 Pricing has been wrong twice in this repo (#1047, #1048); a stored dollar
 figure would have frozen the wrong number in, a stored token count gets
 repriced the moment the table is fixed.
+
+An API-key backend (`dario backend add`) has no such table. Its rows are kept
+under `<saved name>:<model>`, hold what they cost when they were served
+(`usd`), and count the requests nobody had priced (`unpriced`). Where the price
+comes from: [routing.md](routing.md#what-a-backend-costs).
 
 One price depends on a single request and not on a day: Claude Haiku 5.5
 costs five times as much on every bucket when the request's prompt (input,
@@ -50,7 +55,8 @@ Two columns per row:
   cut before the headers were read, api-key mode without the header). The
   API-equivalent cost of this column is the headline — the invoice that never
   arrived.
-- **metered** — billed per token anyway: an API key upstream (`api`) or
+- **metered** — billed per token anyway: an API-key backend (at its own price,
+  which for a model on your machine is nothing), an API key upstream (`api`) or
   Anthropic's paid overage (`overage` → `extra_usage`). That money was spent.
   It is reported on its own line ("Paid per token on top") and never counted
   as saved. The credits rung of the failover chain (`credits:<model>`) lands
@@ -137,6 +143,7 @@ by the anonymous traffic.
   "meteredCost": 1.1,
   "tokens": { "input": 1204000, "output": 388000, "cacheRead": 91200000, "cacheCreate": 4100000 },
   "perProvider": { "anthropic": { "requests": 1204, "apiEquivalentCost": 388.12 }, "openai": { "requests": 311, "apiEquivalentCost": 24.75 } },
+  "perBackend": { "groq": { "requests": 40, "tokens": 812000, "cost": 0.51, "unpriced": 0 } },
   "perModel": { "claude-opus-5": { "provider": "anthropic", "requests": 900, "apiEquivalentCost": 301.44, "meteredCost": 1.1, "...": "token totals" } },
   "recent": { "today": 48.2, "last7d": 412.87, "last30d": 412.87 },
   "perConsumer": { "aider": { "requests": 900, "apiEquivalentCost": 301.44, "meteredCost": 0, "recent": { "...": "same three windows" }, "lastDay": "2026-09-13", "models": ["claude-opus-5", "claude-sonnet-5"] } }

@@ -144,14 +144,22 @@ stream died, is charged an estimate: what came back, at four characters a
 token (and, on a ChatGPT seat, the request at the same rate, since that
 backend reports nothing before the end). Reasoning the provider does not show
 is not in that estimate. An answer dario resumed is charged to the key in both
-parts. An OpenAI-compatible backend (`dario backend add`), like Grok and
-Antigravity, is not metered, so a key with a budget is refused there with `403`
-and `key_budget_unmetered`, and never falls back to one.
+parts.
+
+On an API-key backend (`dario backend add`) the budget works the same way, at
+the backend's own price. A request is held at what that price and the client's
+own `max_tokens` make of it, and the `-usd` figures are what the backend
+charges. A budget in dollars needs a [price](routing.md#what-a-backend-costs):
+without one the key is refused with `403` and `key_budget_unpriced`, and a
+fallback chain passes that backend over. A budget in tokens needs none.
+
+Grok and Antigravity are not metered, so a key with a budget is refused there
+with `403` and `key_budget_unmetered`, and never falls back to one.
 
 Budgets are **read from the ledger**. With the ledger off (`--no-ledger`,
 `DARIO_LEDGER=0`) there is nothing to read; the proxy says so at startup
 (`budgets on aider are NOT enforced`) and the key has no limit, though the
-backends that are not metered still refuse it.
+`403`s above still apply.
 Over HTTP: `budget_usd_per_day` / `budget_tokens_per_day` on
 `POST /admin/keys`, and `POST /admin/keys/<name>/budget` with the same
 fields (an empty body clears), audited as `key_budget`.
