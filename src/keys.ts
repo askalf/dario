@@ -181,6 +181,14 @@ export function requestBudgetReservation(
   return { count: 1, usd: Number.isFinite(usd) ? usd : 0, tokens: inputTokens + outputTokens };
 }
 
+/**
+ * A reservation no larger than the budget it is held against. More would hold nothing more, and a
+ * number too large to add exactly would take the key's other holds with it when it is given back.
+ */
+export function holdWithin(budget: KeyBudget, r: KeyBudgetReservation): KeyBudgetReservation {
+  return { count: r.count, usd: Math.min(r.usd, budget.usdPerDay ?? 0), tokens: Math.min(r.tokens, budget.tokensPerDay ?? 0) };
+}
+
 export function addReservation(a: KeyBudgetReservation, b: KeyBudgetReservation): KeyBudgetReservation {
   return { count: a.count + b.count, usd: a.usd + b.usd, tokens: a.tokens + b.tokens };
 }

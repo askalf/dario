@@ -167,22 +167,35 @@ await check('an event too long to hold back goes on in pieces, and is counted', 
   assert(meter.used({}).outputTokens >= 300_000);
 });
 
-await check('a request is held at every choice\'s own limit and the dearest prompt rate, and at the whole budget without a limit', () => {
+await check('plain text with a limit is held at an upper bound, and everything else at the whole budget', () => {
   const b = at(LOCAL, { '*': { input: 0, output: 1000 } });
+  const say = (content, more = {}) => ({ max_tokens: 1000, messages: [{ role: 'user', content }], ...more });
   const hold = (backend, sent) => backendReservation(backend, 'm', sent, { usdPerDay: 40, tokensPerDay: 90_000 });
-  near(hold(b, { max_tokens: 1000 }).usd, 1);
-  near(hold(b, { max_tokens: 10, max_completion_tokens: 1000, n: 3 }).usd, 3);
-  const dense = { max_tokens: 1, messages: [{ role: 'user', content: '\u{1F9EC}'.repeat(500) }] };   // four bytes each, and a token for each byte at worst
-  assert(hold(b, dense).tokens >= 2000, `${hold(b, dense).tokens} held`);
-  assert.equal(hold(b, { max_tokens: 1000, n: 3 }).tokens, 3000 + '{"max_tokens":1000,"n":3}'.length);
-  near(hold(at(LOCAL, { '*': { input: 0, output: 0, cachedInput: 100_000 } }), { max_tokens: 10 }).usd, '{"max_tokens":10}'.length / 10);
-  const seen = (url) => ({ max_tokens: 10, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }] });
-  assert.equal(hold(b, seen('https://example.invalid/a.png')).usd, 40, 'an image the backend fetches has no length here');
-  assert(hold(b, seen('data:image/png;base64,AAAA')).usd < 1);
-  assert(hold(b, { max_tokens: 10, messages: [{ role: 'user', content: '"url":"https://example.invalid"' }] }).usd < 1, 'text that reads like one is text');
-  assert.equal(hold(b, { max_tokens: 10, web_search_options: {} }).usd, 40);
-  assert.deepEqual([hold(b, {}).usd, hold(b, {}).tokens], [40, 90_000]);
-  assert.equal(hold(at(LOCAL, { '*': { input: 0, output: 0 } }), {}).usd, 0, 'what is free takes no dollars');
+  const bytes = (sent) => Buffer.byteLength(JSON.stringify(sent));
+  const small = say('hi');
+  near(hold(b, small).usd, 1);
+  assert.equal(hold(b, small).tokens, 1000 + bytes(small));
+  near(hold(b, say('hi', { max_tokens: 10, max_completion_tokens: 1000, n: 3 })).usd, 3);
+  const dense = say('\u{1F9EC}'.repeat(500), { max_tokens: 1 });   // four bytes each, and a token for each byte at worst
+  assert.equal(hold(b, dense).tokens, 1 + bytes(dense));
+  assert(bytes(dense) > 2000);
+  const cached = at(LOCAL, { '*': { input: 0, output: 0, cachedInput: 100_000 } });
+  near(hold(cached, small).usd, bytes(small) / 10);
+  const agent = say([{ type: 'text', text: 'hi' }], { model: 'm', stream: true, tools: [{ type: 'function', function: { name: 'f' } }], tool_choice: 'auto', temperature: 0, web_search_options: null });
+  agent.messages.push({ role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function', function: { name: 'f', arguments: '{}' } }] }, { role: 'tool', tool_call_id: 'a', content: '"url":"https://example.invalid"' });
+  near(hold(b, agent).usd, 1, 'an agent\'s turn is plain text');
+  const whole = { count: 1, usd: 40, tokens: 90_000 };
+  for (const [what, sent] of Object.entries({
+    'no limit': { messages: small.messages }, 'an image by URL': say([{ type: 'image_url', image_url: { url: 'https://example.invalid/a.png' } }]),
+    'an image in it': say([{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }]), 'audio': say([{ type: 'input_audio', input_audio: { data: 'AAAA' } }]),
+    'audio from before': say('hi', { messages: [{ role: 'assistant', audio: { id: 'a' } }] }), 'a search': say('hi', { web_search_options: {} }), 'a dearer tier': say('hi', { service_tier: 'priority' }),
+    'a tool of the backend\'s': say('hi', { tools: [{ type: 'web_search' }] }), 'a field nobody knows': say('hi', { extra: 1 }), 'no messages': { max_tokens: 10 }, 'an odd message': say('hi', { messages: ['hi'] }),
+    'more choices than can be counted': say('hi', { n: 1e100 }), 'more than a number holds': say('hi', { max_tokens: 1e308, n: 1e308 }),
+  })) assert.deepEqual(hold(b, sent), whole, what);
+  const free = at(LOCAL, { '*': { input: 0, output: 0 } });
+  assert.equal(hold(free, { messages: small.messages }).usd, 0, 'what is free takes no dollars');
+  assert.equal(hold(free, say('hi', { max_tokens: 1e308, n: 1e308 })).usd, 0);
+  assert.deepEqual(backendReservation(b, 'm', say('hi', { n: 1e100 }), { tokensPerDay: 5 }), { count: 1, usd: 0, tokens: 5 }, 'a cap nobody set holds nothing');
 });
 
 // ── ledger ──
@@ -298,7 +311,7 @@ await serve('hang', (body, res) => { sse(res); res.write(`data: {"choices":[{"in
 const file = { version: 1, keys: [] };
 const keys = {};
 for (const [name, budget] of Object.entries({
-  plain: null, tokens: { tokensPerDay: 25 }, open: { usdPerDay: 5, tokensPerDay: 1_000_000 }, usd: { usdPerDay: 0.05 }, usd2: { usdPerDay: 5 }, burst: { usdPerDay: 5 }, rung: { usdPerDay: 5 },
+  plain: null, tokens: { tokensPerDay: 25 }, open: { usdPerDay: 5, tokensPerDay: 1_000_000 }, usd: { usdPerDay: 0.05 }, usd2: { usdPerDay: 5 }, burst: { usdPerDay: 5 }, guard: { usdPerDay: 5 }, rung: { usdPerDay: 5 },
   one: { usdPerDay: 100 }, two: { usdPerDay: 100 }, three: { usdPerDay: 100 }, four: { usdPerDay: 100 }, messages: { usdPerDay: 100 },
 })) {
   const made = createKey(file, name, budget ? { budget: { usdPerDay: budget.usdPerDay, tokensPerDay: budget.tokensPerDay } } : {});
@@ -434,6 +447,18 @@ try {
     assert.deepEqual(answers, [429, 429, 429, 429, 429]);
     for (const res of held.splice(0)) res.destroy();
     await Promise.all(all);
+  });
+
+  await check('a request with an absurd count does not free what another one holds', async () => {
+    const first = post('guard', { model: 'hang:m', stream: true, max_tokens: 400 });   // $4 of $5
+    for (let i = 0; i < 100 && held.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+    assert.equal((await post('guard', { model: 'picky:m', max_tokens: 1, n: 1e100 })).status, 400, 'sent, and refused there');
+    const second = post('guard', { model: 'hang:m', stream: true, max_tokens: 400 });
+    for (let i = 0; i < 100 && held.length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(held.length, 2, 'one more may start while the first holds less than the cap');
+    assert.equal((await post('guard', { model: 'picky:m', max_tokens: 400 })).status, 429, 'and no third');
+    for (const res of held.splice(0)) res.destroy();
+    await Promise.all([first, second]);
   });
 
   await check('a request without an output limit has the budget to itself, and the next is told to come back soon', async () => {

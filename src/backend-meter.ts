@@ -13,7 +13,7 @@
  */
 import { costAtRate, estimateTokens, hasPublishedRate, highestPublishedRate, pricingRateFor, providerOfModel, type PricedTokens, type Rate } from './analytics.js';
 import { sentChars } from './codex-backend.js';
-import type { KeyBudget, KeyBudgetReservation } from './keys.js';
+import { holdWithin, type KeyBudget, type KeyBudgetReservation } from './keys.js';
 import type { BackendCredentials } from './openai-backend.js';
 
 type Obj = Record<string, unknown>;
@@ -106,27 +106,42 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
   return rate === null ? null : costAtRate(rate, used);
 }
 
-/** Content the backend fetches for itself: its length is not in the request. */
-const FETCHED = /"(?:url|image_url|file_url|file_id)":"(?!data:)/;
+/** Fields that bring in no prompt from outside the request and no charge beside its tokens. Any other may. */
+const PLAIN_FIELDS = new Set([
+  'model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'functions', 'function_call', 'max_tokens', 'max_completion_tokens', 'n', 'stream', 'stream_options',
+  'temperature', 'top_p', 'top_k', 'min_p', 'frequency_penalty', 'presence_penalty', 'repetition_penalty', 'stop', 'seed', 'logit_bias', 'logprobs', 'top_logprobs',
+  'response_format', 'reasoning_effort', 'reasoning', 'thinking', 'verbosity', 'user', 'metadata', 'store', 'prompt_cache_key', 'safety_identifier',
+]);
+const PLAIN_MESSAGE = new Set(['role', 'content', 'name', 'refusal', 'reasoning_content', 'reasoning', 'tool_calls', 'tool_call_id', 'function_call']);
+
+/** Whether all the backend will read is in the request itself, as text: an image, a file or a search is more prompt than its bytes say. */
+function isPlainText(sent: Obj): boolean {
+  const only = (o: Obj, known: ReadonlySet<string>): boolean => Object.keys(o).every((k) => known.has(k) || o[k] == null);
+  const text = (content: unknown): boolean => content == null || typeof content === 'string'
+    || (Array.isArray(content) && content.every((p) => isObj(p) && (p.type === 'text' || p.type === 'refusal')));
+  return only(sent, PLAIN_FIELDS)
+    && Array.isArray(sent.messages) && sent.messages.every((m) => isObj(m) && only(m, PLAIN_MESSAGE) && text(m.content))
+    && (sent.tools == null || (Array.isArray(sent.tools) && sent.tools.every((t) => isObj(t) && t.type === 'function')));
+}
 
 /**
- * What to hold against a key's budget while the request is out. It is an upper bound, since the
- * key's holder writes the request: a token for every byte of it, as no token is shorter than one,
- * at the dearest rate a prompt can be billed at, and every token the client lets each choice write.
- * With no limit of the client's, or with content or a search the backend adds by itself, nothing
- * bounds the request: it holds the whole budget and the key's next one waits for it.
+ * What to hold against a key's budget while the request is out. The key's holder writes the
+ * request, so it is an upper bound or the whole budget, never a guess. Plain text with an output
+ * limit is held at a token for every byte, as no token is shorter than one, at the dearest rate a
+ * prompt can be billed at, and at every token the limit lets each choice write. Anything else holds
+ * the whole budget, and the key's next request waits for it.
  */
 export function backendReservation(backend: BackendCredentials, model: string, sent: Obj, budget: KeyBudget): KeyBudgetReservation {
   const rate = rateOn(backend, model) ?? highestPublishedRate();
   const dearest = Math.max(rate.input, rate.cacheRead, rate.cacheCreate, rate.cacheCreate1h);
-  const request = JSON.stringify(sent);
-  const prompt = Buffer.byteLength(request);
   const limit = Math.max(count(sent.max_tokens), count(sent.max_completion_tokens));
-  const output = limit * Math.max(1, count(sent.n));
-  const held = { count: 1, usd: (prompt * dearest + output * rate.output) / 1_000_000, tokens: prompt + output };
-  if (limit > 0 && !FETCHED.test(request) && sent.web_search_options == null && sent.plugins == null) return held;
-  const free = dearest === 0 && rate.output === 0;
-  return { count: 1, usd: free ? 0 : Math.max(held.usd, budget.usdPerDay ?? 0), tokens: Math.max(held.tokens, budget.tokensPerDay ?? 0) };
+  if (limit === 0 || !isPlainText(sent)) {
+    const free = dearest === 0 && rate.output === 0;
+    return { count: 1, usd: free ? 0 : budget.usdPerDay ?? 0, tokens: budget.tokensPerDay ?? 0 };
+  }
+  const prompt = Buffer.byteLength(JSON.stringify(sent));
+  const output = Math.min(limit * Math.max(1, count(sent.n)), Number.MAX_SAFE_INTEGER);
+  return holdWithin(budget, { count: 1, usd: (prompt * dearest + output * rate.output) / 1_000_000, tokens: prompt + output });
 }
 
 /**

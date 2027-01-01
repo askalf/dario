@@ -31,7 +31,7 @@ import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokens
 import { Ledger, resolveLedgerPath, ledgerDisabledByEnv } from './ledger.js';
 import { renderPrometheus } from './metrics.js';
 import { renderSpendDonuts, renderAnalyticsView, analyticsUiPage } from './donuts.js';
-import { KeyStore, keyAllowsModel, resolveKeysPath, looksLikeNamedKey, budgetVerdict, budgetHeaders, formatBudget, requestBudgetReservation, addReservation, subtractReservation, EMPTY_RESERVATION, BUDGET_INFLIGHT_RETRY_SEC, type KeyRecord, type KeyBudgetReservation, type KeyBudgetVerdict, type KeySocket } from './keys.js';
+import { KeyStore, keyAllowsModel, resolveKeysPath, looksLikeNamedKey, budgetVerdict, budgetHeaders, formatBudget, requestBudgetReservation, holdWithin, addReservation, subtractReservation, EMPTY_RESERVATION, BUDGET_INFLIGHT_RETRY_SEC, type KeyRecord, type KeyBudgetReservation, type KeyBudgetVerdict, type KeySocket } from './keys.js';
 import { OverageGuard, buildHaltErrorBody, type HaltState } from './overage-guard.js';
 import { notify as osNotify } from './notify.js';
 import { grantAge, grantThresholds, worstGrantLevel, describeGrantAge, type GrantLevel } from './refresh-grant.js';
@@ -5590,10 +5590,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             backends,
             codexIssuerKnown: rememberedIssuer !== undefined,
           });
-          budgetReserved = requestBudgetReservation(
+          budgetReserved = holdWithin(requestAuth.key.budget, requestBudgetReservation(
             billedAs, body.length, outboundMax, costOfTokensFailClosed, Date.now(),
             passthrough ? 0 : CC_TEMPLATE_PROMPT_BYTES,
-          );
+          ));
           budgetInflightKey = requestAuth.key.name;
           keyInflight.set(budgetInflightKey, addReservation(inflightNow, budgetReserved));
         }
