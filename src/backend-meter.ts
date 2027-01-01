@@ -328,16 +328,15 @@ export class ReplyMeter {
     for (const choice of choices) this.chars += choiceChars(choice);
     if (isObj(chunk.usage)) {
       const said = chunk.usage;
-      const before = allTokens(this.reported);
       // A 0, a null or a text says nothing was counted, and replaces no count.
       for (const field of USAGE_COUNTS) if (count(said[field]) > 0 || isObj(said[field])) this.reported[field] = said[field];
       // Whether the prompt is known yet or comes later: what the output is follows from all reports together.
       if (count(said.completion_tokens) > 0 || count(said.total_tokens) > count(this.reported.prompt_tokens)) this.counted = this.chars;
-      // An amount stands until the counts grow, or another comes, by itself too. 0 is one where anything was counted.
-      if (count(said.cost) > 0 || (said.cost != null && allTokens(said) > 0) || allTokens(this.reported) > before) {
-        this.reported.cost = said.cost;
-        this.reported.is_byok = said.is_byok;
-      }
+      // OpenRouter, whose amount is the one that is used, reports once, at the end and all together. So no amount is put
+      // together here: one that is not in the last report, beside all the tokens, is none, and the price is used.
+      this.reported.cost = allTokens(said) === allTokens(this.reported) ? said.cost : undefined;
+      // Whichever report says that another bill comes with it.
+      if (said.is_byok === true) this.reported.is_byok = true;
     }
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }

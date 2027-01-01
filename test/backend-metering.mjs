@@ -205,6 +205,7 @@ await check('what a reply reports part of is estimated for the rest', () => {
   assert.deepEqual(read(say(400, { usage: { prompt_tokens: 7, completion_tokens: 90 } }), say(40)), [7, 100, true], 'a running count, then a cut');
   assert.deepEqual(read(say(400, { usage: { prompt_tokens: 7, completion_tokens: 90 } }), say(40, { usage: { prompt_tokens: 7, completion_tokens: 99 } })), [7, 99, false]);
   assert.deepEqual(read(say(400), { choices: [], usage: { prompt_tokens: 7, completion_tokens: 90 } }, { choices: [], usage: { prompt_tokens: 0, completion_tokens: 0 } }), [7, 90, false], 'a count is not undone by a 0');
+  assert.deepEqual(read(say(400, { usage: { prompt_tokens: 7, completion_tokens: 90 } }), { choices: [], usage: { prompt_tokens: null, completion_tokens: '1', total_tokens: -5 } }), [7, 90, false], 'nor by what is no count');
   const partly = new ReplyMeter(false);
   partly.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.1 } }));
   assert.equal(partly.used(sent).reportedCost, 0.1);
@@ -215,50 +216,39 @@ await check('what a reply reports part of is estimated for the rest', () => {
   partly.see({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 901, cost: 0 } });
   assert.equal(partly.used(sent).reportedCost, 0, 'and 0 is an amount');
   // A whole report, in every way its fields can come apart and in any order, after each kind of partial one.
-  const whole = { prompt_tokens: 7, completion_tokens: 1000, total_tokens: 1007, cost: 0.1 };
-  const ways = (fields) => (fields.length === 0 ? [[]] : fields.flatMap((_, n) => pick(fields, n + 1).flatMap((first) => ways(fields.filter((f) => !first.includes(f))).map((rest) => [first, ...rest]))));
+  const counts = { prompt_tokens: 7, completion_tokens: 1000, total_tokens: 1007 };
   const pick = (fields, n) => (n === 0 ? [[]] : fields.flatMap((f, i) => pick(fields.slice(i + 1), n - 1).map((rest) => [f, ...rest])));
+  const ways = (fields) => (fields.length === 0 ? [[]] : fields.flatMap((_, n) => pick(fields, n + 1).flatMap((first) => ways(fields.filter((f) => !first.includes(f))).map((rest) => [first, ...rest]))));
   let tried = 0;
-  for (const early of [null, { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8, cost: 0.001 }, { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7, cost: 0 }, { completion_tokens: 1, cost: 0.001 }, { total_tokens: 8, cost: 0.001 }]) {
-    for (const fields of [1, 2, 3, 4].flatMap((n) => pick(Object.keys(whole), n))) {
-      const prompt = fields.includes('prompt_tokens') || early?.prompt_tokens > 0;
-      if (!fields.includes('completion_tokens') && !fields.includes('total_tokens')) continue;
-      for (const parts of ways(fields)) {
-        const split = new ReplyMeter(false);
-        split.see(say(4, early ? { usage: early } : {}));
-        split.see(say(3996));
-        for (const part of parts) split.see({ choices: [], usage: Object.fromEntries(part.map((f) => [f, whole[f]])) });
-        const got = split.used(sent);
-        const what = JSON.stringify([early, parts]);
-        const total = got.inputTokens + got.outputTokens;
-        if (prompt) assert.deepEqual([got.inputTokens, got.outputTokens, got.estimated], [7, 1000, false], what);
-        else assert(got.estimated && total === (fields.includes('total_tokens') ? 1007 : 1100), `${what}: ${total}`);
-        // The whole amount, or none and then the price: never that of a part. The last word has it always.
-        assert([0.1, null].includes(got.reportedCost) && (!prompt || !parts.at(-1).includes('cost') || got.reportedCost === 0.1), `${what}: $${got.reportedCost}`);
-        tried++;
+  for (const whole of [{ ...counts, cost: 0.1 }, { ...counts, cost: 0 }, { ...counts, cost: 0.1, is_byok: true }]) {
+    const all = Object.keys(whole);
+    for (const early of [null, { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8, cost: 0.001 }, { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7, cost: 0 }, { completion_tokens: 1, cost: 0.001 }, { total_tokens: 8, cost: 0.001 }]) {
+      for (const fields of all.flatMap((_, n) => pick(all, n + 1))) {
+        if (!fields.includes('completion_tokens') && !fields.includes('total_tokens')) continue;
+        const prompt = fields.includes('prompt_tokens') || early?.prompt_tokens > 0;
+        for (const parts of ways(fields)) {
+          const split = new ReplyMeter(false);
+          split.see(say(4, early ? { usage: early } : {}));
+          split.see(say(3996));
+          for (const part of parts) split.see({ choices: [], usage: Object.fromEntries(part.map((f) => [f, whole[f]])) });
+          const got = split.used(sent);
+          const what = JSON.stringify([early, parts, whole]);
+          const total = got.inputTokens + got.outputTokens;
+          if (prompt) assert.deepEqual([got.inputTokens, got.outputTokens, got.estimated], [7, 1000, false], what);
+          else assert(got.estimated && total === (fields.includes('total_tokens') ? 1007 : 1100), `${what}: ${total}`);
+          // The amount of the last report where that has all the tokens and no other bill comes with it, and else the price.
+          const last = parts.at(-1);
+          const stated = prompt && !fields.includes('is_byok') && last.includes('cost') && (last.includes('total_tokens') || (last.includes('prompt_tokens') && last.includes('completion_tokens')));
+          assert.equal(got.reportedCost, stated ? whole.cost : null, what);
+          tried++;
+        }
       }
     }
   }
-  assert(tried > 500, `${tried} ways`);
+  assert(tried > 5000, `${tried} ways`);
   assert.deepEqual(read(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 } }), say(3996), { choices: [], usage: { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 } }), [7, 1000, true], 'a report of no output counts none of the text');
   assert.deepEqual(read(say(4000), { choices: [], usage: { total_tokens: 7 } }, { choices: [], usage: { prompt_tokens: 7 } }), [7, 1000, true], 'nor when that shows later');
   for (const [total, want] of [[1007, [7, 1000, true]], [1050, [50, 1000, true]], [5000, [100, 4900, true]], [900, [1, 899, true]]]) assert.deepEqual(read(say(4000), { choices: [], usage: { total_tokens: total } }), want, `${total} in all is ${total} in all`);
-  const gratis = new ReplyMeter(false);
-  for (const more of [{}, { cost: 0 }, {}]) gratis.see(say(0, { usage: { prompt_tokens: 7, completion_tokens: 1, ...more } }));
-  assert.equal(gratis.used(sent).reportedCost, 0, 'an amount of 0 for counts that are known already, and the same counts again');
-  const byok = new ReplyMeter(false);
-  byok.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.1 } }));
-  byok.see({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.1, is_byok: true } });
-  assert.equal(byok.used(sent).reportedCost, null, 'another bill comes with it');
-  const more = new ReplyMeter(false);
-  more.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.001 } }));
-  more.see({ choices: [], usage: { prompt_tokens: 9000 } });
-  assert.equal(more.used(sent).reportedCost, null, 'a longer prompt costs more as well');
-  more.see({ choices: [], usage: { cost: 0.1 } });
-  assert.equal(more.used(sent).reportedCost, 0.1, 'an amount may come by itself');
-  more.see({ choices: [], usage: { prompt_tokens: 0, completion_tokens: '1', total_tokens: null, cost: 0 } });
-  const { inputTokens, outputTokens, reportedCost } = more.used(sent);
-  assert.deepEqual([inputTokens, outputTokens, reportedCost], [9000, 1, 0.1], 'and a report of nothing undoes neither');
   const old = new ReplyMeter(false);
   old.see({ choices: [{ message: { content: null, function_call: { name: 'read', arguments: 'z'.repeat(396) } } }] });
   assert.equal(old.used(sent).outputTokens, 100, 'a call in the form from before tool_calls');
