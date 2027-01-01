@@ -70,7 +70,7 @@ Restart the proxy afterwards. A price holds for the requests that follow it; row
 
 Without a price the tokens still count, so a budget in tokens holds on any backend. A budget in dollars cannot: the key is refused with `403` before anything is sent (`code: "key_budget_unpriced"` on `/v1/chat/completions`). That goes for OpenRouter too, whose cost is known only afterwards: set a price for it, and the reported cost replaces it where there is one.
 
-A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that does not ask, and keeps the extra chunk to itself, so the client gets the stream it asked for. A backend that refuses the field is sent the request without it from then on. Where no usage comes, or only part of it, the rest is an estimate at four characters a token, and the request log says `tokens_estimated`.
+A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that does not ask, and keeps the extra chunk to itself, so the client gets the stream it asked for. A backend that refuses the field is sent the request without it from then on. Where no usage comes, or only part of it, the rest is an estimate at four characters a token, and the request log says `tokens_estimated`. A request the client gives up on counts its prompt at least; one the backend refuses counts nothing.
 
 ## Claude Code on an API-key backend
 

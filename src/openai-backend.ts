@@ -326,6 +326,8 @@ export async function forwardToOpenAI(
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
+  // Whether the backend took the request: null while it has not said. Nothing goes to it for a client that left before.
+  let taken: boolean | null = clientGone ? false : null;
 
   try {
     if (verbose) {
@@ -340,6 +342,7 @@ export async function forwardToOpenAI(
       ...(subscription ? { redirect: 'error' as const } : {}),
     }));
     ttfbMs = Date.now() - startedAt;
+    taken = upstream.ok;
     meter = new ReplyMeter(asked);
 
     const respHeaders: Record<string, string> = {
@@ -412,7 +415,8 @@ export async function forwardToOpenAI(
   } finally {
     timeout.clear();
     res.removeListener('close', onClientClose);
-    if (whole.length > 0) meter.whole(Buffer.concat(whole).toString());
-    onDone?.(outcomeOf(backend, sent, meter, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
+    if (whole.length > 0) try { meter.parse(new TextDecoder().decode(Buffer.concat(whole))); } catch { /* counted by its length */ }
+    // Cut off while it was still working on the answer, it may bill for it.
+    onDone?.(outcomeOf(backend, sent, taken ?? (clientGone || timeout.fired) ? meter : null, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }

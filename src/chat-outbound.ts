@@ -425,6 +425,8 @@ export async function forwardMessagesToBackend(
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
+  // As in forwardToOpenAI: whether the backend took the request, null while it has not said.
+  let taken: boolean | null = clientGone ? false : null;
 
   try {
     const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
@@ -449,6 +451,7 @@ export async function forwardMessagesToBackend(
       said = upstream.ok ? null : await errorBody(upstream);
     }
     ttfbMs = Date.now() - startedAt;
+    taken = upstream.ok;
     if (!upstream.ok) {
       status = upstream.status;
       const retryAfter = upstream.headers.get('retry-after');
@@ -476,9 +479,7 @@ export async function forwardMessagesToBackend(
           const data = event.data.trim();
           if (data === '[DONE]') complete = true;
           else if (data !== '') {
-            const chunk: unknown = JSON.parse(data);
-            meter.see(chunk);
-            deliver(reader.push(chunk));
+            deliver(reader.push(meter.parse(data).chunk));
           }
         }
       };
@@ -490,9 +491,7 @@ export async function forwardMessagesToBackend(
       if (!complete && reader.failure === null) read([framing.take()]);
     } else {
       // A whole reply: what was asked for, or a server that does not stream.
-      const reply: unknown = JSON.parse(await upstream.text());
-      meter.see(reply);
-      deliver(reader.push(reply));
+      deliver(reader.push(meter.parse(await upstream.text()).chunk));
       complete = true;
     }
     deliver(reader.end(complete));
@@ -516,6 +515,6 @@ export async function forwardMessagesToBackend(
     deadline.clear();
     abort.abort();
     res.removeListener('close', onClose);
-    opts.onDone?.(outcomeOf(backend, chat.body, meter, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
+    opts.onDone?.(outcomeOf(backend, chat.body, taken ?? (clientGone || deadline.fired) ? meter : null, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }

@@ -152,7 +152,8 @@ the backend's own price, and the `-usd` figures are what it charges. While a
 request is out it holds the whole budget, so such a key runs one at a time
 there, and the next one gets `retry-after: 5`: dario cannot know beforehand
 what a backend will bill, since a model's name alone can buy a search. A backend
-you priced as `free` holds no dollars, only tokens.
+you priced as `free` holds no dollars, only tokens, unless it is OpenRouter,
+which bills what it reports.
 
 A budget in dollars needs a [price](routing.md#what-a-backend-costs): without one
 the key is refused with `403` (`code: "key_budget_unpriced"` in the OpenAI

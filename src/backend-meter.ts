@@ -3,8 +3,9 @@
  * /analytics and the request log.
  *
  * Tokens are the ones the backend reports. Where its reply ends without them (the client left, the
- * stream died, a server that never reports) they are estimated from what was sent and received, as
- * on the ChatGPT route.
+ * stream died, a server that never reports) they are estimated from what was sent and received. A
+ * request the backend took is never counted as nothing: one that was not answered yet, or whose
+ * answer does not read, used its prompt at least.
  *
  * A cost needs a price somebody stated: the one saved with the backend (`dario backend price`),
  * OpenAI's published one on OpenAI's own host, or the amount OpenRouter reports per request. dario
@@ -13,7 +14,7 @@
  */
 import { costAtRate, estimateTokens, hasPublishedRate, pricingRateFor, providerOfModel, type PricedTokens, type Rate } from './analytics.js';
 import { sentChars } from './codex-backend.js';
-import { EventStream } from './event-stream.js';
+import { EventStream, type StreamEvent } from './event-stream.js';
 import type { KeyBudget, KeyBudgetReservation } from './keys.js';
 import type { BackendCredentials } from './openai-backend.js';
 
@@ -155,7 +156,6 @@ export class ReplyMeter {
   private chars = 0;
   /** Of `chars`, what had come in when the output was last counted. */
   private counted = 0;
-  private began = false;
   private readonly framing = new EventStream();
 
   /**
@@ -168,7 +168,6 @@ export class ReplyMeter {
   see(chunk: unknown): boolean {
     if (!isObj(chunk)) return false;
     const choices = Array.isArray(chunk.choices) ? chunk.choices.filter(isObj) : [];
-    if (choices.length > 0) this.began = true;
     for (const choice of choices) this.chars += choiceChars(choice);
     if (isObj(chunk.usage)) {
       // A 0 or a null says nothing was counted, and replaces no count.
@@ -186,12 +185,11 @@ export class ReplyMeter {
   /** Bytes of an event stream: returns what the client is sent of them now. */
   stream(bytes: Buffer): Buffer {
     const out: Buffer[] = [];
-    for (const event of this.framing.push(bytes)) if (!this.seeData(event.data)) out.push(event.raw);
+    for (const event of this.framing.push(bytes)) if (!this.seeEvent(event)) out.push(event.raw);
     if (this.framing.heldBytes > EVENT_LIMIT) {
       const { raw } = this.framing.take();
       out.push(raw);
       this.chars += raw.length;
-      this.began = true;
     }
     return this.hideUsage ? Buffer.concat(out) : bytes;
   }
@@ -199,27 +197,27 @@ export class ReplyMeter {
   /** The stream is over: what is still to be sent, an event without its closing blank line. */
   streamEnd(): Buffer {
     const last = this.framing.take();
-    const usageOnly = this.seeData(last.data);
+    const usageOnly = this.seeEvent(last);
     return this.hideUsage && !usageOnly ? last.raw : Buffer.alloc(0);
   }
 
-  /** A reply that came whole. */
-  whole(text: string): void {
+  /** A chunk, or a whole reply, as text. Throws when it is not JSON, and counts its length: it was paid for all the same. */
+  parse(text: string): { chunk: unknown; usageOnly: boolean } {
     try {
-      this.see(JSON.parse(text));
-    } catch {
-      this.began = true;
-      this.chars = text.length;
+      const chunk: unknown = JSON.parse(text);
+      return { chunk, usageOnly: this.see(chunk) };
+    } catch (err) {
+      this.chars += text.length;
+      throw err;
     }
   }
 
   /**
-   * What the reply used: as reported, with an estimate for what was not, the prompt or the output
-   * since the last count. Null when it reported nothing and no answer had begun.
+   * What a request the backend took used: as reported, with an estimate for what was not, the
+   * prompt or the output since the last count.
    */
-  used(sent: unknown): ChatUsage | null {
+  used(sent: unknown): ChatUsage {
     const said = readChatUsage(this.reported);
-    if (said === null && !this.began) return null;
     const noPrompt = count(this.reported.prompt_tokens) === 0;
     const uncounted = estimateTokens(this.chars - this.counted);
     if (said !== null && !noPrompt && uncounted === 0) return said;
@@ -231,8 +229,10 @@ export class ReplyMeter {
     };
   }
 
-  private seeData(data: string): boolean {
-    try { return this.see(JSON.parse(data)); } catch { return false; }
+  private seeEvent(event: StreamEvent): boolean {
+    const data = event.data.trim();
+    if (data === '' || data === '[DONE]') return false;
+    try { return this.parse(data).usageOnly; } catch { return false; }
   }
 }
 
@@ -243,16 +243,16 @@ export interface BackendOutcome {
   /** 499 when the client left, 502 when the reply broke off or could not be used, else the backend's own. */
   status: number;
   stream: boolean;
-  /** Null when no answer had begun. */
+  /** Null when the backend did not take the request. */
   used: ChatUsage | null;
   costUsd: number | null;
   ttfbMs: number;
   ms: number;
 }
 
-/** The outcome of `sent`, whose reply `meter` has read. */
-export function outcomeOf(backend: BackendCredentials, sent: Obj, meter: ReplyMeter, at: { status: number; ttfbMs: number; ms: number }): BackendOutcome {
+/** The outcome of `sent`, whose reply `meter` has read; null for a request the backend refused or never got. */
+export function outcomeOf(backend: BackendCredentials, sent: Obj, meter: ReplyMeter | null, at: { status: number; ttfbMs: number; ms: number }): BackendOutcome {
   const model = typeof sent.model === 'string' ? sent.model : '';
-  const used = meter.used(sent);
+  const used = meter === null ? null : meter.used(sent);
   return { backend, model, stream: sent.stream === true, used, costUsd: used === null ? 0 : costOn(backend, model, used), ...at };
 }

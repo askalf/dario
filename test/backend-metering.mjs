@@ -98,15 +98,16 @@ const DONE = 'data: [DONE]\n\n';
 await check('events end where a client sees them end: at CR LF, LF or CR, in any mix, cut anywhere', () => {
   const lines = ['event: a', 'data: one', '', ': note', '', 'data: two', 'data: more', '', '', 'data: caf\u00e9', ''];
   const ends = { LF: () => '\n', CRLF: () => '\r\n', CR: () => '\r', mixed: (i) => ['\r', '\n', '\r\n'][i % 3] };
-  for (const [name, end] of Object.entries(ends)) {
+  for (const mark of ['', '\ufeff']) for (const [name, end] of Object.entries(ends)) {
     // CR then LF is one line end, so a mix must not put an LF after a bare CR.
-    const whole = Buffer.from(lines.map((l, i) => l + (name === 'mixed' && l === '' ? '\r\n' : end(i))).join(''));
+    const body = (mark === '' ? lines : lines.slice(1)).map((l, i) => l + (name === 'mixed' && l === '' ? '\r\n' : end(i))).join('');
+    const whole = Buffer.from(mark + body);
     for (let size = 1; size <= whole.length; size++) {
       const stream = new EventStream();
       const events = [];
       for (let i = 0; i < whole.length; i += size) events.push(...stream.push(whole.subarray(i, i + size)));
       events.push(stream.take());
-      assert.deepEqual(events.map((e) => e.data).filter((d) => d !== ''), [' one', ' two\n more', ' caf\u00e9'], `${name} in pieces of ${size}`);
+      assert.deepEqual(events.map((e) => e.data).filter((d) => d !== ''), [' one', ' two\n more', ' caf\u00e9'], `${name} in pieces of ${size}${mark && ', after a byte order mark'}`);
       assert.equal(Buffer.concat(events.map((e) => e.raw)).toString(), whole.toString(), 'and no byte is lost');
     }
   }
@@ -140,19 +141,21 @@ await check('the chunk dario asked for stays with dario, wherever the network cu
   assert.equal(both.stream(Buffer.from(withChoice)).toString(), withChoice, 'usage beside a choice is the client\'s too');
 });
 
-await check('a reply without usage is estimated from both sides, and one that never began is nothing', () => {
+await check('a reply without usage is estimated from both sides, and one that had not come yet by its prompt', () => {
   const meter = new ReplyMeter(false);
-  assert.equal(meter.used({ messages: 'x'.repeat(400) }), null);
+  const unanswered = meter.used({ text: 'x'.repeat(389) });
+  assert.deepEqual([unanswered.inputTokens, unanswered.outputTokens, unanswered.estimated], [100, 0, true]);
   meter.see({ choices: [] });
-  assert.equal(meter.used({}), null);
   meter.see({ choices: [{ delta: { content: 'x'.repeat(40), reasoning_content: 'y'.repeat(40), tool_calls: [{ function: { name: 'read', arguments: 'z'.repeat(36) } }] } }] });
   const used = meter.used({ content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(100_000)}` } }], text: 'x'.repeat(400) });
   assert.equal(used.outputTokens, 30);
   assert(used.inputTokens > 100 && used.inputTokens < 150, `an image is not counted by its length: ${used.inputTokens}`);
   assert.equal(used.estimated, true);
   const odd = new ReplyMeter(false);
-  odd.whole('not json at all!');
+  assert.throws(() => odd.parse('not json at all!'));
   assert.equal(odd.used({}).outputTokens, 4);
+  odd.stream(Buffer.from('data: nor is this one is it\n\n: a note\n\ndata: [DONE]\n\n'));
+  assert.equal(odd.used({}).outputTokens, 10, 'an event that does not read counts by its length');
 });
 
 await check('what a reply reports part of is estimated for the rest', () => {
@@ -307,6 +310,17 @@ await serve('strict', (body, res) => (body.stream_options ? json(res, 422, { det
 await serve('picky', (_, res) => json(res, 400, { error: { message: 'no such model' } }), PRICE);
 await serve('silent', (body, res) => { sse(res); res.end(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n${DONE}`); }, PRICE);
 await serve('cr', (body, res) => { sse(res); res.end([...TEXT, USAGE, DONE].join('').replace(/\r?\n/g, '\r')); }, PRICE);
+// One event holds the answer and the usage, and the mark before it comes in two pieces.
+await serve('marked', (body, res) => {
+  const chunk = { choices: [{ index: 0, delta: { content: 'caf\u00e9' }, finish_reason: 'stop' }], usage: reply.usage };
+  const said = Buffer.from(`\ufeff${body.stream ? `data: ${JSON.stringify(chunk)}\n\n${DONE}` : JSON.stringify(reply)}`);
+  if (body.stream) sse(res); else res.writeHead(200, { 'content-type': 'application/json' });
+  res.write(said.subarray(0, 2));
+  setTimeout(() => res.end(said.subarray(2)), 20);
+}, PRICE);
+await serve('garbled', (_, res) => { sse(res); res.end(`data: ${'x'.repeat(4000)}\n\n`); }, PRICE);
+await serve('mute', (_, res) => { held.push(res); }, PRICE);
+await saveBackend({ provider: 'openai', name: 'down', apiKey: 'k', baseUrl: `http://127.0.0.1:${await freePort()}/v1`, prices: PRICE });
 await serve('unended', (body, res) => { sse(res); res.end([...TEXT, USAGE].join('').trimEnd()); }, PRICE);
 await serve('shout', (body, res) => { res.writeHead(200, { 'content-type': 'Text/Event-Stream' }); res.end([...TEXT, USAGE, DONE].join('')); }, PRICE);
 await serve('idle', (body, res) => { sse(res); res.write(': waiting\n\n'); held.push(res); }, { '*': { input: 0, output: 0 } });
@@ -317,7 +331,7 @@ const file = { version: 1, keys: [] };
 const keys = {};
 for (const [name, budget] of Object.entries({
   plain: null, tokens: { tokensPerDay: 25 }, usd: { usdPerDay: 0.05 }, usd2: { usdPerDay: 5 }, burst: { usdPerDay: 5 }, guard: { usdPerDay: 5 }, rung: { usdPerDay: 5 },
-  one: { usdPerDay: 100 }, two: { usdPerDay: 100 }, three: { usdPerDay: 100 }, four: { usdPerDay: 100 }, messages: { usdPerDay: 100 },
+  one: { usdPerDay: 100 }, two: { usdPerDay: 100 }, three: { usdPerDay: 100 }, four: { usdPerDay: 100 }, messages: { usdPerDay: 100 }, marked: { usdPerDay: 100 }, taken: { usdPerDay: 1000 },
 })) {
   const made = createKey(file, name, budget ? { budget: { usdPerDay: budget.usdPerDay, tokensPerDay: budget.tokensPerDay } } : {});
   if (!file.keys.includes(made.record)) file.keys.push(made.record);
@@ -405,6 +419,26 @@ try {
     }
   });
 
+  await check('a request the backend took is never nothing, and one it refused is', async () => {
+    for (const path of ['/v1/chat/completions', '/v1/messages']) {
+      const before = (await usedBy('taken', 0)).usedTokens;
+      await post('taken', { model: 'garbled:m', stream: true, max_tokens: 9 }, path);
+      const garbled = (await usedBy('taken', before + 1000)).usedTokens;
+      assert(garbled >= before + 1000, `${path}: an answer nobody can read`);
+      held.length = 0;
+      const leave = new AbortController();
+      const gone = fetch(`${base}${path}`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', authorization: `Bearer ${keys.taken}` }, body: JSON.stringify({ model: 'mute:m', max_tokens: 9, messages: [{ role: 'user', content: 'x'.repeat(4000) }] }) }).catch(() => {});
+      for (let i = 0; i < 100 && held.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+      leave.abort();
+      await gone;
+      const left = (await usedBy('taken', garbled + 1000)).usedTokens;
+      assert(left >= garbled + 1000, `${path}: left before the answer`);
+      for (const res of held.splice(0)) res.destroy();
+      for (const model of ['picky:m', 'down:m']) assert((await post('taken', { model, max_tokens: 9 }, path)).status >= 400);
+      assert.equal((await usedBy('taken', left)).usedTokens, left, `${path}: refused, or never reached`);
+    }
+  });
+
   await check('Claude Code\'s endpoint is counted the same way', async () => {
     for (const stream of [true, false]) assert.equal((await post('messages', { model: 'paid:m', stream, max_tokens: 9 }, '/v1/messages')).status, 200);
     const used = await usedBy('messages', 20);
@@ -418,6 +452,11 @@ try {
     assert.equal((await post('one', { model: 'shout:m', stream: true })).text, [...TEXT, DONE].join(''), 'a content type in capitals is the same type');
     for (const path of ['/v1/messages', '/v1/chat/completions']) assert.equal((await post('messages', { model: 'unended:m', stream: true, max_tokens: 9 }, path)).status, 200);
     assert.equal((await usedBy('messages', 60)).usedTokens, 60, 'and one that stops after its last line');
+    for (const path of ['/v1/messages', '/v1/chat/completions']) for (const stream of [true, false]) {
+      const r = await post('marked', { model: 'marked:m', stream, max_tokens: 9 }, path);
+      assert(r.status === 200 && r.text.includes(stream ? 'caf\u00e9' : 'ok'), r.text);
+    }
+    assert.equal((await usedBy('marked', 40)).usedTokens, 40, 'and one that starts with a byte order mark, whole or not');
   });
 
   await check('a budget in tokens holds on any backend, and says what is left', async () => {
@@ -505,6 +544,8 @@ try {
     assert.equal(lines.find((l) => l.model === 'unpriced:m').cost_usd, null);
     assert.equal(lines.find((l) => l.model === 'hang:m').status, 499);
     assert.equal(lines.find((l) => l.model === 'cut:m').status, 502);
+    const refused = lines.filter((l) => l.model === 'picky:m' && l.consumer === 'taken');
+    assert.deepEqual(refused.map((l) => [l.path, l.status, l.in_tokens, l.cost_usd]), [['/v1/chat/completions', 400, 0, 0], ['/v1/messages', 400, 0, 0]]);
     const metrics = await (await fetch(`${base}/metrics`, { headers: { 'x-api-key': ROOT } })).text();
     assert.match(metrics, /dario_ledger_model_requests_total\{model="paid:m",provider="backend"\} \d+/);
     const { lifetime } = await analytics();
