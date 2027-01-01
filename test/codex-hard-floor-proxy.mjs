@@ -289,6 +289,6 @@ header('a seat that declines while the others are held does not cool the whole p
 await backend._codexBackgroundListReadsSettled();
 check('every request went to a local stub', outbound.length === 0, outbound.join(', '));
 codexStub.close();
-await rm(tmpHome, { recursive: true, force: true });
+await rm(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail === 0 ? 0 : 1);

@@ -257,6 +257,6 @@ header('a failed refresh holds back a seat whose token has not expired for the r
 
 tokenStub.close();
 backendStub.close();
-await rm(tmpHome, { recursive: true, force: true });
+await rm(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
