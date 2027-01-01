@@ -27,7 +27,8 @@ const refused = refuseOutboundFetch();
 let pass = 0;
 const check = async (label, fn) => { await fn(); console.log(`  OK ${label}`); pass++; };
 
-const { backendForPrefix, backendForBareModel, apiKeyRung, parseProviderPrefix, saveBackend, removeBackend } = await import('../dist/openai-backend.js');
+const { backendForPrefix, backendForBareModel, apiKeyRung, modelForAllowlist, parseProviderPrefix, saveBackend, removeBackend } = await import('../dist/openai-backend.js');
+const { keyAllowsModel } = await import('../dist/keys.js');
 const { failoverReadiness } = await import('../dist/doctor-core.js');
 const { startProxy, creditsFirstIn } = await import('../dist/proxy.js');
 
@@ -87,6 +88,19 @@ await check('a saved name is a prefix, dario\'s own prefixes stay its own, and a
   assert.equal(parseProviderPrefix('__proto__:x', saved), null);
 });
 
+await check('a key\'s pattern does not open a backend whose name it happens to match', () => {
+  const saved = [b('claude-desk'), b('desk'), b('groq')];
+  const allowed = (model, list) => keyAllowsModel({ models: list }, modelForAllowlist(model, list, saved));
+  assert.equal(allowed('claude-desk:qwen', ['claude-*']), false);
+  assert.equal(allowed('claude-desk:claude-sonnet-5', ['claude-*']), true, 'the model itself is on the list');
+  assert.equal(allowed('claude-desk:qwen', ['claude-desk:*']), true);
+  assert.equal(allowed('desk:qwen', ['qwen']), true);
+  assert.equal(allowed('desk:qwen', ['desk:small']), false);
+  assert.equal(allowed('desk:qwen', ['*']), true);
+  assert.equal(allowed('groq:llama', ['groq*']), true, 'a preset\'s prefix is matched as written, as before');
+  assert.equal(allowed('claude-opus-5-6', ['claude-*']), true);
+});
+
 await check('the API-key rung of a chain is the first entry that names a backend, else the first that settles on one', () => {
   const two = [b('desk'), b('groq')];
   assert.deepEqual(apiKeyRung(['gpt-5.6-sol', 'credits:opus', 'groq:llama-3.3'], two), { entry: 'groq:llama-3.3', backend: two[1], model: 'llama-3.3' });
@@ -111,6 +125,7 @@ await check('credits come before the API-key rung when they stand before the ent
   assert.equal(order(['groq:llama', 'credits:claude-sonnet-5'], { allows, claude: allows, credits: allows }), false, 'the key is asked about llama, not groq:llama');
   assert.equal(order(['gpt-4o', 'credits:claude-sonnet-5']), true, 'no API-key rung at all');
   assert.equal(order(['groq:llama']), false, 'no credits entry');
+  assert.equal(order(['credits:claude-nope-9', 'groq:llama', 'credits:claude-sonnet-5']), false, 'a credits entry no model answers to holds no place');
 });
 
 // ── the real proxy ──

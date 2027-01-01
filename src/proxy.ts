@@ -39,7 +39,7 @@ import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-p
 import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
-import { listCompatBackends, backendForPrefix, backendNamed, backendForBareModel, noBackendMessage, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
+import { listCompatBackends, backendForPrefix, backendNamed, backendForBareModel, noBackendMessage, modelForAllowlist, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
 import { SHORTHAND_PRESETS } from './backend-presets.js';
 
 export { parseProviderPrefix } from './openai-backend.js';
@@ -642,14 +642,14 @@ function wireModelOf(body: Buffer): string {
 }
 
 /**
- * Whether the credits rung is asked before the API-key one: a credits entry the policy lets that
- * rung send stands before the entry `rung` serves. True also when there is no API-key rung.
+ * Whether the credits rung is asked before the API-key one: a credits entry that rung can send,
+ * under the policy when there is one, stands before the entry `rung` serves. True also when there is no API-key rung.
  * Exported for tests.
  */
 export function creditsFirstIn(chain: readonly string[], rung: ApiKeyRung | null, policy: FallbackPolicy | undefined, resolve: (m: string) => string): boolean {
   return creditsBeforePlain(chain, (entry) => (creditsEntryModel(entry) === null
     ? entry === rung?.entry
-    : !policy || pickCreditsTarget([entry], getCachedBases(), resolve, policy.credits) !== null));
+    : pickCreditsTarget([entry], getCachedBases(), resolve, policy?.credits) !== null));
 }
 
 /**
@@ -5365,7 +5365,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // request's own wire shape, before anything goes upstream.
       if (requestAuth.key?.models?.length && parsedBody) {
         const key = requestAuth.key;
-        const wanted = modelsNamedIn(parsedBody, isOpenAI).find((model) => !keyAllowsModel(key, model));
+        const wanted = modelsNamedIn(parsedBody, isOpenAI).find((model) => !keyAllowsModel(key, modelForAllowlist(model, key.models!, backends)));
         if (wanted !== undefined) {
           requestCount++;
           writeLogLine(logFileStream, {

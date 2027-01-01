@@ -178,6 +178,20 @@ export function apiKeyRung(chain: readonly string[], saved: readonly BackendCred
   return found ? { entry: found.entry, backend: found.backend!, model: found.model } : null;
 }
 
+/**
+ * The model a key's list is asked about when the client wrote `model`. `<saved name>:<model>` is
+ * covered as written only by an entry that spells the name out (`claude-desk:*`), not by a pattern
+ * that happens to match it: a key held to `claude-*` is not let into a backend saved as
+ * `claude-desk`. Otherwise it is the model the backend is asked for that has to be on the list.
+ * dario's own and the presets' prefixes are matched as written, as they always were.
+ */
+export function modelForAllowlist(model: string, list: readonly string[], saved: readonly BackendCredentials[]): string {
+  const prefix = model.slice(0, Math.max(0, model.indexOf(':'))).toLowerCase();
+  if (prefix === '' || Object.hasOwn(PROVIDER_PREFIXES, prefix)) return model;
+  const named = parseProviderPrefix(model, saved);
+  return named === null || list.some((entry) => entry.toLowerCase().startsWith(`${prefix}:`)) ? model : named.model;
+}
+
 /** Why a request that settles on no saved backend is refused, for the client to act on. */
 export function noBackendMessage(model: string, saved: readonly BackendCredentials[]): string {
   return `"${model}" does not settle on ${saved.length === 1 ? 'the saved API-key backend' : `one of the ${saved.length} saved API-key backends`}; put the backend's name before the model, as in `
