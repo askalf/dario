@@ -25,7 +25,7 @@ let pass = 0;
 const check = async (label, fn) => { await fn(); console.log(`  OK ${label}`); pass++; };
 const near = (got, want, what) => assert(Math.abs(got - want) < 1e-9, `${what ?? 'usd'}: ${got}, not ${want}`);
 
-const { ReplyMeter, askForUsage, backendReservation, readChatUsage, costOn, parseBackendPrice, rateOn } = await import('../dist/backend-meter.js');
+const { ReplyMeter, askForUsage, atTokenPrice, backendReservation, readChatUsage, costOn, parseBackendPrice, rateOn } = await import('../dist/backend-meter.js');
 const { EventStream } = await import('../dist/event-stream.js');
 const { addToLedger, consumerDayUsage, emptyLedger, formatLedgerSummary, parseLedger, priceLedger, summarizeLedger } = await import('../dist/ledger.js');
 const { Analytics, BACKEND_CLAIM } = await import('../dist/analytics.js');
@@ -55,6 +55,11 @@ await check('a price holds for its model, then for every other, and a model name
   for (const bad of [{ input: '3', output: 15 }, { input: 3 }, { input: -1, output: 1 }, 'free', null, { input: 1, output: 1, cachedInput: 'x' }]) {
     assert.equal(rateOn(at(LOCAL, { '*': bad }), 'm'), null, JSON.stringify(bad));
   }
+});
+
+await check('a model in capitals has the price of that model, not the one of every other', () => {
+  const b = at(LOCAL, { 'Dear-Model': { input: 10, output: 20 }, '*': { input: 1, output: 2 } });
+  assert.deepEqual(['Dear-Model', 'dear-model', 'DEAR-MODEL ', 'dear'].map((m) => rateOn(b, m).input), [10, 10, 10, 1]);
 });
 
 await check('only OpenAI\'s own host is charged at OpenAI\'s list price, for a model on that list', () => {
@@ -181,6 +186,12 @@ await check('what a reply reports part of is estimated for the rest', () => {
   const old = new ReplyMeter(false);
   old.see({ choices: [{ message: { content: null, function_call: { name: 'read', arguments: 'z'.repeat(396) } } }] });
   assert.equal(old.used(sent).outputTokens, 100, 'a call in the form from before tool_calls');
+  const args = { file: 'a', content: 'z'.repeat(4000) };
+  for (const say of [{ tool_calls: [{ function: { name: 'Write', arguments: args } }] }, { function_call: { name: 'Write', arguments: args } }]) {
+    const object = new ReplyMeter(false);
+    object.see({ choices: [{ message: say }] });
+    assert(object.used(sent).outputTokens > 1000, 'arguments sent as an object, not as its text');
+  }
 });
 
 await check('an event too long to hold back goes on in pieces, and is counted', () => {
@@ -192,6 +203,18 @@ await check('an event too long to hold back goes on in pieces, and is counted', 
   assert.equal(through + meter.streamEnd().length, 2_700_000);
   assert.equal(meter.used({}).outputTokens, 675_000, 'every piece of it, the last too');
   assert(meter.used({}).outputTokens >= 300_000);
+});
+
+await check('with a budget in dollars only what a price per token covers goes out', () => {
+  const own = [{ type: 'function', function: { name: 'f' } }, { type: 'custom', custom: { name: 'g' } }, { type: 'mcp' }];
+  const plain = { model: 'm', messages: [], stream: true, tools: own, tool_choice: { type: 'function', function: { name: 'f' } }, service_tier: 'flex', models: null };
+  assert.deepEqual(atTokenPrice(plain), { sent: plain, left: [], refused: null });
+  const more = { model: 'm', tools: [...own, { type: 'web_search' }, 'odd'], tool_choice: { type: 'web_search' }, service_tier: 'priority', web_search_options: {} };
+  assert.deepEqual(atTokenPrice(more), { sent: { model: 'm', tools: own }, left: ['service_tier', 'web_search_options', 'tools.web_search', 'tools.?'], refused: null });
+  assert.equal(more.tools.length, 5, 'the request itself is not changed');
+  assert.deepEqual(atTokenPrice({ tools: [{ type: 'web_search' }], tool_choice: 'required', parallel_tool_calls: true }).sent, {});
+  for (const field of ['models', 'fallbacks', 'context_window_fallbacks', 'content_policy_fallbacks', 'plugins', 'route', 'user_config', 'a field nobody knows']) assert.equal(atTokenPrice({ model: 'm', [field]: [{ m: ['dear'] }] }).refused, field);
+  assert.deepEqual([atTokenPrice({ model: 'openai/gpt-4o:online' }).refused, atTokenPrice({ model: 'qwen3:8b' }).refused], ['model', null]);
 });
 
 await check('a request holds the whole budget, and dollars only where there are any', () => {
@@ -343,7 +366,7 @@ const file = { version: 1, keys: [] };
 const keys = {};
 for (const [name, budget] of Object.entries({
   plain: null, tokens: { tokensPerDay: 25 }, usd: { usdPerDay: 0.05 }, usd2: { usdPerDay: 5 }, burst: { usdPerDay: 5 }, guard: { usdPerDay: 5 }, rung: { usdPerDay: 5 },
-  one: { usdPerDay: 100 }, two: { usdPerDay: 100 }, three: { usdPerDay: 100 }, four: { usdPerDay: 100 }, messages: { usdPerDay: 100 }, marked: { usdPerDay: 100 }, taken: { usdPerDay: 1e6 },
+  one: { usdPerDay: 100 }, two: { usdPerDay: 100 }, three: { usdPerDay: 100 }, four: { usdPerDay: 100 }, messages: { usdPerDay: 100 }, marked: { usdPerDay: 100 }, guardtokens: { tokensPerDay: 1e6 }, taken: { usdPerDay: 1e6 },
 })) {
   const made = createKey(file, name, budget ? { budget: { usdPerDay: budget.usdPerDay, tokensPerDay: budget.tokensPerDay } } : {});
   if (!file.keys.includes(made.record)) file.keys.push(made.record);
@@ -517,6 +540,18 @@ try {
     for (const path of ['/v1/chat/completions', '/v1/messages']) assert.equal((await post('usd', { model: 'paid:m', max_tokens: 1 }, path)).status, 429);
   });
 
+  await check('a key with a budget in dollars cannot have a free model answered by a dear one', async () => {
+    const free = seen.free.length;
+    const body = { model: 'free:m', context_window_fallbacks: [{ m: ['dear'] }] };
+    const no = await post('usd2', body);
+    const { error } = JSON.parse(no.text);
+    assert.deepEqual([no.status, error.code, error.param, seen.free.length], [403, 'key_budget_unpriced', 'context_window_fallbacks', free]);
+    for (const key of ['plain', 'guardtokens']) assert.equal((await post(key, body)).status, 200);
+    assert.deepEqual(seen.free.slice(free).map((b) => b.context_window_fallbacks), [body.context_window_fallbacks, body.context_window_fallbacks], 'no such budget, no such question');
+    const left = await post('usd2', { model: 'free:m', service_tier: 'priority', web_search_options: {} });
+    assert.deepEqual([left.status, left.headers.get('x-dario-fields-not-sent'), seen.free.at(-1).service_tier], [200, 'service_tier, web_search_options', undefined]);
+  });
+
   await check('one of dario\'s own replays brings the cap of the key it stands for', async () => {
     const replay = async (cap) => (await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': ROOT, ...(cap ? { 'x-dario-key-budget': cap } : {}) }, body: JSON.stringify({ model: 'unpriced:m', messages }) })).status;
     assert.deepEqual([await replay('usd'), await replay('tokens'), await replay('1'), await replay()], [403, 200, 403, 200]);
@@ -563,6 +598,10 @@ try {
     }
     assert.equal((await post('plain', { model: 'claude-sonnet-5', max_tokens: 9 }, '/v1/chat/completions', chained)).status, 200);
     assert.equal(seen.unpriced.length, before[0] + 1, 'a key without a budget takes the first');
+    const passed = [seen.unpriced.length, seen.paid.length];
+    const over = await post('rung', { model: 'claude-sonnet-5', max_tokens: 9, models: ['dear'] }, '/v1/chat/completions', chained);
+    assert(over.status === 429 && !over.text.includes('key_budget'), `the plan's own answer: ${over.status} ${over.text}`);
+    assert.deepEqual([seen.unpriced.length, seen.paid.length], passed, 'nor does a fallback carry what may cost anything');
     const mine = (await (await fetch(`${chained}/analytics`, { headers: { 'x-api-key': ROOT } })).json()).budgets.rung;
     near(mine.usedUsd, 0.074);
   });

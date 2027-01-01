@@ -14,7 +14,7 @@ import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { sendAskingForUsage, type BackendCredentials } from './openai-backend.js';
-import { ReplyMeter, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome, type SeenEvent } from './backend-meter.js';
+import { ReplyMeter, argumentsText, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome, type SeenEvent } from './backend-meter.js';
 import {
   createAnthropicMessageAssembler, formatResponsesAnthropicSSE,
   type AnthropicStopReason, type ResponsesAnthropicStreamEvent as MessagesEvent,
@@ -322,7 +322,7 @@ export class ChatReplyReader {
     item.id ||= id;
     // In pieces from some servers, whole in every chunk from others.
     if (name !== item.name) item.name += name;
-    const args = typeof fn.arguments === 'string' ? fn.arguments : fn.arguments == null ? '' : JSON.stringify(fn.arguments);
+    const args = argumentsText(fn.arguments);
     item.args += args;
     item.pending += args;
   }
@@ -388,6 +388,15 @@ const TOOLS_WITHOUT_REASONING = new Set<string>();
 /** Longest silence toward a streaming client while the backend is sending something it is not shown yet. */
 const PING_AFTER_MS = 10_000;
 
+/**
+ * The response header that names what of a request its backend was not sent. The names are the
+ * client's: a header takes no line break and no character past ASCII.
+ */
+export function notSentHeader(fields: readonly string[]): Record<string, string> {
+  const names = fields.slice(0, 40).map((name) => name.slice(0, 80).replace(/[^\x21-\x7e]/g, '?')).join(', ');
+  return names === '' ? {} : { 'x-dario-fields-not-sent': names };
+}
+
 /** Sends a translated request to the backend and answers the Messages client. */
 export async function forwardMessagesToBackend(
   res: ServerResponse,
@@ -396,9 +405,7 @@ export async function forwardMessagesToBackend(
   opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean; onDone?: (outcome: BackendOutcome) => void },
 ): Promise<void> {
   const streaming = chat.body.stream === true;
-  // The names are the client's: a header takes no line break and no character past ASCII.
-  const notSent = chat.notSent.slice(0, 40).map((name) => name.slice(0, 80).replace(/[^\x21-\x7e]/g, '?')).join(', ');
-  const headers = { ...opts.headers, ...(notSent !== '' ? { 'x-dario-fields-not-sent': notSent } : {}) };
+  const headers = { ...opts.headers, ...notSentHeader(chat.notSent) };
   const answerError = (status: number, message: string, extra: Record<string, string> = {}): void => {
     const error = { type: 'error', error: { type: ERROR_TYPES[status] ?? 'api_error', message: `${backend.name}: ${message}` } };
     if (!res.headersSent) {

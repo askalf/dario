@@ -58,8 +58,9 @@ export const reportsCost = (backend: BackendCredentials): boolean => hostOf(back
 export function rateOn(backend: BackendCredentials, model: string, atMs: number = Date.now()): Rate | null {
   const prices: unknown = backend.prices;
   if (isObj(prices)) {
-    // Own keys only: the model name is the client's, and `constructor` is no price.
-    const p = [model, ANY_MODEL].filter((id) => Object.hasOwn(prices, id)).map((id) => prices[id])[0];
+    // The name is the client's. Many backends read it in any case, and then a dear model asked for in capitals is that model still.
+    const id = [model, ANY_MODEL].flatMap((name) => Object.keys(prices).filter((k) => k.toLowerCase() === name.trim().toLowerCase()))[0];
+    const p = id === undefined ? undefined : prices[id];
     if (p !== undefined) {
       // The file is the owner's to edit: a price that does not read as one is no price.
       const valid = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
@@ -108,6 +109,47 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
   return rate === null ? null : costAtRate(rate, used);
 }
 
+/** Fields of a request that cost the tokens of the model it names, and nothing else. */
+const TOKEN_FIELDS = new Set([
+  'model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'functions', 'function_call', 'max_tokens', 'max_completion_tokens', 'n', 'stream', 'stream_options',
+  'temperature', 'top_p', 'top_k', 'top_a', 'min_p', 'typical_p', 'frequency_penalty', 'presence_penalty', 'repetition_penalty', 'repeat_penalty', 'length_penalty',
+  'stop', 'stop_token_ids', 'seed', 'logit_bias', 'logprobs', 'top_logprobs', 'min_tokens', 'ignore_eos', 'skip_special_tokens',
+  'response_format', 'structured_outputs', 'guided_json', 'guided_regex', 'guided_choice', 'guided_grammar', 'grammar', 'json_schema', 'chat_template_kwargs', 'prediction',
+  'reasoning_effort', 'reasoning', 'reasoning_format', 'include_reasoning', 'thinking', 'think', 'verbosity', 'user', 'metadata', 'store', 'usage',
+  'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'cache_prompt', 'keep_alive', 'options', 'service_tier',
+]);
+/** Tools that cost their tokens: the client runs them, or a server of the client's. */
+const TOKEN_TOOLS = new Set<unknown>(['function', 'custom', 'mcp']);
+const TOKEN_TIERS = new Set<unknown>(['auto', 'default', 'flex']);
+
+/**
+ * A request as a budget in dollars lets it go out, where a price per token has to cover it. The
+ * key's holder writes the request, so what is not known to be covered does not go. `left`: what is
+ * billed beside the tokens and was taken out, a search, a tool the backend runs, a faster tier.
+ * `refused`: a field that may cost anything, such as one that lets the backend answer with another
+ * model; taking that out could change what the client relies on.
+ */
+export function atTokenPrice(request: Obj): { sent: Obj; left: string[]; refused: string | null } {
+  const { service_tier: tier, web_search_options: search, ...sent } = request;
+  const left: string[] = [];
+  if (TOKEN_TIERS.has(tier)) sent.service_tier = tier;
+  else if (tier != null) left.push('service_tier');
+  if (search != null) left.push('web_search_options');
+  if (Array.isArray(sent.tools)) {
+    sent.tools = sent.tools.filter((t: unknown) => {
+      const type = isObj(t) ? t.type : undefined;
+      if (!TOKEN_TOOLS.has(type)) left.push(`tools.${typeof type === 'string' ? type : '?'}`);
+      return TOKEN_TOOLS.has(type);
+    });
+    // A choice of a tool that is gone, or of none at all, is refused by the backend.
+    if (isObj(sent.tool_choice) && left.includes(`tools.${String(sent.tool_choice.type)}`)) delete sent.tool_choice;
+    if ((sent.tools as unknown[]).length === 0) for (const field of ['tools', 'tool_choice', 'parallel_tool_calls']) delete sent[field];
+  }
+  // On OpenRouter a model's name alone buys a search.
+  const refused = Object.keys(sent).find((f) => !TOKEN_FIELDS.has(f) && sent[f] != null) ?? (/:online$/i.test(String(sent.model)) ? 'model' : null);
+  return { sent, left, refused };
+}
+
 /**
  * What to hold against a key's budget while the request is out: all of it, so a key with a budget
  * runs one request at a time on API-key backends. Nothing here bounds what one will be billed. The
@@ -132,14 +174,17 @@ export function askForUsage(sent: Obj): Buffer | null {
   return Buffer.from(JSON.stringify({ ...sent, stream_options: { ...options, include_usage: true } }));
 }
 
+/** A tool call's arguments as text: most servers send a string, some the object itself. */
+export const argumentsText = (args: unknown): string => (typeof args === 'string' ? args : args == null ? '' : JSON.stringify(args));
+
 /** The characters one choice carries: text, shown reasoning, tool names and arguments. */
 function choiceChars(choice: Obj): number {
   const part = isObj(choice.message) ? choice.message : isObj(choice.delta) ? choice.delta : {};
   const texts: unknown[] = [part.content, part.reasoning_content ?? part.reasoning, part.refusal];
   // The form tool calls had before `tool_calls`.
-  if (isObj(part.function_call)) texts.push(part.function_call.name, part.function_call.arguments);
+  if (isObj(part.function_call)) texts.push(part.function_call.name, argumentsText(part.function_call.arguments));
   if (Array.isArray(part.content)) for (const p of part.content) if (isObj(p)) texts.push(p.text);
-  if (Array.isArray(part.tool_calls)) for (const c of part.tool_calls) if (isObj(c) && isObj(c.function)) texts.push(c.function.name, c.function.arguments);
+  if (Array.isArray(part.tool_calls)) for (const c of part.tool_calls) if (isObj(c) && isObj(c.function)) texts.push(c.function.name, argumentsText(c.function.arguments));
   return texts.reduce<number>((n, t) => n + (typeof t === 'string' ? t.length : 0), 0);
 }
 

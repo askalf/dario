@@ -65,8 +65,8 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
 }
 import { applyClaudeFormat, toOutputFormat } from './claude-output-format.js';
 import { anthropicToOpenai, chatFinishReason, chatMessagesToAnthropic, chatToolsToAnthropic, chatUsage } from './chat-inbound.js';
-import { backendReservation, rateOn, type BackendOutcome } from './backend-meter.js';
-import { forwardMessagesToBackend, messagesToChat, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
+import { atTokenPrice, backendReservation, rateOn, type BackendOutcome } from './backend-meter.js';
+import { forwardMessagesToBackend, messagesToChat, notSentHeader, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
@@ -5645,13 +5645,27 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       const reportBackend = (reqNo: number) => (o: BackendOutcome): void => reportBackendOutcome(o, {
         consumer, reqNo, method: req.method ?? '', urlPath, isOpenAI, queueMs, arrivedAt, continuationLeg,
       });
+      const refuseUnpriced = (message: string, param: string): void => {
+        res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+        res.end(JSON.stringify(isOpenAI
+          ? { error: { message, type: 'permission_error', param, code: 'key_budget_unpriced' } }
+          : { type: 'error', error: { type: 'permission_error', message } }));
+      };
+      /** A Chat request as a budget in dollars lets it go out, null without one. */
+      const atPrice = (chatBody: Buffer) => (keyBudgetCap === 'usd' ? atTokenPrice(JSON.parse(chatBody.toString()) as Record<string, unknown>) : null);
       const backendRoute: BackendRoute = {
-        rung: (chain) => apiKeyRung(chain, backends, fallbackAllows, backendPriced),
+        rung: (chain) => apiKeyRung(chain, backends, fallbackAllows, (backend, model) => backendPriced(backend, model) && !(isOpenAI && atPrice(body)?.refused)),
         send: async (backend, model, chatBody, headers = {}) => {
+          const priced = atPrice(chatBody);
+          if (priced?.refused) {
+            refuseUnpriced(`this key has a daily budget in dollars, and "${priced.refused}" can make a request cost what no price per token covers: leave it out, or give the key a budget in tokens`, priced.refused);
+            return;
+          }
           if (!admitOnBackend(backend, model)) return;
           const reqNo = requestCount++;
           await forwardToOpenAI(
-            req, res, chatBody, backend, corsOrigin, { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...headers },
+            req, res, priced ? Buffer.from(JSON.stringify(priced.sent)) : chatBody, backend, corsOrigin,
+            { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...notSentHeader(priced?.left ?? []), ...headers },
             upstreamTimeoutMs, verbose, false, {}, reportBackend(reqNo),
           );
         },
@@ -6795,10 +6809,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             if (!backendPriced(openaiBackend, rawModel)) {
               const message = `this key has a daily budget in dollars, and nobody has said what ${openaiBackend.name} charges for this model: `
                 + `set it with \`dario backend price ${openaiBackend.name} <in>/<out>\` (USD per million tokens, or \`free\`), or give the key a budget in tokens`;
-              res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-              res.end(JSON.stringify(isOpenAI
-                ? { error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unpriced' } }
-                : { type: 'error', error: { type: 'permission_error', message } }));
+              refuseUnpriced(message, 'model');
               return;
             }
             if (verbose) {

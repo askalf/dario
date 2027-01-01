@@ -157,8 +157,9 @@ which bills what it reports.
 
 A budget in dollars needs a [price](routing.md#what-a-backend-costs): without one
 the key is refused with `403` (`code: "key_budget_unpriced"` in the OpenAI
-shape), and a fallback chain passes that backend over. A budget in tokens needs
-none.
+shape), and a fallback chain passes that backend over. It also keeps the request
+to [what that price covers](routing.md#what-a-backend-costs). A budget in tokens
+needs none.
 
 Grok and Antigravity are not metered, so a key with a budget is refused there
 with `403` and `key_budget_unmetered`, and never falls back to one.
