@@ -6780,6 +6780,19 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             else if (!res.writableEnded) res.end();
             return;
           }
+          // A request that names an API-key backend is that backend's or nobody's: what follows is
+          // Claude's turn, under the name that is left without the prefix.
+          if (forcedProvider === 'openai' && backends.length > 0) {
+            if (verbose) console.error('[dario] API-key backend routing failed:', sanitizeError(err));
+            if (!res.headersSent) {
+              const message = 'the request could not be prepared for the API-key backend it names';
+              res.writeHead(500, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+              res.end(JSON.stringify(isOpenAI || isResponses
+                ? { error: { message, type: 'api_error', param: null, code: null } }
+                : { type: 'error', error: { type: 'api_error', message } }));
+            } else if (!res.writableEnded) res.end();
+            return;
+          }
         }
       }
 

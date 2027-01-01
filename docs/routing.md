@@ -82,7 +82,7 @@ The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach on
 - An output schema goes as `response_format`, and holds as well as the backend enforces it.
 - OpenAI's newer reasoning models refuse tools on Chat Completions unless reasoning is off. dario asks again with `reasoning_effort: "none"` and remembers it until it restarts.
 
-A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. When the output limit ends the reply inside a tool call, the error is a `400` that says so. A backend that reports no usage reads as 0 tokens. A backend's redirect is not followed on this route.
+A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. When the output limit ends the reply inside a tool call, the error says so: a `400`, or an `error` event for a client that is streaming already. A backend that reports no usage reads as 0 tokens. A backend's redirect is not followed on this route.
 
 Claude Code 2.1.358 asks for up to 32,000 output tokens from a model it does not know, and for 128,000 under one of its own model names. A server that refuses more than its model's limit says so in its `400`; set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a number it takes.
 

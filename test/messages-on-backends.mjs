@@ -88,6 +88,16 @@ await check('images go along, and one a tool returned follows under the call it 
   ]);
 });
 
+await check('a long run of user turns and a long tool list take time in proportion', () => {
+  const turns = Array.from({ length: 60_000 }, (_, i) => ({ role: 'user', content: i === 0 ? [PNG] : 'x' }));
+  const from = performance.now();
+  const { body } = toChat({ messages: turns });
+  assert(performance.now() - from < 2_000, `${Math.round(performance.now() - from)} ms`);
+  assert.deepEqual([body.messages.length, body.messages[0].content.length], [1, 60_000]);
+  const hosted = Array.from({ length: 200_000 }, (_, i) => ({ type: 'h', name: `h${i}` }));
+  assert.equal(toChat({ tools: [readTool, ...hosted] }).notSent.length, 200_000);
+});
+
 await check('tools, the choice among them and the settings go in Chat Completions\' words', () => {
   const { body } = toChat({ tools: [readTool], tool_choice: { type: 'any', disable_parallel_tool_use: true }, max_tokens: 50, stop_sequences: ['END'], temperature: 0.2, top_p: 0.9, stream: true });
   assert.deepEqual(body.tools, [{ type: 'function', function: { name: 'Read', description: 'read a file', parameters: readTool.input_schema } }]);

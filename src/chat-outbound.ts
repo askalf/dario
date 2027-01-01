@@ -69,7 +69,8 @@ function userMessages(content: unknown): Obj[] {
       }
       if (images.length > 0) {
         texts.push('[the image is in the next user message]');
-        parts.push({ type: 'text', text: `[image returned by tool call ${id}]` }, ...images);
+        parts.push({ type: 'text', text: `[image returned by tool call ${id}]` });
+        for (const image of images) parts.push(image);
       }
       results.push({ role: 'tool', tool_call_id: id, content: (block.is_error === true ? 'Error: ' : '') + texts.join('\n') });
     } else throw unsendable(block.type);
@@ -117,6 +118,13 @@ export interface ChatTranslation {
 export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
   const notSent = Object.keys(request).filter((f) => !CARRIED.has(f) && f !== 'output_config');
   const messages: Obj[] = [];
+  // The Messages API reads user turns in a row as one, and some templates refuse them apart: the
+  // run that is open collects parts, and becomes a message's content once, when it ends.
+  let run: Obj[] | null = null;
+  const endRun = (): void => {
+    if (run !== null) messages.push({ role: 'user', content: chatContent(run) });
+    run = null;
+  };
   const system = systemText(request.system);
   if (system !== '') messages.push({ role: 'system', content: system });
   for (const m of list(request.messages)) {
@@ -125,12 +133,16 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
     const turn = m.role === 'assistant' ? assistantMessages(m.content)
       : userMessages(m.role === 'system' ? `<system-reminder>\n${systemText(m.content)}\n</system-reminder>` : m.content);
     for (const next of turn) {
-      // The Messages API reads user turns in a row as one; some templates refuse them apart.
-      const last = messages.at(-1);
-      if (next.role === 'user' && last?.role === 'user') last.content = chatContent([...contentParts(last.content), ...contentParts(next.content)]);
-      else messages.push(next);
+      if (next.role !== 'user') {
+        endRun();
+        messages.push(next);
+        continue;
+      }
+      run ??= [];
+      for (const part of contentParts(next.content)) run.push(part);
     }
   }
+  endRun();
   const body: Obj = { model: request.model, messages };
 
   const tools = list(request.tools);
@@ -142,7 +154,7 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
   if (needed !== undefined) {
     throw new NotOnBackendError(`the "${needed}" tool has no input_schema: it is built into Claude or runs at Anthropic, and an API-key backend has neither`);
   }
-  notSent.push(...hosted.map((name) => `tools.${name}`));
+  for (const name of hosted) notSent.push(`tools.${name}`);
   // Anthropic's strict takes optional properties and Chat Completions' refuses them, so it is not passed on.
   if (own.some((t) => t.strict === true)) notSent.push('tools.strict');
   if (own.length > 0) {
@@ -164,7 +176,7 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
   if (format?.type === 'json_schema') {
     body.response_format = { type: 'json_schema', json_schema: { name: 'response', schema: format.schema, ...(format.strict === true ? { strict: true } : {}) } };
   } else if (format?.type === 'json_object') body.response_format = { type: 'json_object' };
-  notSent.push(...Object.keys(output).filter((f) => f !== 'format').map((f) => `output_config.${f}`));
+  for (const f of Object.keys(output)) if (f !== 'format') notSent.push(`output_config.${f}`);
 
   if (request.stream === true) {
     body.stream = true;
@@ -181,9 +193,10 @@ function isOpenAIHost(baseUrl: string): boolean {
 
 interface Item {
   kind: 'text' | 'thinking' | 'tool';
-  /** All of it so far, and how much of that has been written out. */
-  buf: string;
-  sent: number;
+  /** What has come in and is not written out yet. */
+  pending: string;
+  /** Tool calls: all the arguments so far. */
+  args: string;
   /** The Messages block it became. */
   block?: number;
   /** Tool calls: the backend's own index, and what names the call. */
@@ -254,7 +267,7 @@ export class ChatReplyReader {
     if (this.finish === 'function_call') return this.fail('it called a tool in the old function_call form, which carries no call id');
     const calls = this.items.filter((i) => i.kind === 'tool');
     for (const call of calls) {
-      const whole = call.name !== '' && (call.buf.trim() === '' ? this.finish !== 'length' : isJsonObject(call.buf));
+      const whole = call.name !== '' && (call.args.trim() === '' ? this.finish !== 'length' : isJsonObject(call.args));
       if (whole) continue;
       if (this.finish === 'length') {
         this.cutInCall = true;
@@ -289,8 +302,8 @@ export class ChatReplyReader {
   private add(kind: 'text' | 'thinking', text: string): void {
     if (text === '') return;
     const last = this.items.at(-1);
-    if (last?.kind === kind) last.buf += text;
-    else this.items.push({ kind, buf: text, sent: 0, id: '', name: '' });
+    if (last?.kind === kind) last.pending += text;
+    else this.items.push({ kind, pending: text, args: '', id: '', name: '' });
   }
 
   private addCall(call: Obj, index: unknown): void {
@@ -305,13 +318,15 @@ export class ChatReplyReader {
     // Some servers give every call index 0. A new id is a new call.
     if (item && id !== '' && item.id !== '' && item.id !== id) item = undefined;
     if (!item) {
-      item = { kind: 'tool', buf: '', sent: 0, slot, id: '', name: '' };
+      item = { kind: 'tool', pending: '', args: '', slot, id: '', name: '' };
       this.items.push(item);
     }
     item.id ||= id;
     // In pieces from some servers, whole in every chunk from others.
     if (name !== item.name) item.name += name;
-    item.buf += typeof fn.arguments === 'string' ? fn.arguments : fn.arguments == null ? '' : JSON.stringify(fn.arguments);
+    const args = typeof fn.arguments === 'string' ? fn.arguments : fn.arguments == null ? '' : JSON.stringify(fn.arguments);
+    item.args += args;
+    item.pending += args;
   }
 
   private flush(events: MessagesEvent[], final: boolean): void {
@@ -319,7 +334,7 @@ export class ChatReplyReader {
       const item = this.items[this.head]!;
       if (item.block === undefined) {
         // A call is opened under its name, and the name is known to be whole once arguments follow it.
-        if (item.kind === 'tool' && !final && (item.id === '' || item.name === '' || item.buf === '')) return;
+        if (item.kind === 'tool' && !final && (item.id === '' || item.name === '' || item.args === '')) return;
         item.block = this.blocks++;
         events.push({
           type: 'content_block_start', index: item.block,
@@ -328,8 +343,8 @@ export class ChatReplyReader {
               : { type: 'tool_use', id: item.id || `toolu_${randomBytes(12).toString('hex')}`, name: item.name, input: {} },
         });
       }
-      const fresh = item.buf.slice(item.sent);
-      item.sent = item.buf.length;
+      const fresh = item.pending;
+      item.pending = '';
       if (fresh !== '') {
         events.push({
           type: 'content_block_delta', index: item.block,

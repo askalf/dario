@@ -224,6 +224,11 @@ try {
     assert.deepEqual([none.status, none.headers.get('x-dario-upstream-rejection')], [400, 'model_unroutable']);
     assert((await none.text()).includes('groq:claude-sonnet-5'), 'the refusal quotes the model as asked for');
     assert.deepEqual(counts(), [before[0] + 2, before[1] + 1]);
+    // Nested past what JSON.stringify can follow: the translation throws, and that is an error, not Claude's turn.
+    const deep = `${'{"a":'.repeat(40_000)}1${'}'.repeat(40_000)}`;
+    const thrown = await fetch(`${withClaude}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: `{"model":"desk:claude-sonnet-5","max_tokens":9,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"f","input":${deep}}]}]}` });
+    assert.equal(thrown.status, 500, await thrown.text());
     assert.equal(refused.filter((u) => u.includes('/v1/messages')).length, reached, 'none of it reached Claude');
   });
 
