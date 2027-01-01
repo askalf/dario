@@ -267,6 +267,19 @@ await check('with a budget in dollars only what a price per token covers goes ou
   const more = { model: 'm', tools: [...own, { type: 'web_search' }, { type: 'mcp' }, 'odd'], tool_choice: { type: 'web_search' }, service_tier: 'priority', web_search_options: {} };
   assert.deepEqual(atTokenPrice(at(LOCAL), more), { sent: { model: 'm', tools: own }, left: ['service_tier', 'web_search_options', 'tools.web_search', 'tools.mcp', 'tools.?'] });
   assert.equal(more.tools.length, 5, 'the request itself is not changed');
+  // What a tool holds makes it one the client runs, in `tools` and in the older `functions`, and not the type it gives itself.
+  const choice = { type: 'function', function: { name: 'f' } };
+  const mine = [{ function: { name: 'f', parameters: {} } }, { type: null, function: { name: 'f' } }, { type: 'function', name: 'f', parameters: {} }, { type: 'custom', name: 'g' }, { name: 'f' }];
+  for (const field of ['tools', 'functions']) {
+    assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', [field]: mine, tool_choice: choice }), { sent: { model: 'm', [field]: mine, tool_choice: choice }, left: [] }, field);
+    for (const [tool, name] of [
+      [{ type: 'function', googleSearch: {} }, 'googleSearch'], [{ googleSearch: {} }, 'googleSearch'], [{ type: 'custom', enterpriseWebSearch: {} }, 'enterpriseWebSearch'], [{ codeExecution: {}, type: 'function' }, 'codeExecution'],
+      [{ type: 'web_search', name: 'f', function: { name: 'f' } }, 'web_search'], [{ type: 'computer_use', name: 'f' }, 'computer_use'], [{ type: 'function' }, '?'], [{ type: 'function', function: 'f' }, '?'], [{ type: ['web_search'], name: 'f' }, 'name'], ['googleSearch', '?'], [null, '?'],
+    ]) {
+      assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', [field]: [tool, mine[0]], tool_choice: choice }), { sent: { model: 'm', [field]: [mine[0]], tool_choice: choice }, left: [`${field}.${name}`] }, `${field}: ${JSON.stringify(tool)}`);
+    }
+  }
+  assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', functions: [{ googleSearch: {} }], function_call: 'auto' }), { sent: { model: 'm' }, left: ['functions.googleSearch'] });
   const mark = { type: 'ephemeral', ttl: '1h' };
   const cached = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x', cache_control: mark }] }, { role: 'user', content: 'y', cache_control: mark }, { role: 'assistant', tool_calls: [{ id: 'a', cache_control: mark, function: { name: 'f', cache_control: mark } }] }], tools: [{ ...own[0], cache_control: mark }, { type: 'function', function: { name: 'g', cache_control: mark, parameters: { properties: { cache_control: { type: 'string' } } } } }], prompt_cache_retention: '24h' };
   const bare = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x' }] }, { role: 'user', content: 'y' }, { role: 'assistant', tool_calls: [{ id: 'a', function: { name: 'f' } }] }], tools: [own[0], { type: 'function', function: { name: 'g', parameters: { properties: { cache_control: { type: 'string' } } } } }] };

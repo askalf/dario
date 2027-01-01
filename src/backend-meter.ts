@@ -138,8 +138,19 @@ const TOKEN_FIELDS = new Set([
   'reasoning_effort', 'reasoning', 'reasoning_format', 'include_reasoning', 'thinking', 'think', 'verbosity', 'user', 'metadata', 'store', 'usage',
   'prompt_cache_key', 'safety_identifier', 'cache_prompt', 'keep_alive', 'options', 'service_tier',
 ]);
-/** Tools that cost their tokens and no more: the client runs them. */
 const TOKEN_TOOLS = new Set<unknown>(['function', 'custom']);
+/**
+ * Whether the client runs this tool, so that it costs its tokens and no more. What it holds decides,
+ * and not its `type` alone: Mistral takes a function without one, and LiteLLM drops it and goes by
+ * the rest, which makes `{type: 'function', googleSearch: {}}` a search.
+ */
+const clientRuns = (tool: unknown): boolean => isObj(tool) && TOKEN_TOOLS.has(tool.type ?? 'function')
+  && (isObj(tool.function) || isObj(tool.custom) || typeof tool.name === 'string');
+/** What a tool that stays here is called: its type, or the field that makes it what it is. */
+const toolLabel = (tool: unknown): string => {
+  if (!isObj(tool)) return '?';
+  return typeof tool.type === 'string' && !TOKEN_TOOLS.has(tool.type) ? tool.type : Object.keys(tool).find((f) => f !== 'type' && !TOKEN_TOOLS.has(f)) ?? '?';
+};
 const TOKEN_TIERS = new Set<unknown>(['auto', 'default', 'flex']);
 
 /** Where a message or a tool holds others that may carry a cache mark of their own. A tool's parameters are the client's and are left alone. */
@@ -172,16 +183,19 @@ export function atTokenPrice(backend: BackendCredentials, request: Obj): { sent:
   if (search != null) left.push('web_search_options');
   if (kept != null) left.push('prompt_cache_retention');
   if (!reportsCost(backend)) for (const field of ['messages', 'tools']) if (sent[field] !== undefined) sent[field] = withoutCacheMarks(sent[field], left);
+  // `functions` is the older form of `tools`, and gateways read both.
+  for (const field of ['tools', 'functions']) {
+    const tools = sent[field];
+    if (!Array.isArray(tools)) continue;
+    left.push(...tools.filter((t) => !clientRuns(t)).map((t) => `${field}.${toolLabel(t)}`));
+    sent[field] = tools.filter(clientRuns);
+  }
+  if (Array.isArray(sent.functions) && sent.functions.length === 0) for (const field of ['functions', 'function_call']) delete sent[field];
   if (Array.isArray(sent.tools)) {
-    sent.tools = sent.tools.filter((t: unknown) => {
-      const type = isObj(t) ? t.type : undefined;
-      if (!TOKEN_TOOLS.has(type)) left.push(`tools.${typeof type === 'string' ? type : '?'}`);
-      return TOKEN_TOOLS.has(type);
-    });
     // A choice of a tool that is gone, or of none at all, is refused by the backend.
     const chosen = isObj(sent.tool_choice) ? sent.tool_choice.type : null;
     if (typeof chosen === 'string' && left.includes(`tools.${chosen}`)) delete sent.tool_choice;
-    if ((sent.tools as unknown[]).length === 0) for (const field of ['tools', 'tool_choice', 'parallel_tool_calls']) delete sent[field];
+    if (sent.tools.length === 0) for (const field of ['tools', 'tool_choice', 'parallel_tool_calls']) delete sent[field];
   }
   const unknown = Object.keys(sent).filter((f) => !TOKEN_FIELDS.has(f) && sent[f] != null);
   return unknown.length > 0 ? { refused: unknown[0]! } : { sent, left };
