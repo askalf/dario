@@ -20,6 +20,9 @@
  *                  given (defaultBackendBaseUrl). Without one the name saves
  *                  OpenAI's URL, as any unlisted name does, and the command
  *                  warns that it did (UNLISTED_BASE_URL below).
+ *   endpoint       the provider's own base URL, for a preset without `baseUrl`: a backend
+ *                  saved with it is that provider under any name (presetNameOf). It is not
+ *                  what `backend add` saves.
  *   regions        more `backend add` names for the same provider at another
  *                  endpoint (minimax-cn). A region name is not a prefix.
  *   catalog        models a direct endpoint of this provider serves: listed in
@@ -50,6 +53,7 @@ export interface BackendPreset {
   readonly name: string;
   readonly prefixAliases?: readonly string[];
   readonly baseUrl?: string;
+  readonly endpoint?: string;
   readonly regions?: readonly { readonly name: string; readonly baseUrl: string }[];
   readonly catalog?: PresetCatalog;
   readonly example?: string;
@@ -65,10 +69,12 @@ export const BACKEND_PRESETS: readonly BackendPreset[] = [
   },
   {
     name: 'groq',
+    endpoint: 'https://api.groq.com/openai/v1',
     example: 'dario backend add groq   --key=gsk_... --base-url=https://api.groq.com/openai/v1',
   },
   {
     name: 'openrouter',
+    endpoint: 'https://openrouter.ai/api/v1',
     example: 'dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1',
   },
   {
@@ -162,7 +168,7 @@ export function presetExample(name: string): string | null {
 
 /** Every base URL that is this preset's own endpoint. */
 function directUrls(preset: BackendPreset): string[] {
-  return [...(preset.baseUrl ? [preset.baseUrl] : []), ...(preset.regions ?? []).map((r) => r.baseUrl), ...(preset.catalog?.alsoDirect ?? [])];
+  return [...[preset.baseUrl, preset.endpoint].filter((u) => u !== undefined), ...(preset.regions ?? []).map((r) => r.baseUrl), ...(preset.catalog?.alsoDirect ?? [])];
 }
 
 /** The preset whose catalog a saved base URL carries, or null for any other endpoint. */

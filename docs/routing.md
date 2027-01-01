@@ -32,18 +32,21 @@ dario proxy --no-claude-auth      # no plan needed; leave the flag out when you 
 
 On `/v1/chat/completions`, `desk:qwen3:8b` reaches the first as `qwen3:8b` and `openrouter:moonshotai/kimi-k2` the second as `moonshotai/kimi-k2`, each with its own key. The prefix is the name you saved, in any case. The proxy reads the backends when it starts, so restart it after adding or removing one.
 
-| Model name | One backend saved | Several saved |
+| Model name on `/v1/chat/completions` | One backend saved | Several saved |
 |---|---|---|
 | `<saved name>:<model>` | that backend | that backend |
 | a provider's prefix (`openai:`, `groq:`, `openrouter:`, `minimax:`, `aimlapi:`) | the saved backend, whatever its name | the one saved under that name, else the one that is that provider under another name: a region (`minimax-cn`) or its own base URL |
 | `compat:` / `local:` | the saved backend | a backend saved under that name |
 | `gpt-*`, `o1-*`, `o3-*`, `o4-*` without a prefix | the saved backend | the one that is OpenAI, by name or by base URL |
+| `MiniMax-M*` without a prefix | the saved backend, if it is a MiniMax endpoint | the one that is a MiniMax endpoint |
 
-A request that settles on none, or on two, is refused with `400` and `x-dario-upstream-rejection: model_unroutable`; the message lists the saved names. Nothing is sent: with `desk` and `openai` saved, a `local:` request is refused, not handed to OpenAI. A prefix that is neither dario's nor a saved name is part of the model's name, as in `llama3:8b`. A backend that fails answers with its own error: dario does not try the next one.
+A request that settles on none, or on two, is refused with `400` and `x-dario-upstream-rejection: model_unroutable`; the message lists the saved names. No backend is sent anything: with `desk` and `openai` saved, a `local:` request is refused, not handed to OpenAI. A prefix that is neither dario's nor a saved name is part of the model's name, as in `llama3:8b`. A backend that fails answers with its own error: dario does not try the next one.
 
-`--model=<name>:<model>` sends every request that names no backend to that one. In a `--pool-fallback` chain, the API-key rung is the first entry that settles on a backend by the same rules, so `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
+`--model=<name>:<model>` sends every request that names no backend to that one. In a `--pool-fallback` chain, the API-key rung is the first entry that names a backend, or, when none does, the first one that settles on a backend without a prefix. So `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
 
 dario's own prefixes stay its own: a backend saved as `claude`, `anthropic`, `codex`, `chatgpt`, `grok`, `xai`, `antigravity` or `credits` is not reached by that name, and `dario backend add` says so.
+
+`/v1/messages` and `/v1/responses` go by the last column, without the names that carry no prefix.
 
 Requests to an API-key backend are not in the ledger, so a key with a daily budget is refused there.
 
@@ -69,6 +72,8 @@ The backend has to be named. On `/v1/messages` and `/v1/responses` a bare `gpt-4
 - `previous_response_id`: a backend keeps no conversation, so send the full input
 
 `count_tokens` answers `404`, as it does for a ChatGPT model.
+
+A Responses client that sets no `max_output_tokens` gets the backend's own limit.
 
 **Left out, and named in the response's `x-dario-fields-not-sent`:** settings Chat Completions has no field for (`thinking`, `top_k`, `metadata`, an effort) and hosted tools beside ordinary ones.
 
@@ -119,6 +124,7 @@ An OpenAI-compatible provider is one entry in `BACKEND_PRESETS` (`src/backend-pr
 | `name` | `dario backend add <name>` and the `<name>:<model>` prefix. Which saved backend the prefix reaches: [above](#api-key-backends-several-at-once) |
 | `prefixAliases` | prefixes that name no provider (`compat`, `local`) |
 | `baseUrl` | the URL `dario backend add <name>` saves without `--base-url`. Leave it out and the name saves OpenAI's URL with a warning, as any unlisted name does (deprecated) |
+| `endpoint` | the provider's own URL when there is no `baseUrl`, so that a backend saved with it under another name is found by the provider's prefix |
 | `regions` | more `backend add` names for another endpoint of the same provider (`minimax-cn`). The provider's prefix finds it, and a saved region's name is a prefix like any saved name |
 | `catalog` | models a direct endpoint serves: listed in `/v1/models` under `owner`, routed bare when they match `bareModel`, and with `shorthand` the bare model `<name>` picks the first. It applies only on `baseUrl`, a region's URL or one in `alsoDirect`, so a custom gateway keeps its own model ids |
 | `example` | the line `dario backend add` prints in its usage |

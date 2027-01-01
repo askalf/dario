@@ -2453,7 +2453,7 @@ function severalBackendsLines(all: BackendCredentials[]): string[] {
   const bare = backendForPrefix('openai', all);
   return [
     `A request names its backend before the model, as in ${all.find((b) => !RESERVED_PREFIXES.has(b.name.toLowerCase()))?.name ?? 'name'}:<model>.`,
-    bare ? `gpt-* names without a prefix go to ${bare.name}.` : 'gpt-* names without a prefix are refused: no saved backend is OpenAI.',
+    bare ? `gpt-* names without a prefix go to ${bare.name}.` : 'gpt-* names without a prefix are refused: that takes exactly one saved backend that is OpenAI.',
   ];
 }
 

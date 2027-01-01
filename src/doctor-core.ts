@@ -1586,7 +1586,8 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
     const raw = (process.env.DARIO_POOL_FALLBACK ?? cfg.poolFallback?.model ?? '').trim();
     const chain = raw.split(',').map((m) => m.trim()).filter(Boolean);
     const codexAliases = await listActiveCodexAliases().catch(() => [] as string[]);
-    const rung = apiKeyRung(chain, await listCompatBackends());
+    const { selectPoolFallbackModels } = await import('./pool-fallback-tier.js');
+    const rung = apiKeyRung(selectPoolFallbackModels(raw, 'default'), await listCompatBackends());
 
     const verdict = failoverReadiness({
       chain,

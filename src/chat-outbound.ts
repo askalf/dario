@@ -109,6 +109,26 @@ function toolChoice(choice: Obj): unknown {
 /** Fields of a Messages request that have a Chat Completions counterpart. */
 const CARRIED = new Set(['model', 'messages', 'system', 'tools', 'tool_choice', 'max_tokens', 'stop_sequences', 'temperature', 'top_p', 'stream']);
 
+/** Fields of a Responses request that the step to Messages (responsesRequestToAnthropic) carries or answers for. */
+const RESPONSES_CARRIED = new Set(['model', 'input', 'instructions', 'stream', 'tools', 'tool_choice', 'parallel_tool_calls', 'max_output_tokens',
+  'temperature', 'top_p', 'text', 'previous_response_id', 'store']);
+
+/**
+ * A Responses request turned into a Messages one, with what that step drops or fills in put right:
+ * its hosted tools and its other settings are back, for messagesToChat to refuse or name, and an
+ * output limit the client did not set is gone, because the backend's own default applies.
+ */
+export function withResponsesRest(translated: Obj, raw: Obj): Obj {
+  const body: Obj = { ...translated };
+  for (const [field, value] of Object.entries(raw)) if (!RESPONSES_CARRIED.has(field) && !(field in body) && value != null) body[field] = value;
+  if (typeof raw.max_output_tokens !== 'number') delete body.max_tokens;
+  const hosted = list(raw.tools).filter((t) => t.type !== 'function' && t.type !== 'namespace').map((t) => ({ type: t.type, name: str(t.name) || str(t.type) }));
+  if (hosted.length > 0) body.tools = [...list(body.tools), ...hosted];
+  const forced = isObj(raw.tool_choice) ? hosted.find((t) => t.type === (raw.tool_choice as Obj).type) : undefined;
+  if (forced) body.tool_choice = { type: 'tool', name: forced.name };
+  return body;
+}
+
 export interface ChatTranslation {
   body: Obj;
   /** The client's settings that were left out, by name. */
@@ -379,7 +399,9 @@ export async function forwardMessagesToBackend(
   opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean },
 ): Promise<void> {
   const streaming = chat.body.stream === true;
-  const headers = { ...opts.headers, ...(chat.notSent.length > 0 ? { 'x-dario-fields-not-sent': chat.notSent.join(', ') } : {}) };
+  // The names are the client's: a header takes no line break and no character past ASCII.
+  const notSent = chat.notSent.slice(0, 40).map((name) => name.slice(0, 80).replace(/[^\x21-\x7e]/g, '?')).join(', ');
+  const headers = { ...opts.headers, ...(notSent !== '' ? { 'x-dario-fields-not-sent': notSent } : {}) };
   const answerError = (status: number, message: string, extra: Record<string, string> = {}): void => {
     const error = { type: 'error', error: { type: ERROR_TYPES[status] ?? 'api_error', message: `${backend.name}: ${message}` } };
     if (!res.headersSent) {

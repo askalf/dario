@@ -149,28 +149,33 @@ export function backendForPrefix(prefix: string, saved: readonly BackendCredenti
 
 /**
  * The saved backend a model name without a prefix goes to, or null: the only one saved, or with
- * several the one that is OpenAI, for one of OpenAI's own names.
+ * several the one whose preset lists the model, or the one that is OpenAI for an OpenAI name.
  */
 export function backendForBareModel(model: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
-  return saved.length > 1 && !isOpenAIModel(model) ? null : backendForPrefix('openai', saved);
+  if (saved.length === 1) return saved[0]!;
+  const listing = saved.filter((b) => catalogPresetFor(b)?.catalog.bareModel?.test(model));
+  if (listing.length > 0) return only(listing);
+  return isOpenAIModel(model) ? backendForPrefix('openai', saved) : null;
 }
 
+/** The API-key rung of a fallback chain: the entry it serves, its backend, and the model that is asked for. */
+export interface ApiKeyRung { entry: string; backend: BackendCredentials; model: string }
+
 /**
- * The API-key rung of a fallback chain: the first entry that settles on one saved backend and that
- * `allows` (a named key's model list) admits, as the model that backend is asked for.
+ * The API-key rung of a chain, or null: the first entry with a backend prefix, else the first
+ * without one, that settles on one saved backend and that `allows` (a named key's model list)
+ * admits. An entry that names a backend is meant for this rung; one that names none is first of
+ * all a model for a plan.
  */
-export function apiKeyRung(
-  chain: readonly string[], saved: readonly BackendCredentials[], allows?: ModelAllows,
-): { backend: BackendCredentials; model: string } | null {
-  for (const entry of withoutCreditsEntries(chain)) {
+export function apiKeyRung(chain: readonly string[], saved: readonly BackendCredentials[], allows?: ModelAllows): ApiKeyRung | null {
+  const rungs = withoutCreditsEntries(chain).map((entry) => {
     const prefix = parseProviderPrefix(entry, saved);
-    const named = prefix?.provider === 'openai';
-    const model = named ? prefix.model : entry;
-    if (allows && !allows(model)) continue;
-    const backend = named ? backendForPrefix(entry.slice(0, entry.indexOf(':')), saved) : backendForBareModel(entry, saved);
-    if (backend) return { backend, model };
-  }
-  return null;
+    return prefix?.provider === 'openai'
+      ? { entry, named: true, model: prefix.model, backend: backendForPrefix(entry.slice(0, entry.indexOf(':')), saved) }
+      : { entry, named: false, model: entry, backend: backendForBareModel(entry, saved) };
+  }).filter((r) => r.backend !== null && (!allows || allows(r.model)));
+  const found = rungs.find((r) => r.named) ?? rungs[0];
+  return found ? { entry: found.entry, backend: found.backend!, model: found.model } : null;
 }
 
 /** Why a request that settles on no saved backend is refused, for the client to act on. */

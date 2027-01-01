@@ -288,6 +288,9 @@ try {
     const sent = seen.desk.at(-1);
     assert.deepEqual([sent.url, sent.headers.authorization, sent.body.model, sent.body.stream], ['/v1/chat/completions', 'Bearer desk-key', 'qwen:latest', undefined]);
     assert.equal(sent.headers['anthropic-version'], undefined);
+    const odd = await ask(base, 'desk:qwen', { 'caf\u00e9\r\nx: y': 1 });
+    assert.deepEqual([odd.status, odd.headers.get('x-dario-fields-not-sent')], [200, 'caf???x:?y'], 'a field name cannot break the header');
+    seen.desk.pop();
 
     const streamed = await ask(base, 'openai:vendor/model', { stream: true });
     assert.match(streamed.headers.get('content-type'), /text\/event-stream/);
@@ -304,6 +307,9 @@ try {
     const made = first.json().output.find((i) => i.type === 'function_call');
     assert.deepEqual([made.call_id, made.name, JSON.parse(made.arguments)], ['call_1', 'Read', { path: 'a' }]);
     assert.equal(seen.desk.at(-1).body.model, 'qwen', 'an effort does not change the model id');
+    assert.equal(seen.desk.at(-1).body.max_tokens, undefined, 'no output limit the client did not set');
+    assert.equal(seen.desk.at(-1).body.tools.length, 1);
+    assert.equal(first.headers.get('x-dario-fields-not-sent'), 'reasoning, tools.web_search');
     const second = await post(base, '/v1/responses', { model: 'desk:qwen', stream: true, tools: [tool],
       input: [{ role: 'user', content: 'read a' }, { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '{"path":"a"}' }, { type: 'function_call_output', call_id: 'call_1', output: 'contents' }] });
     assert.deepEqual(seen.desk.at(-1).body.messages.slice(1), [
@@ -311,7 +317,14 @@ try {
       { role: 'tool', tool_call_id: 'call_1', content: 'contents' },
     ]);
     assert.equal(second.events().at(-1).type, 'response.completed');
+    await post(base, '/v1/responses', { model: 'desk:qwen', input: 'hi', max_output_tokens: 77 });
+    assert.equal(seen.desk.at(-1).body.max_tokens, 77);
     const before = counts();
+    for (const hosted of [{ tools: [{ type: 'web_search' }] }, { tools: [tool, { type: 'web_search' }], tool_choice: { type: 'web_search' } }]) {
+      const refusedTool = await post(base, '/v1/responses', { model: 'desk:qwen', input: 'news', ...hosted });
+      assert.equal(refusedTool.status, 400);
+      assert.match(refusedTool.json().error.message, /"web_search" tool/);
+    }
     const stateful = await post(base, '/v1/responses', { model: 'desk:qwen', input: 'more', previous_response_id: 'resp_1' });
     assert.equal(stateful.status, 400);
     assert.equal(stateful.json().error.param, 'previous_response_id');
