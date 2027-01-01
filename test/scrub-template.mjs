@@ -268,6 +268,28 @@ check('scrub(scrub(x)) === scrub(x) — tool names', JSON.stringify(scrubbedTwic
 check('scrub(scrub(x)) deep equal', JSON.stringify(scrubbedTwice) === JSON.stringify(scrubbed));
 
 // ────────────────────────────────────────────────────────────────────
+header('10b. scrubTemplate: a home directory outside /root, /home and /Users');
+
+// A runner account's home is its own directory. The same capture has to come out
+// byte for byte as it does from root's home, or each host's check reports the
+// other's bundle as drift and bakes its own path into it.
+const captureFrom = (home) => ({
+  ...sampleTemplate,
+  system_prompt: `Intro.\n\n# Memory\n\nYou have a memory at \`${home}/.claude/projects/-work-dario/memory/\`.\nHome is ${home}\nand ${home}-2/x is not it.`,
+  tools: [{ name: 'Read', description: `Reads ${home}/notes`, input_schema: { type: 'object' } }],
+});
+const fromRunner = scrubTemplate(captureFrom('/srv/ci/row-e1'), '/srv/ci/row-e1');
+check('the memory path is the canonical one', fromRunner.system_prompt.includes('`/home/user/.claude/projects/project/memory/`'));
+check('the same memory line as a capture from /root', fromRunner.system_prompt.split('\n')[4] === scrubTemplate(captureFrom('/root'), '/root').system_prompt.split('\n')[4]);
+check('the bare home, at the end of a line, is masked', fromRunner.system_prompt.includes('Home is /home/user\n'));
+check('a tool description is masked', fromRunner.tools[0].description === 'Reads /home/user/notes');
+check('a longer name that starts the same is another directory', fromRunner.system_prompt.includes('/srv/ci/row-e1-2/x is not it'));
+check('a trailing slash on the home changes nothing', JSON.stringify(scrubTemplate(captureFrom('/srv/ci/row-e1'), '/srv/ci/row-e1/')) === JSON.stringify(fromRunner));
+check('idempotent', JSON.stringify(scrubTemplate(fromRunner, '/srv/ci/row-e1')) === JSON.stringify(fromRunner));
+check('a home of / masks nothing', scrubTemplate(captureFrom('/srv/ci/row-e1'), '/').system_prompt.includes('Home is /srv/ci/row-e1\n'));
+check('a home under /home is left to the path rules', scrubTemplate({ ...sampleTemplate, system_prompt: 'at /home/alice/x' }, '/home/alice').system_prompt === 'at /home/user/x');
+
+// ────────────────────────────────────────────────────────────────────
 header('11. findUserPathHits — detector');
 
 check('finds Windows path', findUserPathHits('C:\\Users\\masterm1nd\\x').length > 0);

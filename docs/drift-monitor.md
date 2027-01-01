@@ -471,11 +471,13 @@ sudo npm i -g @anthropic-ai/claude-code @askalf/dario
 #    URL back into the SSH session.
 #
 #    SHARE the credential with any other CC clients that auto-refresh
-#    (e.g. a dario container running 24/7). Just run the standard
-#    `dario login --manual` against /root/.claude/.credentials.json and let
-#    that long-running refresh authority keep the token fresh. The workflows
-#    read whatever's current at fire time and never attempt a refresh from
-#    the runner side.
+#    (e.g. a dario container running 24/7), and let that long-running refresh
+#    authority keep the token fresh. The workflows link the credentials.json in
+#    the directory that the repository secret DARIO_SEAT_POOL_DIR names into the
+#    runner's own ~/.claude and ~/.dario. They read whatever's current at fire
+#    time and never refresh from the runner side, so that directory can hold a
+#    copy with other text in place of the refresh token. Leave the field there:
+#    dario skips a credential whose refresh token is missing or empty.
 #
 #    History: v4.4.1 isolated the runner's credential at /root/.claude-runner
 #    to avoid OAuth refresh-token rotation races between the runner and other
@@ -512,8 +514,8 @@ gh label create cc-drift-template \
 
 In a browser: `https://github.com/<owner>/<repo>/settings/actions/runners/new`.
 Pick Linux x64. GitHub prints a `mkdir`/`curl`/`tar`/`./config.sh` snippet.
-Paste it into the host. At the labels prompt, type **`dario-build`**. The
-workflow gates on `runs-on: [self-hosted, dario-build]`, so the label is
+Paste it into the host. At the labels prompt, type **`dario-probe`**. The
+workflow gates on `runs-on: [self-hosted, dario-probe]`, so the label is
 load-bearing.
 
 ### Install as a systemd service
@@ -525,9 +527,8 @@ sudo ./svc.sh start
 sudo ./svc.sh status              # → "active (running)"
 ```
 
-If the runner runs as `root` and `~/.claude/.credentials.json` lives under
-`/root/`, `RUNNER_ALLOW_RUNASROOT=1 ./config.sh ...` lets `./config.sh` run as
-root; GitHub's runner otherwise refuses root by default.
+The runner needs no root: an account of its own that can read the directory
+`DARIO_SEAT_POOL_DIR` names is enough.
 
 ### Trigger once to verify
 
