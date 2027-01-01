@@ -14,8 +14,7 @@ import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { sendAskingForUsage, type BackendCredentials } from './openai-backend.js';
-import { EventStream, type StreamEvent } from './event-stream.js';
-import { ReplyMeter, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome } from './backend-meter.js';
+import { ReplyMeter, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome, type SeenEvent } from './backend-meter.js';
 import {
   createAnthropicMessageAssembler, formatResponsesAnthropicSSE,
   type AnthropicStopReason, type ResponsesAnthropicStreamEvent as MessagesEvent,
@@ -425,22 +424,20 @@ export async function forwardMessagesToBackend(
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
-  // As in forwardToOpenAI: whether the backend took the request, null while it has not said.
-  let taken: boolean | null = clientGone ? false : null;
 
   try {
     const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
     let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
-    const send = async (): Promise<Response> => (await sendAskingForUsage(target, streaming, (ask) => fetch(target, {
+    const send = async (): Promise<Response> => (await sendAskingForUsage(target, streaming, (ask) => meter.send(abort.signal, () => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
       body: JSON.stringify({ ...chat.body, ...(ask ? { stream_options: { include_usage: true } } : {}), ...(reasoningOff ? { reasoning_effort: 'none' } : {}) }),
       signal: abort.signal,
       // The conversation goes to the address saved for this backend and to no other.
       redirect: 'error',
-    }))).upstream;
+    })))).upstream;
     let upstream = await send();
     let said = upstream.ok ? null : await errorBody(upstream);
     if (upstream.status === 400 && chat.body.tools && !reasoningOff && isObj(said) && isObj(said.error) && said.error.param === 'reasoning_effort') {
@@ -451,7 +448,6 @@ export async function forwardMessagesToBackend(
       said = upstream.ok ? null : await errorBody(upstream);
     }
     ttfbMs = Date.now() - startedAt;
-    taken = upstream.ok;
     if (!upstream.ok) {
       status = upstream.status;
       const retryAfter = upstream.headers.get('retry-after');
@@ -473,25 +469,28 @@ export async function forwardMessagesToBackend(
 
     let complete = false;
     if ((upstream.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream') && upstream.body) {
-      const framing = new EventStream();
-      const read = (events: StreamEvent[]): void => {
-        for (const event of events) {
-          const data = event.data.trim();
+      const read = (events: SeenEvent[]): void => {
+        for (const { data, chunk } of events) {
           if (data === '[DONE]') complete = true;
           else if (data !== '') {
-            deliver(reader.push(meter.parse(data).chunk));
+            if (chunk === undefined) throw new Error('an event that is not JSON');
+            deliver(reader.push(chunk));
           }
         }
       };
       for await (const bytes of upstream.body) {
         deadline.touch();
-        read(framing.push(bytes));
+        read(meter.events(bytes));
         if (complete || reader.failure !== null) break;
       }
-      if (!complete && reader.failure === null) read([framing.take()]);
+      if (!complete && reader.failure === null) read([meter.lastEvent()]);
     } else {
       // A whole reply: what was asked for, or a server that does not stream.
-      deliver(reader.push(meter.parse(await upstream.text()).chunk));
+      if (upstream.body) for await (const bytes of upstream.body) {
+        deadline.touch();
+        meter.part(bytes);
+      }
+      deliver(reader.push(meter.reply()));
       complete = true;
     }
     deliver(reader.end(complete));
@@ -515,6 +514,6 @@ export async function forwardMessagesToBackend(
     deadline.clear();
     abort.abort();
     res.removeListener('close', onClose);
-    opts.onDone?.(outcomeOf(backend, chat.body, taken ?? (clientGone || deadline.fired) ? meter : null, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
+    opts.onDone?.(outcomeOf(backend, chat.body, meter, clientGone || deadline.fired, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }

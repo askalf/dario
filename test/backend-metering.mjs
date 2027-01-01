@@ -152,7 +152,9 @@ await check('a reply without usage is estimated from both sides, and one that ha
   assert(used.inputTokens > 100 && used.inputTokens < 150, `an image is not counted by its length: ${used.inputTokens}`);
   assert.equal(used.estimated, true);
   const odd = new ReplyMeter(false);
-  assert.throws(() => odd.parse('not json at all!'));
+  odd.part(Buffer.from('not json '));
+  odd.part(Buffer.from('at all!'));
+  assert.throws(() => odd.reply());
   assert.equal(odd.used({}).outputTokens, 4);
   odd.stream(Buffer.from('data: nor is this one is it\n\n: a note\n\ndata: [DONE]\n\n'));
   assert.equal(odd.used({}).outputTokens, 10, 'an event that does not read counts by its length');
@@ -185,9 +187,10 @@ await check('an event too long to hold back goes on in pieces, and is counted', 
   const meter = new ReplyMeter(true);
   const piece = Buffer.from('z'.repeat(300_000));
   let through = 0;
-  for (let i = 0; i < 8; i++) through += meter.stream(piece).length;
+  for (let i = 0; i < 9; i++) through += meter.stream(piece).length;
   assert(through >= 1_200_000, `${through} bytes went on before the end`);
-  assert.equal(through + meter.streamEnd().length, 2_400_000);
+  assert.equal(through + meter.streamEnd().length, 2_700_000);
+  assert.equal(meter.used({}).outputTokens, 675_000, 'every piece of it, the last too');
   assert(meter.used({}).outputTokens >= 300_000);
 });
 
@@ -321,6 +324,15 @@ await serve('marked', (body, res) => {
 await serve('garbled', (_, res) => { sse(res); res.end(`data: ${'x'.repeat(4000)}\n\n`); }, PRICE);
 await serve('mute', (_, res) => { held.push(res); }, PRICE);
 await saveBackend({ provider: 'openai', name: 'down', apiKey: 'k', baseUrl: `http://127.0.0.1:${await freePort()}/v1`, prices: PRICE });
+// Says no at once, and never ends saying why.
+await serve('stalls', (body, res) => { res.writeHead(body.max_tokens === 400 ? 400 : 429, { 'content-type': 'application/json' }); res.write('{"error":{"message":"stream_options'); held.push(res); }, PRICE);
+// Breaks off inside the first thing it says: a whole reply, or an event.
+await serve('half', (body, res) => {
+  const start = `{"choices":[{"index":0,"${body.stream ? 'delta' : 'message'}":{"content":"${'x'.repeat(4000)}`;
+  if (body.stream) sse(res); else res.writeHead(200, { 'content-type': 'application/json' });
+  res.write(body.stream ? `data: ${start}` : start);
+  setTimeout(() => res.destroy(), 30);
+}, PRICE);
 await serve('unended', (body, res) => { sse(res); res.end([...TEXT, USAGE].join('').trimEnd()); }, PRICE);
 await serve('shout', (body, res) => { res.writeHead(200, { 'content-type': 'Text/Event-Stream' }); res.end([...TEXT, USAGE, DONE].join('')); }, PRICE);
 await serve('idle', (body, res) => { sse(res); res.write(': waiting\n\n'); held.push(res); }, { '*': { input: 0, output: 0 } });
@@ -331,7 +343,7 @@ const file = { version: 1, keys: [] };
 const keys = {};
 for (const [name, budget] of Object.entries({
   plain: null, tokens: { tokensPerDay: 25 }, usd: { usdPerDay: 0.05 }, usd2: { usdPerDay: 5 }, burst: { usdPerDay: 5 }, guard: { usdPerDay: 5 }, rung: { usdPerDay: 5 },
-  one: { usdPerDay: 100 }, two: { usdPerDay: 100 }, three: { usdPerDay: 100 }, four: { usdPerDay: 100 }, messages: { usdPerDay: 100 }, marked: { usdPerDay: 100 }, taken: { usdPerDay: 1000 },
+  one: { usdPerDay: 100 }, two: { usdPerDay: 100 }, three: { usdPerDay: 100 }, four: { usdPerDay: 100 }, messages: { usdPerDay: 100 }, marked: { usdPerDay: 100 }, taken: { usdPerDay: 1e6 },
 })) {
   const made = createKey(file, name, budget ? { budget: { usdPerDay: budget.usdPerDay, tokensPerDay: budget.tokensPerDay } } : {});
   if (!file.keys.includes(made.record)) file.keys.push(made.record);
@@ -419,23 +431,42 @@ try {
     }
   });
 
-  await check('a request the backend took is never nothing, and one it refused is', async () => {
-    for (const path of ['/v1/chat/completions', '/v1/messages']) {
-      const before = (await usedBy('taken', 0)).usedTokens;
-      await post('taken', { model: 'garbled:m', stream: true, max_tokens: 9 }, path);
-      const garbled = (await usedBy('taken', before + 1000)).usedTokens;
-      assert(garbled >= before + 1000, `${path}: an answer nobody can read`);
-      held.length = 0;
-      const leave = new AbortController();
-      const gone = fetch(`${base}${path}`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', authorization: `Bearer ${keys.taken}` }, body: JSON.stringify({ model: 'mute:m', max_tokens: 9, messages: [{ role: 'user', content: 'x'.repeat(4000) }] }) }).catch(() => {});
-      for (let i = 0; i < 100 && held.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
-      leave.abort();
-      await gone;
-      const left = (await usedBy('taken', garbled + 1000)).usedTokens;
-      assert(left >= garbled + 1000, `${path}: left before the answer`);
+  await check('a request the backend took is never nothing, and one it refused is, however it ends', async () => {
+    const impatient = await start({ upstreamTimeoutMs: 300 });
+    const long = [{ role: 'user', content: 'x'.repeat(4000) }];
+    // The request log has a line for each request, of both proxies.
+    const filed = async () => (await readFile(join(home, 'requests.log'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.consumer === 'taken');
+    let seenLines = 0;
+    for (const path of ['/v1/chat/completions', '/v1/messages']) for (const stream of [true, false]) {
+      const where = `${path}${stream ? ', streamed' : ''}`;
+      const spends = async (what, atLeast, request) => {
+        await request();
+        for (let n = 0; n < 100 && (await filed()).length === seenLines; n++) await new Promise((r) => setTimeout(r, 20));
+        const rows = await filed();
+        assert.equal(rows.length, ++seenLines, `${where}: ${what}: filed once`);
+        const { in_tokens: input, out_tokens: output, cost_usd: cost } = rows.at(-1);
+        assert(atLeast === 0 ? input + output + cost === 0 : input > 0 && input + output >= atLeast && cost > 0, `${where}: ${what}: ${input} in, ${output} out, $${cost}`);
+      };
+      const timesOut = (body) => post('taken', { stream, max_tokens: 9, ...body }, path, impatient);
+      const leaves = async (body) => {
+        held.length = 0;
+        const leave = new AbortController();
+        const gone = fetch(`${base}${path}`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', authorization: `Bearer ${keys.taken}` }, body: JSON.stringify({ stream, max_tokens: 9, messages: long, ...body }) }).then((r) => r.text()).catch(() => {});
+        for (let n = 0; n < 100 && held.length === 0; n++) await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 50));
+        leave.abort();
+        await gone;
+      };
+      if (stream) await spends('an answer nobody can read', 1000, () => post('taken', { model: 'garbled:m', stream, max_tokens: 9 }, path));
+      await spends('broke off inside its answer', 1000, () => post('taken', { model: 'half:m', stream, max_tokens: 9 }, path).catch(() => {}));
+      await spends('no answer before the client left', 1000, () => leaves({ model: 'mute:m' }));
+      await spends('no answer in time', 1000, () => timesOut({ model: 'mute:m', messages: long }));
+      for (const status of [400, 429]) {
+        await spends(`a ${status} that stalls, and the client left`, 0, () => leaves({ model: 'stalls:m', max_tokens: status }));
+        await spends(`a ${status} that stalls until the time is up`, 0, () => timesOut({ model: 'stalls:m', max_tokens: status }).catch(() => {}));
+      }
+      for (const model of ['picky:m', 'down:m']) await spends(`refused, or never reached (${model})`, 0, () => post('taken', { model, stream, max_tokens: 9 }, path));
       for (const res of held.splice(0)) res.destroy();
-      for (const model of ['picky:m', 'down:m']) assert((await post('taken', { model, max_tokens: 9 }, path)).status >= 400);
-      assert.equal((await usedBy('taken', left)).usedTokens, left, `${path}: refused, or never reached`);
     }
   });
 
@@ -544,8 +575,6 @@ try {
     assert.equal(lines.find((l) => l.model === 'unpriced:m').cost_usd, null);
     assert.equal(lines.find((l) => l.model === 'hang:m').status, 499);
     assert.equal(lines.find((l) => l.model === 'cut:m').status, 502);
-    const refused = lines.filter((l) => l.model === 'picky:m' && l.consumer === 'taken');
-    assert.deepEqual(refused.map((l) => [l.path, l.status, l.in_tokens, l.cost_usd]), [['/v1/chat/completions', 400, 0, 0], ['/v1/messages', 400, 0, 0]]);
     const metrics = await (await fetch(`${base}/metrics`, { headers: { 'x-api-key': ROOT } })).text();
     assert.match(metrics, /dario_ledger_model_requests_total\{model="paid:m",provider="backend"\} \d+/);
     const { lifetime } = await analytics();

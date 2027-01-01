@@ -335,29 +335,25 @@ export async function forwardToOpenAI(
   // The route that meters has parsed this body to pick the backend.
   const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
   const withUsage = askForUsage(sent);
-  let meter = new ReplyMeter(false);
-  const whole: Buffer[] = [];
+  const meter = new ReplyMeter(false);
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
-  // Whether the backend took the request: null while it has not said. Nothing goes to it for a client that left before.
-  let taken: boolean | null = clientGone ? false : null;
 
   try {
     if (verbose) {
       console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
-    const { upstream, asked } = await sendAskingForUsage(target, withUsage !== null, (ask) => fetch(target, {
+    const { upstream, asked } = await sendAskingForUsage(target, withUsage !== null, (ask) => meter.send(abort.signal, () => fetch(target, {
       method: 'POST',
       headers,
       body: body.length > 0 ? new Uint8Array(ask ? withUsage! : body) : undefined,
       signal: abort.signal,
       // A subscription route does not repeat the conversation at an address its upstream redirects to.
       ...(subscription ? { redirect: 'error' as const } : {}),
-    }));
+    })));
     ttfbMs = Date.now() - startedAt;
-    taken = upstream.ok;
-    meter = new ReplyMeter(asked);
+    meter.hideUsage = asked;
 
     const respHeaders: Record<string, string> = {
       'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
@@ -388,11 +384,11 @@ export async function forwardToOpenAI(
           const { done, value } = await reader.read();
           timeout.touch();
           if (done) break;
-          if (clientGone) break;
           if (!value) continue;
           let bytes: Buffer = Buffer.from(value);
           if (metered && sse) bytes = meter.stream(bytes);
-          else if (metered) whole.push(bytes);
+          else if (metered) meter.part(bytes);
+          if (clientGone) break;
           if (bytes.length > 0) res.write(bytes);
         }
         if (metered && sse) {
@@ -429,8 +425,6 @@ export async function forwardToOpenAI(
   } finally {
     timeout.clear();
     res.removeListener('close', onClientClose);
-    if (whole.length > 0) try { meter.parse(new TextDecoder().decode(Buffer.concat(whole))); } catch { /* counted by its length */ }
-    // Cut off while it was still working on the answer, it may bill for it.
-    onDone?.(outcomeOf(backend, sent, taken ?? (clientGone || timeout.fired) ? meter : null, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
+    onDone?.(outcomeOf(backend, sent, meter, clientGone || timeout.fired, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }

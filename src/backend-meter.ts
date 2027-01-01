@@ -149,20 +149,54 @@ const USAGE_COUNTS = ['prompt_tokens', 'completion_tokens', 'prompt_tokens_detai
 /** The most of one event that is kept back to read it whole. The one dario may keep for itself is far smaller. */
 const EVENT_LIMIT = 1024 * 1024;
 
-/** Reads a reply on its way to the client and keeps what it used. */
+/** One event of a reply, counted. */
+export interface SeenEvent {
+  raw: Buffer;
+  /** Its text, `[DONE]` at the end of most streams. */
+  data: string;
+  /** The same as JSON; undefined when it does not read. */
+  chunk: unknown;
+  /** It carries the usage and no choices. */
+  usageOnly: boolean;
+}
+
+/**
+ * One request to a backend, from its sending to its end: whether the backend took it, and what came
+ * back. Every send and every byte of a reply goes through here, and `used` counts what is left over,
+ * so that the count is right wherever a request ends.
+ */
 export class ReplyMeter {
+  /** Whether the backend took the request: false before it is sent, null while the backend has not said. */
+  private taken: boolean | null = false;
   /** The usage so far: some servers report it once, some as they go, some the prompt first and the rest never. */
   private readonly reported: Obj = {};
   private chars = 0;
   /** Of `chars`, what had come in when the output was last counted. */
   private counted = 0;
   private readonly framing = new EventStream();
+  /** The start of the event that is coming in went on already. */
+  private torn = false;
+  /** What has come in of a reply that is no stream. */
+  private readonly parts: Uint8Array[] = [];
 
   /**
    * `hideUsage`: dario asked for the usage and the client did not, so the chunk that holds nothing
    * else stays here. A client that never asked for it may not expect a chunk without choices.
    */
-  constructor(private readonly hideUsage: boolean) {}
+  constructor(public hideUsage: boolean) {}
+
+  /** Sends the request, or sends it again, and keeps what the backend says to it before its answer is read. */
+  async send(signal: AbortSignal, request: () => Promise<Response>): Promise<Response> {
+    if (!signal.aborted) this.taken = null;
+    const reply = await request();
+    this.taken = reply.ok;
+    return reply;
+  }
+
+  /** Whether the backend may bill for it. `cutOff`: dario stopped waiting, which a backend that was at work bills for. */
+  billed(cutOff: boolean): boolean {
+    return this.taken ?? cutOff;
+  }
 
   /** One chunk, or a whole reply. True for the chunk that carries the usage and no choices. */
   see(chunk: unknown): boolean {
@@ -182,27 +216,47 @@ export class ReplyMeter {
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }
 
-  /** Bytes of an event stream: returns what the client is sent of them now. */
+  /** Bytes of an event stream: the events that are complete with them, all counted before one is used. */
+  events(bytes: Uint8Array): SeenEvent[] {
+    return this.framing.push(bytes).map((event) => this.seeEvent(event));
+  }
+
+  /** The stream is over, or broke off: what came in of an event without its closing blank line. */
+  lastEvent(): SeenEvent {
+    return this.seeEvent(this.framing.take());
+  }
+
+  /** The same bytes as the client gets them: without the usage it did not ask for, and a long event in pieces. */
   stream(bytes: Buffer): Buffer {
-    const out: Buffer[] = [];
-    for (const event of this.framing.push(bytes)) if (!this.seeEvent(event)) out.push(event.raw);
+    const out = this.events(bytes).filter((event) => !event.usageOnly).map((event) => event.raw);
     if (this.framing.heldBytes > EVENT_LIMIT) {
       const { raw } = this.framing.take();
       out.push(raw);
       this.chars += raw.length;
+      this.torn = true;
     }
     return this.hideUsage ? Buffer.concat(out) : bytes;
   }
 
-  /** The stream is over: what is still to be sent, an event without its closing blank line. */
+  /** And what the client still gets when the stream is over. */
   streamEnd(): Buffer {
-    const last = this.framing.take();
-    const usageOnly = this.seeEvent(last);
-    return this.hideUsage && !usageOnly ? last.raw : Buffer.alloc(0);
+    const last = this.lastEvent();
+    return this.hideUsage && !last.usageOnly ? last.raw : Buffer.alloc(0);
   }
 
-  /** A chunk, or a whole reply, as text. Throws when it is not JSON, and counts its length: it was paid for all the same. */
-  parse(text: string): { chunk: unknown; usageOnly: boolean } {
+  /** Bytes of a reply that is no stream. */
+  part(bytes: Uint8Array): void {
+    this.parts.push(bytes);
+  }
+
+  /** That reply as JSON, once it is all there. Throws when it does not read. */
+  reply(): unknown {
+    const text = new TextDecoder().decode(Buffer.concat(this.parts.splice(0)));
+    return this.parse(text).chunk;
+  }
+
+  /** Throws when it is not JSON, and counts its length: it was paid for all the same. */
+  private parse(text: string): { chunk: unknown; usageOnly: boolean } {
     try {
       const chunk: unknown = JSON.parse(text);
       return { chunk, usageOnly: this.see(chunk) };
@@ -217,6 +271,9 @@ export class ReplyMeter {
    * prompt or the output since the last count.
    */
   used(sent: unknown): ChatUsage {
+    // What came in before a reply broke off.
+    this.lastEvent();
+    if (this.parts.length > 0) try { this.reply(); } catch { /* counted by its length */ }
     const said = readChatUsage(this.reported);
     const noPrompt = count(this.reported.prompt_tokens) === 0;
     const uncounted = estimateTokens(this.chars - this.counted);
@@ -229,10 +286,17 @@ export class ReplyMeter {
     };
   }
 
-  private seeEvent(event: StreamEvent): boolean {
+  private seeEvent(event: StreamEvent): SeenEvent {
+    const { raw } = event;
     const data = event.data.trim();
-    if (data === '' || data === '[DONE]') return false;
-    try { return this.parse(data).usageOnly; } catch { return false; }
+    const unread = { raw, data, chunk: undefined, usageOnly: false };
+    if (this.torn) {
+      this.torn = false;
+      this.chars += raw.length;
+      return unread;
+    }
+    if (data === '' || data === '[DONE]') return unread;
+    try { return { raw, data, ...this.parse(data) }; } catch { return unread; }
   }
 }
 
@@ -250,9 +314,9 @@ export interface BackendOutcome {
   ms: number;
 }
 
-/** The outcome of `sent`, whose reply `meter` has read; null for a request the backend refused or never got. */
-export function outcomeOf(backend: BackendCredentials, sent: Obj, meter: ReplyMeter | null, at: { status: number; ttfbMs: number; ms: number }): BackendOutcome {
+/** The outcome of `sent`, which went through `meter`. `cutOff`: see ReplyMeter.billed. */
+export function outcomeOf(backend: BackendCredentials, sent: Obj, meter: ReplyMeter, cutOff: boolean, at: { status: number; ttfbMs: number; ms: number }): BackendOutcome {
   const model = typeof sent.model === 'string' ? sent.model : '';
-  const used = meter === null ? null : meter.used(sent);
+  const used = meter.billed(cutOff) ? meter.used(sent) : null;
   return { backend, model, stream: sent.stream === true, used, costUsd: used === null ? 0 : costOn(backend, model, used), ...at };
 }
