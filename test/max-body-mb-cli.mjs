@@ -56,7 +56,7 @@ const REQUEST_DEADLINE_MS = 60_000;
 const CLOSE_DEADLINE_MS = 10_000;
 // The banner the proxy prints from its listen callback, so it appears only once
 // this child itself has bound its port.
-const READY_LINE = 'Your Claude subscription is now an API.';
+const READY_LINE = 'Your Claude plan answers here.';
 
 const tmpHome = await mkdtemp(join(tmpdir(), 'dario-max-body-cli-'));
 

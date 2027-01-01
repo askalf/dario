@@ -27,7 +27,7 @@ Every backend you save is live, and a request names the one it is for before the
 ```bash
 dario backend add desk --key=unused --base-url=http://127.0.0.1:11434/v1
 dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1
-dario proxy --no-claude-auth      # no plan needed; leave the flag out when you have one
+dario proxy                       # no plan needed
 ```
 
 On `/v1/chat/completions`, `desk:qwen3:8b` reaches the first as `qwen3:8b` and `openrouter:moonshotai/kimi-k2` the second as `moonshotai/kimi-k2`, each with its own key. The prefix is the name you saved, in any case. The proxy reads the backends when it starts, so restart it after adding or removing one.
@@ -56,12 +56,12 @@ A backend speaks Chat Completions. Claude Code and the Anthropic SDKs speak Mess
 
 ```bash
 dario backend add desk --key=unused --base-url=http://127.0.0.1:11434/v1
-dario proxy --no-claude-auth
+dario proxy
 
 ANTHROPIC_BASE_URL=http://localhost:3456 ANTHROPIC_API_KEY=dario claude --model desk:qwen3:8b
 ```
 
-`dario proxy --model=desk:qwen3:8b` does it from the other side: a `/v1/messages` or `/v1/chat/completions` request that names no provider goes there, whatever model the client asks for. Without a plan, add `--no-claude-auth` there too.
+`dario proxy --model=desk:qwen3:8b` does it from the other side: a `/v1/messages` or `/v1/chat/completions` request that names no provider goes there, whatever model the client asks for.
 
 The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach one, and neither does another provider's prefix, even with a single backend saved.
 
@@ -92,8 +92,8 @@ How well an agent does is up to the model: it has to support tools, and its cont
 
 `dario backend add minimax --key=<api-key>` uses `https://api.minimax.io/v1`.
 Use the name `minimax-cn` for `https://api.minimax.cn/v1`, or pass `--base-url`
-to keep a custom endpoint. Restart the proxy after changing its backends. With
-no subscription account, start it with `dario proxy --no-claude-auth`.
+to keep a custom endpoint. Restart the proxy after changing its backends. It
+needs no subscription account.
 
 On a direct MiniMax endpoint, model `minimax` on `/v1/chat/completions` selects
 `MiniMax-M3.1-Flash`; on a custom gateway, `minimax` is that gateway's own model id and the request goes to the gateway with the name unchanged.
@@ -157,8 +157,7 @@ A request for `<name>:<model>` reaches that backend as `<model>`. Pass `--base-u
 `dario backend add aimlapi --key=<api-key>` uses `https://api.aimlapi.com/v1`
 (keys at https://aimlapi.com/app/keys); `--base-url` still wins. Running the
 add command again under the same name overwrites the saved key and URL.
-Restart the proxy after changing its backends. With no subscription account,
-start it with `dario proxy --no-claude-auth`.
+Restart the proxy after changing its backends. It needs no subscription account.
 
 Model IDs are AI/ML API's own `vendor/model` IDs (the chat models in
 `GET https://api.aimlapi.com/v1/models`, type `openai/chat-completions`), sent
