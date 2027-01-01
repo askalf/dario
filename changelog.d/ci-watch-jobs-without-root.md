@@ -1,0 +1,1 @@
+- **A bundled template captured by an account whose home directory is outside `/root`, `/home` and `/Users` no longer carries that directory's path.** The bake writes it as `/home/user`, as it does every other home, so a capture from a CI runner's own account matches one from root's.

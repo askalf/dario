@@ -14,13 +14,12 @@ name: Wire drift (self-hosted)
 #
 # Mechanism: spawn the installed `claude` against a loopback endpoint (stub
 # key, no OAuth) and read the request it sends — no real Anthropic call, so
-# this needs only `claude` on PATH, not a subscription. The `dario-drift`
-# runner already has claude installed (it hosts the template drift watcher).
-# GH-hosted runners have no claude, so they can't host this.
+# this needs only `claude` on PATH, not a subscription, and the job is given
+# no credential. The self-hosted runners have claude installed; GH-hosted
+# runners have none, so they can't host this.
 #
-# Trusted events only. This job pins the runner's OAuth credential into place and runs as
-# root on the production host, so it never executes code from a pull request (a same-repo PR
-# would run as root with that credential in reach). It runs on pushes to master that touch the
+# Trusted events only. This job holds a token that pushes branches and opens pull requests, so it
+# never executes code from a pull request. It runs on pushes to master that touch the
 # wire surface, hourly, and on dispatch; a failing run opens or updates the `cc-drift` issue and a
 # clean run closes it. PR-time coverage of the wire surface comes from the unit suite and the
 # non-root live-test.
@@ -64,8 +63,9 @@ jobs:
     # Never from a fork. This job is meaningless anywhere but this
     # repository, and 54 forks inherit the schedule. See #1039.
     if: github.repository == 'askalf/dario'
-    # Runs as root on the host: it links the canonical credentials into /root/.claude and /root/.dario.
-    runs-on: [self-hosted, dario-build]
+    # Not root, and no subscription credential: the check starts claude with a stub key. The runner's
+    # home directory is emptied before each job, so the sessions claude saves there do not pile up.
+    runs-on: [self-hosted, dario-ops]
     timeout-minutes: 10
     steps:
       - uses: askalf/ci/actions/checkout-with-retry@74437b4030314666e30df64a3458d3039fa402ac # main 2026-12-30, askalf/ci#342
@@ -79,35 +79,6 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
-
-      - name: Pin OAuth credential to platform-dario canonical
-        # This job spawns `claude` on the box, and `claude` shares
-        # /root/.claude/.credentials.json with the platform dario container.
-        # Every OTHER self-hosted workflow that runs CC re-pins that path to the
-        # container's canonical store first; this one did not. Two files in one
-        # refresh-token family rotate each other to death via Anthropic's
-        # reuse detection — that is the 2026-06-23 fleet outage.
-        #
-        # The split is neither hypothetical nor a one-off: found again on
-        # 2026-08-25 (a REGULAR file at inode 290627 beside canonical 290583),
-        # alongside saved stubs from 2026-07-17, 07-18 and 08-02. Notably the
-        # clobbering file is an EMPTIED credential — accessToken "",
-        # refreshToken "", expiresAt 0, scopes intact — so something writes a
-        # blank credential on auth failure rather than CC refreshing over the
-        # link, which is what the runbook had assumed. Whatever the writer is,
-        # re-pinning before use is the cheap guard, and it is exactly what
-        # cc-billing-classifier-canary.yml and cc-drift-template-watch.yml
-        # already do.
-        run: |
-          CANON=/var/lib/askalf-dario/credentials.json
-          if [ -e "$CANON" ]; then
-            mkdir -p /root/.claude /root/.dario
-            ln -sfn "$CANON" /root/.claude/.credentials.json
-            ln -sfn "$CANON" /root/.dario/credentials.json
-            echo "pinned runner OAuth credential -> $CANON (inode $(stat -L -c %i "$CANON"))"
-          else
-            echo "::warning::canonical $CANON missing (is the canonical dario down?); proceeding as-is"
-          fi
 
       - name: Resolve the CC binary this check measures
         # actions/setup-node prepends the runner's tool-cache Node bin dir to
@@ -281,26 +252,6 @@ jobs:
               [ -n "$n" ] || continue
               gh issue close "$n" --comment "Closed by the wire-drift watcher: the run at $RUN_URL found no drift against the installed CC."
             done
-
-      - name: Delete the sessions old checks saved
-        # Each check starts claude with the prompt "hi", and claude saves every session under
-        # $HOME/.claude/projects, in a folder named for the working directory with every character
-        # that is not a letter or digit turned into "-". Nothing deleted them: 24,030 files, 4.6 GB, on
-        # 2026-12-30. This step deletes every session older than 48 hours in the folder of this job's
-        # checkout ($GITHUB_WORKSPACE), whichever workflow saved it: other workflows that run claude in
-        # the same checkout (the template watcher's bake) share that folder and lose their old sessions
-        # too. Sessions of any other folder are left alone. The claude flag that saves no session is not
-        # used: this check measures the request claude sends as people run it.
-        if: always()
-        run: |
-          if [ -z "$GITHUB_WORKSPACE" ] || [ -z "$HOME" ]; then
-            echo "::warning::no workspace or home directory; old sessions were not deleted"
-            exit 0
-          fi
-          dir="$HOME/.claude/projects/$(printf '%s' "$GITHUB_WORKSPACE" | sed 's/[^A-Za-z0-9]/-/g')"
-          [ -d "$dir" ] || { echo "no saved sessions for this checkout"; exit 0; }
-          find "$dir" -mindepth 1 -maxdepth 1 -type f -name '*.jsonl' -mmin +2880 -delete \
-            || echo "::warning::old check sessions were not all deleted"
 
       - name: Set job status
         # The drift verdict decides the job. A failed fix step only runs on drift, so the job is
