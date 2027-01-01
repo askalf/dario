@@ -77,15 +77,26 @@ await check('a tool conversation keeps its ids, its order and its errors', () =>
 await check('images go along, and one a tool returned follows under the call it came from', () => {
   const { body } = toChat({ messages: [
     { role: 'user', content: [{ type: 'text', text: 'see' }, PNG, { type: 'image', source: { type: 'url', url: 'https://example.invalid/a.png' } }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_9', name: 'Shot', input: {} }] },
     { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_9', content: [PNG] }] },
   ] });
   assert.deepEqual(body.messages[0].content, [{ type: 'text', text: 'see' }, PNG_PART, { type: 'image_url', image_url: { url: 'https://example.invalid/a.png' } }]);
   assert.deepEqual(toChat({ messages: [{ role: 'user', content: 'one' }, { role: 'user', content: [PNG] }] }).body.messages,
     [{ role: 'user', content: [{ type: 'text', text: 'one' }, PNG_PART] }], 'user turns in a row are one');
-  assert.deepEqual(body.messages.slice(1), [
+  assert.deepEqual(body.messages.slice(2), [
     { role: 'tool', tool_call_id: 'toolu_9', content: '[the image is in the next user message]' },
     { role: 'user', content: [{ type: 'text', text: '[image returned by tool call toolu_9]' }, PNG_PART] },
   ]);
+});
+
+await check('tool results split over several user turns answer their calls before anything else is said', () => {
+  const { body } = toChat({ messages: [
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'a', name: 'Read', input: {} }, { type: 'tool_use', id: 'b', name: 'Read', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: [PNG] }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'b', content: 'two' }, { type: 'text', text: 'go on' }] },
+  ] });
+  assert.deepEqual(body.messages.map((m) => m.tool_call_id ?? m.role), ['assistant', 'a', 'b', 'user']);
+  assert.deepEqual(body.messages[3].content, [{ type: 'text', text: '[image returned by tool call a]' }, PNG_PART, { type: 'text', text: 'go on' }]);
 });
 
 await check('a long run of user turns and a long tool list take time in proportion', () => {

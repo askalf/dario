@@ -42,7 +42,7 @@ On `/v1/chat/completions`, `desk:qwen3:8b` reaches the first as `qwen3:8b` and `
 
 A request that settles on none, or on two, is refused with `400` and `x-dario-upstream-rejection: model_unroutable`; the message lists the saved names. No backend is sent anything: with `desk` and `openai` saved, a `local:` request is refused, not handed to OpenAI. A prefix that is neither dario's nor a saved name is part of the model's name, as in `llama3:8b`. A backend that fails answers with its own error: dario does not try the next one.
 
-`--model=<name>:<model>` sends every request that names no backend to that one. In a `--pool-fallback` chain, the API-key rung is the first entry that names a backend, or, when none does, the first one that settles on a backend without a prefix. So `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
+`--model=<name>:<model>` sends a request that names no provider to that one. In a `--pool-fallback` chain, the API-key rung is the first entry that names a backend, or, when none does, the first one that settles on a backend without a prefix. So `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
 
 dario's own prefixes stay its own: a backend saved as `claude`, `anthropic`, `codex`, `chatgpt`, `grok`, `xai`, `antigravity` or `credits` is not reached by that name, and `dario backend add` says so.
 
@@ -61,7 +61,7 @@ dario proxy --no-claude-auth
 ANTHROPIC_BASE_URL=http://localhost:3456 ANTHROPIC_API_KEY=dario claude --model desk:qwen3:8b
 ```
 
-`dario proxy --model=desk:qwen3:8b` does it from the other side: every request that names no backend goes there, whatever model the client asks for.
+`dario proxy --model=desk:qwen3:8b` does it from the other side: a `/v1/messages` or `/v1/chat/completions` request that names no provider goes there, whatever model the client asks for. Without a plan, add `--no-claude-auth` there too.
 
 The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach one, and neither does another provider's prefix, even with a single backend saved.
 
