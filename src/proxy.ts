@@ -615,6 +615,9 @@ export const STORED_THREAD_LEG_HEADER = 'x-dario-stored-thread-leg';
  * client that sends it only limits its own fallbacks.
  */
 export const KEY_MODELS_HEADER = 'x-dario-key-models';
+/** The most characters of a model's name on an API-key backend that are filed. */
+const LONGEST_FILED_MODEL = 200;
+
 /** Set on dario's own replay of a request whose key has a daily budget: the hop's root key has none. */
 export const KEY_BUDGET_HEADER = 'x-dario-key-budget';
 /**
@@ -3569,7 +3572,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
 
   /** The /analytics row, request-log line and usage line of one request an API-key backend took. One function for every route to one. */
   const reportBackendOutcome = (o: BackendOutcome, ctx: BackendReportContext): void => {
-    const model = `${o.backend.name}:${o.model}`;
+    // The client writes the name, and the ledger keeps it for good: a longer one is cut, for a backend that takes any.
+    const model = `${o.backend.name}:${o.model.slice(0, LONGEST_FILED_MODEL)}`;
     const tokens = {
       inputTokens: o.used?.inputTokens ?? 0, outputTokens: o.used?.outputTokens ?? 0,
       cacheReadTokens: o.used?.cacheReadTokens ?? 0, cacheCreateTokens: o.used?.cacheCreateTokens ?? 0,
@@ -5648,6 +5652,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
        */
       const withinPrice = (backend: BackendCredentials, model: string, request: () => Record<string, unknown>): { sent: Record<string, unknown> | null; left: string[] } | { message: string; param: string } => {
         if (budgetReplay) return { param: 'model', message: 'dario sends this request again by itself for a key with a daily budget, and that goes to no API-key backend: nothing would hold it to the budget' };
+        if (requestAuth.key?.budget && !ledger) return { param: 'model', message: 'this key has a daily budget, and the ledger it is counted in is off (--no-ledger, DARIO_LEDGER=0), so nothing would hold it on an API-key backend' };
         if (keyBudgetCap !== 'usd') return { sent: null, left: [] };
         const key = 'this key has a daily budget in dollars, and';
         if (buysSearch(model)) return { param: 'model', message: `${key} ":online" buys a search, which no price per token covers: leave it out, or give the key a budget in tokens` };

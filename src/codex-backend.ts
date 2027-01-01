@@ -1288,7 +1288,8 @@ export function estimatedCodexUsage(requestChars: number, answer: { started: boo
 }
 
 /**
- * The characters of a request body as JSON, less its attachments: the length of a data URL says nothing of its tokens.
+ * The characters of a request body as JSON, less its attachments: the length of a data URL, or of the base64
+ * in an `input_audio` or a `source`, says nothing of its tokens.
  * A loop and not JSON.stringify, which runs out of stack on a body nested some 1,500 deep: this counts a request
  * that was answered already, so a body it could not count would be one nobody is charged for.
  */
@@ -1313,7 +1314,8 @@ export function sentChars(body: unknown): number {
     chars += 2 + Math.max(0, fields.length - 1);
     for (const [key, value] of fields) {
       chars += JSON.stringify(key).length + 1;
-      const attached = (key === 'image_url' || key === 'url' || key === 'file_data') && typeof value === 'string' && value.startsWith('data:');
+      const attached = typeof value === 'string' && (key === 'data' ? 'format' in v || ('type' in v && v.type === 'base64')
+        : (key === 'image_url' || key === 'url' || key === 'file_data') && value.startsWith('data:'));
       add(attached ? '' : value);
     }
   }

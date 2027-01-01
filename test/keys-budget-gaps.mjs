@@ -266,6 +266,9 @@ header('an inline image is not charged by its length');
   const asJson = (body) => JSON.stringify(body, (key, v) => (['url', 'image_url', 'file_data'].includes(key) && typeof v === 'string' && v.startsWith('data:') ? '' : v)).length;
   const wrong = bodies.find((body) => sentChars(body) !== asJson(body));
   check('any other has the length of its JSON, less its attachments', wrong === undefined, wrong);
+  const sound = (data) => ({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data, format: 'mp3' } }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data } }] }] });
+  check('sound and pictures in base64 add nothing', sentChars(sound('A'.repeat(1_000_000))) === sentChars(sound('')));
+  check('another field called data is counted', sentChars({ data: 'A'.repeat(1_000) }) === 1_011);
   check('a data URL adds nothing', sentChars(body(`data:image/png;base64,${'A'.repeat(1_000_000)}`)) === sentChars(body('')));
 }
 

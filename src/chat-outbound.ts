@@ -437,7 +437,7 @@ export async function forwardMessagesToBackend(
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
     let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
-    const send = async (): Promise<Response> => (await sendAskingForUsage(target, streaming, abort.signal, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
+    const send = async (): Promise<Response> => (await sendAskingForUsage(target, str(chat.body.model), streaming, abort.signal, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
       body: JSON.stringify({ ...chat.body, ...(ask ? { stream_options: { include_usage: true } } : {}), ...(reasoningOff ? { reasoning_effort: 'none' } : {}) }),
@@ -520,8 +520,9 @@ export async function forwardMessagesToBackend(
     answerError(502, deadline.fired ? 'it did not answer in time' : 'it could not be reached, or its reply could not be read');
   } finally {
     deadline.clear();
+    const stopped = abort.signal.aborted;
     abort.abort();
     res.removeListener('close', onClose);
-    opts.onDone?.(outcomeOf(backend, chat.body, meter, clientGone || deadline.fired, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
+    opts.onDone?.(outcomeOf(backend, chat.body, meter, stopped, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }

@@ -247,20 +247,30 @@ await check('what a reply reports part of is estimated for the rest', () => {
     }
   }
   assert(tried > 5000, `${tried} ways`);
-  // The six counts there are, alone or together and in any order, come to the same as all at once.
+  // Any of the six counts there are, in any order, with an estimate for the rest. The request and the text come to the
+  // same 100 and 50 by their length, so whatever was reported, the sums are those and every count that was is in them.
   const six = [['prompt_tokens', 100], ['completion_tokens', 50], ['total_tokens', 150], ['cached_tokens', 60, 'prompt_tokens_details'], ['cache_write_tokens', 10, 'prompt_tokens_details'], ['reasoning_tokens', 20, 'completion_tokens_details']];
-  const report = (part) => part.reduce((usage, [name, n, within]) => (within ? { ...usage, [within]: { ...usage[within], [name]: n } } : { ...usage, [name]: n }), {});
-  const atOnce = readChatUsage(report(six));
-  assert.deepEqual([atOnce.inputTokens, atOnce.cacheReadTokens, atOnce.cacheCreateTokens, atOnce.outputTokens, atOnce.reasoningTokens], [30, 60, 10, 50, 20]);
+  const report = (part) => part.reduce((usage, [name, n, group]) => (group ? { ...usage, [group]: { ...usage[group], [name]: n } } : { ...usage, [name]: n }), {});
+  const first = [['prompt_tokens', 100], ['completion_tokens', 1], ['total_tokens', 101], ['cached_tokens', 5, 'prompt_tokens_details'], ['reasoning_tokens', 1, 'completion_tokens_details']];
   let orders = 0;
-  for (const early of [null, report([['prompt_tokens', 100], ['completion_tokens', 1], ['total_tokens', 101], ['cached_tokens', 5, 'prompt_tokens_details'], ['reasoning_tokens', 1, 'completion_tokens_details']])]) for (const parts of ways(six)) {
+  for (const early of [[], first]) for (const some of six.flatMap((_, n) => pick(six, n + 1))) for (const parts of ways(some)) {
     const split = new ReplyMeter(false);
-    split.see(say(200, early ? { usage: early } : {}));
+    split.see(say(4, early.length ? { usage: report(early) } : {}));
+    split.see(say(196));
     for (const part of parts) split.see({ choices: [], usage: report(part) });
-    assert.deepEqual(split.used(sent), atOnce, JSON.stringify([early, parts]));
+    const got = split.used(sent);
+    const known = (name) => [...some, ...early].find(([n]) => n === name)?.[1] ?? 0;
+    const [read, written] = [known('cached_tokens'), known('cache_write_tokens')];
+    assert.deepEqual([got.inputTokens, got.cacheReadTokens, got.cacheCreateTokens, got.outputTokens, got.reasoningTokens], [100 - read - written, read, written, 50, known('reasoning_tokens')], JSON.stringify([early, parts]));
     orders++;
   }
-  assert(orders > 9000, `${orders} orders`);
+  assert(orders > 18_000, `${orders} orders`);
+  // An estimate is never less than what was reported of it, and reasoning that is shown is not counted twice.
+  const parts = (usage, n) => { const m = new ReplyMeter(false); m.see(say(n)); m.see({ choices: [], usage }); const u = m.used(sent); return [u.inputTokens, u.cacheReadTokens, u.outputTokens, u.reasoningTokens]; };
+  assert.deepEqual(parts({ prompt_tokens: 7, completion_tokens_details: { reasoning_tokens: 1000 } }, 4), [7, 0, 1000, 1000]);
+  assert.deepEqual(parts({ prompt_tokens: 7, completion_tokens_details: { reasoning_tokens: 900 } }, 4000), [7, 0, 1000, 900]);
+  assert.deepEqual(parts({ completion_tokens: 1, prompt_tokens_details: { cached_tokens: 600 } }, 4), [0, 600, 1, 0]);
+  assert.deepEqual(parts({ total_tokens: 1000, prompt_tokens_details: { cached_tokens: 600 } }, 4), [0, 600, 400, 0]);
   assert.deepEqual(read(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 } }), say(3996), { choices: [], usage: { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 } }), [7, 1000, true], 'a report of no output counts none of the text');
   assert.deepEqual(read(say(4000), { choices: [], usage: { total_tokens: 7 } }, { choices: [], usage: { prompt_tokens: 7 } }), [7, 1000, true], 'nor when that shows later');
   for (const [total, want] of [[1007, [7, 1000, true]], [1050, [50, 1000, true]], [5000, [100, 4900, true]], [900, [1, 899, true]]]) assert.deepEqual(read(say(4000), { choices: [], usage: { total_tokens: total } }), want, `${total} in all is ${total} in all`);
@@ -454,6 +464,7 @@ await serve('paid', likeOpenAI, PRICE);
 await serve('unpriced', likeOpenAI);
 await serve('free', likeOpenAI, { '*': { input: 0, output: 0 } });
 await serve('strict', (body, res) => (body.stream_options ? json(res, 422, { detail: [{ loc: ['body', 'stream_options'], msg: 'Extra inputs are not permitted' }] }) : likeOpenAI(body, res)), PRICE);
+await serve('mixed', (body, res) => (body.stream_options && body.model.startsWith('old') ? json(res, 400, { error: { message: 'Unrecognized request argument supplied: stream_options' } }) : likeOpenAI(body, res)), PRICE);
 await serve('picky', (_, res) => json(res, 400, { error: { message: 'no such model' } }), PRICE);
 await serve('silent', (body, res) => { sse(res); res.end(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n${DONE}`); }, PRICE);
 await serve('cr', (body, res) => { sse(res); res.end([...TEXT, USAGE, DONE].join('').replace(/\r?\n/g, '\r')); }, PRICE);
@@ -568,6 +579,15 @@ try {
     assert.deepEqual(seen.strict.map((b) => b.stream_options !== undefined), [true, false, false]);
     assert.equal((await post('plain', { model: 'strict:m', stream: true, max_tokens: 9 }, '/v1/messages')).status, 200);
     assert.deepEqual(seen.strict.map((b) => b.stream_options !== undefined), [true, false, false, false], 'on the other endpoint too');
+    const asked = [];
+    for (const [model, path] of [['old', '/v1/chat/completions'], ['new', '/v1/messages'], ['old', '/v1/messages'], ['new', '/v1/chat/completions']]) {
+      await post('plain', { model: `mixed:${model}`, stream: true, max_tokens: 9 }, path);
+      asked.push(...seen.mixed.splice(0).map((b) => `${b.model} ${b.stream_options !== undefined}`));
+    }
+    assert.deepEqual(asked, ['old true', 'old false', 'new true', 'old false', 'new true'], 'a model that takes it is asked, whatever another one on that backend said');
+    const long = `old${'x'.repeat(600)}`;
+    for (let i = 0; i < 2; i++) await post('plain', { model: `mixed:${long}`, stream: true });
+    assert.deepEqual(seen.mixed.splice(0).map((b) => b.stream_options !== undefined), [true, false, true, false], 'a name too long to keep is asked each time');
     const other = await post('plain', { model: 'picky:m', stream: true });
     assert.deepEqual([other.status, other.text, seen.picky.length], [400, '{"error":{"message":"no such model"}}', 1]);
   });
@@ -634,6 +654,7 @@ try {
       await spends('the client left, and the answer came', 10, () => leaves({ model: 'mute:m' }, 'taken', () => { assert(!held[0].left, 'it is read to its end'); held[0].say(); }));
       const { in_tokens: input, out_tokens: output, cost_usd: cost, status, tokens_estimated: guessed } = (await filed()).at(-1);
       assert.deepEqual([input, output, cost, status, guessed ?? false], [7, 3, 0.037, 499, false], `${where}: what the backend says it was`);
+      await spends('the client left, and the connection broke before any answer', 0, () => leaves({ model: 'mute:m' }, 'taken', () => held[0].destroy()));
       await spends('the client left, and a refusal came that stalls', 0, () => leaves({ model: 'mute:m' }, 'taken', () => { held[0].writeHead(429, { 'content-type': 'application/json' }); held[0].write('{'); }));
       await leaves({ model: 'mute:m' }, 'plain');
       for (let n = 0; n < 50 && !held[0].left; n++) await new Promise((r) => setTimeout(r, 20));
@@ -771,6 +792,26 @@ try {
     const again = await fetch(`${chained}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': ROOT, 'x-dario-key-budget': '1' }, body: JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 9, messages }) });
     await again.text();
     assert.deepEqual([again.status, seen.paid.length, seen.unpriced.length], [429, passed[1] + 1, passed[0]], 'nor does a replay take the rung');
+  });
+
+  await check('a name of a model is filed up to a length', async () => {
+    const name = 'n'.repeat(100_000);
+    assert.equal((await post('plain', { model: `free:${name}` })).status, 200);
+    assert.equal(seen.free.at(-1).model, name, 'the backend gets all of it');
+    const filed = Object.keys((await analytics()).lifetime.perModel).filter((m) => m.includes('nnn'));
+    assert.deepEqual(filed, [`free:${'n'.repeat(200)}`]);
+  });
+
+  await check('with the ledger off a key with a budget reaches no backend, and one without does', async () => {
+    const uncounted = await start({ ledger: false });
+    for (const path of ['/v1/chat/completions', '/v1/messages']) {
+      for (const key of ['tokens', 'usd2']) {
+        const before = seen.paid.length;
+        const r = await post(key, { model: 'paid:m', max_tokens: 9 }, path, uncounted);
+        assert(r.status === 403 && r.text.includes('--no-ledger') && seen.paid.length === before, `${key} ${path}: ${r.status} ${r.text}`);
+      }
+      assert.equal((await post('plain', { model: 'paid:m', max_tokens: 9 }, path, uncounted)).status, 200);
+    }
   });
 
   await check('the request log and /metrics name the backend, its tokens and its cost', async () => {

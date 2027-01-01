@@ -155,6 +155,9 @@ what a backend will bill, since a model's name alone can buy a search. A backend
 you priced as `free` holds no dollars, only tokens, unless it is OpenRouter,
 which bills what it reports.
 
+With the ledger off (`--no-ledger`) nothing is counted, so a key with a budget is
+refused on API-key backends with `403`.
+
 A client that leaves does not end a request the backend has: dario reads the
 answer to its end, the key is charged what it cost, and the budget is held until
 then. For a key without a budget, dario stops the request when the client leaves.

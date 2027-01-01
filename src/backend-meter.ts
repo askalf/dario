@@ -94,20 +94,25 @@ export interface ChatUsage extends PricedTokens {
   estimated: boolean;
 }
 
-/** The `usage` of a Chat Completions reply, or null when it holds no count. */
+const within = (usage: Obj, group: string, part: string): number => { const g = usage[group]; return isObj(g) ? count(g[part]) : 0; };
+/** What a `usage` block says was sent: never less than the parts of it that were read from a cache or written to one. */
+const promptOf = (usage: Obj): number =>
+  Math.max(count(usage.prompt_tokens), within(usage, 'prompt_tokens_details', 'cached_tokens') + within(usage, 'prompt_tokens_details', 'cache_write_tokens'));
+/** What it says came back, by that count or by the total: some servers have reasoning in the total only. */
+const outputOf = (usage: Obj): number =>
+  Math.max(count(usage.completion_tokens), promptOf(usage) > 0 ? count(usage.total_tokens) - promptOf(usage) : 0);
+
+/** The `usage` of a Chat Completions reply, or null when it holds no count. No count in it is made smaller to fit another. */
 export function readChatUsage(usage: unknown): ChatUsage | null {
   if (!isObj(usage)) return null;
-  const prompt = count(usage.prompt_tokens);
-  // Some servers leave reasoning out of the completion and have it in the total only.
-  const output = Math.max(count(usage.completion_tokens), prompt > 0 ? count(usage.total_tokens) - prompt : 0);
+  const prompt = promptOf(usage);
+  const reasoningTokens = within(usage, 'completion_tokens_details', 'reasoning_tokens');
+  const output = Math.max(outputOf(usage), reasoningTokens);
   if (prompt + output === 0) return null;
-  const sent = isObj(usage.prompt_tokens_details) ? usage.prompt_tokens_details : {};
-  const said = isObj(usage.completion_tokens_details) ? usage.completion_tokens_details : {};
-  const cacheReadTokens = Math.min(prompt, count(sent.cached_tokens));
-  const cacheCreateTokens = Math.min(prompt - cacheReadTokens, count(sent.cache_write_tokens));
+  const cacheReadTokens = within(usage, 'prompt_tokens_details', 'cached_tokens');
+  const cacheCreateTokens = within(usage, 'prompt_tokens_details', 'cache_write_tokens');
   return {
-    inputTokens: prompt - cacheReadTokens - cacheCreateTokens, outputTokens: output, cacheReadTokens, cacheCreateTokens,
-    reasoningTokens: Math.min(output, count(said.reasoning_tokens)),
+    inputTokens: prompt - cacheReadTokens - cacheCreateTokens, outputTokens: output, cacheReadTokens, cacheCreateTokens, reasoningTokens,
     // With the user's own provider key behind OpenRouter, that provider bills too and the amount is not the whole cost.
     reportedCost: typeof usage.cost === 'number' && Number.isFinite(usage.cost) && usage.cost >= 0 && usage.is_byok !== true ? usage.cost : null,
     estimated: false,
@@ -339,8 +344,7 @@ export class ReplyMeter {
       const said = chunk.usage;
       // A 0, a null or a text says nothing was counted, and replaces no count.
       for (const [field, part] of USAGE_COUNTS) {
-        const within = said[field];
-        const n = count(part === undefined ? within : isObj(within) ? within[part] : 0);
+        const n = part === undefined ? count(said[field]) : within(said, field, part);
         if (n > 0) this.reported[field] = part === undefined ? n : { ...(this.reported[field] as Obj | undefined), [part]: n };
       }
       // Whether the prompt is known yet or comes later: what the output is follows from all reports together.
@@ -412,14 +416,17 @@ export class ReplyMeter {
     // What came in before a reply broke off.
     this.lastEvent();
     if (this.parts.length > 0) try { this.reply(); } catch { /* counted by its length */ }
-    const noPrompt = count(this.reported.prompt_tokens) === 0;
-    const said = readChatUsage(noPrompt ? { ...this.reported, prompt_tokens: this.promptEstimate(sent) } : this.reported);
-    const base = said ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, reasoningTokens: 0 };
+    // An estimate takes the place of a count that is missing, and then all of it is read as one report.
+    const usage = { ...this.reported };
+    const noPrompt = count(usage.prompt_tokens) === 0;
+    if (noPrompt) usage.prompt_tokens = this.promptEstimate(sent);
+    const output = outputOf(usage);
     // Reports that come to no output counted none of the text.
-    const uncounted = estimateTokens(this.chars - (base.outputTokens > 0 ? this.counted : 0));
-    if (said !== null && !noPrompt && uncounted === 0) return said;
+    const uncounted = estimateTokens(this.chars - (output > 0 ? this.counted : 0));
+    if (uncounted > 0) usage.completion_tokens = output + uncounted;
+    const read = readChatUsage(usage) ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, reasoningTokens: 0, reportedCost: null, estimated: true };
     // An amount reported part way is not what the whole reply cost.
-    return { ...base, outputTokens: base.outputTokens + uncounted, reportedCost: null, estimated: true };
+    return noPrompt || uncounted > 0 ? { ...read, reportedCost: null, estimated: true } : read;
   }
 
   /** The prompt by its length. Where a total was reported, no more than that leaves beside the output, so the two come to it. */

@@ -253,24 +253,28 @@ export function isOpenAIModel(model: string): boolean {
 }
 
 /**
- * Backends that refused `stream_options`, by URL. A stream from one of them is metered from what
- * its chunks say, or estimated.
+ * Models that refused `stream_options`, each with its backend's URL: a gateway has models that take
+ * the field beside one that does not. A stream from one of these is metered from what its chunks say,
+ * or estimated. The client writes the names, so the set has an end; a model past it is asked each time.
  */
 const WITHOUT_STREAM_OPTIONS = new Set<string>();
+const MOST_REMEMBERED = 1000;
+const LONGEST_REMEMBERED = 500;
 
 /**
  * Sends a request dario added `stream_options` to, and once more without it when the backend
  * refuses the field. It refuses before it generates, so nothing is paid for twice.
  */
-export async function sendAskingForUsage(target: string, asking: boolean, signal: AbortSignal, send: (ask: boolean) => Promise<Response>): Promise<{ upstream: Response; asked: boolean }> {
-  const ask = asking && !WITHOUT_STREAM_OPTIONS.has(target);
+export async function sendAskingForUsage(target: string, model: string, asking: boolean, signal: AbortSignal, send: (ask: boolean) => Promise<Response>): Promise<{ upstream: Response; asked: boolean }> {
+  const pair = `${target} ${model}`;
+  const ask = asking && !WITHOUT_STREAM_OPTIONS.has(pair);
   const upstream = await send(ask);
   if (!ask || (upstream.status !== 400 && upstream.status !== 422)) return { upstream, asked: ask };
   const said = await textUntil(signal, upstream);
   if (said.includes('stream_options')) {
     const again = await send(false);
-    // Only a backend that takes the request without the field was refusing the field.
-    if (again.ok) WITHOUT_STREAM_OPTIONS.add(target);
+    // Only a model that takes the request without the field was refusing the field.
+    if (again.ok && pair.length <= LONGEST_REMEMBERED && WITHOUT_STREAM_OPTIONS.size < MOST_REMEMBERED) WITHOUT_STREAM_OPTIONS.add(pair);
     return { upstream: again, asked: false };
   }
   return { upstream: new Response(said, { status: upstream.status, headers: upstream.headers }), asked: ask };
@@ -354,7 +358,7 @@ export async function forwardToOpenAI(
     if (verbose) {
       console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
-    const { upstream, asked } = await sendAskingForUsage(target, withUsage !== null, abort.signal, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
+    const { upstream, asked } = await sendAskingForUsage(target, String(sent.model), withUsage !== null, abort.signal, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
       method: 'POST',
       headers,
       body: body.length > 0 ? new Uint8Array(ask ? withUsage! : body) : undefined,
@@ -427,6 +431,6 @@ export async function forwardToOpenAI(
   } finally {
     timeout.clear();
     res.removeListener('close', onClientClose);
-    onDone?.(outcomeOf(backend, sent, meter, clientGone || timeout.fired, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
+    onDone?.(outcomeOf(backend, sent, meter, abort.signal.aborted, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }
