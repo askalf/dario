@@ -402,7 +402,7 @@ export async function forwardMessagesToBackend(
   res: ServerResponse,
   chat: ChatTranslation,
   backend: BackendCredentials,
-  opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean; onDone?: (outcome: BackendOutcome) => void },
+  opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean; onDone?: (outcome: BackendOutcome) => void; toTheEnd?: boolean },
 ): Promise<void> {
   const streaming = chat.body.stream === true;
   const headers = { ...opts.headers, ...notSentHeader(chat.notSent) };
@@ -416,18 +416,18 @@ export async function forwardMessagesToBackend(
 
   const abort = new AbortController();
   const deadline = upstreamDeadline(opts.timeoutMs, () => abort.abort());
-  // As in forwardToOpenAI: a client that leaves stops a generation the backend bills for.
+  // dario builds the whole reply itself here, so there is no chunk to keep from the client.
+  const meter = new ReplyMeter(false);
+  // As in forwardToOpenAI: a client that leaves stops a generation the backend bills for, or has it read to its end for the count.
   let clientGone = false;
   const onClose = (): void => {
     if (res.writableEnded) return;
     clientGone = true;
-    abort.abort();
+    if (opts.toTheEnd !== true || !meter.billed(true)) abort.abort();
   };
   res.on('close', onClose);
   if (res.destroyed) onClose();
 
-  // dario builds the whole reply itself here, so there is no chunk to keep from the client.
-  const meter = new ReplyMeter(false);
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
@@ -437,7 +437,7 @@ export async function forwardMessagesToBackend(
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
     let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
-    const send = async (): Promise<Response> => (await sendAskingForUsage(target, streaming, (ask) => meter.send(abort.signal, () => fetch(target, {
+    const send = async (): Promise<Response> => (await sendAskingForUsage(target, streaming, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
       body: JSON.stringify({ ...chat.body, ...(ask ? { stream_options: { include_usage: true } } : {}), ...(reasoningOff ? { reasoning_effort: 'none' } : {}) }),
@@ -468,6 +468,7 @@ export async function forwardMessagesToBackend(
     let lastWrite = Date.now();
     const deliver = (events: MessagesEvent[]): void => {
       if (!streaming) { message.push(events); return; }
+      if (clientGone) return;
       if (events.length === 0 && (!res.headersSent || Date.now() - lastWrite < PING_AFTER_MS)) return;
       if (!res.headersSent) res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
       res.write(events.length > 0 ? events.map(formatResponsesAnthropicSSE).join('') : 'event: ping\ndata: {"type":"ping"}\n\n');
@@ -488,7 +489,7 @@ export async function forwardMessagesToBackend(
       for await (const bytes of upstream.body) {
         deadline.touch();
         read(meter.events(bytes));
-        if (complete || reader.failure !== null) break;
+        if (complete || (reader.failure !== null && opts.toTheEnd !== true)) break;
       }
       if (!complete && reader.failure === null) read([meter.lastEvent()]);
     } else {

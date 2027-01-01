@@ -138,8 +138,8 @@ const TOKEN_FIELDS = new Set([
   'reasoning_effort', 'reasoning', 'reasoning_format', 'include_reasoning', 'thinking', 'think', 'verbosity', 'user', 'metadata', 'store', 'usage',
   'prompt_cache_key', 'safety_identifier', 'cache_prompt', 'keep_alive', 'options', 'service_tier',
 ]);
-/** Tools that cost their tokens: the client runs them, or a server of the client's. */
-const TOKEN_TOOLS = new Set<unknown>(['function', 'custom', 'mcp']);
+/** Tools that cost their tokens and no more: the client runs them. */
+const TOKEN_TOOLS = new Set<unknown>(['function', 'custom']);
 const TOKEN_TIERS = new Set<unknown>(['auto', 'default', 'flex']);
 
 /** Where a message or a tool holds others that may carry a cache mark of their own. A tool's parameters are the client's and are left alone. */
@@ -214,22 +214,28 @@ export function askForUsage(sent: Obj): Buffer | null {
 /** A tool call's arguments as text: most servers send a string, some the object itself. */
 export const argumentsText = (args: unknown): string => (typeof args === 'string' ? args : args == null ? '' : JSON.stringify(args));
 
-/** What in a choice is no text the model wrote: what things are, and bytes. `reasoning_details` says again what `reasoning` did. */
-const NOT_TEXT = new Set(['role', 'id', 'type', 'index', 'tool_call_id', 'reasoning_details', 'signature', 'thought_signature', 'encrypted_content', 'extra_content', 'data', 'b64_json']);
+/** What in a choice is no text the model wrote: what things are, bytes, and a provider's own copy of the rest. */
+const NOT_TEXT = new Set(['role', 'id', 'type', 'index', 'tool_call_id', 'signature', 'thought_signature', 'encrypted_content', 'extra_content', 'provider_specific_fields', 'data', 'b64_json']);
+/** Where servers put the reasoning they show. Some put the same in two or three of these. */
+const REASONING = new Set(['reasoning_content', 'reasoning', 'thinking', 'thinking_blocks', 'reasoning_details']);
 
 /** The characters of all else, in whatever form a server sends it: text, reasoning, a call to a tool of any kind. */
 function textChars(value: unknown): number {
-  if (typeof value === 'string') return value.startsWith('data:') ? 0 : value.length;
+  if (typeof value === 'string') return value.length;
   if (Array.isArray(value)) return value.reduce<number>((n, v) => n + textChars(v), 0);
   if (!isObj(value)) return 0;
-  return Object.entries(value).reduce((n, [field, v]) => (NOT_TEXT.has(field) ? n : n + (field === 'arguments' || field === 'input' ? argumentsText(v).length : textChars(v))), 0);
+  return Object.entries(value).reduce((n, [field, v]) => {
+    if (NOT_TEXT.has(field) || (field === 'url' && typeof v === 'string' && v.startsWith('data:'))) return n;
+    return n + (field === 'arguments' || field === 'input' ? argumentsText(v).length : textChars(v));
+  }, 0);
 }
 
 /** The characters one choice carries. */
 function choiceChars(choice: Obj): number {
-  const { reasoning, ...part } = isObj(choice.message) ? choice.message : isObj(choice.delta) ? choice.delta : {};
-  // Some servers send the reasoning under both names.
-  return textChars(part) + (part.reasoning_content == null ? textChars(reasoning) : 0);
+  const part = isObj(choice.message) ? choice.message : isObj(choice.delta) ? choice.delta : {};
+  const fields = Object.entries(part);
+  return textChars(Object.fromEntries(fields.filter(([f]) => !REASONING.has(f))))
+    + fields.reduce((most, [f, v]) => (REASONING.has(f) ? Math.max(most, textChars(v)) : most), 0);
 }
 
 /** The counts of a `usage` block that are read. */
@@ -274,11 +280,15 @@ export class ReplyMeter {
    */
   constructor(public hideUsage: boolean) {}
 
-  /** Sends the request, or sends it again, and keeps what the backend says to it before its answer is read. */
-  async send(signal: AbortSignal, request: () => Promise<Response>): Promise<Response> {
-    if (!signal.aborted) this.taken = null;
+  /**
+   * Sends the request, or sends it again, and keeps what the backend says to it before its answer is
+   * read. A refusal nobody is there to read ends the request.
+   */
+  async send(abort: AbortController, clientGone: () => boolean, request: () => Promise<Response>): Promise<Response> {
+    if (!abort.signal.aborted) this.taken = null;
     const reply = await request();
     this.taken = reply.ok;
+    if (!reply.ok && clientGone()) abort.abort();
     return reply;
   }
 

@@ -284,6 +284,9 @@ export async function sendAskingForUsage(target: string, asking: boolean, send: 
  * With `onDone` the request is metered: a stream that does not ask for its
  * usage is sent with `stream_options.include_usage`, and the chunk that adds
  * is kept from the client. Nothing else of the reply changes.
+ *
+ * `toTheEnd` is for a key with a budget: what an answer cost is known at its end,
+ * and a client that hangs up just before would have it for the price of the prompt.
  */
 export async function forwardToOpenAI(
   req: IncomingMessage,
@@ -297,6 +300,7 @@ export async function forwardToOpenAI(
   subscription: boolean = false,
   extraHeaders: Record<string, string> = {},
   onDone?: (outcome: BackendOutcome) => void,
+  toTheEnd = false,
 ): Promise<void> {
   const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const clientBeta = req.headers['anthropic-beta'];
@@ -326,13 +330,15 @@ export async function forwardToOpenAI(
   // Caps the wait until headers, then the gap between chunks of a 2xx body.
   const timeout = upstreamDeadline(upstreamTimeoutMs, () => abort.abort());
   // A client that leaves stops the generation, as on the Claude and ChatGPT routes: nobody
-  // reads the rest, and this backend bills for it. It may have left before this point, and
-  // then no 'close' is coming.
+  // reads the rest, and this backend bills for it. With `toTheEnd` the answer is read to its
+  // end all the same, once the backend has the request. The client may have left before this
+  // point, and then no 'close' is coming.
+  const meter = new ReplyMeter(false);
   let clientGone = false;
   const onClientClose = (): void => {
     if (res.writableEnded) return;
     clientGone = true;
-    abort.abort();
+    if (!toTheEnd || !meter.billed(true)) abort.abort();
   };
   res.on('close', onClientClose);
   if (res.destroyed) onClientClose();
@@ -340,7 +346,6 @@ export async function forwardToOpenAI(
   // The route that meters has parsed this body to pick the backend.
   const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
   const withUsage = askForUsage(sent);
-  const meter = new ReplyMeter(false);
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
@@ -349,7 +354,7 @@ export async function forwardToOpenAI(
     if (verbose) {
       console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
-    const { upstream, asked } = await sendAskingForUsage(target, withUsage !== null, (ask) => meter.send(abort.signal, () => fetch(target, {
+    const { upstream, asked } = await sendAskingForUsage(target, withUsage !== null, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
       method: 'POST',
       headers,
       body: body.length > 0 ? new Uint8Array(ask ? withUsage! : body) : undefined,
@@ -393,12 +398,12 @@ export async function forwardToOpenAI(
           let bytes: Buffer = Buffer.from(value);
           if (metered && sse) bytes = meter.stream(bytes);
           else if (metered) meter.part(bytes);
-          if (clientGone) break;
-          if (bytes.length > 0) res.write(bytes);
+          if (clientGone && !toTheEnd) break;
+          if (bytes.length > 0 && !clientGone) res.write(bytes);
         }
         if (metered && sse) {
           const rest = meter.streamEnd();
-          if (rest.length > 0) res.write(rest);
+          if (rest.length > 0 && !clientGone) res.write(rest);
         }
       } finally {
         reader.releaseLock();

@@ -216,7 +216,7 @@ await check('what a reply reports part of is estimated for the rest', () => {
   old.see({ choices: [{ message: { content: null, function_call: { name: 'read', arguments: 'z'.repeat(396) } } }] });
   assert.equal(old.used(sent).outputTokens, 100, 'a call in the form from before tool_calls');
   const args = { file: 'a', content: 'z'.repeat(4000) };
-  for (const say of [{ content: null, tool_calls: [{ id: 'x'.repeat(80), type: 'custom', custom: { name: 'patch', input: 'z'.repeat(4000) } }] }, { tool_calls: [{ type: 'new', new: { text: 'z'.repeat(4000) } }] }, { thinking: 'z'.repeat(4000) }, { tool_calls: [{ function: { name: 'Write', arguments: args } }] }, { function_call: { name: 'Write', arguments: args } }]) {
+  for (const say of [{ content: `data:image/png;base64,${'z'.repeat(4000)}` }, { reasoning_content: 'z'.repeat(4000), thinking_blocks: [{ type: 'thinking', thinking: 'z'.repeat(4000), signature: 'z'.repeat(900) }], provider_specific_fields: { x: 'z'.repeat(4000) } }, { reasoning_details: [{ text: 'z'.repeat(4000) }] }, { content: null, tool_calls: [{ id: 'x'.repeat(80), type: 'custom', custom: { name: 'patch', input: 'z'.repeat(4000) } }] }, { tool_calls: [{ type: 'new', new: { text: 'z'.repeat(4000) } }] }, { thinking: 'z'.repeat(4000) }, { tool_calls: [{ function: { name: 'Write', arguments: args } }] }, { function_call: { name: 'Write', arguments: args } }]) {
     const object = new ReplyMeter(false);
     object.see({ choices: [{ message: say }] });
     const { outputTokens } = object.used(sent);
@@ -239,11 +239,11 @@ await check('an event too long to hold back goes on in pieces, and is counted', 
 });
 
 await check('with a budget in dollars only what a price per token covers goes out', () => {
-  const own = [{ type: 'function', function: { name: 'f' } }, { type: 'custom', custom: { name: 'g' } }, { type: 'mcp' }];
+  const own = [{ type: 'function', function: { name: 'f' } }, { type: 'custom', custom: { name: 'g' } }];
   const plain = { model: 'm', messages: [], stream: true, tools: own, tool_choice: { type: 'function', function: { name: 'f' } }, service_tier: 'flex', models: null };
   assert.deepEqual(atTokenPrice(at(LOCAL), plain), { sent: plain, left: [] });
-  const more = { model: 'm', tools: [...own, { type: 'web_search' }, 'odd'], tool_choice: { type: 'web_search' }, service_tier: 'priority', web_search_options: {} };
-  assert.deepEqual(atTokenPrice(at(LOCAL), more), { sent: { model: 'm', tools: own }, left: ['service_tier', 'web_search_options', 'tools.web_search', 'tools.?'] });
+  const more = { model: 'm', tools: [...own, { type: 'web_search' }, { type: 'mcp' }, 'odd'], tool_choice: { type: 'web_search' }, service_tier: 'priority', web_search_options: {} };
+  assert.deepEqual(atTokenPrice(at(LOCAL), more), { sent: { model: 'm', tools: own }, left: ['service_tier', 'web_search_options', 'tools.web_search', 'tools.mcp', 'tools.?'] });
   assert.equal(more.tools.length, 5, 'the request itself is not changed');
   const mark = { type: 'ephemeral', ttl: '1h' };
   const cached = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x', cache_control: mark }] }, { role: 'user', content: 'y', cache_control: mark }, { role: 'assistant', tool_calls: [{ id: 'a', cache_control: mark, function: { name: 'f', cache_control: mark } }] }], tools: [{ ...own[0], cache_control: mark }, { type: 'function', function: { name: 'g', cache_control: mark, parameters: { properties: { cache_control: { type: 'string' } } } } }], prompt_cache_retention: '24h' };
@@ -391,7 +391,17 @@ await serve('marked', (body, res) => {
   setTimeout(() => res.end(said.subarray(2)), 20);
 }, PRICE);
 await serve('garbled', (_, res) => { sse(res); res.end(`data: ${'x'.repeat(4000)}\n\n`); }, PRICE);
-await serve('mute', (_, res) => { held.push(res); }, PRICE);
+// Answers when it is told to, in two pieces.
+await serve('mute', (body, res) => {
+  const say = () => {
+    const [first, rest] = body.stream ? [TEXT[0], [...TEXT.slice(1), USAGE, DONE].join('')] : [JSON.stringify(reply).slice(0, 20), JSON.stringify(reply).slice(20)];
+    if (body.stream) sse(res); else res.writeHead(200, { 'content-type': 'application/json' });
+    res.write(first);
+    setTimeout(() => res.end(rest), 30);
+  };
+  res.on('close', () => { res.left = true; });
+  held.push(Object.assign(res, { say }));
+}, PRICE);
 await saveBackend({ provider: 'openai', name: 'down', apiKey: 'k', baseUrl: `http://127.0.0.1:${await freePort()}/v1`, prices: PRICE });
 // Says no at once, and never ends saying why.
 await serve('stalls', (body, res) => { res.writeHead(body.max_tokens === 400 ? 400 : 429, { 'content-type': 'application/json' }); res.write('{"error":{"message":"stream_options'); held.push(res); }, PRICE);
@@ -497,6 +507,8 @@ try {
         req.on('error', reject);
         req.end(JSON.stringify({ model: 'hang:m', stream: true, max_tokens: 99, messages }));
       });
+      await new Promise((r) => setTimeout(r, 50));
+      for (const res of held.splice(0)) res.destroy();
       assert((await usedBy('four', want)).usedTokens >= want, path);
     }
   });
@@ -518,18 +530,26 @@ try {
         assert(atLeast === 0 ? input + output + cost === 0 : input > 0 && input + output >= atLeast && cost > 0, `${where}: ${what}: ${input} in, ${output} out, $${cost}`);
       };
       const timesOut = (body) => post('taken', { stream, max_tokens: 9, ...body }, path, impatient);
-      const leaves = async (body) => {
+      const leaves = async (body, key = 'taken', then = () => {}) => {
         held.length = 0;
         const leave = new AbortController();
-        const gone = fetch(`${base}${path}`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', authorization: `Bearer ${keys.taken}` }, body: JSON.stringify({ stream, max_tokens: 9, messages: long, ...body }) }).then((r) => r.text()).catch(() => {});
+        const gone = fetch(`${base}${path}`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', authorization: `Bearer ${keys[key]}` }, body: JSON.stringify({ stream, max_tokens: 9, messages: long, ...body }) }).then((r) => r.text()).catch(() => {});
         for (let n = 0; n < 100 && held.length === 0; n++) await new Promise((r) => setTimeout(r, 25));
         await new Promise((r) => setTimeout(r, 50));
         leave.abort();
         await gone;
+        await new Promise((r) => setTimeout(r, 50));
+        then();
       };
       if (stream) await spends('an answer nobody can read', 1000, () => post('taken', { model: 'garbled:m', stream, max_tokens: 9 }, path));
       await spends('broke off inside its answer', 1000, () => post('taken', { model: 'half:m', stream, max_tokens: 9 }, path).catch(() => {}));
-      await spends('no answer before the client left', 1000, () => leaves({ model: 'mute:m' }));
+      await spends('the client left, and the answer came', 10, () => leaves({ model: 'mute:m' }, 'taken', () => { assert(!held[0].left, 'it is read to its end'); held[0].say(); }));
+      const { in_tokens: input, out_tokens: output, cost_usd: cost, status, tokens_estimated: guessed } = (await filed()).at(-1);
+      assert.deepEqual([input, output, cost, status, guessed ?? false], [7, 3, 0.037, 499, false], `${where}: what the backend says it was`);
+      await spends('the client left, and a refusal came that stalls', 0, () => leaves({ model: 'mute:m' }, 'taken', () => { held[0].writeHead(429, { 'content-type': 'application/json' }); held[0].write('{'); }));
+      await leaves({ model: 'mute:m' }, 'plain');
+      for (let n = 0; n < 50 && !held[0].left; n++) await new Promise((r) => setTimeout(r, 20));
+      assert(held[0].left, `${where}: without a budget a client that leaves stops it`);
       await spends('no answer in time', 1000, () => timesOut({ model: 'mute:m', messages: long }));
       for (const status of [400, 429]) {
         await spends(`a ${status} that stalls, and the client left`, 0, () => leaves({ model: 'stalls:m', max_tokens: status }));

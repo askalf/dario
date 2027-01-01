@@ -5675,7 +5675,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           await forwardToOpenAI(
             req, res, priced.sent ? Buffer.from(JSON.stringify(priced.sent)) : chatBody, backend, corsOrigin,
             { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...notSentHeader(priced.left), ...headers },
-            upstreamTimeoutMs, verbose, false, {}, reportBackend(reqNo),
+            upstreamTimeoutMs, verbose, false, {}, reportBackend(reqNo), keyBudgetCap !== null,
           );
         },
       };
@@ -6847,7 +6847,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               await forwardMessagesToBackend(res, chat, openaiBackend, {
                 thinking: thinking === 'enabled' || thinking === 'adaptive',
                 headers: { 'Access-Control-Allow-Origin': corsOrigin, ...SECURITY_HEADERS, ...keyBudgetHeaders },
-                timeoutMs: upstreamTimeoutMs, verbose, onDone: reportBackend(reqNo),
+                timeoutMs: upstreamTimeoutMs, verbose, onDone: reportBackend(reqNo), toTheEnd: keyBudgetCap !== null,
               });
               return;
             }
