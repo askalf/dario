@@ -1314,9 +1314,12 @@ export function sentChars(body: unknown): number {
     chars += 2 + Math.max(0, fields.length - 1);
     for (const [key, value] of fields) {
       chars += JSON.stringify(key).length + 1;
-      const attached = typeof value === 'string' && (key === 'data' ? 'format' in v || ('type' in v && v.type === 'base64')
-        : (key === 'image_url' || key === 'url' || key === 'file_data') && value.startsWith('data:'));
-      add(attached ? '' : value);
+      const attached = (key === 'image_url' || key === 'url' || key === 'file_data') && typeof value === 'string' && value.startsWith('data:');
+      // A content part that is sound, or a picture or file in base64, by its whole shape: a tool's schema may have any of these names.
+      const type = 'type' in v ? v.type : undefined;
+      const holds = (key === 'input_audio' && type === key) || (key === 'source' && (type === 'image' || type === 'document'));
+      const bare = holds && typeof value === 'object' && value !== null && 'data' in value && typeof value.data === 'string';
+      add(attached ? '' : bare ? { ...value, data: '' } : value);
     }
   }
   return chars;

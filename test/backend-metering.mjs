@@ -265,6 +265,29 @@ await check('what a reply reports part of is estimated for the rest', () => {
     orders++;
   }
   assert(orders > 18_000, `${orders} orders`);
+  // The same with estimates that are off, as they are: what was reported is booked as it was, and a total is the sum.
+  let seed = 11;
+  const upTo = (n) => {   // mulberry32: the same replies in every run
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  for (let n = 0; n < 50_000; n++) {
+    const [cached, written, reasoning] = [300, 100, 900].map((most) => (upTo(3) ? 1 + upTo(most) : 0));
+    const [prompt, completion] = [cached + written + 1 + upTo(600), reasoning + 1 + upTo(300)];
+    const all = [['prompt_tokens', prompt], ['completion_tokens', completion], ['total_tokens', prompt + completion], ['cached_tokens', cached, 'prompt_tokens_details'], ['cache_write_tokens', written, 'prompt_tokens_details'], ['reasoning_tokens', reasoning, 'completion_tokens_details']];
+    const some = all.filter(([, count]) => count > 0 && upTo(3));
+    for (let i = some.length - 1; i > 0; i--) { const j = upTo(i + 1); [some[i], some[j]] = [some[j], some[i]]; }
+    const m = new ReplyMeter(false);
+    m.see(say(upTo(4000)));
+    for (let i = 0; i < some.length;) { const size = 1 + upTo(6); m.see({ choices: [], usage: report(some.slice(i, i + size)) }); i += size; }
+    const got = m.used({ text: 'x'.repeat(upTo(4000)) });
+    const sent = got.inputTokens + got.cacheReadTokens + got.cacheCreateTokens;
+    const booked = { prompt_tokens: sent, completion_tokens: got.outputTokens, total_tokens: sent + got.outputTokens, cached_tokens: got.cacheReadTokens, cache_write_tokens: got.cacheCreateTokens, reasoning_tokens: got.reasoningTokens };
+    assert(got.inputTokens >= 0 && some.every(([name, count]) => booked[name] === count), `${JSON.stringify(some)}: ${JSON.stringify(booked)}`);
+  }
+  assert.deepEqual(read(say(4, { usage: { completion_tokens: 1 } }), say(3996), { choices: [], usage: { total_tokens: 1007 } }), [7, 1000, true], 'a completion count from part way leaves the rest of the total to the text');
   // An estimate is never less than what was reported of it, and reasoning that is shown is not counted twice.
   const parts = (usage, n) => { const m = new ReplyMeter(false); m.see(say(n)); m.see({ choices: [], usage }); const u = m.used(sent); return [u.inputTokens, u.cacheReadTokens, u.outputTokens, u.reasoningTokens]; };
   assert.deepEqual(parts({ prompt_tokens: 7, completion_tokens_details: { reasoning_tokens: 1000 } }, 4), [7, 0, 1000, 1000]);
