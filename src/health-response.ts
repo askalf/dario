@@ -47,7 +47,7 @@ export interface HealthStatusLike {
    * #1224), which is why the caller, not this function, resolves presence.
    */
   codexServes?: boolean;
-  /** API-key backends are saved and no Claude seat is loaded: they serve, and OAuth state says nothing about them. */
+  /** API-key backends can be reached and no Claude seat is loaded: they serve, and OAuth state says nothing about them. */
   backendServes?: boolean;
   expiresIn?: string;
   refreshFailures?: number;

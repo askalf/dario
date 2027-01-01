@@ -468,7 +468,7 @@ export function oauthCheckRow(input: {
   legacyCanRefresh: boolean;
   poolHealthy: number;
   poolTotal: number;
-  /** What answers without a Claude login: ChatGPT seats and saved API-key backends. */
+  /** What answers without a Claude login: answersWithoutClaude(). */
   others?: readonly string[];
 }): Check {
   const { legacyStatus, legacyCanRefresh, poolHealthy, poolTotal, others = [] } = input;
@@ -1120,13 +1120,8 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
           poolHealthy = loaded.filter((a) => a.expiresAt > now).length;
         }
       } catch { /* pool unreadable — oauthCheckRow falls back to the legacy verdict */ }
-      const others: string[] = [];
-      try {
-        const { listCodexAccountAliases } = await import('./codex-accounts.js');
-        const { listCompatBackends } = await import('./openai-backend.js');
-        if ((await listCodexAccountAliases()).length > 0) others.push('your ChatGPT plan');
-        others.push(...(await listCompatBackends()).map((b) => `\`${b.name}\``));
-      } catch { /* unreadable: the row says what it says without them */ }
+      // Unreadable: the row says what it says without them.
+      const others = await import('./answers.js').then((m) => m.answersWithoutClaude()).catch(() => []);
       checks.push(oauthCheckRow({ legacyStatus: s.status, legacyCanRefresh: !!s.canRefresh, poolHealthy, poolTotal, others }));
     } else {
       checks.push({ status: 'ok', label: 'OAuth', detail: `${s.status} (expires in ${s.expiresIn})` });
