@@ -1,0 +1,234 @@
+#!/usr/bin/env node
+// Several saved API-key backends at once: which one a model name reaches, and that no request, prompt
+// or key goes to a backend the request did not name.
+//
+// The first half asks the selection functions directly. The second runs the real proxy in front of two
+// loopback servers with different keys and the same model ids: each must see only its own requests,
+// with its own key, and a refused request must reach neither.
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { freePort } from './helpers/free-port.mjs';
+import { isolateProxyEnv } from './helpers/offline-proxy.mjs';
+
+isolateProxyEnv();
+const home = await mkdtemp(join(tmpdir(), 'dario-many-backends-'));
+process.env.HOME = home;
+process.env.USERPROFILE = home;
+process.env.DARIO_LEDGER_PATH = join(home, 'ledger.json');
+process.env.DARIO_CODEX_USAGE_POLL_MS = '0';
+process.env.DARIO_IGNORE_CC_CREDENTIALS = '1';
+process.env.DARIO_NO_BUN = '1';
+
+let pass = 0;
+const check = async (label, fn) => { await fn(); console.log(`  OK ${label}`); pass++; };
+
+const { backendForPrefix, backendForBareModel, apiKeyRung, parseProviderPrefix, saveBackend, removeBackend } = await import('../dist/openai-backend.js');
+const { failoverReadiness } = await import('../dist/doctor-core.js');
+const { startProxy } = await import('../dist/proxy.js');
+
+const b = (name, baseUrl = `https://${name.toLowerCase()}.example.invalid/v1`) => ({ provider: 'openai', name, apiKey: `key-${name}`, baseUrl });
+const OPENAI = 'https://api.openai.com/v1';
+const name = (found) => found?.name ?? null;
+
+await check('one saved backend takes every compatible prefix and every bare name, as before', () => {
+  const saved = [b('desk')];
+  for (const prefix of ['desk', 'openai', 'groq', 'openrouter', 'minimax', 'compat', 'local']) assert.equal(name(backendForPrefix(prefix, saved)), 'desk', prefix);
+  assert.equal(name(backendForBareModel('gpt-4o', saved)), 'desk');
+  assert.equal(name(backendForBareModel('llama3:8b', saved)), 'desk');
+});
+
+await check('with several, a prefix reaches the backend of that name and no other', () => {
+  const saved = [b('desk'), b('openai', OPENAI), b('Groq')];
+  assert.equal(name(backendForPrefix('desk', saved)), 'desk');
+  assert.equal(name(backendForPrefix('DESK', saved)), 'desk');
+  assert.equal(name(backendForPrefix('groq', saved)), 'Groq');
+  for (const prefix of ['openrouter', 'minimax', 'compat', 'local']) assert.equal(backendForPrefix(prefix, saved), null, prefix);
+  assert.equal(name(backendForPrefix('local', [...saved, b('local')])), 'local', 'a backend saved as `local` is reached by that name');
+});
+
+await check('a provider is found under a region name or its own URL, and its name decides before its URL', () => {
+  assert.equal(name(backendForPrefix('minimax', [b('desk'), b('minimax-cn', 'https://api.minimax.cn/v1')])), 'minimax-cn');
+  assert.equal(name(backendForPrefix('openai', [b('desk'), b('work', `${OPENAI}/`)])), 'work');
+  // `dario backend add groq` without --base-url saves OpenAI's URL: that is no OpenAI backend.
+  assert.equal(backendForPrefix('openai', [b('desk'), b('groq', OPENAI)]), null);
+});
+
+await check('two that fit are no answer', () => {
+  assert.equal(backendForPrefix('openai', [b('work', OPENAI), b('personal', OPENAI)]), null);
+  assert.equal(name(backendForPrefix('work', [b('work', OPENAI), b('personal', OPENAI)])), 'work');
+  assert.equal(backendForPrefix('desk', [b('desk'), b('Desk'), b('openai', OPENAI)]), null);
+});
+
+await check('with several, only OpenAI\'s own names go without a prefix, and only to OpenAI', () => {
+  const saved = [b('desk'), b('openai', OPENAI)];
+  assert.equal(name(backendForBareModel('gpt-4o', saved)), 'openai');
+  assert.equal(backendForBareModel('private-model', saved), null);
+  assert.equal(backendForBareModel('gpt-4o', [b('desk'), b('groq')]), null);
+});
+
+await check('a saved name is a prefix, dario\'s own prefixes stay its own, and a tagged model id is no prefix', () => {
+  const saved = [b('desk'), b('claude'), b('grok'), b('credits')];
+  assert.deepEqual(parseProviderPrefix('desk:qwen:latest', saved), { provider: 'openai', model: 'qwen:latest' });
+  assert.equal(parseProviderPrefix('desk:qwen:latest'), null, 'unsaved, it is a model name');
+  assert.equal(parseProviderPrefix('claude:opus', saved).provider, 'claude');
+  assert.equal(parseProviderPrefix('grok:grok-4', saved), null);
+  assert.equal(parseProviderPrefix('credits:opus', saved), null);
+  assert.equal(parseProviderPrefix('llama3:8b', saved), null);
+  assert.equal(parseProviderPrefix('__proto__:x', saved), null);
+});
+
+await check('the API-key rung of a chain is the first entry that settles on a backend the key allows', () => {
+  const two = [b('desk'), b('groq')];
+  assert.deepEqual(apiKeyRung(['gpt-5.6-sol', 'credits:opus', 'groq:llama-3.3'], two), { backend: two[1], model: 'llama-3.3' });
+  assert.equal(apiKeyRung(['gpt-5.6-sol'], two), null, 'an entry that names no backend is no rung');
+  assert.equal(apiKeyRung(['groq:llama-3.3'], two, (m) => m === 'qwen'), null);
+  assert.deepEqual(apiKeyRung(['groq:llama-3.3', 'desk:qwen'], two, (m) => m === 'qwen'), { backend: two[0], model: 'qwen' });
+  const one = [b('stub')];
+  assert.deepEqual(apiKeyRung(['gpt-4.1', 'gpt-4o-mini'], one), { backend: one[0], model: 'gpt-4.1' }, 'one backend: the first entry, as before');
+  const verdict = failoverReadiness({ chain: ['gpt-5.6-sol', 'groq:llama-3.3'], codexAccounts: 0, backends: ['groq'], backendModel: 'llama-3.3' });
+  assert.match(verdict.detail, /groq as llama-3\.3/);
+});
+
+// ── the real proxy ──
+const seen = { desk: [], paid: [] };
+const servers = [];
+let failNext = null;
+const fixture = async (label) => {
+  const port = await freePort();
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (d) => { raw += d; });
+    req.on('end', () => {
+      seen[label].push({ url: req.url, auth: req.headers.authorization, body: JSON.parse(raw) });
+      if (failNext === label) { res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":{"message":"down"}}'); return; }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_${label}","function":{"name":"f","arguments":"{}"}}]}}]}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  await new Promise((r) => server.listen(port, '127.0.0.1', r));
+  servers.push(server);
+  return `http://127.0.0.1:${port}/v1`;
+};
+const deskUrl = await fixture('desk');
+const paidUrl = await fixture('paid');
+const proxies = [];
+const start = async (opts = {}) => {
+  const port = await freePort();
+  proxies.push(await startProxy({ port, host: '127.0.0.1', noClaudeAuth: true, noLiveCapture: true, ...opts }));
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 100; i++) {
+    try { await fetch(`${base}/health`); return base; } catch { await new Promise((r) => setTimeout(r, 20)); }
+  }
+  throw new Error('proxy failed to listen');
+};
+const messages = [{ role: 'user', content: 'hi' }];
+const ask = async (base, model, extra = {}) => {
+  const res = await fetch(`${base}/v1/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, messages, ...extra }),
+  });
+  return { status: res.status, rejection: res.headers.get('x-dario-upstream-rejection'), text: await res.text() };
+};
+const counts = () => [seen.desk.length, seen.paid.length];
+
+try {
+  await saveBackend({ provider: 'openai', name: 'desk', apiKey: 'desk-key', baseUrl: deskUrl });
+  await saveBackend({ provider: 'openai', name: 'openai', apiKey: 'paid-key', baseUrl: paidUrl });
+  const base = await start({ modelAliases: { quick: 'desk:small' } });
+
+  await check('interleaved requests reach the backend each one names, with that backend\'s key and its own model id', async () => {
+    const asked = ['desk:same-id', 'openai:same-id', 'desk:qwen:latest', 'openai:vendor/model', 'DESK:same-id', 'gpt-4o', 'quick'];
+    const answers = await Promise.all(asked.map((m) => ask(base, m, { stream: true, tools: [{ type: 'function', function: { name: 'f' } }], custom_field: 7 })));
+    assert.deepEqual(answers.map((a) => a.status), asked.map(() => 200));
+    assert.deepEqual(answers.map((a) => /call_(\w+)/.exec(a.text)[1]), ['desk', 'paid', 'desk', 'paid', 'desk', 'paid', 'desk']);
+    assert.deepEqual(seen.desk.map((r) => r.body.model).sort(), ['qwen:latest', 'same-id', 'same-id', 'small']);
+    assert.deepEqual(seen.paid.map((r) => r.body.model).sort(), ['gpt-4o', 'same-id', 'vendor/model']);
+    assert(seen.desk.every((r) => r.auth === 'Bearer desk-key' && r.url === '/v1/chat/completions'));
+    assert(seen.paid.every((r) => r.auth === 'Bearer paid-key' && r.url === '/v1/chat/completions'));
+    assert(seen.desk.concat(seen.paid).every((r) => r.body.custom_field === 7 && r.body.tools.length === 1), 'the other fields go as sent');
+  });
+
+  await check('a request that settles on no backend is refused and reaches neither', async () => {
+    const before = counts();
+    for (const model of ['local:private-model', 'compat:private-model', 'groq:llama-3.3-70b', 'openrouter:x/y']) {
+      const r = await ask(base, model);
+      assert.deepEqual([r.status, r.rejection], [400, 'model_unroutable'], model);
+      const { error } = JSON.parse(r.text);
+      assert.equal(error.code, 'model_not_found');
+      assert(error.message.includes(model) && error.message.includes('"desk:<model>"') && error.message.includes('"openai:<model>"'), error.message);
+      assert(!/desk-key|paid-key/.test(r.text), 'no key in the refusal');
+    }
+    for (const model of ['nosuch:model', 'private-model']) assert.equal((await ask(base, model)).status, 400, model);
+    assert.deepEqual(counts(), before);
+  });
+
+  await check('a backend that fails is not replaced by the other', async () => {
+    failNext = 'desk';
+    const before = counts();
+    assert.equal((await ask(base, 'desk:same-id')).status, 500);
+    failNext = null;
+    assert.deepEqual(counts(), [before[0] + 1, before[1]]);
+  });
+
+  await check('--model=<backend>:<model> sends what names no backend to that one', async () => {
+    const forced = await start({ model: 'desk:forced' });
+    const before = counts();
+    assert.equal((await ask(forced, 'anything')).status, 200);
+    assert.equal(seen.desk.at(-1).body.model, 'forced');
+    assert.equal((await ask(forced, 'openai:vendor/model')).status, 200);
+    assert.equal(seen.paid.at(-1).body.model, 'vendor/model');
+    assert.deepEqual(counts(), [before[0] + 1, before[1] + 1]);
+    const unsettled = await start({ model: 'groq:llama' });
+    assert.equal((await ask(unsettled, 'anything')).status, 400);
+    assert.deepEqual(counts(), [before[0] + 1, before[1] + 1]);
+  });
+
+  await check('with no OpenAI backend among several, a bare gpt name is refused, not sent or turned into Claude', async () => {
+    await removeBackend('openai');
+    await saveBackend({ provider: 'openai', name: 'paid', apiKey: 'paid-key', baseUrl: paidUrl });
+    const none = await start();
+    const before = counts();
+    const r = await ask(none, 'gpt-4o');
+    assert.deepEqual([r.status, r.rejection], [400, 'model_unroutable'], r.text);
+    assert.deepEqual(counts(), before);
+    assert.equal((await ask(none, 'paid:gpt-4o')).status, 200);
+    assert.deepEqual(counts(), [before[0], before[1] + 1]);
+  });
+
+  await check('with one backend left, every compatible prefix reaches it, as before', async () => {
+    await removeBackend('paid');
+    const one = await start();
+    const before = counts();
+    for (const model of ['local:m', 'groq:m', 'openai:m', 'desk:m', 'gpt-4o']) assert.equal((await ask(one, model)).status, 200, model);
+    assert.deepEqual(counts(), [before[0] + 5, before[1]]);
+  });
+
+  await check('the command line says how to reach each backend, and warns about a name dario keeps', async () => {
+    const cli = (...args) => spawnSync(process.execPath, ['dist/cli.js', 'backend', ...args], { env: process.env, encoding: 'utf8' });
+    assert(!cli('list').stdout.includes('names its backend'), 'nothing to say about one backend');
+    const added = cli('add', 'groq', '--key=fixture-key', '--base-url=https://groq.example.invalid/v1');
+    assert.equal(added.stderr, '');
+    assert.match(added.stdout, /as in \w+:<model>/);
+    assert.match(added.stdout, /gpt-\* names without a prefix are refused/);
+    const kept = cli('add', 'grok', '--key=fixture-key', '--base-url=https://x.example.invalid/v1');
+    assert.equal(kept.status, 0);
+    assert.match(kept.stderr, /"grok:" is one of dario's own prefixes/);
+    execFileSync(process.execPath, ['dist/cli.js', 'backend', 'add', 'openai', '--key=fixture-key'], { env: process.env });
+    const listed = cli('list').stdout;
+    assert.match(listed, /gpt-\* names without a prefix go to openai/);
+    assert(!listed.includes('fixture-key') && !listed.includes('desk-key'));
+  });
+
+  console.log(`\n${pass} checks passed`);
+} catch (err) {
+  console.error(err);
+  process.exitCode = 1;
+} finally {
+  for (const p of proxies) p?.close?.();
+  for (const s of servers) s.close();
+  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+process.exit(process.exitCode ?? 0);

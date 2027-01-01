@@ -8,21 +8,22 @@
  *
  * The `--base-url` flag is accepted so the same command works for any
  * OpenAI-compatible provider (OpenAI, OpenRouter, Groq, LiteLLM, a local
- * Ollama exposing OpenAI compat, etc.). Only one openai-compat backend can
- * be active at a time in v3.6.0; multi-backend-per-provider routing lands
- * in a follow-up release.
+ * Ollama exposing OpenAI compat, etc.). Every saved backend is live at once:
+ * `<name>:<model>` names the one a request goes to (backendForPrefix).
  */
 import { readFile, writeFile, mkdir, unlink, readdir } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
-import { presetBaseUrl, catalogPresetForUrl, type BackendPreset, type PresetCatalog } from './backend-presets.js';
+import { withoutCreditsEntries } from './credits-rung.js';
+import type { ModelAllows } from './claude-model.js';
+import { presetBaseUrl, catalogPresetForUrl, presetNameOf, PROVIDER_PREFIXES, RESERVED_PREFIXES, type ProviderRoute, type BackendPreset, type PresetCatalog } from './backend-presets.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
 const BACKENDS_DIR = join(DARIO_DIR, 'backends');
 
-/** Presets (src/backend-presets.ts) use the existing single OpenAI-compatible backend slot. */
+/** The base URL `dario backend add <name>` saves when none is given (src/backend-presets.ts). */
 export function defaultBackendBaseUrl(name: string): string {
   return presetBaseUrl(name);
 }
@@ -94,10 +95,83 @@ export async function removeBackend(name: string): Promise<boolean> {
   }
 }
 
-/** Get the first openai-compat backend (v3.6.0 supports exactly one). */
+/** The saved OpenAI-compatible backends. */
+export async function listCompatBackends(): Promise<BackendCredentials[]> {
+  return (await listBackends()).filter((b) => b.provider === 'openai');
+}
+
+/** The only backend saved, or with several the one that is OpenAI; null when neither is there. */
 export async function getOpenAIBackend(): Promise<BackendCredentials | null> {
-  const all = await listBackends();
-  return all.find(b => b.provider === 'openai') ?? null;
+  return backendForPrefix('openai', await listCompatBackends());
+}
+
+const savedName = (b: BackendCredentials): string => String(b.name ?? '').toLowerCase();
+const only = (found: BackendCredentials[]): BackendCredentials | null => (found.length === 1 ? found[0]! : null);
+
+/**
+ * `<prefix>:<model>` taken apart, or null when the name carries no prefix: one of dario's own, a
+ * preset's, or the name of a saved backend.
+ */
+export function parseProviderPrefix(model: string, backends: readonly BackendCredentials[] = []): { provider: ProviderRoute; model: string } | null {
+  const idx = model.indexOf(':');
+  if (idx <= 0) return null;
+  const prefix = model.slice(0, idx).toLowerCase();
+  // Own keys only: PROVIDER_PREFIXES is a plain object, so `__proto__:x` or `constructor:x` would
+  // otherwise read Object.prototype's members as a provider (found by fuzz/reject_parsers.fuzz.js).
+  const provider = Object.hasOwn(PROVIDER_PREFIXES, prefix) ? PROVIDER_PREFIXES[prefix]
+    : !RESERVED_PREFIXES.has(prefix) && backends.some((b) => savedName(b) === prefix) ? 'openai' : undefined;
+  if (!provider) return null;
+  const stripped = model.slice(idx + 1);
+  if (!stripped) return null;
+  return { provider, model: stripped };
+}
+
+/**
+ * The saved backend `<prefix>:<model>` goes to, or null when the prefix settles on none. The
+ * caller refuses on null: a prompt and a key never go to a backend the request did not name.
+ *
+ * A single saved backend takes every compatible prefix. With several, a prefix reaches the one
+ * saved under that name, else the one that is that provider under another name, by region or base
+ * URL (`minimax:` finds `minimax-cn`). Two that fit are no answer.
+ */
+export function backendForPrefix(prefix: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
+  if (saved.length === 1) return saved[0]!;
+  const p = prefix.toLowerCase();
+  const named = saved.filter((b) => savedName(b) === p);
+  if (named.length > 0) return only(named);
+  return only(saved.filter((b) => presetNameOf(savedName(b), String(b.baseUrl ?? '')) === p));
+}
+
+/**
+ * The saved backend a model name without a prefix goes to, or null: the only one saved, or with
+ * several the one that is OpenAI, for one of OpenAI's own names.
+ */
+export function backendForBareModel(model: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
+  return saved.length > 1 && !isOpenAIModel(model) ? null : backendForPrefix('openai', saved);
+}
+
+/**
+ * The API-key rung of a fallback chain: the first entry that settles on one saved backend and that
+ * `allows` (a named key's model list) admits, as the model that backend is asked for.
+ */
+export function apiKeyRung(
+  chain: readonly string[], saved: readonly BackendCredentials[], allows?: ModelAllows,
+): { backend: BackendCredentials; model: string } | null {
+  for (const entry of withoutCreditsEntries(chain)) {
+    const prefix = parseProviderPrefix(entry, saved);
+    const named = prefix?.provider === 'openai';
+    const model = named ? prefix.model : entry;
+    if (allows && !allows(model)) continue;
+    const backend = named ? backendForPrefix(entry.slice(0, entry.indexOf(':')), saved) : backendForBareModel(entry, saved);
+    if (backend) return { backend, model };
+  }
+  return null;
+}
+
+/** Why a request that settles on no saved backend is refused, for the client to act on. */
+export function noBackendMessage(model: string, saved: readonly BackendCredentials[]): string {
+  return `"${model}" does not settle on one of the ${saved.length} saved API-key backends; put the backend's name before the model, as in `
+    + `${saved.map((b) => `"${b.name}:<model>"`).join(' or ')}`;
 }
 
 // Model names that should route to the OpenAI backend when one is configured.
@@ -177,7 +251,7 @@ export async function forwardToOpenAI(
 
   try {
     if (verbose) {
-      console.log(`[dario] → openai backend: ${target}`);
+      console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
     const upstream = await fetch(target, {
       method: 'POST',

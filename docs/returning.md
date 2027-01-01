@@ -59,7 +59,7 @@ Force a specific backend with a model prefix when the default routing isn't what
 
 - `openai:gpt-4o` — always goes to OpenAI, even from a tool that defaults to Claude
 - `anthropic:opus` — always goes to your Claude subscription, even from an OpenAI-shape tool
-- `groq:llama-3.3-70b` / `local:qwen-coder` — same pattern for any backend you've added
+- `groq:llama-3.3-70b` / `desk:qwen-coder`: same pattern for any backend you've added, by the name you gave it
 
 ## I'm hitting the 5h subscription cap immediately on agent runs
 

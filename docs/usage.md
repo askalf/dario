@@ -97,15 +97,13 @@ Any request's `model` field can be written as `<provider>:<name>` to force which
 
 | Prefix | Backend |
 |---|---|
-| `openai:` | OpenAI-compat backend |
-| `groq:` | OpenAI-compat backend |
-| `openrouter:` | OpenAI-compat backend |
-| `local:` | OpenAI-compat backend |
-| `compat:` | OpenAI-compat backend |
+| the name of a backend you saved | that OpenAI-compat backend |
+| `openai:`, `groq:`, `openrouter:`, `minimax:`, `aimlapi:` | the OpenAI-compat backend for that provider; the only one saved, when there is one |
+| `local:`, `compat:` | the only OpenAI-compat backend saved, or one saved under that name |
 | `claude:` | Claude subscription backend |
 | `anthropic:` | Claude subscription backend |
 
-The prefix gets stripped before the request goes upstream — the backend only sees the bare model name. Unrecognized prefixes are ignored, so Ollama-style `llama3:8b` passes through untouched. `dario proxy --model=openai:gpt-4o` applies the prefix to every request server-wide.
+The prefix gets stripped before the request goes upstream: the backend only sees the bare model name. Unrecognized prefixes are ignored, so Ollama-style `llama3:8b` passes through untouched. With several backends saved, a prefix that settles on none of them is refused ([API-key backends, several at once](./routing.md#api-key-backends-several-at-once)). `dario proxy --model=openai:gpt-4o` applies the prefix to every request server-wide.
 
 ## Library mode
 

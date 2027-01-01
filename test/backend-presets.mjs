@@ -75,7 +75,7 @@ check('only a direct catalog endpoint is a preset backend; any other is a gatewa
 check('the bare shorthand resolves as it did', () => {
   assert.equal(presetShorthand('minimax', 'minimax'), 'minimax:MiniMax-M3.1-Flash');
   assert.equal(presetShorthand('MiniMax', 'minimax'), 'minimax:MiniMax-M3.1-Flash');
-  assert.equal(presetShorthand('minimax', 'gateway'), 'openai:minimax');
+  assert.equal(presetShorthand('minimax', 'gateway'), 'minimax:minimax');
   assert.equal(presetShorthand('minimax', null), 'minimax');
   assert.equal(presetShorthand('MiniMax-M3', 'minimax'), 'MiniMax-M3');
   assert.equal(presetShorthand('groq', 'gateway'), 'groq', 'a preset without a catalog has no shorthand');

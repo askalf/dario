@@ -173,7 +173,10 @@ function describeAge(ms: number): string {
 export function failoverReadiness(input: {
   chain: readonly string[];
   codexAccounts: number;
+  /** The backend the chain's API-key rung reaches, or none (openai-backend.ts apiKeyRung). */
   backends: readonly string[];
+  /** The model that backend is asked for. */
+  backendModel?: string;
   /** DARIO_CREDITS_API_KEY is set (the credits rung, credits-rung.ts). */
   creditsKey?: boolean;
 }): { status: CheckStatus; detail: string } {
@@ -242,7 +245,7 @@ export function failoverReadiness(input: {
   }
   return {
     status: 'ok',
-    detail: `claude → ${backends[0]!} as ${plain[0]}, OpenAI path only. A Codex account would `
+    detail: `claude → ${backends[0]!} as ${input.backendModel ?? plain[0]}, OpenAI path only. A Codex account would `
       + 'extend it to Anthropic-shape clients (Claude Code, agent runtimes).' + creditsNote,
   };
 }
@@ -1577,18 +1580,19 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
   try {
     const { loadConfig } = await import('./config-file.js');
     const { listActiveCodexAliases } = await import('./codex-accounts.js');
-    const { listBackends } = await import('./openai-backend.js');
+    const { listCompatBackends, apiKeyRung } = await import('./openai-backend.js');
 
     const cfg = loadConfig().config;
     const raw = (process.env.DARIO_POOL_FALLBACK ?? cfg.poolFallback?.model ?? '').trim();
     const chain = raw.split(',').map((m) => m.trim()).filter(Boolean);
     const codexAliases = await listActiveCodexAliases().catch(() => [] as string[]);
-    const backends = await listBackends().catch(() => [] as { name: string }[]);
+    const rung = apiKeyRung(chain, await listCompatBackends());
 
     const verdict = failoverReadiness({
       chain,
       codexAccounts: codexAliases.length,
-      backends: backends.map((b) => b.name),
+      backends: rung ? [rung.backend.name] : [],
+      backendModel: rung?.model,
       creditsKey: (process.env.DARIO_CREDITS_API_KEY ?? '').trim().length > 0,
     });
     checks.push({ status: verdict.status, label: 'Failover', detail: verdict.detail });

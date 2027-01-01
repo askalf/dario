@@ -6,8 +6,9 @@ You point every tool at one URL. dario reads each request, decides which plan or
 |---|---|---|---|
 | Anthropic Messages | `claude-*` / `opus` / `sonnet` / `haiku` | Claude pool | OAuth swap + Claude Code template, then `api.anthropic.com` |
 | Anthropic Messages | a slug your ChatGPT account lists | Codex engine | Messages→Responses translation, subscription auth |
-| Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; reach an API-key backend from this shape with a provider prefix |
+| Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; API-key backends take OpenAI Chat requests only |
 | OpenAI Chat | `gpt-*` / `o1-*` / `o3-*` / `o4-*` | OpenAI-compat backend | Auth swap, body forwarded byte-for-byte |
+| OpenAI Chat | `<saved backend>:<model>` | That backend | Auth swap, the prefix taken off `model`, the other fields as sent ([several at once](#api-key-backends-several-at-once)) |
 | OpenAI Chat | a slug your ChatGPT account lists | Codex engine | chat/completions→Responses translation, subscription auth |
 | OpenAI Chat | `grok-*`, with a Grok account stored | Grok subscription | Auth swap, body forwarded byte-for-byte to `api.x.ai` ([grok.md](grok.md)) |
 | OpenAI Chat | `antigravity:<model>`, with an Antigravity account stored | Antigravity account | Translated to Antigravity's Gemini-shaped wire and back; against Google's terms ([antigravity.md](antigravity.md)) |
@@ -18,19 +19,45 @@ The tool doesn't know. The backend doesn't know. dario is the seam.
 
 **The full Claude lineup, autodetected.** Fable 5.2, Opus 5.6, Sonnet 5.6, Haiku 5.5 and the earlier models Anthropic still lists, plus `[1m]` long-context variants on every family except Haiku, by full id (`claude-opus-5-6`) or by shortcut, as `--model=opus` or, in a request, `claude:opus` (`fable` / `opus` / `sonnet` / `haiku`; append `1m` for the long-context form; `opus5` / `opus48` / `opus47` / `opus46` / `sonnet46` pin a generation and never float). `GET /v1/models` reads Anthropic's live catalog (TTL-cached, baked fallback offline), so a new model resolves the day it lands with no dario release, and the model-specific request shape is applied automatically. Families pulled upstream are filtered from both the live catalog and the fallback, so `/v1/models` never advertises a model that 404s. A name no provider lists at all, such as a ChatGPT slug your account doesn't have or a typo that belongs to no family, is refused locally with `400` and `x-dario-upstream-rejection: model_unroutable` instead of spending a pool request on an upstream 404. The guard steps aside for `claude-*` names (Anthropic's own 404 stays authoritative there), for requests under a `--model` / `--fast-model` override, for upstream-API-key mode, and for the legacy OpenAI names the built-in map translates.
 
+## API-key backends, several at once
+
+Every backend you save is live, and a request names the one it is for before the model:
+
+```bash
+dario backend add desk --key=unused --base-url=http://127.0.0.1:11434/v1
+dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1
+dario proxy --no-claude-auth      # no plan needed; leave the flag out when you have one
+```
+
+On `/v1/chat/completions`, `desk:qwen3:8b` reaches the first as `qwen3:8b` and `openrouter:moonshotai/kimi-k2` the second as `moonshotai/kimi-k2`, each with its own key. The prefix is the name you saved, in any case. The proxy reads the backends when it starts, so restart it after adding or removing one.
+
+| Model name | One backend saved | Several saved |
+|---|---|---|
+| `<saved name>:<model>` | that backend | that backend |
+| a provider's prefix (`openai:`, `groq:`, `openrouter:`, `minimax:`, `aimlapi:`) | the saved backend, whatever its name | the one saved under that name, else the one that is that provider under another name: a region (`minimax-cn`) or its own base URL |
+| `compat:` / `local:` | the saved backend | a backend saved under that name |
+| `gpt-*`, `o1-*`, `o3-*`, `o4-*` without a prefix | the saved backend | the one that is OpenAI, by name or by base URL |
+
+A request that settles on none, or on two, is refused with `400` and `x-dario-upstream-rejection: model_unroutable`; the message lists the saved names. Nothing is sent: with `desk` and `openai` saved, a `local:` request is refused, not handed to OpenAI. A prefix that is neither dario's nor a saved name is part of the model's name, as in `llama3:8b`. A backend that fails answers with its own error: dario does not try the next one.
+
+`--model=<name>:<model>` sends every request that names no backend to that one. In a `--pool-fallback` chain, the API-key rung is the first entry that settles on a backend by the same rules, so `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
+
+dario's own prefixes stay its own: a backend saved as `claude`, `anthropic`, `codex`, `chatgpt`, `grok`, `xai`, `antigravity` or `credits` is not reached by that name, and `dario backend add` says so.
+
+API-key backends take Chat Completions requests only, and their requests are not in the ledger, so a key with a daily budget is refused there.
+
 ## MiniMax API-key backend
 
 `dario backend add minimax --key=<api-key>` uses `https://api.minimax.io/v1`.
 Use the name `minimax-cn` for `https://api.minimax.cn/v1`, or pass `--base-url`
-to keep a custom endpoint. This uses the existing single compatible-backend
-slot; it does not add a second simultaneously active API-key backend. Restart
-the proxy after changing its backend. With no subscription account, start it
-with `dario proxy --no-claude-auth`.
+to keep a custom endpoint. Restart the proxy after changing its backends. With
+no subscription account, start it with `dario proxy --no-claude-auth`.
 
 On a direct MiniMax endpoint, model `minimax` on `/v1/chat/completions` selects
 `MiniMax-M3.1-Flash`; on a custom gateway, `minimax` is that gateway's own model id and the request goes to the gateway with the name unchanged.
 Direct endpoints list `MiniMax-M3.1-Flash`, `MiniMax-M4`, and `MiniMax-M3`
-in that order in `/v1/models`. All three full IDs route directly. Use `minimax:<model>` for an
+in that order in `/v1/models`. All three full IDs route directly, unless two
+saved backends are MiniMax endpoints: then the name needs a prefix. Use `minimax:<model>` for an
 explicit legacy or custom ID, or `--model=minimax:MiniMax-M3.1-Flash` for a server-wide Flash
 override. Custom gateways retain their own IDs and are not assigned a direct
 MiniMax catalog. This API-key route supports Chat Completions, not Messages.
@@ -49,10 +76,10 @@ An OpenAI-compatible provider is one entry in `BACKEND_PRESETS` (`src/backend-pr
 
 | Field | Gives |
 |---|---|
-| `name` | `dario backend add <name>` and the `<name>:<model>` prefix. The prefix sends a request to the saved compatible backend; it does not pick the host |
-| `prefixAliases` | more prefixes with the same route |
+| `name` | `dario backend add <name>` and the `<name>:<model>` prefix. Which saved backend the prefix reaches: [above](#api-key-backends-several-at-once) |
+| `prefixAliases` | prefixes that name no provider (`compat`, `local`) |
 | `baseUrl` | the URL `dario backend add <name>` saves without `--base-url`. Leave it out and the name saves OpenAI's URL with a warning, as any unlisted name does (deprecated) |
-| `regions` | more `backend add` names for another endpoint of the same provider (`minimax-cn`). A region name is not a prefix |
+| `regions` | more `backend add` names for another endpoint of the same provider (`minimax-cn`). The provider's prefix finds it, and a saved region's name is a prefix like any saved name |
 | `catalog` | models a direct endpoint serves: listed in `/v1/models` under `owner`, routed bare when they match `bareModel`, and with `shorthand` the bare model `<name>` picks the first. It applies only on `baseUrl`, a region's URL or one in `alsoDirect`, so a custom gateway keeps its own model ids |
 | `example` | the line `dario backend add` prints in its usage |
 
@@ -74,31 +101,27 @@ A preset puts a provider's name and URL in `dario backend add`'s usage text and 
 
 Before writing a preset, open an issue that names the provider, and say so if you work for it. That costs less than the entry, its docs and its tests (#2217 was closed with all three written).
 
-A provider without a preset takes one more flag, and its models go by the `compat:` prefix:
+A provider without a preset takes one more flag, and its models go by the name you save it under:
 
 ```
 dario backend add <name> --key=<api-key> --base-url=https://api.example.com/v1
 ```
 
-A request for `compat:<model>` reaches that backend as `<model>`. Pass `--base-url`: without it the name saves OpenAI's URL.
+A request for `<name>:<model>` reaches that backend as `<model>`. Pass `--base-url`: without it the name saves OpenAI's URL.
 
 ## AI/ML API API-key backend
 
 `dario backend add aimlapi --key=<api-key>` uses `https://api.aimlapi.com/v1`
-(keys at https://aimlapi.com/app/keys); `--base-url` still wins. The proxy
-uses one compatible backend: running the add command again under the same
-name overwrites the saved key and URL, and adding it under another name next
-to an existing backend leaves which of them the proxy picks unspecified, so
-remove the other backend (`dario backend remove <name>`) first.
-Restart the proxy after changing its backend. With no subscription account,
+(keys at https://aimlapi.com/app/keys); `--base-url` still wins. Running the
+add command again under the same name overwrites the saved key and URL.
+Restart the proxy after changing its backends. With no subscription account,
 start it with `dario proxy --no-claude-auth`.
 
 Model IDs are AI/ML API's own `vendor/model` IDs (the chat models in
 `GET https://api.aimlapi.com/v1/models`, type `openai/chat-completions`), sent
 with the `aimlapi:` prefix, for example `aimlapi:openai/gpt-5-mini` or
-`aimlapi:anthropic/claude-sonnet-5`. The prefix only sends the request to the
-configured compatible backend; it does not select the AI/ML API host, so it
-reaches AI/ML API only when that is the configured backend. dario removes
+`aimlapi:anthropic/claude-sonnet-5`. The prefix reaches the backend saved as
+`aimlapi`, or the only backend saved when there is one. dario removes
 `aimlapi:` from `model` and forwards the other fields, including `tools` and
 `stream`, as sent. dario does
 not publish a fixed AI/ML API catalog in `/v1/models`. This API-key route

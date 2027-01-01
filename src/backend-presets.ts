@@ -6,15 +6,16 @@
  * Not everything about a provider lives here: see docs/routing.md, "Adding a
  * provider", for what stays outside it.
  *
- * A preset is reached through the single OpenAI-compatible backend slot
- * (`dario backend add <name> --key=...`, src/openai-backend.ts). What a preset
- * can carry, and what reads it:
+ * A preset is saved as an OpenAI-compatible backend (`dario backend add <name>
+ * --key=...`, src/openai-backend.ts), beside any others. What a preset can
+ * carry, and what reads it:
  *
  *   name           the `dario backend add <name>` name and the `<name>:<model>`
- *                  prefix, which sends a request to the configured compatible
- *                  backend (parseProviderPrefix in src/proxy.ts). A prefix routes;
- *                  it never picks the host. The host is whatever backend is saved.
- *   prefixAliases  more prefixes with the same route.
+ *                  prefix (parseProviderPrefix in src/proxy.ts). Which saved backend
+ *                  the prefix reaches is decided in one place, backendForPrefix in
+ *                  src/openai-backend.ts.
+ *   prefixAliases  prefixes that name no provider. They reach the only backend saved, or
+ *                  one saved under that very name.
  *   baseUrl        what `dario backend add <name>` saves when no --base-url is
  *                  given (defaultBackendBaseUrl). Without one the name saves
  *                  OpenAI's URL, as any unlisted name does, and the command
@@ -57,7 +58,7 @@ export interface BackendPreset {
 export const BACKEND_PRESETS: readonly BackendPreset[] = [
   {
     name: 'openai',
-    // Generic names for whatever compatible backend is saved.
+    // Generic names: whichever backend is saved, while it is the only one.
     prefixAliases: ['compat', 'local'],
     baseUrl: 'https://api.openai.com/v1',
     example: 'dario backend add openai --key=sk-proj-...',
@@ -133,20 +134,42 @@ export function presetBaseUrl(name: string): string {
   return ownBaseUrl(name) ?? UNLISTED_BASE_URL;
 }
 
+/**
+ * Names whose `<name>:` prefix dario answers itself: the Claude pool, ChatGPT seats, a Grok or
+ * Antigravity account, and the fallback chain's credits rung. A backend saved under one of them
+ * is not reached by that prefix.
+ */
+export const RESERVED_PREFIXES: ReadonlySet<string> = new Set([...Object.keys(CORE_PREFIXES), 'grok', 'xai', 'antigravity', 'credits']);
+
+/**
+ * The preset a saved backend belongs to, or null: the one its name is (a region's name included),
+ * else the one whose endpoint its base URL is. The name decides first, so a backend saved as
+ * `groq` is never taken for OpenAI because OpenAI's URL was saved with it.
+ */
+export function presetNameOf(name: string, baseUrl: string): string | null {
+  const n = name.toLowerCase();
+  const byName = BACKEND_PRESETS.find((p) => p.name === n || p.regions?.some((r) => r.name === n));
+  if (byName) return byName.name;
+  const url = baseUrl.replace(/\/$/, '');
+  return BACKEND_PRESETS.find((p) => directUrls(p).includes(url))?.name ?? null;
+}
+
 /** The usage line of the preset with this name, for a preset that prints one. */
 export function presetExample(name: string): string | null {
   const n = name.toLowerCase();
   return BACKEND_PRESETS.find((p) => p.name === n)?.example ?? null;
 }
 
+/** Every base URL that is this preset's own endpoint. */
+function directUrls(preset: BackendPreset): string[] {
+  return [...(preset.baseUrl ? [preset.baseUrl] : []), ...(preset.regions ?? []).map((r) => r.baseUrl), ...(preset.catalog?.alsoDirect ?? [])];
+}
+
 /** The preset whose catalog a saved base URL carries, or null for any other endpoint. */
 export function catalogPresetForUrl(baseUrl: string): (BackendPreset & { catalog: PresetCatalog }) | null {
   const url = baseUrl.replace(/\/$/, '');
   for (const preset of BACKEND_PRESETS) {
-    const c = preset.catalog;
-    if (!c) continue;
-    const direct = [preset.baseUrl, ...(preset.regions ?? []).map((r) => r.baseUrl), ...(c.alsoDirect ?? [])];
-    if (direct.includes(url)) return preset as BackendPreset & { catalog: PresetCatalog };
+    if (preset.catalog && directUrls(preset).includes(url)) return preset as BackendPreset & { catalog: PresetCatalog };
   }
   return null;
 }

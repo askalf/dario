@@ -61,7 +61,7 @@ const messages = [
 try {
   assert.equal(parseProviderPrefix('minimax'), null, 'bare minimax is not a provider prefix');
   assert.equal(presetShorthand('minimax', 'minimax'), 'minimax:MiniMax-M3.1-Flash', 'shorthand applies on a direct MiniMax endpoint');
-  assert.equal(presetShorthand('minimax', 'gateway'), 'openai:minimax', 'on a custom gateway the id goes to the gateway unchanged');
+  assert.equal(presetShorthand('minimax', 'gateway'), 'minimax:minimax', 'on a custom gateway the id goes to the gateway unchanged');
   assert.equal(presetShorthand('minimax', null), 'minimax', 'with no compatible backend the id is left alone');
   assert.equal(presetShorthand('MiniMax-M3', 'minimax'), 'MiniMax-M3');
   assert.equal(parseProviderPrefix('minimax:'), null);

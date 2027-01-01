@@ -91,7 +91,7 @@ Use the [provider prefix](./usage.md#provider-prefix) form that dodges **both** 
 
 - **Claude**: `anthropic:opus`, `anthropic:sonnet`, `anthropic:haiku`. Use these short names, not full IDs: `anthropic:claude-opus-5` still contains `claude-` and sets off Gotcha B. The `anthropic:` prefix routes through dario's Claude backend identically to `claude:`, and with a short name nothing the app sees contains `claude-`, so Grok Build ships OpenAI-shape `tool_calls` and dario's translator handles them cleanly.
 - **OpenAI** *(if you've run `dario backend add openai --key=sk-...`)*: `openai:gpt-4o`, `openai:gpt-5`, `openai:o1`, etc. The `openai:` prefix dodges the app's `gpt-*` collision the same way.
-- **Other OpenAI-compat backends** *(Groq, OpenRouter, local LiteLLM, Ollama, etc.)* — `groq:llama-3.3-70b`, `openrouter:moonshotai/kimi-k2`, `local:qwen-coder-32b`, etc.
+- **Other OpenAI-compat backends** *(Groq, OpenRouter, local LiteLLM, Ollama, etc.)*: `groq:llama-3.3-70b`, `openrouter:moonshotai/kimi-k2`, `local:qwen-coder-32b`, etc.: the name you saved the backend under, then the model.
 
 dario v3.36+ resolves `anthropic:fable`/`opus`/`sonnet`/`haiku` (and `fable1m`/`opus1m`/`sonnet1m`) shortcuts to canonical Anthropic model IDs at request time. Older dario versions (≤ v3.35) accept only full IDs, which contain `claude-`, so Agent mode does not work with them. Update dario first.
 

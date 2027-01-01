@@ -67,8 +67,8 @@ import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
 import { listAntigravityAccountAliases, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias } from './antigravity-accounts.js';
 import { startAntigravitySignIn, exchangeAntigravityCode, ANTIGRAVITY_CLIENT_ID } from './antigravity-oauth.js';
 import { loadAntigravityProject } from './antigravity-backend.js';
-import { listBackends, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
-import { presetExamples, presetExample, ownBaseUrl, UNLISTED_BASE_URL } from './backend-presets.js';
+import { listBackends, listCompatBackends, backendForPrefix, saveBackend, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
+import { presetExamples, presetExample, ownBaseUrl, RESERVED_PREFIXES, UNLISTED_BASE_URL } from './backend-presets.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
 import { resolveMaxBodyMb } from './body-limit.js';
 import { usageStatusline } from './usage-report.js';
@@ -2448,6 +2448,15 @@ async function antigravity() {
   process.exit(1);
 }
 
+/** How a request reaches one of several saved backends, for `dario backend list` and `add`. */
+function severalBackendsLines(all: BackendCredentials[]): string[] {
+  const bare = backendForPrefix('openai', all);
+  return [
+    `A request names its backend before the model, as in ${all.find((b) => !RESERVED_PREFIXES.has(b.name.toLowerCase()))?.name ?? 'name'}:<model>.`,
+    bare ? `gpt-* names without a prefix go to ${bare.name}.` : 'gpt-* names without a prefix are refused: no saved backend is OpenAI.',
+  ];
+}
+
 async function backend() {
   const sub = args[1];
 
@@ -2464,7 +2473,7 @@ async function backend() {
       console.log('  OpenAI-compat backend (OpenAI, OpenRouter, Groq, local LiteLLM,');
       console.log('  etc.), run:');
       console.log('    dario backend add openai --key=sk-...');
-      console.log('    dario backend add openai --key=sk-... --base-url=https://api.groq.com/openai/v1');
+      console.log('    dario backend add groq --key=gsk_... --base-url=https://api.groq.com/openai/v1');
       console.log('');
       return;
     }
@@ -2477,6 +2486,10 @@ async function backend() {
       // it's right: partial disclosure is still disclosure. Name and
       // baseUrl together are enough to identify a backend.
       console.log(`    ${b.name.padEnd(16)} ${b.provider.padEnd(10)} ${b.baseUrl.padEnd(40)} ***`);
+    }
+    if (all.length > 1) {
+      console.log('');
+      for (const line of severalBackendsLines(all)) console.log(`  ${line}`);
     }
     console.log('');
     return;
@@ -2518,8 +2531,14 @@ async function backend() {
     await saveBackend(creds);
     console.log('');
     console.log(`  Backend "${name}" added (openai-compat, ${baseUrl}).`);
+    const all = await listCompatBackends();
+    if (all.length > 1) for (const line of severalBackendsLines(all)) console.log(`  ${line}`);
     console.log('  Restart \`dario proxy\` to pick up the new routing.');
     console.log('');
+    if (RESERVED_PREFIXES.has(name.toLowerCase())) {
+      console.error(`[dario] Warning: "${name}:" is one of dario's own prefixes, so it does not reach this backend. Save it under another name to reach it beside other backends.`);
+      console.error('');
+    }
     // The name has no base URL of its own and none was given, so OpenAI's was saved: a key for
     // any other provider now goes to OpenAI's host. The default is deprecated (STABILITY.md).
     if (!baseUrlArg && ownBaseUrl(name) === null) {
@@ -2705,6 +2724,7 @@ export const FULL_HELP = `
     dario backend list       List configured OpenAI-compat backends
     dario backend add NAME --key=sk-... [--base-url=...]
                              Add an OpenAI-compat backend (OpenAI, OpenRouter, Groq, etc.)
+                             Every saved backend is live at once: ask for NAME:<model>
     dario backend remove N   Remove an OpenAI-compat backend
     dario subagent install   Register ~/.claude/agents/dario.md so Claude Code
                              can delegate dario diagnostics / template-refresh
