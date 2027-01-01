@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.36.1] - 2027-01-01
+
+- **Tool results sent in several user turns reach an API-key backend together.** When the first of them held an image, the image went out as a user message before the next result, and a backend that wants every call answered first refused the request.
+
 ## [6.36.0] - 2027-01-01
 
 - **A bundled template captured by an account whose home directory is outside `/root`, `/home` and `/Users` no longer carries that directory's path.** The bake writes it as `/home/user`, as it does every other home, so a capture from a CI runner's own account matches one from root's.

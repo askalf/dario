@@ -1,1 +1,0 @@
-- **Tool results sent in several user turns reach an API-key backend together.** When the first of them held an image, the image went out as a user message before the next result, and a backend that wants every call answered first refused the request.
