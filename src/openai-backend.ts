@@ -15,7 +15,7 @@ import { readFile, writeFile, mkdir, unlink, readdir } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { upstreamDeadline } from './upstream-deadline.js';
+import { chunksUntil, textUntil, upstreamDeadline } from './upstream-deadline.js';
 import { withoutCreditsEntries } from './credits-rung.js';
 import type { ModelAllows } from './claude-model.js';
 import { keyAllowsModel } from './keys.js';
@@ -262,11 +262,11 @@ const WITHOUT_STREAM_OPTIONS = new Set<string>();
  * Sends a request dario added `stream_options` to, and once more without it when the backend
  * refuses the field. It refuses before it generates, so nothing is paid for twice.
  */
-export async function sendAskingForUsage(target: string, asking: boolean, send: (ask: boolean) => Promise<Response>): Promise<{ upstream: Response; asked: boolean }> {
+export async function sendAskingForUsage(target: string, asking: boolean, signal: AbortSignal, send: (ask: boolean) => Promise<Response>): Promise<{ upstream: Response; asked: boolean }> {
   const ask = asking && !WITHOUT_STREAM_OPTIONS.has(target);
   const upstream = await send(ask);
   if (!ask || (upstream.status !== 400 && upstream.status !== 422)) return { upstream, asked: ask };
-  const said = await upstream.text();
+  const said = await textUntil(signal, upstream);
   if (said.includes('stream_options')) {
     const again = await send(false);
     // Only a backend that takes the request without the field was refusing the field.
@@ -354,7 +354,7 @@ export async function forwardToOpenAI(
     if (verbose) {
       console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
-    const { upstream, asked } = await sendAskingForUsage(target, withUsage !== null, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
+    const { upstream, asked } = await sendAskingForUsage(target, withUsage !== null, abort.signal, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
       method: 'POST',
       headers,
       body: body.length > 0 ? new Uint8Array(ask ? withUsage! : body) : undefined,
@@ -388,25 +388,17 @@ export async function forwardToOpenAI(
       if (upstream.ok) timeout.streaming();
       const metered = onDone !== undefined && upstream.ok;
       const sse = (upstream.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
-      const reader = upstream.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          timeout.touch();
-          if (done) break;
-          if (!value) continue;
-          let bytes: Buffer = Buffer.from(value);
-          if (metered && sse) bytes = meter.stream(bytes);
-          else if (metered) meter.part(bytes);
-          if (clientGone && !toTheEnd) break;
-          if (bytes.length > 0 && !clientGone) res.write(bytes);
-        }
-        if (metered && sse) {
-          const rest = meter.streamEnd();
-          if (rest.length > 0 && !clientGone) res.write(rest);
-        }
-      } finally {
-        reader.releaseLock();
+      for await (const value of chunksUntil(abort.signal, upstream)) {
+        timeout.touch();
+        let bytes: Buffer = Buffer.from(value);
+        if (metered && sse) bytes = meter.stream(bytes);
+        else if (metered) meter.part(bytes);
+        if (clientGone && !toTheEnd) break;
+        if (bytes.length > 0 && !clientGone) res.write(bytes);
+      }
+      if (metered && sse) {
+        const rest = meter.streamEnd();
+        if (rest.length > 0 && !clientGone) res.write(rest);
       }
     }
     status = upstream.status;

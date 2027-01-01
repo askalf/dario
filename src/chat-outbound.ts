@@ -12,7 +12,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
-import { upstreamDeadline } from './upstream-deadline.js';
+import { chunksUntil, textUntil, upstreamDeadline } from './upstream-deadline.js';
 import { sendAskingForUsage, type BackendCredentials } from './openai-backend.js';
 import { ReplyMeter, argumentsText, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome, type SeenEvent } from './backend-meter.js';
 import {
@@ -367,8 +367,8 @@ function errorText(error: unknown): string {
   return (typeof inner === 'string' && inner !== '' ? inner : JSON.stringify(error ?? '')).slice(0, 500);
 }
 
-async function errorBody(upstream: Response): Promise<unknown> {
-  const text = await upstream.text();
+async function errorBody(signal: AbortSignal, upstream: Response): Promise<unknown> {
+  const text = await textUntil(signal, upstream);
   try { return JSON.parse(text); } catch { return text; }
 }
 
@@ -437,7 +437,7 @@ export async function forwardMessagesToBackend(
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
     let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
-    const send = async (): Promise<Response> => (await sendAskingForUsage(target, streaming, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
+    const send = async (): Promise<Response> => (await sendAskingForUsage(target, streaming, abort.signal, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
       body: JSON.stringify({ ...chat.body, ...(ask ? { stream_options: { include_usage: true } } : {}), ...(reasoningOff ? { reasoning_effort: 'none' } : {}) }),
@@ -446,13 +446,13 @@ export async function forwardMessagesToBackend(
       redirect: 'error',
     })))).upstream;
     let upstream = await send();
-    let said = upstream.ok ? null : await errorBody(upstream);
+    let said = upstream.ok ? null : await errorBody(abort.signal, upstream);
     if (upstream.status === 400 && chat.body.tools && !reasoningOff && isObj(said) && isObj(said.error) && said.error.param === 'reasoning_effort') {
       // Refused before it generated anything, so nothing is paid for twice.
       TOOLS_WITHOUT_REASONING.add(pair);
       reasoningOff = true;
       upstream = await send();
-      said = upstream.ok ? null : await errorBody(upstream);
+      said = upstream.ok ? null : await errorBody(abort.signal, upstream);
     }
     ttfbMs = Date.now() - startedAt;
     if (!upstream.ok) {
@@ -476,7 +476,7 @@ export async function forwardMessagesToBackend(
     };
 
     let complete = false;
-    if ((upstream.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream') && upstream.body) {
+    if ((upstream.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
       const read = (events: SeenEvent[]): void => {
         for (const { data, chunk } of events) {
           if (data === '[DONE]') complete = true;
@@ -486,7 +486,7 @@ export async function forwardMessagesToBackend(
           }
         }
       };
-      for await (const bytes of upstream.body) {
+      for await (const bytes of chunksUntil(abort.signal, upstream)) {
         deadline.touch();
         read(meter.events(bytes));
         if (complete || (reader.failure !== null && opts.toTheEnd !== true)) break;
@@ -494,7 +494,7 @@ export async function forwardMessagesToBackend(
       if (!complete && reader.failure === null) read([meter.lastEvent()]);
     } else {
       // A whole reply: what was asked for, or a server that does not stream.
-      if (upstream.body) for await (const bytes of upstream.body) {
+      for await (const bytes of chunksUntil(abort.signal, upstream)) {
         deadline.touch();
         meter.part(bytes);
       }

@@ -10,6 +10,8 @@ import { createServer, request } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { freePort } from './helpers/free-port.mjs';
 import { isolateProxyEnv, refuseOutboundFetch } from './helpers/offline-proxy.mjs';
 
@@ -412,6 +414,13 @@ await serve('half', (body, res) => {
   res.write(body.stream ? `data: ${start}` : start);
   setTimeout(() => res.destroy(), 30);
 }, PRICE);
+// The same, and the connection stays open.
+await serve('stuck', (body, res) => {
+  const start = `{"choices":[{"index":0,"${body.stream ? 'delta' : 'message'}":{"content":"${'x'.repeat(4000)}`;
+  if (body.stream) sse(res); else res.writeHead(200, { 'content-type': 'application/json' });
+  res.write(body.stream ? `data: ${start}` : start);
+  held.push(res);
+}, PRICE);
 await serve('unended', (body, res) => { sse(res); res.end([...TEXT, USAGE].join('').trimEnd()); }, PRICE);
 await serve('shout', (body, res) => { res.writeHead(200, { 'content-type': 'Text/Event-Stream' }); res.end([...TEXT, USAGE, DONE].join('')); }, PRICE);
 await saveBackend({ provider: 'openai', name: 'router', apiKey: 'k', baseUrl: 'https://openrouter.ai/api/v1', prices: PRICE });
@@ -515,6 +524,9 @@ try {
 
   await check('a request the backend took is never nothing, and one it refused is, however it ends', async () => {
     const impatient = await start({ upstreamTimeoutMs: 300 });
+    // A fetch can lose its deadline to the garbage collector (see chunksUntil).
+    setFlagsFromString('--expose-gc');
+    const collecting = setInterval(runInNewContext('gc'), 50);
     const long = [{ role: 'user', content: 'x'.repeat(4000) }];
     // The request log has a line for each request, of both proxies.
     const filed = async () => (await readFile(join(home, 'requests.log'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.consumer === 'taken');
@@ -550,6 +562,7 @@ try {
       await leaves({ model: 'mute:m' }, 'plain');
       for (let n = 0; n < 50 && !held[0].left; n++) await new Promise((r) => setTimeout(r, 20));
       assert(held[0].left, `${where}: without a budget a client that leaves stops it`);
+      await spends('an answer that stops part way', 1000, () => timesOut({ model: 'stuck:m' }).catch(() => {}));
       await spends('no answer in time', 1000, () => timesOut({ model: 'mute:m', messages: long }));
       for (const status of [400, 429]) {
         await spends(`a ${status} that stalls, and the client left`, 0, () => leaves({ model: 'stalls:m', max_tokens: status }));
@@ -558,6 +571,7 @@ try {
       for (const model of ['picky:m', 'down:m']) await spends(`refused, or never reached (${model})`, 0, () => post('taken', { model, stream, max_tokens: 9 }, path));
       for (const res of held.splice(0)) res.destroy();
     }
+    clearInterval(collecting);
   });
 
   await check('Claude Code\'s endpoint is counted the same way', async () => {

@@ -5,12 +5,17 @@
  * The upstream timeout caps the wait until the response streams, then only
  * the gap between chunks of a 2xx body. One timer over the whole request
  * aborted agent turns still streaming after five minutes. Pure unit checks
- * with a hand-driven clock, plus a short real-timer run and a source scan of
- * the call sites. Spawns nothing and reads no ~/.dario.
+ * with a hand-driven clock, plus a short real-timer run, a source scan of
+ * the call sites, and reads from a loopback server that stalls. Spawns
+ * nothing and reads no ~/.dario.
  */
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { upstreamDeadline } from '../dist/upstream-deadline.js';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { chunksUntil, textUntil, upstreamDeadline } from '../dist/upstream-deadline.js';
+import { forwardToOpenAI } from '../dist/openai-backend.js';
 import { MAX_TIMER_MS } from '../dist/timer-ms.js';
 import { resolveUpstreamTimeoutMs } from '../dist/cli.js';
 
@@ -208,6 +213,49 @@ header('call sites: no whole-request upstream timer is left');
     const touched = (s.match(/\.touch\(\)/g) ?? []).length;
     check(`${file}: each site switches to the idle gap and touches per chunk`, switched === want && touched === want, `streaming ${switched}, touch ${touched}`);
   }
+}
+
+header('a read ends with its signal, also after garbage was collected');
+{
+  setFlagsFromString('--expose-gc');
+  const collect = runInNewContext('gc');
+  const wait = (ms, value) => new Promise((r) => setTimeout(r, ms, value));
+  const listen = async (answer) => {
+    const server = createServer(answer);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    return { url: `http://127.0.0.1:${server.address().port}/`, close: () => { server.closeAllConnections(); server.close(); } };
+  };
+  let closed = 0;
+  const until = async (n) => { for (let i = 0; i < 100 && closed < n; i++) await wait(20); return closed === n; };
+  const stalls = await listen((req, res) => { res.on('close', () => closed++); res.writeHead(200); res.write('so far'); });
+  const never = new AbortController().signal;
+  const each = async (signal, reply) => { let all = ''; for await (const part of chunksUntil(signal, reply)) all += Buffer.from(part); return all; };
+  for (const read of [each, textUntil]) for (const when of ['before', 'during']) {
+    const abort = new AbortController();
+    const reply = await fetch(stalls.url, { signal: abort.signal, redirect: 'error' });
+    const before = closed;
+    const stop = () => { collect(); abort.abort(); };
+    if (when === 'before') stop();
+    const ended = read(abort.signal, reply).then(() => 'whole', (err) => err.name);
+    if (when === 'during') { await wait(30); stop(); }
+    const how = await Promise.race([ended, wait(3000, 'still reading')]);
+    check(`${read.name}, aborted ${when} the read: it throws`, how === 'AbortError', how);
+    check(`${read.name}, aborted ${when} the read: the connection is closed`, await until(before + 1));
+  }
+  const before = closed;
+  for await (const _ of chunksUntil(never, await fetch(stalls.url))) break;
+  check('a read that is left part way closes the connection', await until(before + 1));
+  check('a whole reply is read whole, without its byte order mark', await textUntil(never, new Response('\ufeffcaf\u00e9')) === 'caf\u00e9' && await each(never, new Response('ab')) === 'ab');
+  check('a reply without a body is empty', await textUntil(never, new Response(null)) === '');
+
+  // A subscription route follows no redirect, and its answer stalls after the first bytes.
+  const front = await listen((req, res) => forwardToOpenAI(req, res, Buffer.from('{}'), { provider: 'openai', name: 'b', apiKey: 'k', baseUrl: stalls.url }, '*', {}, 200, false, true));
+  const collecting = setInterval(collect, 50);
+  const got = await Promise.race([fetch(front.url, { method: 'POST', body: '{}' }).then((r) => r.text()), wait(3000, 'still reading')]);
+  clearInterval(collecting);
+  check('a subscription route gives up an answer that stalls', got === 'so far', got);
+  front.close();
+  stalls.close();
 }
 
 console.log(`\n${pass} pass, ${fail} fail`);
