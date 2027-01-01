@@ -468,8 +468,10 @@ export function oauthCheckRow(input: {
   legacyCanRefresh: boolean;
   poolHealthy: number;
   poolTotal: number;
+  /** What answers without a Claude login: answersWithoutClaude(). */
+  others?: readonly string[];
 }): Check {
-  const { legacyStatus, legacyCanRefresh, poolHealthy, poolTotal } = input;
+  const { legacyStatus, legacyCanRefresh, poolHealthy, poolTotal, others = [] } = input;
   if (poolHealthy > 0) {
     return {
       status: 'ok',
@@ -477,6 +479,9 @@ export function oauthCheckRow(input: {
       detail: `pool credential live (${poolHealthy}/${poolTotal} account${poolTotal === 1 ? '' : 's'}) — ` +
         `the legacy credentials.json is ${legacyStatus} and unused (dario#805)`,
     };
+  }
+  if (legacyStatus === 'none' && poolTotal === 0 && others.length > 0) {
+    return { status: 'info', label: 'OAuth', detail: `no Claude login, and none needed for ${others.join(', ')}; \`dario login\` adds a Claude plan` };
   }
   return {
     status: legacyStatus === 'expired' && legacyCanRefresh ? 'warn' : 'fail',
@@ -1115,7 +1120,9 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
           poolHealthy = loaded.filter((a) => a.expiresAt > now).length;
         }
       } catch { /* pool unreadable — oauthCheckRow falls back to the legacy verdict */ }
-      checks.push(oauthCheckRow({ legacyStatus: s.status, legacyCanRefresh: !!s.canRefresh, poolHealthy, poolTotal }));
+      // Unreadable: the row says what it says without them.
+      const others = await import('./answers.js').then((m) => m.answersWithoutClaude()).catch(() => []);
+      checks.push(oauthCheckRow({ legacyStatus: s.status, legacyCanRefresh: !!s.canRefresh, poolHealthy, poolTotal, others }));
     } else {
       checks.push({ status: 'ok', label: 'OAuth', detail: `${s.status} (expires in ${s.expiresIn})` });
     }

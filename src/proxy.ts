@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID, randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { readFileSync, readdirSync, createWriteStream, lstatSync, unlinkSync, chmodSync, openSync, writeSync, closeSync, type WriteStream } from 'node:fs';
-import { createServer as createNetServer, connect as netConnect, type Server as NetServer } from 'node:net';
+import { createServer as createNetServer, connect as netConnect, isIPv6, type Server as NetServer } from 'node:net';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { setDefaultResultOrder } from 'node:dns';
@@ -39,7 +39,8 @@ import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-p
 import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
-import { listCompatBackends, backendForPrefix, backendNamed, backendForBareModel, noBackendMessage, listAdmits, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
+import { answersLine, answersWithoutClaude } from './answers.js';
+import { listCompatBackends, prefixOf, reachableBackends, backendForPrefix, backendNamed, backendForBareModel, noBackendMessage, listAdmits, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
 import { SHORTHAND_PRESETS } from './backend-presets.js';
 
 export { parseProviderPrefix } from './openai-backend.js';
@@ -1397,6 +1398,17 @@ export function requiresClaudeLogin(
   return poolSize === 0 && !adminEnabled && !hasUpstreamApiKey && !noClaudeAuth && !hasCodexAccount;
 }
 
+/** The address a client uses for a proxy bound to `host`. */
+function clientUrl(host: string, port: number): string {
+  return `http://${isLoopbackHost(host) ? 'localhost' : isIPv6(host) ? `[${host}]` : host}:${port}`;
+}
+
+/** What a client has to be set to, as printed at startup. `keyed`: a DARIO_API_KEY is set, which is named and never shown. */
+export function clientSettings(host: string, port: number, keyed: boolean): string[] {
+  const key = keyed ? '<your DARIO_API_KEY>' : 'dario';
+  return [`ANTHROPIC_BASE_URL=${clientUrl(host, port)}`, `ANTHROPIC_API_KEY=${key}`, `OPENAI_BASE_URL=${clientUrl(host, port)}/v1`, `OPENAI_API_KEY=${key}`];
+}
+
 interface ProxyOptions {
   port?: number;
   host?: string;  // Bind address (default: 127.0.0.1)
@@ -2338,6 +2350,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // falls through to the existing Claude-side handling (which used to map
   // gpt-* names to Claude equivalents).
   const backends = await listCompatBackends();
+  const reachable = reachableBackends(backends);
   for (const b of backends) console.log(`  OpenAI-compat backend: ${b.name} → ${b.baseUrl}`);
   if (backends.length > 1) {
     const bare = backendForPrefix('openai', backends);
@@ -2828,8 +2841,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // becomes the pool-of-one it should be — rather than crash-looping on exit(1).
   if (requiresClaudeLogin(pool.size, adminEnabled, !!upstreamApiKey, opts.noClaudeAuth ?? false, startupCodexAliases.length > 0)) {
     const single = await resolveSingleAccountStartupStatus();
-    if (!single.authenticated) {
-      console.error('[dario] Not authenticated. Run `dario login` first.');
+    // Saved API-key backends answer without a login; what asks for Claude is refused until there is one.
+    if (!single.authenticated && reachable.length === 0) {
+      console.error('[dario] Nothing to answer with yet. Run `dario login` (Claude plan), `dario add altman` (ChatGPT plan) or `dario backend add <name> --key=... --base-url=...` (an API key or your own server) first.');
       process.exit(1);
     }
     // The startup sync deletes the login seat when the shared account
@@ -2837,8 +2851,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // serve a removed account until the next sync deleted it again, on every
     // restart, so a login granted before the removal stays out.
     const loginRemovedAt = accountSync?.removalOf(MIGRATED_LOGIN_ALIAS);
-    const recovered = await ensureLoginCredentialsInPool(MIGRATED_LOGIN_ALIAS, { removedAt: loginRemovedAt });
-    if (!recovered && loginRemovedAt !== undefined) {
+    const recovered = single.authenticated ? await ensureLoginCredentialsInPool(MIGRATED_LOGIN_ALIAS, { removedAt: loginRemovedAt }) : null;
+    if (single.authenticated && !recovered && loginRemovedAt !== undefined) {
       console.error('[dario] shared accounts: not restoring the `login` account from credentials.json: it was removed from the shared account registry after that login. This instance starts with no accounts and takes them from the registry as they are added.');
     }
     if (recovered) {
@@ -2863,8 +2877,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   }
 
   if (pool.size === 0) {
-    // Reached only under admin bootstrap, api-key mode, or a login the shared
-    // account registry removed (the not-authenticated case exited above).
+    // Reached only under admin bootstrap, api-key mode, with API-key backends
+    // alone, or with a login the shared account registry removed (without any
+    // of them the not-authenticated case exited above).
     // Report the empty pool plainly instead of Math.min([]) === Infinity.
     if (adminEnabled) {
       console.warn('[dario] Starting with no accounts (admin mode). Add one via POST /admin/login/start; LLM requests return 503 until then.');
@@ -2909,7 +2924,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const identity = loadClaudeIdentity();
   if (identity.deviceId) {
     console.log('  Device identity: detected');
-  } else {
+  } else if (pool.size > 0 || adminEnabled || upstreamApiKey) {
     console.warn('[dario] WARNING: No Claude Code device identity found. Requests may be billed as Extra Usage.');
     console.warn('[dario] Run Claude Code at least once to generate ~/.claude/.claude.json');
   }
@@ -3998,6 +4013,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           // added or removed mid-run is reflected without a restart. Skipped
           // entirely outside that mode so the Claude path never stats the dir.
           codexServes: opts.noClaudeAuth === true && await hasAnyCodexAccount(),
+          // With no Claude seat loaded, the saved backends are what serves.
+          backendServes: pool.size === 0 && reachable.length > 0,
           ...(probe ? { probe } : {}),
           // pool.size === 0 is single-account mode (session-id registry drives
           // the SESSION_ID slot); a loaded pool routes via sticky bindings.
@@ -8805,8 +8822,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // port. If it is, the user just ran `dario login` or `dario proxy` twice
       // — treat it as a no-op rather than a crash.
       try {
-        const displayHost = isLoopbackHost(host) ? 'localhost' : host;
-        const res = await fetch(`http://${displayHost}:${port}/health`);
+        const res = await fetch(`${clientUrl(host, port)}/health`);
         const body = await res.json() as Record<string, unknown>;
         if (body && (body.status === 'ok' || body.status === 'degraded')) {
           // The /health endpoint's `oauth` field is a status enum
@@ -8819,13 +8835,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const oauthStatusLabel = allowedOauthStatuses.has(rawOauth) ? rawOauth : 'unknown';
           const requestsServed = typeof body.requests === 'number' ? body.requests : 0;
           console.log('');
-          console.log(`  dario — already running on http://${displayHost}:${port}`);
+          console.log(`  dario — already running on ${clientUrl(host, port)}`);
           console.log('');
           console.log(`  OAuth: ${oauthStatusLabel}  |  requests served: ${requestsServed}`);
           console.log('');
           console.log('  Usage:');
-          console.log(`    ANTHROPIC_BASE_URL=http://${displayHost}:${port}`);
-          console.log('    ANTHROPIC_API_KEY=dario');
+          for (const line of clientSettings(host, port, !!apiKey)) console.log(`    ${line}`);
           console.log('');
           process.exit(0);
         }
@@ -8951,6 +8966,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     keySocketServers.push(ns);
   }
 
+  const answering = await answersWithoutClaude();
   server.listen(port, host, () => {
     const modeLine = passthrough
       ? 'Mode: passthrough (OAuth swap only, no injection)'
@@ -8963,27 +8979,28 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // one credential model now (v5.0): a plain `dario login` shows as a pool of
     // one. An empty pool is only reachable in admin-bootstrap / api-key mode.
     const poolLine = pool.size === 0
-      ? 'Pool: empty (admin bootstrap / api-key mode) — no accounts loaded'
+      ? adminEnabled || upstreamApiKey ? 'Pool: empty (admin bootstrap / api-key mode) — no accounts loaded'
+        : opts.noClaudeAuth ? null : 'Claude: no login, so Claude models are refused; `dario login` adds your plan'
       : pool.size === 1
         ? 'Pool: 1 account (a pool of one) — add more with `dario accounts add <alias>` to load-balance'
         : `Pool: ${pool.size} accounts — headroom-routed, sticky for multi-turn`;
     // Display URL uses `localhost` for loopback binds and the literal host
     // for exposed binds, so the printed URL is the one a client would
     // actually use to reach the proxy.
-    const displayHost = isLoopbackHost(host) ? 'localhost' : host;
     console.log('');
-    console.log(`  dario — http://${displayHost}:${port}`);
+    console.log(`  dario — ${clientUrl(host, port)}`);
     console.log('');
-    console.log('  Your Claude subscription is now an API.');
+    console.log(`  ${answersLine([...(upstreamApiKey ? ['the Claude API'] : pool.size === 0 ? [] : [pool.size === 1 ? 'your Claude plan' : `your ${pool.size} Claude seats`]), ...answering])}`);
+    const prefix = reachable.map((b) => prefixOf(b, backends)).find((p) => p !== null);
+    if (prefix) console.log(`  A backend's model goes by its name: ${prefix}:<model>`);
     console.log('');
     console.log('  Usage:');
-    console.log(`    ANTHROPIC_BASE_URL=http://${displayHost}:${port}`);
-    console.log('    ANTHROPIC_API_KEY=dario');
+    for (const line of clientSettings(host, port, !!apiKey)) console.log(`    ${line}`);
     console.log('');
-    console.log(`  ${modeLine}`);
+    if (pool.size > 0 || adminEnabled || upstreamApiKey) console.log(`  ${modeLine}`);
     console.log(`  ${modelLine}`);
-    if (opts.noClaudeAuth) console.log('  Claude auth: disabled (--no-claude-auth) — OpenAI-compatible backends only; Claude token untouched');
-    console.log(`  ${poolLine}`);
+    if (opts.noClaudeAuth) console.log('  Claude auth: disabled (--no-claude-auth) — Claude token untouched');
+    if (poolLine !== null) console.log(`  ${poolLine}`);
     if (!isLoopbackHost(host)) {
       console.log('');
       console.log(`  ⚠  Bound to ${host} — reachable from other machines on the network.`);

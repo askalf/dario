@@ -120,6 +120,7 @@ const { startProxy } = await import('../dist/proxy.js');
 const accounts = await import('../dist/codex-accounts.js');
 const backend = await import('../dist/codex-backend.js');
 const usage = await import('../dist/codex-usage.js');
+const { answersWithoutClaude } = await import('../dist/answers.js');
 
 await startProxy({
   port: PROXY_PORT, host: '127.0.0.1', verbose: false, passthrough: false, noLiveCapture: true,
@@ -302,8 +303,10 @@ header('every seat paused');
   const api = state.api;
   await is('a GPT request goes where it would with no seat stored', '', ask());
   check('which here is the API backend', state.api === api + 1, `${state.api - api} requests`);
+  check('and the banner and doctor name that one only', (await answersWithoutClaude()).join() === '`openai`', (await answersWithoutClaude()).join());
   await admin('charlie', 'resume');
   await is('resuming one serves the next request', 'charlie', ask());
+  check('and it is named again', (await answersWithoutClaude()).join() === 'your ChatGPT plan,`openai`', (await answersWithoutClaude()).join());
 }
 
 header('removing a paused seat takes the mark with it');

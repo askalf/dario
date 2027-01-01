@@ -162,6 +162,20 @@ export function backendForPrefix(prefix: string, saved: readonly BackendCredenti
 }
 
 /**
+ * The prefix that reaches `backend` on every endpoint, or null: the name it is saved under, else
+ * its provider's. A name of dario's own (`claude`) leads elsewhere, and one saved twice nowhere.
+ */
+export function prefixOf(backend: BackendCredentials, saved: readonly BackendCredentials[]): string | null {
+  const names = [savedName(backend), presetNameOf(savedName(backend), String(backend.baseUrl ?? ''))];
+  return names.find((p) => p !== null && parseProviderPrefix(`${p}:m`, saved)?.provider === 'openai' && backendNamed(p, saved) === backend) ?? null;
+}
+
+/** The saved backends a request can reach: a single one takes the names without a prefix too. */
+export function reachableBackends(saved: readonly BackendCredentials[]): BackendCredentials[] {
+  return saved.filter((b) => saved.length === 1 || prefixOf(b, saved) !== null);
+}
+
+/**
  * The saved backend a model name without a prefix goes to, or null: the only one saved, or with
  * several the one whose preset lists the model, or the one that is OpenAI for an OpenAI name.
  */
