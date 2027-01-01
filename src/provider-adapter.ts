@@ -81,8 +81,8 @@ export interface ProviderAdapter {
  *
  * There is deliberately no path guard: the claim is driven by the MODEL, and a
  * Claude model is never in `codexModels`, so Claude traffic on either path is
- * untouched. The `openai` adapter below keeps its OpenAI-path guard — the
- * API-key backend has no Messages translation.
+ * untouched. The `openai` adapter below takes a bare name on the OpenAI path
+ * only, and any path when the request names the backend.
  */
 export const codexAdapter: ProviderAdapter = {
   id: 'codex',
@@ -96,18 +96,19 @@ export const codexAdapter: ProviderAdapter = {
 
 /**
  * OpenAI-compat backend adapter. Claims a request under exactly the condition
- * the request handler reroutes on: a configured backend, an OpenAI-shape
- * request, not force-routed to Claude, and either force-routed to openai or a
- * recognized GPT-family model.
+ * the request handler reroutes on: a configured backend, and the request either
+ * force-routed to openai, on any path, or naming a recognized GPT-family model
+ * on the OpenAI chat path. A Messages or Responses client is translated for the
+ * backend (src/chat-outbound.ts), and only when it asked for one: no bare name
+ * moves it off the plans.
  */
 export const openaiAdapter: ProviderAdapter = {
   id: 'openai',
   priority: 100,
   claimsPrimary(ctx: RouteContext): boolean {
     if (!ctx.hasOpenAIBackend) return false;
-    if (!ctx.isOpenAIPath) return false;
     if (ctx.forcedProvider === 'claude' || ctx.forcedProvider === 'codex') return false;
-    return ctx.forcedProvider === 'openai' || isOpenAIModel(ctx.model);
+    return ctx.forcedProvider === 'openai' || (ctx.isOpenAIPath && isOpenAIModel(ctx.model));
   },
 };
 
@@ -148,7 +149,7 @@ export const DEFAULT_ADAPTERS: readonly ProviderAdapter[] = [codexAdapter, opena
  * So the matrix lives here, in one place, stated once:
  *
  *   codex account lists the model     → 'codex'       (both wire shapes)
- *   else api-key backend, OpenAI path → 'openai'      (no Messages translation)
+ *   else api-key backend, OpenAI path → 'openai'      (a fallback is not translated)
  *   else                              → 'unavailable' (honest 503)
  *
  * A caveat worth keeping in view: this is a SPECIFICATION test surface, not a

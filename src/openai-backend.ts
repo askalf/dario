@@ -127,19 +127,24 @@ export function parseProviderPrefix(model: string, backends: readonly BackendCre
 }
 
 /**
- * The saved backend `<prefix>:<model>` goes to, or null when the prefix settles on none. The
- * caller refuses on null: a prompt and a key never go to a backend the request did not name.
- *
- * A single saved backend takes every compatible prefix. With several, a prefix reaches the one
- * saved under that name, else the one that is that provider under another name, by region or base
- * URL (`minimax:` finds `minimax-cn`). Two that fit are no answer.
+ * The saved backend a `<prefix>:` names, or null when it names none or two: the one saved under
+ * that name, else the one that is that provider under another name, by region or base URL
+ * (`minimax:` finds `minimax-cn`). The caller refuses on null: a prompt and a key never go to a
+ * backend the request did not name.
  */
-export function backendForPrefix(prefix: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
-  if (saved.length === 1) return saved[0]!;
+export function backendNamed(prefix: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
   const p = prefix.toLowerCase();
   const named = saved.filter((b) => savedName(b) === p);
   if (named.length > 0) return only(named);
   return only(saved.filter((b) => presetNameOf(savedName(b), String(b.baseUrl ?? '')) === p));
+}
+
+/**
+ * The backend a `<prefix>:` reaches on /v1/chat/completions: as backendNamed, except that a single
+ * saved backend takes every compatible prefix there, as it did while only one could be used.
+ */
+export function backendForPrefix(prefix: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
+  return saved.length === 1 ? saved[0]! : backendNamed(prefix, saved);
 }
 
 /**
@@ -170,7 +175,7 @@ export function apiKeyRung(
 
 /** Why a request that settles on no saved backend is refused, for the client to act on. */
 export function noBackendMessage(model: string, saved: readonly BackendCredentials[]): string {
-  return `"${model}" does not settle on one of the ${saved.length} saved API-key backends; put the backend's name before the model, as in `
+  return `"${model}" does not settle on ${saved.length === 1 ? 'the saved API-key backend' : `one of the ${saved.length} saved API-key backends`}; put the backend's name before the model, as in `
     + `${saved.map((b) => `"${b.name}:<model>"`).join(' or ')}`;
 }
 

@@ -54,7 +54,8 @@ const CASES = [
   ['forced openai on chat path, backend', { isOpenAIPath: true, model: 'gpt-4o', forcedProvider: 'openai', hasOpenAIBackend: true }, 'openai', null],
   ['forced openai but no backend → claude', { isOpenAIPath: true, model: 'gpt-4o', forcedProvider: 'openai', hasOpenAIBackend: false }, 'claude', null],
   ['forced claude w/ gpt model + backend → claude', { isOpenAIPath: true, model: 'gpt-4o', forcedProvider: 'claude', hasOpenAIBackend: true }, 'claude', null],
-  ['forced openai on ANTHROPIC path → claude (reroute needs chat path)', { isOpenAIPath: false, model: 'gpt-4o', forcedProvider: 'openai', hasOpenAIBackend: true }, 'claude', null],
+  ['forced openai on anthropic path, backend (translated for it)', { isOpenAIPath: false, model: 'gpt-4o', forcedProvider: 'openai', hasOpenAIBackend: true }, 'openai', null],
+  ['gpt model on anthropic path, not forced: no bare name leaves the plans', { isOpenAIPath: false, model: 'gpt-4o', hasOpenAIBackend: true }, 'claude', null],
 
   ['fallback armed, chat path, backend, pool>0 → claude+openai', { isOpenAIPath: true, model: 'claude-opus-4-8', hasOpenAIBackend: true, poolFallbackModel: 'gpt-4o-mini', poolSize: 2 }, 'claude', 'openai'],
   ['fallback armed but anthropic path → no fallback', { isOpenAIPath: false, model: 'claude-opus-4-8', hasOpenAIBackend: true, poolFallbackModel: 'gpt-4o-mini', poolSize: 2 }, 'claude', null],
