@@ -268,8 +268,11 @@ function choiceChars(choice: Obj): number {
 /** The tokens a `usage` block counts, by whichever of its fields has them all. */
 const allTokens = (usage: Obj): number => Math.max(count(usage.total_tokens), count(usage.prompt_tokens) + count(usage.completion_tokens));
 
-/** The counts of a `usage` block that are read. */
-const USAGE_COUNTS = ['prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_tokens_details', 'completion_tokens_details'];
+/** Every count of a `usage` block that readChatUsage reads, each by itself: a report may hold any of them. */
+const USAGE_COUNTS = [
+  ['prompt_tokens'], ['completion_tokens'], ['total_tokens'],
+  ['prompt_tokens_details', 'cached_tokens'], ['prompt_tokens_details', 'cache_write_tokens'], ['completion_tokens_details', 'reasoning_tokens'],
+] as const;
 
 /** The most of one event that is kept back to read it whole. The one dario may keep for itself is far smaller. */
 const EVENT_LIMIT = 1024 * 1024;
@@ -335,7 +338,11 @@ export class ReplyMeter {
     if (isObj(chunk.usage)) {
       const said = chunk.usage;
       // A 0, a null or a text says nothing was counted, and replaces no count.
-      for (const field of USAGE_COUNTS) if (count(said[field]) > 0 || isObj(said[field])) this.reported[field] = said[field];
+      for (const [field, part] of USAGE_COUNTS) {
+        const within = said[field];
+        const n = count(part === undefined ? within : isObj(within) ? within[part] : 0);
+        if (n > 0) this.reported[field] = part === undefined ? n : { ...(this.reported[field] as Obj | undefined), [part]: n };
+      }
       // Whether the prompt is known yet or comes later: what the output is follows from all reports together.
       if (count(said.completion_tokens) > 0 || count(said.total_tokens) > count(this.reported.prompt_tokens)) this.counted = this.chars;
       // OpenRouter, whose amount is the one that is used, reports once, at the end and all together. So no amount is put

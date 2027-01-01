@@ -247,6 +247,20 @@ await check('what a reply reports part of is estimated for the rest', () => {
     }
   }
   assert(tried > 5000, `${tried} ways`);
+  // The six counts there are, alone or together and in any order, come to the same as all at once.
+  const six = [['prompt_tokens', 100], ['completion_tokens', 50], ['total_tokens', 150], ['cached_tokens', 60, 'prompt_tokens_details'], ['cache_write_tokens', 10, 'prompt_tokens_details'], ['reasoning_tokens', 20, 'completion_tokens_details']];
+  const report = (part) => part.reduce((usage, [name, n, within]) => (within ? { ...usage, [within]: { ...usage[within], [name]: n } } : { ...usage, [name]: n }), {});
+  const atOnce = readChatUsage(report(six));
+  assert.deepEqual([atOnce.inputTokens, atOnce.cacheReadTokens, atOnce.cacheCreateTokens, atOnce.outputTokens, atOnce.reasoningTokens], [30, 60, 10, 50, 20]);
+  let orders = 0;
+  for (const early of [null, report([['prompt_tokens', 100], ['completion_tokens', 1], ['total_tokens', 101], ['cached_tokens', 5, 'prompt_tokens_details'], ['reasoning_tokens', 1, 'completion_tokens_details']])]) for (const parts of ways(six)) {
+    const split = new ReplyMeter(false);
+    split.see(say(200, early ? { usage: early } : {}));
+    for (const part of parts) split.see({ choices: [], usage: report(part) });
+    assert.deepEqual(split.used(sent), atOnce, JSON.stringify([early, parts]));
+    orders++;
+  }
+  assert(orders > 9000, `${orders} orders`);
   assert.deepEqual(read(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 } }), say(3996), { choices: [], usage: { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 } }), [7, 1000, true], 'a report of no output counts none of the text');
   assert.deepEqual(read(say(4000), { choices: [], usage: { total_tokens: 7 } }, { choices: [], usage: { prompt_tokens: 7 } }), [7, 1000, true], 'nor when that shows later');
   for (const [total, want] of [[1007, [7, 1000, true]], [1050, [50, 1000, true]], [5000, [100, 4900, true]], [900, [1, 899, true]]]) assert.deepEqual(read(say(4000), { choices: [], usage: { total_tokens: total } }), want, `${total} in all is ${total} in all`);
