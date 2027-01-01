@@ -73,6 +73,8 @@ header('verdict');
   check('retry-after = seconds to midnight', under.retryAfterSec === Math.ceil((midnight - NOW) / 1000), under.retryAfterSec);
   const at = budgetVerdict({ usdPerDay: 5 }, { usd: 5, tokens: 0, requests: 1 }, NOW);
   check('at the cap counts as over (checked at request start)', at.over && at.reason === 'usd');
+  const held = budgetVerdict({ usdPerDay: 5 }, { usd: 1, tokens: 0, requests: 1 }, NOW, { count: 1, usd: 4, tokens: 0 });
+  check('held up by requests in flight alone: over, and told to ask again in seconds', held.over && held.retryAfterSec === 5 && at.retryAfterSec > 5, held.retryAfterSec);
   const tok = budgetVerdict({ usdPerDay: 50, tokensPerDay: 1000 }, { usd: 1, tokens: 1000, requests: 1 }, NOW);
   check('tokens cap trips on its own', tok.over && tok.reason === 'tokens');
   const both = budgetVerdict({ usdPerDay: 1, tokensPerDay: 1 }, { usd: 9, tokens: 9, requests: 1 }, NOW);

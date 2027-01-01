@@ -843,7 +843,9 @@ export class Analytics extends EventEmitter {
         requests: allTime.length,
         ...this.computeStats(allTime),
       },
-      perAccount: this.perAccountStats(recent),
+      // A backend is no seat: it has no window, and may share a seat's name.
+      perAccount: this.perAccountStats(recent.filter((r) => r.costUsd === undefined)),
+      perBackend: this.perBackendStats(recent.filter((r) => r.costUsd !== undefined)),
       perConsumer: this.perConsumerStats(recent),
       perModel: this.perModelStats(recent),
       // An API-key backend has no window, and its row must not read as an empty one.
@@ -947,6 +949,23 @@ export class Analytics extends EventEmitter {
     return result;
   }
 
+  /** Per-backend usage, by the name each is saved under. A Map first: `constructor` is a valid name. */
+  private perBackendStats(records: RequestRecord[]): Record<string, PerBackendStat> {
+    const stats = new Map<string, PerBackendStat>();
+    for (const r of records) {
+      const s = stats.get(r.account) ?? { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, costUsd: 0, unpriced: 0 };
+      stats.set(r.account, s);
+      s.requests++;
+      s.inputTokens += r.inputTokens;
+      s.outputTokens += r.outputTokens;
+      s.cacheReadTokens += r.cacheReadTokens;
+      s.cacheCreateTokens += r.cacheCreateTokens;
+      s.costUsd = Math.round((s.costUsd + (r.costUsd ?? 0)) * 1_000_000) / 1_000_000;
+      if (r.costUsd === null) s.unpriced++;
+    }
+    return Object.fromEntries(stats);
+  }
+
   /** Per-consumer usage — only records that carry a consumer take part. */
   private perConsumerStats(records: RequestRecord[]): Record<string, PerConsumerStat> {
     const grouped: Record<string, RequestRecord[]> = {};
@@ -1046,8 +1065,10 @@ export class Analytics extends EventEmitter {
     const totalTokenBurnRate = allTokens / durationMin;
     const costBurnRate = (totalCost / durationMin) * 60;
 
+    // The window is the seats', so its pace is read from their requests and the time between them.
     const seated = sorted.filter((r) => r.costUsd === undefined);
-    const currentUtil = seated.at(-1)?.util5h ?? 0;
+    const seatedMin = seated.length < 3 ? 0 : (seated.at(-1)!.timestamp - seated[0]!.timestamp) / 60_000;
+    const currentUtil = seatedMin < 1 ? 0 : seated.at(-1)!.util5h;
     if (currentUtil >= 0.95) {
       return {
         estimatedExhaustionMinutes: 0,
@@ -1057,7 +1078,7 @@ export class Analytics extends EventEmitter {
       };
     }
 
-    const utilGrowthRate = (currentUtil - (seated[0]?.util5h ?? 0)) / durationMin;
+    const utilGrowthRate = seatedMin < 1 ? 0 : (currentUtil - seated[0]!.util5h) / seatedMin;
     if (utilGrowthRate <= 0) {
       return {
         estimatedExhaustionMinutes: null,
@@ -1090,6 +1111,18 @@ interface PerAccountStat {
   currentUtil5h: number;
   currentUtil7d: number;
   lastClaim: string;
+}
+
+interface PerBackendStat {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
+  /** What the requests with a known price cost, USD. */
+  costUsd: number;
+  /** Requests whose price nobody has stated. */
+  unpriced: number;
 }
 
 interface PerConsumerStat {
@@ -1163,7 +1196,10 @@ export interface AnalyticsSummary {
   allTime: WindowStats & {
     requests: number;
   };
+  /** The seats. */
   perAccount: Record<string, PerAccountStat>;
+  /** The API-key backends, by the name each is saved under; empty when none took a request. */
+  perBackend: Record<string, PerBackendStat>;
   /** Keyed by consumer (`x-dario-consumer`, or the hashed user id); empty when no request named one. */
   perConsumer: Record<string, PerConsumerStat>;
   perModel: Record<string, PerModelStat>;

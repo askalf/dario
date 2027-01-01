@@ -2566,11 +2566,15 @@ async function backend() {
   }
 
   if (sub === 'price') {
-    const words = args.slice(2).filter((a) => !a.startsWith('--'));
-    const clear = args.includes('--clear');
-    const model = args.find((a) => a.startsWith('--model='))?.slice('--model='.length) ?? ANY_MODEL;
+    const given = args.slice(2);
+    const words = given.filter((a) => !a.startsWith('--'));
+    const models = given.filter((a) => a.startsWith('--model='));
+    const clear = given.filter((a) => a === '--clear').length === 1;
+    const model = models[0]?.slice('--model='.length) ?? ANY_MODEL;
+    // A misspelled --model must not turn one model's price into every model's.
+    const understood = given.length === words.length + models.length + (clear ? 1 : 0) && models.length < 2;
     const price = words[1] === undefined ? null : parseBackendPrice(words[1]);
-    if (!words[0] || model === '' || clear === (price !== null) || words.length > (clear ? 1 : 2)) {
+    if (!understood || !words[0] || model === '' || clear === (price !== null) || words.length > (clear ? 1 : 2)) {
       console.error('');
       console.error('  Usage: dario backend price <name> <in>/<out>[/<cached in>] [--model=<id>]');
       console.error('         dario backend price <name> free [--model=<id>]');

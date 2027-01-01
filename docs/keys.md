@@ -131,7 +131,8 @@ mode it admits roughly four requests at once until the first completes and its
 real cost replaces the reservation. `--max-tokens=client` shrinks it. A request past the cap is refused
 with `429`
 in the request's own wire shape (`rate_limit_error`; OpenAI shape adds
-`code: "key_budget_exceeded"`), a `retry-after` at the UTC day boundary, and
+`code: "key_budget_exceeded"`), a `retry-after` at the UTC day boundary, or of 5
+seconds when only requests in flight are in the way, and
 `reject: "key-budget-usd"` / `"key-budget-tokens"` on the log line. Served
 responses carry the same `x-dario-budget-*` headers (`-key`, `-usd`,
 `-used-usd`, `-tokens`, `-used-tokens`, `-inflight`, `-resets-at`) so a client can watch
@@ -148,9 +149,11 @@ parts.
 
 On an API-key backend (`dario backend add`) the budget works the same way, at
 the backend's own price. A request is held at what that price and the client's
-own `max_tokens` make of it, and the `-usd` figures are what the backend
+own output limit make of it; one without a limit holds the whole budget, so the
+key runs one of those at a time. The `-usd` figures are what the backend
 charges. A budget in dollars needs a [price](routing.md#what-a-backend-costs):
-without one the key is refused with `403` and `key_budget_unpriced`, and a
+without one the key is refused with `403` (`code: "key_budget_unpriced"` in the
+OpenAI shape), and a
 fallback chain passes that backend over. A budget in tokens needs none.
 
 Grok and Antigravity are not metered, so a key with a budget is refused there

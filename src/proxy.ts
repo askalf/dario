@@ -31,7 +31,7 @@ import { Analytics, billingBucketFromClaim, cacheCreate1hFromUsage, costOfTokens
 import { Ledger, resolveLedgerPath, ledgerDisabledByEnv } from './ledger.js';
 import { renderPrometheus } from './metrics.js';
 import { renderSpendDonuts, renderAnalyticsView, analyticsUiPage } from './donuts.js';
-import { KeyStore, keyAllowsModel, resolveKeysPath, looksLikeNamedKey, budgetVerdict, budgetHeaders, formatBudget, requestBudgetReservation, addReservation, subtractReservation, EMPTY_RESERVATION, type KeyRecord, type KeyBudgetReservation, type KeyBudgetVerdict, type KeySocket } from './keys.js';
+import { KeyStore, keyAllowsModel, resolveKeysPath, looksLikeNamedKey, budgetVerdict, budgetHeaders, formatBudget, requestBudgetReservation, addReservation, subtractReservation, EMPTY_RESERVATION, BUDGET_INFLIGHT_RETRY_SEC, type KeyRecord, type KeyBudgetReservation, type KeyBudgetVerdict, type KeySocket } from './keys.js';
 import { OverageGuard, buildHaltErrorBody, type HaltState } from './overage-guard.js';
 import { notify as osNotify } from './notify.js';
 import { grantAge, grantThresholds, worstGrantLevel, describeGrantAge, type GrantLevel } from './refresh-grant.js';
@@ -5557,7 +5557,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         const cap = verdict.reason === 'usd'
           ? `$${verdict.budget.usdPerDay} API-equivalent per day (used $${verdict.usage.usd.toFixed(2)}${inflightNote})`
           : `${verdict.budget.tokensPerDay} tokens per day (used ${verdict.usage.tokens}${inflightNote})`;
-        const msg = `key "${keyName}" is over its daily budget of ${cap}; resets at ${new Date(verdict.resetAt).toISOString()} (UTC midnight)`;
+        const msg = `key "${keyName}" is over its daily budget of ${cap}; resets at ${new Date(verdict.resetAt).toISOString()} (UTC midnight)`
+          + (verdict.retryAfterSec <= BUDGET_INFLIGHT_RETRY_SEC ? '. What is reserved is freed as those requests end: try again in a few seconds' : '');
         res.writeHead(429, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'retry-after': String(verdict.retryAfterSec), ...keyBudgetHeaders });
         res.end(JSON.stringify(
           isOpenAI
@@ -5618,7 +5619,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           refuseOverBudget(verdict, key.name);
           return false;
         }
-        budgetReserved = backendReservation(backend, String(sent.model), sent, bytes);
+        budgetReserved = backendReservation(backend, String(sent.model), sent, bytes, key.budget);
         keyInflight.set(key.name, addReservation(others, budgetReserved));
         return true;
       };

@@ -121,6 +121,7 @@ export interface KeyBudgetVerdict {
   budget: KeyBudget;
   /** Epoch ms of the next UTC midnight — when the day's counters reset. */
   resetAt: number;
+  /** Seconds until asking again can help: to the reset, or a few when only requests in flight are in the way. */
   retryAfterSec: number;
 }
 
@@ -149,6 +150,9 @@ export interface KeyBudgetReservation {
 export const BUDGET_BYTES_PER_TOKEN = 3;
 /** Reserved output when the client sends no max_tokens / max_completion_tokens / max_output_tokens. */
 export const BUDGET_DEFAULT_MAX_TOKENS = 8_192;
+
+/** How soon to ask again when the day's use is under the cap and what is reserved for requests in flight is not. */
+export const BUDGET_INFLIGHT_RETRY_SEC = 5;
 
 export const EMPTY_RESERVATION: KeyBudgetReservation = { count: 0, usd: 0, tokens: 0 };
 
@@ -247,7 +251,8 @@ export function nextUtcMidnight(now: number): number {
  * A request is admitted while completed + reserved is under the cap, so the
  * most a key can complete in a day is the cap plus ONE request, whatever the
  * burst size or the size of the requests in it. `retryAfterSec` is the time
- * to the UTC day boundary, when the counters reset.
+ * to the UTC day boundary, when the counters reset, unless it is only the
+ * reservations that reach the cap: those go as their requests end.
  */
 export function budgetVerdict(budget: KeyBudget, usage: KeyBudgetUsage, now: number = Date.now(), inflight: KeyBudgetReservation = EMPTY_RESERVATION): KeyBudgetVerdict {
   const resetAt = nextUtcMidnight(now);
@@ -255,7 +260,9 @@ export function budgetVerdict(budget: KeyBudget, usage: KeyBudgetUsage, now: num
   let reason: KeyBudgetVerdict['reason'] = null;
   if (budget.usdPerDay !== undefined && projected.usd >= budget.usdPerDay) reason = 'usd';
   else if (budget.tokensPerDay !== undefined && projected.tokens >= budget.tokensPerDay) reason = 'tokens';
-  return { over: reason !== null, reason, usage, inflight, projected, budget, resetAt, retryAfterSec: Math.max(1, Math.ceil((resetAt - now) / 1000)) };
+  const spent = (budget.usdPerDay !== undefined && usage.usd >= budget.usdPerDay) || (budget.tokensPerDay !== undefined && usage.tokens >= budget.tokensPerDay);
+  const toReset = Math.max(1, Math.ceil((resetAt - now) / 1000));
+  return { over: reason !== null, reason, usage, inflight, projected, budget, resetAt, retryAfterSec: reason === null || spent ? toReset : Math.min(toReset, BUDGET_INFLIGHT_RETRY_SEC) };
 }
 
 /** The response headers a budgeted key's request carries, served or refused. */

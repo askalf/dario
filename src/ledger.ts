@@ -493,7 +493,8 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
   const cutoff7 = dayKey(now - 6 * 86_400_000);
   const cutoff30 = dayKey(now - 29 * 86_400_000);
   const perModel: Record<string, LedgerModelSummary> = {};
-  const perBackend: LedgerSummary['perBackend'] = {};
+  // A Map: the names are the owner's, and `constructor` is a valid one.
+  const byBackend = new Map<string, LedgerBackendSummary>();
   const perProvider: LedgerSummary['perProvider'] = {
     anthropic: { requests: 0, apiEquivalentCost: 0 },
     openai: { requests: 0, apiEquivalentCost: 0 },
@@ -548,7 +549,9 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
         if (row.metered.usd !== undefined) {
           // A backend's model has no covered traffic to keep these apart from.
           addTokens(m, row.metered);
-          const b = (perBackend[model.slice(0, model.indexOf(':'))] ??= { requests: 0, tokens: 0, cost: 0, unpriced: 0 });
+          const name = model.slice(0, model.indexOf(':'));
+          const b = byBackend.get(name) ?? { requests: 0, tokens: 0, cost: 0, unpriced: 0 };
+          byBackend.set(name, b);
           b.requests += row.metered.requests;
           b.tokens += tokensOfCell(row.metered);
           b.cost += cost;
@@ -562,7 +565,7 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
     m.meteredCost = round(m.meteredCost);
   }
   for (const p of Object.values(perProvider)) p.apiEquivalentCost = round(p.apiEquivalentCost);
-  for (const b of Object.values(perBackend)) b.cost = round(b.cost);
+  for (const b of byBackend.values()) b.cost = round(b.cost);
 
   return {
     path,
@@ -575,7 +578,7 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
     thinkingCost: round(thinkingCost),
     perProvider,
     perModel,
-    perBackend,
+    perBackend: Object.fromEntries(byBackend),
     recent: { today: round(recent.today), last7d: round(recent.last7d), last30d: round(recent.last30d) },
     perConsumer: summarizeLedgerConsumers(file, now),
   };
@@ -762,7 +765,8 @@ export function formatLedgerSummary(s: LedgerSummary): string[] {
   const providers = (Object.entries(s.perProvider) as [PricingProvider, { requests: number; apiEquivalentCost: number }][])
     .filter(([, p]) => p.requests > 0)
     .sort((a, b) => b[1].apiEquivalentCost - a[1].apiEquivalentCost);
-  const backends = Object.entries(s.perBackend).sort((a, b) => b[1].cost - a[1].cost || b[1].tokens - a[1].tokens);
+  // A proxy from before 7.0 that is still running answers the command without it.
+  const backends = Object.entries(s.perBackend ?? {}).sort((a, b) => b[1].cost - a[1].cost || b[1].tokens - a[1].tokens);
   // Without a plan there is nothing a plan covered.
   const plans = providers.length > 0 || backends.length === 0;
   if (plans) lines.push(`    ${formatUsd(s.apiEquivalentCost)} would have been billed on the metered API — covered by subscriptions`);

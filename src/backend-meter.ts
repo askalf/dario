@@ -13,7 +13,7 @@
  */
 import { costAtRate, estimateTokens, hasPublishedRate, highestPublishedRate, pricingRateFor, providerOfModel, type PricedTokens, type Rate } from './analytics.js';
 import { sentChars } from './codex-backend.js';
-import { BUDGET_DEFAULT_MAX_TOKENS, requestBudgetReservation, type KeyBudgetReservation } from './keys.js';
+import { requestBudgetReservation, type KeyBudget, type KeyBudgetReservation } from './keys.js';
 import type { BackendCredentials } from './openai-backend.js';
 
 type Obj = Record<string, unknown>;
@@ -34,6 +34,7 @@ export function parseBackendPrice(text: string): BackendPrice | null {
   const parts = text.split('/').map((p) => /^\$?(\d+(?:\.\d+)?)$/.exec(p.trim())?.[1]);
   if (parts.length < 2 || parts.length > 3 || parts.some((p) => p === undefined)) return null;
   const [input, output, cachedInput] = parts.map(Number);
+  if (![input, output, cachedInput ?? 0].every(Number.isFinite)) return null;
   return { input: input!, output: output!, ...(cachedInput !== undefined ? { cachedInput } : {}) };
 }
 
@@ -106,12 +107,18 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
 }
 
 /**
- * What to hold against a key's budget while the request is out: every prompt byte and every token
- * the client lets each choice write, at the backend's price.
+ * What to hold against a key's budget while the request is out: every prompt byte, at the dearest
+ * rate it can be billed at, and every token the client lets each choice write. Without a limit of
+ * the client's nothing bounds the reply, so the request holds the whole budget and the key's next
+ * one waits for it.
  */
-export function backendReservation(backend: BackendCredentials, model: string, sent: Obj, bytes: number): KeyBudgetReservation {
-  const limit = Math.max(count(sent.max_tokens), count(sent.max_completion_tokens)) || BUDGET_DEFAULT_MAX_TOKENS;
-  return requestBudgetReservation(model, bytes, limit * Math.max(1, count(sent.n)), (m, at, cell) => costAtRate(rateOn(backend, m, at) ?? highestPublishedRate(), cell));
+export function backendReservation(backend: BackendCredentials, model: string, sent: Obj, bytes: number, budget: KeyBudget): KeyBudgetReservation {
+  const rate = rateOn(backend, model) ?? highestPublishedRate();
+  const prompt = Math.max(rate.input, rate.cacheRead, rate.cacheCreate, rate.cacheCreate1h);
+  const limit = Math.max(count(sent.max_tokens), count(sent.max_completion_tokens));
+  const held = requestBudgetReservation(model, bytes, limit * Math.max(1, count(sent.n)), (_m, _at, cell) => costAtRate({ ...rate, cacheCreate: prompt, cacheCreate1h: prompt }, cell));
+  if (limit > 0) return held;
+  return { count: 1, usd: rate.output > 0 ? Math.max(held.usd, budget.usdPerDay ?? 0) : held.usd, tokens: Math.max(held.tokens, budget.tokensPerDay ?? 0) };
 }
 
 /**
@@ -129,6 +136,8 @@ export function askForUsage(sent: Obj): Buffer | null {
 function choiceChars(choice: Obj): number {
   const part = isObj(choice.message) ? choice.message : isObj(choice.delta) ? choice.delta : {};
   const texts: unknown[] = [part.content, part.reasoning_content ?? part.reasoning, part.refusal];
+  // The form tool calls had before `tool_calls`.
+  if (isObj(part.function_call)) texts.push(part.function_call.name, part.function_call.arguments);
   if (Array.isArray(part.content)) for (const p of part.content) if (isObj(p)) texts.push(p.text);
   if (Array.isArray(part.tool_calls)) for (const c of part.tool_calls) if (isObj(c) && isObj(c.function)) texts.push(c.function.name, c.function.arguments);
   return texts.reduce<number>((n, t) => n + (typeof t === 'string' ? t.length : 0), 0);
@@ -142,10 +151,19 @@ function eventEnd(bytes: Buffer, from: number): number {
   return lf === -1 ? -1 : lf + 2;
 }
 
+/** The fields of a `usage` block that are read. */
+const USAGE_FIELDS = ['prompt_tokens', 'completion_tokens', 'prompt_tokens_details', 'completion_tokens_details', 'cost', 'is_byok'];
+
+/** The most of one event that is kept back to read it whole. The one dario may keep for itself is far smaller. */
+const EVENT_LIMIT = 1024 * 1024;
+
 /** Reads a reply on its way to the client and keeps what it used. */
 export class ReplyMeter {
-  private usage: ChatUsage | null = null;
+  /** The usage so far: some servers report it once, some as they go, some the prompt first and the rest never. */
+  private readonly reported: Obj = {};
   private chars = 0;
+  /** Of `chars`, what had come in when the output was last counted. */
+  private counted = 0;
   private began = false;
   private held: Buffer = Buffer.alloc(0);
 
@@ -161,7 +179,11 @@ export class ReplyMeter {
     const choices = Array.isArray(chunk.choices) ? chunk.choices.filter(isObj) : [];
     if (choices.length > 0) this.began = true;
     for (const choice of choices) this.chars += choiceChars(choice);
-    this.usage = readChatUsage(chunk.usage) ?? this.usage;
+    if (isObj(chunk.usage)) {
+      // A 0 or a null says nothing was counted, and replaces no count.
+      for (const field of USAGE_FIELDS) if (chunk.usage[field]) this.reported[field] = chunk.usage[field];
+      if (count(chunk.usage.completion_tokens) > 0) this.counted = this.chars;
+    }
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }
 
@@ -176,6 +198,12 @@ export class ReplyMeter {
       from = end;
     }
     this.held = this.held.subarray(from);
+    if (this.held.length > EVENT_LIMIT) {
+      out.push(this.held);
+      this.chars += this.held.length;
+      this.began = true;
+      this.held = Buffer.alloc(0);
+    }
     return this.hideUsage ? Buffer.concat(out) : bytes;
   }
 
@@ -197,12 +225,21 @@ export class ReplyMeter {
     }
   }
 
-  /** What the reply used; estimated when it never said, and null when no answer had begun. */
+  /**
+   * What the reply used: as reported, with an estimate for what was not, the prompt or the output
+   * since the last count. Null when it reported nothing and no answer had begun.
+   */
   used(sent: unknown): ChatUsage | null {
-    if (this.usage !== null || !this.began) return this.usage;
+    const said = readChatUsage(this.reported);
+    if (said === null && !this.began) return null;
+    const noPrompt = count(this.reported.prompt_tokens) === 0;
+    const uncounted = estimateTokens(this.chars - this.counted);
+    if (said !== null && !noPrompt && uncounted === 0) return said;
+    const base = said ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, reasoningTokens: 0 };
     return {
-      inputTokens: estimateTokens(sentChars(sent)), outputTokens: estimateTokens(this.chars),
-      cacheReadTokens: 0, cacheCreateTokens: 0, reasoningTokens: 0, reportedCost: null, estimated: true,
+      ...base, inputTokens: base.inputTokens + (noPrompt ? estimateTokens(sentChars(sent)) : 0), outputTokens: base.outputTokens + uncounted,
+      // An amount reported part way is not what the whole reply cost.
+      reportedCost: null, estimated: true,
     };
   }
 

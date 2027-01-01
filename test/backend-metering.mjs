@@ -41,7 +41,7 @@ await check('a price is read, and nothing else is', () => {
   assert.deepEqual(parseBackendPrice('3/15'), { input: 3, output: 15 });
   assert.deepEqual(parseBackendPrice(' $0.59 / $0.79 / 0.1 '), { input: 0.59, output: 0.79, cachedInput: 0.1 });
   assert.deepEqual(parseBackendPrice('Free'), { input: 0, output: 0 });
-  for (const no of ['', '3', '3/', '/15', '3/15/1/1', '-3/15', '3/x', '1e3/1', 'NaN/1', 'freebie']) assert.equal(parseBackendPrice(no), null, no);
+  for (const no of ['', '3', '3/', '/15', '3/15/1/1', '-3/15', '3/x', '1e3/1', 'NaN/1', 'freebie', `${'9'.repeat(400)}/1`]) assert.equal(parseBackendPrice(no), null, no);
 });
 
 await check('a price holds for its model, then for every other, and a model name is never looked up as anything else', () => {
@@ -134,12 +134,44 @@ await check('a reply without usage is estimated from both sides, and one that ne
   assert.equal(odd.used({}).outputTokens, 4);
 });
 
-await check('a request is held at every choice\'s own limit, at the backend\'s price', () => {
+await check('what a reply reports part of is estimated for the rest', () => {
+  const sent = { text: 'x'.repeat(389) };   // 400 characters as JSON, 100 tokens
+  const say = (n, more = {}) => ({ choices: [{ delta: { content: 'y'.repeat(n) } }], ...more });
+  const read = (...chunks) => { const m = new ReplyMeter(false); for (const c of chunks) m.see(c); const u = m.used(sent); return [u.inputTokens, u.outputTokens, u.estimated]; };
+  assert.deepEqual(read(say(0, { usage: { prompt_tokens: 7, completion_tokens: 0 } }), say(4000)), [7, 1000, true], 'the prompt first and the rest never');
+  assert.deepEqual(read(say(4000), { choices: [], usage: { completion_tokens: 900 } }), [100, 900, true], 'no prompt');
+  assert.deepEqual(read(say(400, { usage: { prompt_tokens: 7, completion_tokens: 90 } }), say(40)), [7, 100, true], 'a running count, then a cut');
+  assert.deepEqual(read(say(400, { usage: { prompt_tokens: 7, completion_tokens: 90 } }), say(40, { usage: { prompt_tokens: 7, completion_tokens: 99 } })), [7, 99, false]);
+  assert.deepEqual(read(say(400), { choices: [], usage: { prompt_tokens: 7, completion_tokens: 90 } }, { choices: [], usage: { prompt_tokens: 0, completion_tokens: 0 } }), [7, 90, false], 'a count is not undone by a 0');
+  const partly = new ReplyMeter(false);
+  partly.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.1 } }));
+  assert.equal(partly.used(sent).reportedCost, 0.1);
+  partly.see(say(4000));
+  assert.equal(partly.used(sent).reportedCost, null, 'an amount from part way is not the whole cost');
+  const old = new ReplyMeter(false);
+  old.see({ choices: [{ message: { content: null, function_call: { name: 'read', arguments: 'z'.repeat(396) } } }] });
+  assert.equal(old.used(sent).outputTokens, 100, 'a call in the form from before tool_calls');
+});
+
+await check('an event too long to hold back goes on in pieces, and is counted', () => {
+  const meter = new ReplyMeter(true);
+  const piece = Buffer.from('z'.repeat(300_000));
+  let through = 0;
+  for (let i = 0; i < 8; i++) through += meter.stream(piece).length;
+  assert(through >= 1_200_000, `${through} bytes went on before the end`);
+  assert.equal(through + meter.streamEnd().length, 2_400_000);
+  assert(meter.used({}).outputTokens >= 300_000);
+});
+
+await check('a request is held at every choice\'s own limit and the dearest prompt rate, and at the whole budget without a limit', () => {
   const b = at(LOCAL, { '*': { input: 0, output: 1000 } });
-  near(backendReservation(b, 'm', { max_tokens: 1000 }, 30).usd, 1);
-  near(backendReservation(b, 'm', { max_tokens: 10, max_completion_tokens: 1000, n: 3 }, 30).usd, 3);
-  assert.equal(backendReservation(b, 'm', { max_tokens: 1000, n: 3 }, 30).tokens, 3010);
-  assert.equal(backendReservation(at(LOCAL), 'm', {}, 30).tokens, 8192 + 10);
+  const hold = (backend, sent) => backendReservation(backend, 'm', sent, 30, { usdPerDay: 40, tokensPerDay: 90_000 });
+  near(hold(b, { max_tokens: 1000 }).usd, 1);
+  near(hold(b, { max_tokens: 10, max_completion_tokens: 1000, n: 3 }).usd, 3);
+  assert.equal(hold(b, { max_tokens: 1000, n: 3 }).tokens, 3010);
+  near(hold(at(LOCAL, { '*': { input: 0, output: 0, cachedInput: 100_000 } }), { max_tokens: 10 }).usd, 1);
+  assert.deepEqual([hold(b, {}).usd, hold(b, {}).tokens], [40, 90_000]);
+  assert.equal(hold(at(LOCAL, { '*': { input: 0, output: 0 } }), {}).usd, 0, 'what is free takes no dollars');
 });
 
 // ── ledger ──
@@ -178,6 +210,27 @@ await check('without a plan the summary says nothing about one', () => {
   const unpriced = emptyLedger(now);
   addToLedger(unpriced, row({ costUsd: null }));
   assert.match(formatLedgerSummary(summarizeLedger(unpriced, 'p', now)).join('\n'), /desk +no price +1 req/);
+  const { perBackend: _, ...older } = summarizeLedger(emptyLedger(now), 'p', now);
+  assert.match(formatLedgerSummary(older).join('\n'), /covered by subscriptions/, 'a proxy from before this still answers the command');
+});
+
+await check('a backend may have any name a file can have, a seat\'s included', () => {
+  const a = new Analytics();
+  const file = emptyLedger(now);
+  for (const r of [row({ account: 'work', model: 'claude-sonnet-5', costUsd: undefined, claim: 'five_hour', util5h: 0.6 }), row({ account: 'work', model: 'work:m' }), row({ account: 'constructor', model: 'constructor:m', costUsd: null })]) { a.record(r); addToLedger(file, r); }
+  const s = a.summary();
+  assert.deepEqual([s.perAccount.work.requests, s.perAccount.work.currentUtil5h, Object.keys(s.perAccount)], [1, 0.6, ['work']]);
+  assert.deepEqual(s.perBackend.work, { requests: 1, inputTokens: 600, outputTokens: 400, cacheReadTokens: 0, cacheCreateTokens: 0, costUsd: 0.5, unpriced: 0 });
+  assert.deepEqual([Object.hasOwn(s.perBackend, 'constructor'), s.perBackend.constructor.unpriced], [true, 1]);
+  const { perBackend } = summarizeLedger(file, 'p', now);
+  assert.deepEqual([perBackend.work.requests, Object.hasOwn(perBackend, 'constructor')], [1, true]);
+});
+
+await check('when a seat\'s window runs out is read from the seat\'s own requests', () => {
+  const a = new Analytics();
+  const seat = (minute, util5h) => row({ timestamp: now - (50 - minute) * 60_000, account: 'one', model: 'claude-sonnet-5', costUsd: undefined, claim: 'five_hour', util5h });
+  for (const r of [row({ timestamp: now - 50 * 60_000 }), seat(48, 0.40), seat(49, 0.45), seat(50, 0.50), row()]) a.record(r);
+  assert.equal(a.summary().predictions.estimatedExhaustionMinutes, 10);
 });
 
 await check('a backend\'s row does not read as an empty plan window', () => {
@@ -232,7 +285,7 @@ await serve('hang', (body, res) => { sse(res); res.write(`data: {"choices":[{"in
 const file = { version: 1, keys: [] };
 const keys = {};
 for (const [name, budget] of Object.entries({
-  plain: null, tokens: { tokensPerDay: 25 }, usd: { usdPerDay: 0.05 }, usd2: { usdPerDay: 5 }, burst: { usdPerDay: 5 }, rung: { usdPerDay: 5 },
+  plain: null, tokens: { tokensPerDay: 25 }, open: { usdPerDay: 5, tokensPerDay: 1_000_000 }, usd: { usdPerDay: 0.05 }, usd2: { usdPerDay: 5 }, burst: { usdPerDay: 5 }, rung: { usdPerDay: 5 },
   one: { usdPerDay: 100 }, two: { usdPerDay: 100 }, three: { usdPerDay: 100 }, four: { usdPerDay: 100 }, messages: { usdPerDay: 100 },
 })) {
   const made = createKey(file, name, budget ? { budget: { usdPerDay: budget.usdPerDay, tokensPerDay: budget.tokensPerDay } } : {});
@@ -370,6 +423,18 @@ try {
     await Promise.all(all);
   });
 
+  await check('a request without an output limit has the budget to itself, and the next is told to come back soon', async () => {
+    const first = post('open', { model: 'hang:m', stream: true });
+    for (let i = 0; i < 100 && held.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+    const second = await post('open', { model: 'paid:m' });
+    assert.deepEqual([second.status, second.headers.get('retry-after')], [429, '5']);
+    assert.match(second.text, /reserved for 1 in flight.*try again in a few seconds/);
+    for (const res of held.splice(0)) res.destroy();
+    await first;
+    await usedBy('open', 1000);
+    assert.equal((await post('open', { model: 'free:m' })).status, 429, 'and a budget that is spent is spent');
+  });
+
   await check('a spent plan falls back to a backend a budget can be held to, and passes over one it cannot', async () => {
     console.log = console.warn = () => {};
     const chained = await start({ poolFallbackModel: 'unpriced:m,paid:m' });
@@ -417,7 +482,8 @@ try {
     assert.equal(await prices('unpriced'), undefined, 'another server sets its own');
     assert.equal(cli('price', 'paid', '--clear').status, 0);
     assert.equal(await prices('paid'), undefined);
-    for (const bad of [[], ['paid'], ['paid', 'cheap'], ['paid', '1/2', '--clear'], ['paid', '1/2', '3'], ['nosuch', '1/2']]) assert.equal(cli('price', ...bad).status, 1, bad.join(' '));
+    for (const bad of [[], ['paid'], ['paid', 'cheap'], ['paid', '1/2', '--clear'], ['paid', '1/2', '3'], ['nosuch', '1/2'], ['paid', 'free', '--modle=local'], ['paid', 'free', '--model=a', '--model=b'], ['paid', '--clear', '--clear']]) assert.equal(cli('price', ...bad).status, 1, bad.join(' '));
+    assert.equal(await prices('paid'), undefined, 'and a mistyped option saves nothing');
   });
 
   console.log(`\n${pass} checks passed`);
