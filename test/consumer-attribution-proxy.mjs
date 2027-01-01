@@ -39,9 +39,11 @@ await writeFile(join(accountsDir, 'one.json'), seat('one', 'one-token'));
 await writeFile(join(accountsDir, 'two.json'), seat('two', 'two-token'));
 const logFile = join(tmpHome, 'proxy.log');
 
-// Every upstream call is held until the test releases it, so concurrency is
-// observable: `inflight` counts calls that have started and not finished.
-let holdMs = 0;
+// While `holding`, every upstream call waits in `held` until the test releases
+// it, so what is in flight is the test's choice and not a race against a clock.
+// `inflight` counts calls that have started and not finished.
+let holding = false;
+const held = [];
 let inflight = 0;
 let peakInflight = 0;
 const started = [];
@@ -51,12 +53,14 @@ const fetchImpl = async (url, init) => {
       status: 200, headers: { 'content-type': 'application/json' },
     });
   }
+  // The proxy's own session beat, due a few seconds in: a slow run reaches it, and it is no client's call.
+  if (!String(url).includes('/v1/messages')) return new Response('{}', { status: 200 });
   const h = init?.headers;
   const pairs = Array.isArray(h) ? h : h instanceof Headers ? [...h.entries()] : Object.entries(h ?? {});
   const auth = String((pairs.find(([k]) => String(k).toLowerCase() === 'authorization') ?? [, ''])[1]);
   inflight++; peakInflight = Math.max(peakInflight, inflight);
-  started.push({ at: Date.now(), bearer: auth.replace(/^Bearer\s+/i, '') });
-  if (holdMs > 0) await sleep(holdMs);
+  started.push({ body: Buffer.from(init.body).toString(), bearer: auth.replace(/^Bearer\s+/i, '') });
+  if (holding) await new Promise((release) => held.push(release));
   inflight--;
   return new Response(JSON.stringify({
     id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-sonnet-5',
@@ -82,7 +86,7 @@ const { startProxy } = await import('../dist/proxy.js');
 await startProxy({
   host: '127.0.0.1', port: PORT, passthrough: false, verbose: true, noLiveCapture: true, fetchImpl,
   maxConcurrent: 8, maxQueued: 32, queueTimeoutMs: 10_000, maxConcurrentPerConsumer: 1, logFile,
-  // No outbound pacing: the timings below measure the queue, not the pacer.
+  // No outbound pacing: the order below is the queue's doing, not the pacer's.
   pacingMinMs: 0, pacingJitterMs: 0,
 });
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -93,6 +97,11 @@ const messages = (content, headers = {}, extraBody = {}) => fetch(`${BASE}/v1/me
   body: JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content }], ...extraBody }),
 });
 const analytics = async () => (await (await fetch(`${BASE}/analytics`)).json());
+// True once `cond` holds, false if it has not within 8 s (under queueTimeoutMs).
+const until = async (cond) => {
+  for (const end = Date.now() + 8_000; Date.now() < end; await sleep(5)) if (await cond()) return true;
+  return false;
+};
 
 header('attribution: header, body fallback, and none');
 {
@@ -133,38 +142,40 @@ header('the request log and the -v usage line carry the consumer');
 
 header('fairness: a consumer at the cap waits while another goes straight through');
 {
-  holdMs = 400;
+  holding = true;
   started.length = 0;
   peakInflight = 0;
-  const t0 = Date.now();
+  const startedFor = () => started.map((s) => /alice long 1|alice long 2|bob quick/.exec(s.body)?.[0]).join(', ');
+  const queued = async () => (await analytics()).queue.queued;
   const a1 = messages('alice long 1', { 'x-dario-consumer': 'alice' });
-  await sleep(50);                                     // a1 is in flight upstream
+  check('alice\'s first call is in flight', await until(() => started.length === 1), startedFor());
   const a2 = messages('alice long 2', { 'x-dario-consumer': 'alice' });
-  await sleep(50);                                     // a2 is queued at alice's cap
+  check('her second waits in the queue', await until(async () => await queued() === 1), startedFor());
   const b1 = messages('bob quick', { 'x-dario-consumer': 'bob' });
+  await until(() => started.length === 2);
+  check('bob started while alice\'s first call was still in flight (not behind her second)',
+    startedFor() === 'alice long 1, bob quick' && await queued() === 1, startedFor());
+  holding = false;
+  held.shift()?.();                                    // alice's first finishes; bob's is still held
+  await until(() => started.length === 3);
+  check('alice\'s second call started once her first finished', startedFor() === 'alice long 1, bob quick, alice long 2', startedFor());
+  for (const release of held.splice(0)) release();
   const [ra1, ra2, rb1] = await Promise.all([a1, a2, b1]);
   await Promise.all([ra1.text(), ra2.text(), rb1.text()]);
   check('all three served', ra1.status === 200 && ra2.status === 200 && rb1.status === 200);
-  check('three upstream calls', started.length === 3, started.length);
-  const [s1, s2, s3] = started.map((s) => s.at - t0).sort((x, y) => x - y);
-  check('bob started while alice\'s first call was still in flight (not behind her second)', s2 - s1 < holdMs, JSON.stringify({ s1, s2, s3 }));
-  check('alice\'s second call started only after her first finished', s3 - s1 >= holdMs - 20, JSON.stringify({ s1, s2, s3 }));
   check('never more than two upstream calls at once (alice 1 + bob 1)', peakInflight === 2, peakInflight);
-  holdMs = 0;
 }
 
 header('an unnamed request is never capped');
 {
-  holdMs = 300;
-  started.length = 0;
-  peakInflight = 0;
-  const t0 = Date.now();
+  holding = true;
   const reqs = [messages('anon 1'), messages('anon 2'), messages('anon 3')];
+  check('three unnamed requests are in flight at once', await until(() => inflight === 3), inflight);
+  holding = false;
+  for (const release of held.splice(0)) release();
   const rs = await Promise.all(reqs);
   await Promise.all(rs.map((r) => r.text()));
-  check('three unnamed requests ran concurrently', peakInflight === 3, peakInflight);
-  check('and all finished within one hold', Date.now() - t0 < holdMs * 2, Date.now() - t0);
-  holdMs = 0;
+  check('all three served', rs.every((r) => r.status === 200), rs.map((r) => r.status).join(', '));
 }
 
 out(`\nconsumer-attribution-proxy: ${pass} passed, ${fail} failed`);

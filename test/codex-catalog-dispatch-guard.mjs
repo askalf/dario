@@ -312,6 +312,6 @@ try {
   check('all requests stayed offline', outbound, []);
 } finally {
   stub.close();
-  await rm(home, { recursive: true, force: true });
+  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
 process.exit(failures ? 1 : 0);

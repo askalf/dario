@@ -175,6 +175,6 @@ header('account added mid-run → next request routes to codex, no restart');
 }
 
 stub.close();
-await rm(tmpHome, { recursive: true, force: true });
+await rm(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
