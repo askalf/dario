@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Messages and Responses clients on an OpenAI-compatible backend (src/chat-outbound.ts): what the
+// Messages clients on an OpenAI-compatible backend (src/chat-outbound.ts): what the
 // backend is asked, what the client gets back, and when dario refuses instead.
 //
 // First the translation by itself, then the real proxy in front of two loopback servers.
@@ -110,10 +110,10 @@ await check('an output schema is passed on, and a setting with no counterpart is
   const schema = { type: 'object', properties: { a: { type: 'string' } } };
   const { body, notSent } = toChat({
     output_config: { effort: 'high', format: { type: 'json_schema', schema } }, thinking: { type: 'adaptive' }, top_k: 4, metadata: { user_id: 'u' },
-    tools: [readTool, { type: 'web_search_20250305', name: 'web_search' }],
+    tools: [{ ...readTool, strict: true }, { type: 'web_search_20250305', name: 'web_search' }],
   });
   assert.deepEqual(body.response_format, { type: 'json_schema', json_schema: { name: 'response', schema } });
-  assert.deepEqual(notSent.sort(), ['metadata', 'output_config.effort', 'thinking', 'tools.web_search', 'top_k']);
+  assert.deepEqual(notSent.sort(), ['metadata', 'output_config.effort', 'thinking', 'tools.strict', 'tools.web_search', 'top_k']);
   assert.equal(body.tools.length, 1);
 });
 
@@ -199,7 +199,7 @@ await check('reasoning becomes thinking for a client that asked for it, and neve
 await check('the finish reason says how the reply ended', () => {
   const stop = (finish, delta = { content: 'x' }) => read([chunk(delta, finish)]).message.stop_reason;
   assert.deepEqual([stop('length'), stop('content_filter'), stop('stop', call(0, 'a', 'Read', '{}'))], ['max_tokens', 'refusal', 'tool_use']);
-  assert.equal(stop('length', call(0, 'a', 'Read', '{"path":"un')), 'max_tokens', 'a call the limit cut is not offered as a finished one');
+  assert.equal(stop('length', call(0, 'a', 'Read', '{"path":"a"}')), 'max_tokens', 'a call that is whole');
   assert.equal(read([chunk({ content: 'x' })], { complete: true }).message.stop_reason, 'end_turn', '[DONE] without a finish reason');
 });
 
@@ -214,6 +214,9 @@ await check('a reply that broke off or cannot be right is a failure, not a finis
   broken([chunk({ content: 'par' }, 'error')], {}, /ended the reply with an error/);
   broken([chunk(call(0, 'a', 'Read', '{"path":')), chunk({}, 'tool_calls')], {}, /arguments of its "Read" call/);
   broken([chunk(call(0, 'a', null, '{}')), chunk({}, 'tool_calls')], {}, /without a name/);
+  for (const cut of ['{"path":"un', '']) broken([chunk(call(0, 'a', 'Read', cut)), chunk({}, 'length')], {}, /output limit ended it inside a "Read" tool call/);
+  broken([{ choices: [{ message: { tool_calls: [{ id: 'a', function: { name: 'Read', arguments: '{"path":"un' } }] }, finish_reason: 'length' }] }], {}, /output limit/);
+  for (const odd of [[1], 7]) broken([{ choices: [{ message: { tool_calls: [{ id: 'a', function: { name: 'Read', arguments: odd } }] }, finish_reason: 'tool_calls' }] }], {}, /not a JSON object/);
   broken([], {}, /sent no reply/);
   broken([{ id: 'c1', choices: [] }], {}, /sent no reply/);
   broken([{ choices: [{ message: { content: null, function_call: { name: 'f', arguments: '{}' } }, finish_reason: 'function_call' }] }], {}, /old function_call form/);
@@ -300,34 +303,12 @@ try {
     assert.deepEqual(counts(), [1, 1]);
   });
 
-  await check('a Responses client gets the same backend in its own shape, and its tool result goes back', async () => {
-    const tool = { type: 'function', name: 'Read', parameters: readTool.input_schema };
-    const first = await post(base, '/v1/responses', { model: 'desk:qwen', input: 'read a', tools: [tool, { type: 'web_search' }], reasoning: { effort: 'high' } });
-    assert.equal(first.status, 200, first.text);
-    const made = first.json().output.find((i) => i.type === 'function_call');
-    assert.deepEqual([made.call_id, made.name, JSON.parse(made.arguments)], ['call_1', 'Read', { path: 'a' }]);
-    assert.equal(seen.desk.at(-1).body.model, 'qwen', 'an effort does not change the model id');
-    assert.equal(seen.desk.at(-1).body.max_tokens, undefined, 'no output limit the client did not set');
-    assert.equal(seen.desk.at(-1).body.tools.length, 1);
-    assert.equal(first.headers.get('x-dario-fields-not-sent'), 'reasoning, tools.web_search');
-    const second = await post(base, '/v1/responses', { model: 'desk:qwen', stream: true, tools: [tool],
-      input: [{ role: 'user', content: 'read a' }, { type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '{"path":"a"}' }, { type: 'function_call_output', call_id: 'call_1', output: 'contents' }] });
-    assert.deepEqual(seen.desk.at(-1).body.messages.slice(1), [
-      { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'Read', arguments: '{"path":"a"}' } }] },
-      { role: 'tool', tool_call_id: 'call_1', content: 'contents' },
-    ]);
-    assert.equal(second.events().at(-1).type, 'response.completed');
-    await post(base, '/v1/responses', { model: 'desk:qwen', input: 'hi', max_output_tokens: 77 });
-    assert.equal(seen.desk.at(-1).body.max_tokens, 77);
+  await check('a Responses client that names a backend is refused, by the field when it is one', async () => {
     const before = counts();
-    for (const hosted of [{ tools: [{ type: 'web_search' }] }, { tools: [tool, { type: 'web_search' }], tool_choice: { type: 'web_search' } }]) {
-      const refusedTool = await post(base, '/v1/responses', { model: 'desk:qwen', input: 'news', ...hosted });
-      assert.equal(refusedTool.status, 400);
-      assert.match(refusedTool.json().error.message, /"web_search" tool/);
-    }
+    const plain = await post(base, '/v1/responses', { model: 'desk:claude-sonnet-5', input: 'hi' });
+    assert.deepEqual([plain.status, plain.headers.get('x-dario-upstream-rejection'), plain.json().error.param], [400, 'model_unroutable', 'model']);
     const stateful = await post(base, '/v1/responses', { model: 'desk:qwen', input: 'more', previous_response_id: 'resp_1' });
-    assert.equal(stateful.status, 400);
-    assert.equal(stateful.json().error.param, 'previous_response_id');
+    assert.deepEqual([stateful.status, stateful.json().error.param], [400, 'previous_response_id']);
     assert.match(stateful.json().error.message, /cannot be served from an API-key backend/);
     assert.deepEqual(counts(), before);
   });
@@ -370,6 +351,9 @@ try {
     const cut = (await ask(base, 'desk:qwen', { stream: true })).events();
     assert.equal(cut.at(-1).type, 'error');
     assert(!cut.some((e) => e.type === 'message_stop'));
+    answer = (_q, s) => { s.writeHead(200, { 'content-type': 'application/json' }); s.end(JSON.stringify({ choices: [{ message: { tool_calls: [{ id: 'a', function: { name: 'Read', arguments: '{"pa' } }] }, finish_reason: 'length' }] })); };
+    const tooSmall = await ask(base, 'desk:qwen');
+    assert.deepEqual([tooSmall.status, tooSmall.json().error.type], [400, 'invalid_request_error'], 'a limit that ends inside a call is the request\'s own');
     answer = (_q, s) => { s.writeHead(200, { 'content-type': 'application/json' }); s.end('<html>'); };
     assert.equal((await ask(base, 'desk:qwen')).status, 502);
     answer = (_q, s) => { s.writeHead(200, { 'content-type': 'application/json' }); s.end(reply(false)); };
@@ -400,6 +384,11 @@ try {
     assert.equal((await ask(base, 'desk:reasoner')).status, 200);
     assert.equal((await ask(base, 'desk:reasoner')).status, 200);
     assert.deepEqual(seen.desk.slice(before).map((r) => r.body.reasoning_effort), [undefined, 'none', 'none']);
+    // Two first requests at once: both are refused, and both are asked again.
+    const held = [];
+    const both = (_q, s) => { held.push(s); if (held.length < 2) { answer = both; return; } for (const h of held) refusal(null, h); };
+    answer = both;
+    assert.deepEqual((await Promise.all([ask(base, 'desk:reasoner-2'), ask(base, 'desk:reasoner-2')])).map((r) => r.status), [200, 200]);
     answer = refusal;
     const noTools = await ask(base, 'desk:reasoner', { tools: undefined });
     assert.deepEqual([noTools.status, seen.desk.at(-1).body.reasoning_effort], [400, undefined], 'without tools it is the client\'s error');

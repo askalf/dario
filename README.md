@@ -83,7 +83,7 @@ You point every tool at one URL. dario reads each request, decides which plan or
 | Anthropic Messages | `claude-*` / `opus` / `sonnet` / `haiku` | Claude pool | OAuth swap + Claude Code template, then `api.anthropic.com` |
 | Anthropic Messages | a slug your ChatGPT account lists | Codex engine | Messages→Responses translation, subscription auth |
 | Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; an API-key backend is reached by its name, as in the next row |
-| Anthropic Messages, OpenAI Responses | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend | Translated to Chat Completions and back ([Claude Code on any backend](docs/routing.md#claude-code-and-responses-clients-on-an-api-key-backend)) |
+| Anthropic Messages | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend | Translated to Chat Completions and back ([Claude Code on any backend](docs/routing.md#claude-code-on-an-api-key-backend)) |
 | OpenAI Chat | `gpt-*` / `o1-*` / `o3-*` / `o4-*` | OpenAI-compat backend | Auth swap, body forwarded byte-for-byte |
 | OpenAI Chat | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend, one of as many as you save | Auth swap, the prefix taken off `model` ([several at once](docs/routing.md#api-key-backends-several-at-once)) |
 | OpenAI Chat | a slug your ChatGPT account lists | Codex engine | chat/completions→Responses translation, subscription auth |

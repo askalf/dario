@@ -3,9 +3,7 @@
  * Completions and the reply comes back as Messages.
  *
  * The backend speaks Chat Completions only (src/openai-backend.ts), and /v1/chat/completions
- * clients reach it byte for byte. This is the way in for the clients that do not speak it: Claude
- * Code and the Anthropic SDKs on /v1/messages and, because dario already turns a Responses request
- * into a Messages one and the answer back (src/responses-inbound.ts), Responses clients too.
+ * clients reach it byte for byte. This is the way in for Claude Code and the Anthropic SDKs.
  *
  * What the backend cannot be told is never dropped in silence. Content it would have to have seen
  * to answer (a PDF, a hosted tool's results) refuses the request by name. A setting with no Chat
@@ -109,26 +107,6 @@ function toolChoice(choice: Obj): unknown {
 /** Fields of a Messages request that have a Chat Completions counterpart. */
 const CARRIED = new Set(['model', 'messages', 'system', 'tools', 'tool_choice', 'max_tokens', 'stop_sequences', 'temperature', 'top_p', 'stream']);
 
-/** Fields of a Responses request that the step to Messages (responsesRequestToAnthropic) carries or answers for. */
-const RESPONSES_CARRIED = new Set(['model', 'input', 'instructions', 'stream', 'tools', 'tool_choice', 'parallel_tool_calls', 'max_output_tokens',
-  'temperature', 'top_p', 'text', 'previous_response_id', 'store']);
-
-/**
- * A Responses request turned into a Messages one, with what that step drops or fills in put right:
- * its hosted tools and its other settings are back, for messagesToChat to refuse or name, and an
- * output limit the client did not set is gone, because the backend's own default applies.
- */
-export function withResponsesRest(translated: Obj, raw: Obj): Obj {
-  const body: Obj = { ...translated };
-  for (const [field, value] of Object.entries(raw)) if (!RESPONSES_CARRIED.has(field) && !(field in body) && value != null) body[field] = value;
-  if (typeof raw.max_output_tokens !== 'number') delete body.max_tokens;
-  const hosted = list(raw.tools).filter((t) => t.type !== 'function' && t.type !== 'namespace').map((t) => ({ type: t.type, name: str(t.name) || str(t.type) }));
-  if (hosted.length > 0) body.tools = [...list(body.tools), ...hosted];
-  const forced = isObj(raw.tool_choice) ? hosted.find((t) => t.type === (raw.tool_choice as Obj).type) : undefined;
-  if (forced) body.tool_choice = { type: 'tool', name: forced.name };
-  return body;
-}
-
 export interface ChatTranslation {
   body: Obj;
   /** The client's settings that were left out, by name. */
@@ -165,6 +143,8 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
     throw new NotOnBackendError(`the "${needed}" tool has no input_schema: it is built into Claude or runs at Anthropic, and an API-key backend has neither`);
   }
   notSent.push(...hosted.map((name) => `tools.${name}`));
+  // Anthropic's strict takes optional properties and Chat Completions' refuses them, so it is not passed on.
+  if (own.some((t) => t.strict === true)) notSent.push('tools.strict');
   if (own.length > 0) {
     body.tools = own.map((t) => ({
       type: 'function',
@@ -223,6 +203,8 @@ interface Item {
 export class ChatReplyReader {
   /** Why the reply cannot be handed on as a complete one, once that is known. */
   failure: string | null = null;
+  /** The failure is the request's own output limit, which ended the reply inside a tool call. */
+  cutInCall = false;
   private readonly items: Item[] = [];
   private head = 0;
   private blocks = 0;
@@ -271,12 +253,14 @@ export class ChatReplyReader {
     if (this.finish === 'error') return this.fail('it ended the reply with an error');
     if (this.finish === 'function_call') return this.fail('it called a tool in the old function_call form, which carries no call id');
     const calls = this.items.filter((i) => i.kind === 'tool');
-    // Cut off by the token limit, a call's arguments are partial, and stop_reason says so.
-    if (this.finish !== 'length') {
-      for (const call of calls) {
-        if (call.name === '') return this.fail('it sent a tool call without a name');
-        if (call.buf.trim() !== '' && !isJsonObject(call.buf)) return this.fail(`the arguments of its "${call.name}" call are not a JSON object`);
+    for (const call of calls) {
+      const whole = call.name !== '' && (call.buf.trim() === '' ? this.finish !== 'length' : isJsonObject(call.buf));
+      if (whole) continue;
+      if (this.finish === 'length') {
+        this.cutInCall = true;
+        return this.fail(`the output limit ended it inside a${call.name === '' ? '' : ` "${call.name}"`} tool call; allow more output tokens`);
       }
+      return this.fail(call.name === '' ? 'it sent a tool call without a name' : `the arguments of its "${call.name}" call are not a JSON object`);
     }
     const events: MessagesEvent[] = [];
     this.flush(events, true);
@@ -327,7 +311,7 @@ export class ChatReplyReader {
     item.id ||= id;
     // In pieces from some servers, whole in every chunk from others.
     if (name !== item.name) item.name += name;
-    item.buf += isObj(fn.arguments) ? JSON.stringify(fn.arguments) : str(fn.arguments);
+    item.buf += typeof fn.arguments === 'string' ? fn.arguments : fn.arguments == null ? '' : JSON.stringify(fn.arguments);
   }
 
   private flush(events: MessagesEvent[], final: boolean): void {
@@ -426,19 +410,21 @@ export async function forwardMessagesToBackend(
     const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
+    let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
     const send = (): Promise<Response> => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
-      body: JSON.stringify(chat.body.tools && TOOLS_WITHOUT_REASONING.has(pair) ? { ...chat.body, reasoning_effort: 'none' } : chat.body),
+      body: JSON.stringify(reasoningOff ? { ...chat.body, reasoning_effort: 'none' } : chat.body),
       signal: abort.signal,
       // The conversation goes to the address saved for this backend and to no other.
       redirect: 'error',
     });
     let upstream = await send();
     let said = upstream.ok ? null : await errorBody(upstream);
-    if (upstream.status === 400 && chat.body.tools && !TOOLS_WITHOUT_REASONING.has(pair) && isObj(said) && isObj(said.error) && said.error.param === 'reasoning_effort') {
+    if (upstream.status === 400 && chat.body.tools && !reasoningOff && isObj(said) && isObj(said.error) && said.error.param === 'reasoning_effort') {
       // Refused before it generated anything, so nothing is paid for twice.
       TOOLS_WITHOUT_REASONING.add(pair);
+      reasoningOff = true;
       upstream = await send();
       said = upstream.ok ? null : await errorBody(upstream);
     }
@@ -491,7 +477,8 @@ export async function forwardMessagesToBackend(
     deliver(reader.end(complete));
 
     if (reader.failure !== null) {
-      answerError(502, `the reply could not be used: ${reader.failure}`);
+      // Asked again as it is, a request with too small a limit ends the same way: that is a 400.
+      answerError(reader.cutInCall ? 400 : 502, `the reply could not be used: ${reader.failure}`);
     } else if (streaming) res.end();
     else {
       res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });

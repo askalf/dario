@@ -98,9 +98,9 @@ export const codexAdapter: ProviderAdapter = {
  * OpenAI-compat backend adapter. Claims a request under exactly the condition
  * the request handler reroutes on: a configured backend, and the request either
  * force-routed to openai, on any path, or naming a recognized GPT-family model
- * on the OpenAI chat path. A Messages or Responses client is translated for the
- * backend (src/chat-outbound.ts), and only when it asked for one: no bare name
- * moves it off the plans.
+ * on the OpenAI chat path. A Messages client is translated for the backend
+ * (src/chat-outbound.ts), and only when it asked for one: no bare name moves it
+ * off the plans. A Responses client that asked for one is refused there.
  */
 export const openaiAdapter: ProviderAdapter = {
   id: 'openai',

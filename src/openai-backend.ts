@@ -18,6 +18,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { withoutCreditsEntries } from './credits-rung.js';
 import type { ModelAllows } from './claude-model.js';
+import { keyAllowsModel } from './keys.js';
 import { presetBaseUrl, catalogPresetForUrl, presetNameOf, PROVIDER_PREFIXES, RESERVED_PREFIXES, type ProviderRoute, type BackendPreset, type PresetCatalog } from './backend-presets.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -179,17 +180,16 @@ export function apiKeyRung(chain: readonly string[], saved: readonly BackendCred
 }
 
 /**
- * The model a key's list is asked about when the client wrote `model`. `<saved name>:<model>` is
- * covered as written only by an entry that spells the name out (`claude-desk:*`), not by a pattern
- * that happens to match it: a key held to `claude-*` is not let into a backend saved as
- * `claude-desk`. Otherwise it is the model the backend is asked for that has to be on the list.
- * dario's own and the presets' prefixes are matched as written, as they always were.
+ * Whether a key's model list admits `model`, the request's own, as the client wrote it. For
+ * `<saved name>:<model>` each entry is asked by itself: one that spells the name out
+ * (`claude-desk:*`) about the whole, any other about the model the backend is asked for. So a key
+ * held to `claude-*` is not let into a backend saved as `claude-desk`. dario's own and the
+ * presets' prefixes are matched as written, as they always were.
  */
-export function modelForAllowlist(model: string, list: readonly string[], saved: readonly BackendCredentials[]): string {
+export function listAdmits(list: readonly string[], model: string, saved: readonly BackendCredentials[]): boolean {
   const prefix = model.slice(0, Math.max(0, model.indexOf(':'))).toLowerCase();
-  if (prefix === '' || Object.hasOwn(PROVIDER_PREFIXES, prefix)) return model;
-  const named = parseProviderPrefix(model, saved);
-  return named === null || list.some((entry) => entry.toLowerCase().startsWith(`${prefix}:`)) ? model : named.model;
+  const named = prefix === '' || Object.hasOwn(PROVIDER_PREFIXES, prefix) ? null : parseProviderPrefix(model, saved);
+  return list.some((entry) => keyAllowsModel({ models: [entry] }, named === null || entry.toLowerCase().startsWith(`${prefix}:`) ? model : named.model));
 }
 
 /** Why a request that settles on no saved backend is refused, for the client to act on. */

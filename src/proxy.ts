@@ -39,7 +39,7 @@ import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-p
 import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
-import { listCompatBackends, backendForPrefix, backendNamed, backendForBareModel, noBackendMessage, modelForAllowlist, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
+import { listCompatBackends, backendForPrefix, backendNamed, backendForBareModel, noBackendMessage, listAdmits, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
 import { SHORTHAND_PRESETS } from './backend-presets.js';
 
 export { parseProviderPrefix } from './openai-backend.js';
@@ -64,7 +64,7 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
 }
 import { applyClaudeFormat, toOutputFormat } from './claude-output-format.js';
 import { anthropicToOpenai, chatFinishReason, chatMessagesToAnthropic, chatToolsToAnthropic, chatUsage } from './chat-inbound.js';
-import { forwardMessagesToBackend, messagesToChat, withResponsesRest, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
+import { forwardMessagesToBackend, messagesToChat, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
@@ -5365,7 +5365,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // request's own wire shape, before anything goes upstream.
       if (requestAuth.key?.models?.length && parsedBody) {
         const key = requestAuth.key;
-        const wanted = modelsNamedIn(parsedBody, isOpenAI).find((model) => !keyAllowsModel(key, modelForAllowlist(model, key.models!, backends)));
+        const wanted = modelsNamedIn(parsedBody, isOpenAI).find((model, i) => !(i === 0 ? listAdmits(key.models!, model, backends) : keyAllowsModel(key, model)));
         if (wanted !== undefined) {
           requestCount++;
           writeLogLine(logFileStream, {
@@ -6700,16 +6700,19 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
             requestCount++;
             if (!isOpenAI) {
-              // A Messages client, or a Responses one translated into Messages above: `res` turns
-              // the answer back into its shape.
-              if (responsesUnsupported.length > 0) {
-                res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-                res.end(JSON.stringify(unsupportedOnClaudeError(responsesUnsupported[0]!, 'an API-key backend')));
+              if (isResponses) {
+                // Its Messages form (responsesRequestToAnthropic) is made for Claude and has left out what
+                // Claude cannot take, with a log line at most: a backend would answer without having seen it.
+                const message = `"${askedModel}" names an API-key backend, which takes /v1/chat/completions and /v1/messages requests only`;
+                res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+                res.end(JSON.stringify(responsesUnsupported.length > 0
+                  ? unsupportedOnClaudeError(responsesUnsupported[0]!, 'an API-key backend')
+                  : { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }));
                 return;
               }
               let chat: ChatTranslation;
               try {
-                chat = messagesToChat(responsesBodyRaw ? withResponsesRest(parsedBody!, responsesBodyRaw) : parsedBody!, openaiBackend.baseUrl);
+                chat = messagesToChat(parsedBody!, openaiBackend.baseUrl);
               } catch (err) {
                 if (!(err instanceof NotOnBackendError)) throw err;
                 res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });

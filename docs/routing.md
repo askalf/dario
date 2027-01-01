@@ -7,7 +7,7 @@ You point every tool at one URL. dario reads each request, decides which plan or
 | Anthropic Messages | `claude-*` / `opus` / `sonnet` / `haiku` | Claude pool | OAuth swap + Claude Code template, then `api.anthropic.com` |
 | Anthropic Messages | a slug your ChatGPT account lists | Codex engine | Messages→Responses translation, subscription auth |
 | Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; an API-key backend is reached by its name, as in the next row |
-| Anthropic Messages, OpenAI Responses | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend | Translated to Chat Completions and back ([Claude Code on any backend](#claude-code-and-responses-clients-on-an-api-key-backend)) |
+| Anthropic Messages | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend | Translated to Chat Completions and back ([Claude Code on any backend](#claude-code-on-an-api-key-backend)) |
 | OpenAI Chat | `gpt-*` / `o1-*` / `o3-*` / `o4-*` | OpenAI-compat backend | Auth swap, body forwarded byte-for-byte |
 | OpenAI Chat | `<saved backend>:<model>` | That backend | Auth swap, the prefix taken off `model`, the other fields as sent ([several at once](#api-key-backends-several-at-once)) |
 | OpenAI Chat | a slug your ChatGPT account lists | Codex engine | chat/completions→Responses translation, subscription auth |
@@ -46,13 +46,13 @@ A request that settles on none, or on two, is refused with `400` and `x-dario-up
 
 dario's own prefixes stay its own: a backend saved as `claude`, `anthropic`, `codex`, `chatgpt`, `grok`, `xai`, `antigravity` or `credits` is not reached by that name, and `dario backend add` says so.
 
-`/v1/messages` and `/v1/responses` go by the last column, without the names that carry no prefix.
+`/v1/messages` goes by the last column, without the names that carry no prefix. `/v1/responses` reaches no API-key backend.
 
 Requests to an API-key backend are not in the ledger, so a key with a daily budget is refused there.
 
-## Claude Code and Responses clients on an API-key backend
+## Claude Code on an API-key backend
 
-A backend speaks Chat Completions. Claude Code and the Anthropic SDKs speak Messages, and some OpenAI clients speak Responses. dario translates both ways, so all of them reach every backend you save, with function tools, images and streaming:
+A backend speaks Chat Completions. Claude Code and the Anthropic SDKs speak Messages. dario translates both ways, so they reach every backend you save, with function tools, images and streaming:
 
 ```bash
 dario backend add desk --key=unused --base-url=http://127.0.0.1:11434/v1
@@ -63,29 +63,26 @@ ANTHROPIC_BASE_URL=http://localhost:3456 ANTHROPIC_API_KEY=dario claude --model 
 
 `dario proxy --model=desk:qwen3:8b` does it from the other side: every request that names no backend goes there, whatever model the client asks for.
 
-The backend has to be named. On `/v1/messages` and `/v1/responses` a bare `gpt-4o` does not reach one, and neither does another provider's prefix, even with a single backend saved.
+The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach one, and neither does another provider's prefix, even with a single backend saved.
 
 **Refused, with a `400` that names it**, because the backend would answer without having seen it:
 
 - PDFs and any other content that is not text, an image, a tool call or a tool result
 - a hosted tool (`web_search`) that is the only tool or the one `tool_choice` forces
-- `previous_response_id`: a backend keeps no conversation, so send the full input
 
-`count_tokens` answers `404`, as it does for a ChatGPT model.
+`count_tokens` answers `404`, as it does for a ChatGPT model. A `/v1/responses` request that names a backend is refused too.
 
-A Responses client that sets no `max_output_tokens` gets the backend's own limit.
-
-**Left out, and named in the response's `x-dario-fields-not-sent`:** settings Chat Completions has no field for (`thinking`, `top_k`, `metadata`, an effort) and hosted tools beside ordinary ones.
+**Left out, and named in the response's `x-dario-fields-not-sent`:** settings Chat Completions has no field for (`thinking`, `top_k`, `metadata`, an effort), hosted tools beside ordinary ones, and `strict` on a tool, which means another kind of schema there.
 
 **Changed on the way:**
 
-- Thinking from earlier turns stays behind. A backend's own reasoning (`reasoning_content`) comes back as a thinking block when the client asked for thinking.
+- Cache markers and thinking from earlier turns stay behind. A backend's own reasoning (`reasoning_content`) comes back as a thinking block when the client asked for thinking.
 - A failed tool result goes as text that starts with `Error: `. An image a tool returned goes into the user message that follows, under the id of its call.
 - A system message inside the conversation goes into the user turn: many chat templates take one at the start only.
 - An output schema goes as `response_format`, and holds as well as the backend enforces it.
 - OpenAI's newer reasoning models refuse tools on Chat Completions unless reasoning is off. dario asks again with `reasoning_effort: "none"` and remembers it until it restarts.
 
-A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. A backend that reports no usage reads as 0 tokens. A backend's redirect is not followed on this route.
+A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. When the output limit ends the reply inside a tool call, the error is a `400` that says so. A backend that reports no usage reads as 0 tokens. A backend's redirect is not followed on this route.
 
 Claude Code 2.1.358 asks for up to 32,000 output tokens from a model it does not know, and for 128,000 under one of its own model names. A server that refuses more than its model's limit says so in its `400`; set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a number it takes.
 
@@ -105,7 +102,7 @@ in that order in `/v1/models`. All three full IDs route directly, unless two
 saved backends are MiniMax endpoints: then the name needs a prefix. Use `minimax:<model>` for an
 explicit legacy or custom ID, or `--model=minimax:MiniMax-M3.1-Flash` for a server-wide Flash
 override. Custom gateways retain their own IDs and are not assigned a direct
-MiniMax catalog. On `/v1/messages` and `/v1/responses`, `minimax` and `minimax:<model>` reach it too; a bare model ID does not.
+MiniMax catalog. On `/v1/messages`, `minimax` and `minimax:<model>` reach it too; a bare model ID does not.
 
 Request fields and streamed responses pass through unchanged. M4 and Flash use
 adaptive thinking and default to `reasoning_effort: "max"`. Both accept `low`,
