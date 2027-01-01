@@ -71,6 +71,7 @@ await check('a model in capitals has the price of that model, not the one of eve
 await check('only OpenAI\'s own host is charged at OpenAI\'s list price, for a model on that list', () => {
   const openai = at('https://api.openai.com/v1');
   assert.equal(rateOn(openai, 'gpt-5.5').output, 30);
+  assert.deepEqual(rateOn(openai, ' GPT-5.5'), rateOn(openai, 'gpt-5.5'), 'in any case');
   assert.equal(rateOn(openai, 'gpt-unheard-of'), null);
   assert.equal(rateOn(openai, 'claude-sonnet-5'), null);
   assert.equal(rateOn(at('https://gateway.example.invalid/v1'), 'gpt-5.5'), null, 'a gateway sets its own');

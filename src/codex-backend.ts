@@ -1297,7 +1297,8 @@ export function sentChars(body: unknown): number {
   const left: object[] = [];
   const add = (v: unknown): void => {
     if (typeof v === 'object' && v !== null) left.push(v);
-    else chars += typeof v === 'string' ? JSON.stringify(v).length : String(v ?? null).length;
+    // What JSON has no word for, such as undefined in a list, is a null there.
+    else chars += (JSON.stringify(v) ?? 'null').length;
   };
   add(body);
   for (let v = left.pop(); v !== undefined; v = left.pop()) {
@@ -1307,7 +1308,8 @@ export function sentChars(body: unknown): number {
       for (const item of v) add(item);
       continue;
     }
-    const fields = Object.entries(v);
+    // A translated request has fields that are undefined, and those do not go out.
+    const fields = Object.entries(v).filter(([, value]) => value !== undefined);
     chars += 2 + Math.max(0, fields.length - 1);
     for (const [key, value] of fields) {
       chars += JSON.stringify(key).length + 1;

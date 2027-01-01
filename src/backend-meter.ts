@@ -77,7 +77,9 @@ export function rateOn(backend: BackendCredentials, model: string, atMs: number 
       return { input: p.input, output: p.output, cacheRead: p.cachedInput ?? p.input, cacheCreate: p.input, cacheCreate1h: p.input };
     }
   }
-  return isOpenAIHost(backend) && providerOfModel(model) === 'openai' && hasPublishedRate(model) ? { ...pricingRateFor(model, atMs), listed: true } : null;
+  // The list has its names in small letters. Any case finds them, as with a price the owner set.
+  const name = model.trim().toLowerCase();
+  return isOpenAIHost(backend) && providerOfModel(name) === 'openai' && hasPublishedRate(name) ? { ...pricingRateFor(name, atMs), listed: true } : null;
 }
 
 // ── usage ──
