@@ -5609,7 +5609,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
        * routing and held it at a plan's. False when the budget does not cover it beside the key's
        * other requests, and the client has been told.
        */
-      const admitOnBackend = (backend: BackendCredentials, sent: Record<string, unknown>, bytes: number): boolean => {
+      const admitOnBackend = (backend: BackendCredentials, sent: Record<string, unknown>): boolean => {
         const key = requestAuth.key;
         if (!key?.budget || !ledger || budgetInflightKey === null) return true;
         const others = subtractReservation(keyInflight.get(key.name) ?? budgetReserved, budgetReserved);
@@ -5619,7 +5619,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           refuseOverBudget(verdict, key.name);
           return false;
         }
-        budgetReserved = backendReservation(backend, String(sent.model), sent, bytes, key.budget);
+        budgetReserved = backendReservation(backend, String(sent.model), sent, key.budget);
         keyInflight.set(key.name, addReservation(others, budgetReserved));
         return true;
       };
@@ -5631,7 +5631,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       const backendRoute: BackendRoute = {
         rung: (chain) => apiKeyRung(chain, backends, fallbackAllows, backendPriced),
         send: async (backend, chatBody, headers = {}) => {
-          if (!admitOnBackend(backend, JSON.parse(chatBody.toString()) as Record<string, unknown>, chatBody.length)) return;
+          if (!admitOnBackend(backend, JSON.parse(chatBody.toString()) as Record<string, unknown>)) return;
           const reqNo = requestCount++;
           await forwardToOpenAI(
             req, res, chatBody, backend, corsOrigin, { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...headers },
@@ -6808,7 +6808,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: err.message } }));
                 return;
               }
-              if (!admitOnBackend(openaiBackend, chat.body, body.length)) return;
+              if (!admitOnBackend(openaiBackend, chat.body)) return;
               const thinking = (parsedBody!.thinking as { type?: unknown } | undefined)?.type;
               await forwardMessagesToBackend(res, chat, openaiBackend, {
                 thinking: thinking === 'enabled' || thinking === 'adaptive',

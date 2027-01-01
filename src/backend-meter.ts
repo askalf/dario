@@ -13,7 +13,7 @@
  */
 import { costAtRate, estimateTokens, hasPublishedRate, highestPublishedRate, pricingRateFor, providerOfModel, type PricedTokens, type Rate } from './analytics.js';
 import { sentChars } from './codex-backend.js';
-import { requestBudgetReservation, type KeyBudget, type KeyBudgetReservation } from './keys.js';
+import type { KeyBudget, KeyBudgetReservation } from './keys.js';
 import type { BackendCredentials } from './openai-backend.js';
 
 type Obj = Record<string, unknown>;
@@ -106,19 +106,27 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
   return rate === null ? null : costAtRate(rate, used);
 }
 
+/** Content the backend fetches for itself: its length is not in the request. */
+const FETCHED = /"(?:url|image_url|file_url|file_id)":"(?!data:)/;
+
 /**
- * What to hold against a key's budget while the request is out: every prompt byte, at the dearest
- * rate it can be billed at, and every token the client lets each choice write. Without a limit of
- * the client's nothing bounds the reply, so the request holds the whole budget and the key's next
- * one waits for it.
+ * What to hold against a key's budget while the request is out. It is an upper bound, since the
+ * key's holder writes the request: a token for every byte of it, as no token is shorter than one,
+ * at the dearest rate a prompt can be billed at, and every token the client lets each choice write.
+ * With no limit of the client's, or with content or a search the backend adds by itself, nothing
+ * bounds the request: it holds the whole budget and the key's next one waits for it.
  */
-export function backendReservation(backend: BackendCredentials, model: string, sent: Obj, bytes: number, budget: KeyBudget): KeyBudgetReservation {
+export function backendReservation(backend: BackendCredentials, model: string, sent: Obj, budget: KeyBudget): KeyBudgetReservation {
   const rate = rateOn(backend, model) ?? highestPublishedRate();
-  const prompt = Math.max(rate.input, rate.cacheRead, rate.cacheCreate, rate.cacheCreate1h);
+  const dearest = Math.max(rate.input, rate.cacheRead, rate.cacheCreate, rate.cacheCreate1h);
+  const request = JSON.stringify(sent);
+  const prompt = Buffer.byteLength(request);
   const limit = Math.max(count(sent.max_tokens), count(sent.max_completion_tokens));
-  const held = requestBudgetReservation(model, bytes, limit * Math.max(1, count(sent.n)), (_m, _at, cell) => costAtRate({ ...rate, cacheCreate: prompt, cacheCreate1h: prompt }, cell));
-  if (limit > 0) return held;
-  return { count: 1, usd: rate.output > 0 ? Math.max(held.usd, budget.usdPerDay ?? 0) : held.usd, tokens: Math.max(held.tokens, budget.tokensPerDay ?? 0) };
+  const output = limit * Math.max(1, count(sent.n));
+  const held = { count: 1, usd: (prompt * dearest + output * rate.output) / 1_000_000, tokens: prompt + output };
+  if (limit > 0 && !FETCHED.test(request) && sent.web_search_options == null && sent.plugins == null) return held;
+  const free = dearest === 0 && rate.output === 0;
+  return { count: 1, usd: free ? 0 : Math.max(held.usd, budget.usdPerDay ?? 0), tokens: Math.max(held.tokens, budget.tokensPerDay ?? 0) };
 }
 
 /**
@@ -151,8 +159,8 @@ function eventEnd(bytes: Buffer, from: number): number {
   return lf === -1 ? -1 : lf + 2;
 }
 
-/** The fields of a `usage` block that are read. */
-const USAGE_FIELDS = ['prompt_tokens', 'completion_tokens', 'prompt_tokens_details', 'completion_tokens_details', 'cost', 'is_byok'];
+/** The counts of a `usage` block that are read. */
+const USAGE_COUNTS = ['prompt_tokens', 'completion_tokens', 'prompt_tokens_details', 'completion_tokens_details'];
 
 /** The most of one event that is kept back to read it whole. The one dario may keep for itself is far smaller. */
 const EVENT_LIMIT = 1024 * 1024;
@@ -181,8 +189,13 @@ export class ReplyMeter {
     for (const choice of choices) this.chars += choiceChars(choice);
     if (isObj(chunk.usage)) {
       // A 0 or a null says nothing was counted, and replaces no count.
-      for (const field of USAGE_FIELDS) if (chunk.usage[field]) this.reported[field] = chunk.usage[field];
+      for (const field of USAGE_COUNTS) if (chunk.usage[field]) this.reported[field] = chunk.usage[field];
       if (count(chunk.usage.completion_tokens) > 0) this.counted = this.chars;
+      // An amount belongs to the counts it came with: newer ones without it leave none, and 0 is an amount.
+      if (count(chunk.usage.prompt_tokens) + count(chunk.usage.completion_tokens) > 0) {
+        this.reported.cost = chunk.usage.cost;
+        this.reported.is_byok = chunk.usage.is_byok;
+      }
     }
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }

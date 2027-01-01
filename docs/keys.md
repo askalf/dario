@@ -148,9 +148,10 @@ is not in that estimate. An answer dario resumed is charged to the key in both
 parts.
 
 On an API-key backend (`dario backend add`) the budget works the same way, at
-the backend's own price. A request is held at what that price and the client's
-own output limit make of it; one without a limit holds the whole budget, so the
-key runs one of those at a time. The `-usd` figures are what the backend
+the backend's own price. A request is held at that price for every byte of
+it as a token and for the client's own output limit. One without a limit, or one
+that has the backend fetch something (an image by URL, a file by id, a web
+search), holds the whole budget, so the key runs one of those at a time. The `-usd` figures are what the backend
 charges. A budget in dollars needs a [price](routing.md#what-a-backend-costs):
 without one the key is refused with `403` (`code: "key_budget_unpriced"` in the
 OpenAI shape), and a

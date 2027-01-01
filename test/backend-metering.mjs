@@ -148,6 +148,10 @@ await check('what a reply reports part of is estimated for the rest', () => {
   assert.equal(partly.used(sent).reportedCost, 0.1);
   partly.see(say(4000));
   assert.equal(partly.used(sent).reportedCost, null, 'an amount from part way is not the whole cost');
+  partly.see({ choices: [], usage: { completion_tokens: 900 } });
+  assert.deepEqual([partly.used(sent).outputTokens, partly.used(sent).estimated, partly.used(sent).reportedCost], [900, false, null], 'nor does it stand for a later count');
+  partly.see({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 901, cost: 0 } });
+  assert.equal(partly.used(sent).reportedCost, 0, 'and 0 is an amount');
   const old = new ReplyMeter(false);
   old.see({ choices: [{ message: { content: null, function_call: { name: 'read', arguments: 'z'.repeat(396) } } }] });
   assert.equal(old.used(sent).outputTokens, 100, 'a call in the form from before tool_calls');
@@ -165,11 +169,18 @@ await check('an event too long to hold back goes on in pieces, and is counted', 
 
 await check('a request is held at every choice\'s own limit and the dearest prompt rate, and at the whole budget without a limit', () => {
   const b = at(LOCAL, { '*': { input: 0, output: 1000 } });
-  const hold = (backend, sent) => backendReservation(backend, 'm', sent, 30, { usdPerDay: 40, tokensPerDay: 90_000 });
+  const hold = (backend, sent) => backendReservation(backend, 'm', sent, { usdPerDay: 40, tokensPerDay: 90_000 });
   near(hold(b, { max_tokens: 1000 }).usd, 1);
   near(hold(b, { max_tokens: 10, max_completion_tokens: 1000, n: 3 }).usd, 3);
-  assert.equal(hold(b, { max_tokens: 1000, n: 3 }).tokens, 3010);
-  near(hold(at(LOCAL, { '*': { input: 0, output: 0, cachedInput: 100_000 } }), { max_tokens: 10 }).usd, 1);
+  const dense = { max_tokens: 1, messages: [{ role: 'user', content: '\u{1F9EC}'.repeat(500) }] };   // four bytes each, and a token for each byte at worst
+  assert(hold(b, dense).tokens >= 2000, `${hold(b, dense).tokens} held`);
+  assert.equal(hold(b, { max_tokens: 1000, n: 3 }).tokens, 3000 + '{"max_tokens":1000,"n":3}'.length);
+  near(hold(at(LOCAL, { '*': { input: 0, output: 0, cachedInput: 100_000 } }), { max_tokens: 10 }).usd, '{"max_tokens":10}'.length / 10);
+  const seen = (url) => ({ max_tokens: 10, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }] });
+  assert.equal(hold(b, seen('https://example.invalid/a.png')).usd, 40, 'an image the backend fetches has no length here');
+  assert(hold(b, seen('data:image/png;base64,AAAA')).usd < 1);
+  assert(hold(b, { max_tokens: 10, messages: [{ role: 'user', content: '"url":"https://example.invalid"' }] }).usd < 1, 'text that reads like one is text');
+  assert.equal(hold(b, { max_tokens: 10, web_search_options: {} }).usd, 40);
   assert.deepEqual([hold(b, {}).usd, hold(b, {}).tokens], [40, 90_000]);
   assert.equal(hold(at(LOCAL, { '*': { input: 0, output: 0 } }), {}).usd, 0, 'what is free takes no dollars');
 });
@@ -222,6 +233,8 @@ await check('a backend may have any name a file can have, a seat\'s included', (
   assert.deepEqual([s.perAccount.work.requests, s.perAccount.work.currentUtil5h, Object.keys(s.perAccount)], [1, 0.6, ['work']]);
   assert.deepEqual(s.perBackend.work, { requests: 1, inputTokens: 600, outputTokens: 400, cacheReadTokens: 0, cacheCreateTokens: 0, costUsd: 0.5, unpriced: 0 });
   assert.deepEqual([Object.hasOwn(s.perBackend, 'constructor'), s.perBackend.constructor.unpriced], [true, 1]);
+  for (let i = 0; i < 1000; i++) a.record(row({ account: 'tiny', model: 'tiny:m', costUsd: 0.0000004 }));
+  near(a.summary().perBackend.tiny.costUsd, 0.0004);
   const { perBackend } = summarizeLedger(file, 'p', now);
   assert.deepEqual([perBackend.work.requests, Object.hasOwn(perBackend, 'constructor')], [1, true]);
 });

@@ -960,9 +960,10 @@ export class Analytics extends EventEmitter {
       s.outputTokens += r.outputTokens;
       s.cacheReadTokens += r.cacheReadTokens;
       s.cacheCreateTokens += r.cacheCreateTokens;
-      s.costUsd = Math.round((s.costUsd + (r.costUsd ?? 0)) * 1_000_000) / 1_000_000;
+      s.costUsd += r.costUsd ?? 0;
       if (r.costUsd === null) s.unpriced++;
     }
+    for (const s of stats.values()) s.costUsd = Math.round(s.costUsd * 1_000_000) / 1_000_000;
     return Object.fromEntries(stats);
   }
 
