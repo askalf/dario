@@ -91,12 +91,15 @@ try {
       const expectedModel = model === 'saved' ? 'MiniMax-M2.7' : model.replace(/^minimax:/, '');
       assert.deepEqual((await ask(base, body)).body, { ...body, model: expectedModel });
     }
-    // This route deliberately does not translate Messages for API-key backends.
+    // A Messages client reaches it by the provider's name, and not by a model id alone.
     const before = captured.length;
-    const unsupported = await realFetch(`${base}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'minimax', messages, max_tokens: 100 }) });
-    await unsupported.text();
-    assert(unsupported.status >= 400);
+    const byModel = await realFetch(`${base}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'MiniMax-M4', messages: [{ role: 'user', content: 'hi' }], max_tokens: 100 }) });
+    await byModel.text();
+    assert(byModel.status >= 400);
     assert.equal(captured.length, before);
+    const byName = await realFetch(`${base}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'minimax', messages: [{ role: 'user', content: 'hi' }], max_tokens: 100 }) });
+    assert.equal(byName.status, 200, await byName.text());
+    assert.deepEqual(captured.at(-1).body, { model: 'MiniMax-M3.1-Flash', messages: [{ role: 'user', content: 'hi' }], max_tokens: 100 });
     await removeBackend(name);
   }
   execFileSync(process.execPath, ['dist/cli.js', 'backend', 'add', 'minimax', '--key=fixture-key', '--base-url=https://gateway.example.invalid/v1'], { env: process.env });

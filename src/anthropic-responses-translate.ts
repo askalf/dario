@@ -154,6 +154,7 @@ export type AnthropicStopReason =
   | 'end_turn'
   | 'max_tokens'
   | 'tool_use'
+  | 'refusal'
   | 'stop_sequence';
 
 export interface AnthropicUsage {

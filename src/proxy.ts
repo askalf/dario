@@ -39,7 +39,7 @@ import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-p
 import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
-import { listCompatBackends, backendForPrefix, backendForBareModel, noBackendMessage, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
+import { listCompatBackends, backendForPrefix, backendNamed, backendForBareModel, noBackendMessage, listAdmits, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
 import { SHORTHAND_PRESETS } from './backend-presets.js';
 
 export { parseProviderPrefix } from './openai-backend.js';
@@ -64,6 +64,7 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
 }
 import { applyClaudeFormat, toOutputFormat } from './claude-output-format.js';
 import { anthropicToOpenai, chatFinishReason, chatMessagesToAnthropic, chatToolsToAnthropic, chatUsage } from './chat-inbound.js';
+import { forwardMessagesToBackend, messagesToChat, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
@@ -641,14 +642,14 @@ function wireModelOf(body: Buffer): string {
 }
 
 /**
- * Whether the credits rung is asked before the API-key one: a credits entry the policy lets that
- * rung send stands before the entry `rung` serves. True also when there is no API-key rung.
+ * Whether the credits rung is asked before the API-key one: a credits entry that rung can send,
+ * under the policy when there is one, stands before the entry `rung` serves. True also when there is no API-key rung.
  * Exported for tests.
  */
 export function creditsFirstIn(chain: readonly string[], rung: ApiKeyRung | null, policy: FallbackPolicy | undefined, resolve: (m: string) => string): boolean {
   return creditsBeforePlain(chain, (entry) => (creditsEntryModel(entry) === null
     ? entry === rung?.entry
-    : !policy || pickCreditsTarget([entry], getCachedBases(), resolve, policy.credits) !== null));
+    : pickCreditsTarget([entry], getCachedBases(), resolve, policy?.credits) !== null));
 }
 
 /**
@@ -1603,8 +1604,8 @@ interface ProxyOptions {
    * cooling, a mid-flight 429 has no peer left, or a subscription answers
    * 429/5xx — the request is served as the nominated model by whoever can,
    * instead of surfacing the error. A Codex/ChatGPT subscription is preferred
-   * and works on BOTH wire shapes; an openai-compat backend is OpenAI-path
-   * only, having no Messages translation. A chain makes failover symmetric in
+   * and works on BOTH wire shapes; an openai-compat backend serves a fallback
+   * on the OpenAI path only. A chain makes failover symmetric in
    * both directions. Responses carry `x-dario-pool-fallback`.
    *
    * Inert with no Codex account and no backend — `dario doctor` says so.
@@ -2384,8 +2385,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   //     failover now costs nothing per token, needs no API key, and covers
   //     Anthropic-shape clients (Claude Code, agent runtimes) that used to
   //     have nowhere to go and simply went dark when the pool filled.
-  //   • otherwise the openai-compat backend, OpenAI shape only — that route
-  //     still has no Messages translation.
+  //   • otherwise the openai-compat backend, OpenAI shape only: a Messages
+  //     request is translated for a backend it names, not for a fallback.
   //
   // Every substituted response carries `x-dario-pool-fallback: <model>` — a
   // silently swapped model is the kind of surprise this project exists to
@@ -2888,9 +2889,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const modelPrefix = cliModel ? parseProviderPrefix(cliModel, backends) : null;
   const cliModelRaw = modelPrefix ? modelPrefix.model : opts.model;
   const cliProviderOverride: 'openai' | 'claude' | 'codex' | null = modelPrefix ? modelPrefix.provider : null;
-  /** The saved backend --model names, for requests that name none themselves. */
-  const cliBackend = cliProviderOverride === 'openai' ? backendForPrefix(cliModel!.slice(0, cliModel!.indexOf(':')), backends) : null;
-  if (cliProviderOverride === 'openai' && backends.length > 1 && !cliBackend) {
+  /** The backend prefix of --model, for requests that name none themselves. */
+  const cliBackendPrefix = cliProviderOverride === 'openai' ? cliModel!.slice(0, cliModel!.indexOf(':')) : null;
+  if (cliBackendPrefix !== null && backends.length > 1 && !backendNamed(cliBackendPrefix, backends)) {
     console.warn(`[dario] --model: ${noBackendMessage(opts.model!, backends)}. Until then every request without a prefix of its own is refused.`);
   }
   const modelOverride = cliModelRaw ? resolveClaudeAlias(cliModelRaw) : null;
@@ -5364,7 +5365,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // request's own wire shape, before anything goes upstream.
       if (requestAuth.key?.models?.length && parsedBody) {
         const key = requestAuth.key;
-        const wanted = modelsNamedIn(parsedBody, isOpenAI).find((model) => !keyAllowsModel(key, model));
+        const wanted = modelsNamedIn(parsedBody, isOpenAI).find((model, i) => !(i === 0 ? listAdmits(key.models!, model, backends) : keyAllowsModel(key, model)));
         if (wanted !== undefined) {
           requestCount++;
           writeLogLine(logFileStream, {
@@ -5842,7 +5843,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // recognizes through its own Anthropic gateway, bypassing localhost).
       let forcedProvider: 'openai' | 'claude' | 'codex' | null = cliProviderOverride;
       // The saved backend an API-key request goes to. Undefined until something names one.
-      let namedBackend: BackendCredentials | null | undefined = cliProviderOverride === 'openai' ? cliBackend : undefined;
+      const backendFor = isOpenAI ? backendForPrefix : backendNamed;
+      let namedBackend: BackendCredentials | null | undefined = cliBackendPrefix !== null ? backendFor(cliBackendPrefix, backends) : undefined;
       // The model as asked for, prefix included, for the refusal when nothing settles on a backend.
       let askedModel = '';
       let codexRequestModel = '';
@@ -5878,7 +5880,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           codexRequestModel = prefix?.model ?? rawModel;
           if (prefix) {
             forcedProvider = prefix.provider;
-            if (prefix.provider === 'openai') namedBackend = backendForPrefix(named.slice(0, named.indexOf(':')), backends);
+            if (prefix.provider === 'openai') namedBackend = backendFor(named.slice(0, named.indexOf(':')), backends);
             // dario#419 — optional effort suffix (model:high / model-high). Claude
             // path ONLY: OpenAI backends keep their own -high/-low suffixes, so we
             // strip it before the alias lookup only when routing to the subscription.
@@ -6227,7 +6229,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           if (isCountTokens && decision.provider !== 'claude') {
             requestCount++;
             res.writeHead(404, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-            res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'count_tokens counts for Claude models only; this model is served by a ChatGPT subscription, which has no token count' } }));
+            res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: `count_tokens counts for Claude models only; this model is served by ${decision.provider === 'codex' ? 'a ChatGPT subscription' : 'an API-key backend'}, which has no token count` } }));
             return;
           }
           if (codexRoute?.ownershipUnknown
@@ -6679,20 +6681,52 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               const message = noBackendMessage(askedModel, backends);
               if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} the model settles on no saved backend; refusing`);
               res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
-              res.end(JSON.stringify({ error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }));
+              res.end(JSON.stringify(isOpenAI
+                ? { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }
+                : { type: 'error', error: { type: 'invalid_request_error', message } }));
               return;
             }
             // Its requests are not written to the ledger, so a key with a daily budget would spend none of it here.
             if (keyHasBudget) {
               const message = `this key has a daily budget, and requests to the ${openaiBackend.name} backend are not metered; use a key without a budget for its models`;
               res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-              res.end(JSON.stringify({ error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }));
+              res.end(JSON.stringify(isOpenAI
+                ? { error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }
+                : { type: 'error', error: { type: 'permission_error', message } }));
               return;
             }
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → openai backend`);
             }
             requestCount++;
+            if (!isOpenAI) {
+              if (isResponses) {
+                // Its Messages form (responsesRequestToAnthropic) is made for Claude and has left out what
+                // Claude cannot take, with a log line at most: a backend would answer without having seen it.
+                const message = `"${askedModel}" names an API-key backend, which takes /v1/chat/completions and /v1/messages requests only`;
+                res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+                res.end(JSON.stringify(responsesUnsupported.length > 0
+                  ? unsupportedOnClaudeError(responsesUnsupported[0]!, 'an API-key backend')
+                  : { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }));
+                return;
+              }
+              let chat: ChatTranslation;
+              try {
+                chat = messagesToChat(parsedBody!, openaiBackend.baseUrl);
+              } catch (err) {
+                if (!(err instanceof NotOnBackendError)) throw err;
+                res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+                res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: err.message } }));
+                return;
+              }
+              const thinking = (parsedBody!.thinking as { type?: unknown } | undefined)?.type;
+              await forwardMessagesToBackend(res, chat, openaiBackend, {
+                thinking: thinking === 'enabled' || thinking === 'adaptive',
+                headers: { 'Access-Control-Allow-Origin': corsOrigin, ...SECURITY_HEADERS },
+                timeoutMs: upstreamTimeoutMs, verbose,
+              });
+              return;
+            }
             await forwardToOpenAI(
               req, res, body, openaiBackend, corsOrigin, SECURITY_HEADERS,
               upstreamTimeoutMs, verbose,
@@ -6746,6 +6780,19 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             else if (!res.writableEnded) res.end();
             return;
           }
+          // A request that names an API-key backend is that backend's or nobody's: what follows is
+          // Claude's turn, under the name that is left without the prefix.
+          if (forcedProvider === 'openai' && backends.length > 0) {
+            if (verbose) console.error('[dario] API-key backend routing failed:', sanitizeError(err));
+            if (!res.headersSent) {
+              const message = 'the request could not be prepared for the API-key backend it names';
+              res.writeHead(500, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+              res.end(JSON.stringify(isOpenAI || isResponses
+                ? { error: { message, type: 'api_error', param: null, code: null } }
+                : { type: 'error', error: { type: 'api_error', message } }));
+            } else if (!res.writableEnded) res.end();
+            return;
+          }
         }
       }
 
@@ -6757,16 +6804,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         requestCount++;
         res.writeHead(400, { 'Content-Type': 'application/json', ...SECURITY_HEADERS });
         res.end(JSON.stringify(unsupportedOnClaudeError(responsesUnsupported[0])));
-        return;
-      }
-
-      // An API-key backend takes Chat Completions only, and naming one is binding: under the
-      // stripped name alone, `desk:claude-sonnet-5` would be Claude's.
-      if (!isOpenAI && forcedProvider === 'openai' && backends.length > 0) {
-        requestCount++;
-        const message = `"${askedModel}" names an API-key backend, which takes /v1/chat/completions requests only`;
-        res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
-        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } }));
         return;
       }
 

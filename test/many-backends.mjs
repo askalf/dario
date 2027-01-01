@@ -27,7 +27,7 @@ const refused = refuseOutboundFetch();
 let pass = 0;
 const check = async (label, fn) => { await fn(); console.log(`  OK ${label}`); pass++; };
 
-const { backendForPrefix, backendForBareModel, apiKeyRung, parseProviderPrefix, saveBackend, removeBackend } = await import('../dist/openai-backend.js');
+const { backendForPrefix, backendForBareModel, apiKeyRung, listAdmits, parseProviderPrefix, saveBackend, removeBackend } = await import('../dist/openai-backend.js');
 const { failoverReadiness } = await import('../dist/doctor-core.js');
 const { startProxy, creditsFirstIn } = await import('../dist/proxy.js');
 
@@ -87,6 +87,22 @@ await check('a saved name is a prefix, dario\'s own prefixes stay its own, and a
   assert.equal(parseProviderPrefix('__proto__:x', saved), null);
 });
 
+await check('a key\'s pattern does not open a backend whose name it happens to match', () => {
+  const saved = [b('claude-desk'), b('desk'), b('groq')];
+  const allowed = (model, list) => listAdmits(list, model, saved);
+  assert.equal(allowed('claude-desk:qwen', ['claude-*']), false);
+  assert.equal(allowed('claude-desk:claude-sonnet-5', ['claude-*']), true, 'the model itself is on the list');
+  assert.equal(allowed('claude-desk:qwen', ['claude-desk:*']), true);
+  assert.equal(allowed('desk:qwen', ['qwen']), true);
+  assert.equal(allowed('desk:qwen', ['desk:small']), false);
+  assert.equal(allowed('desk:qwen', ['*']), true);
+  assert.equal(allowed('claude-desk:qwen', ['claude-*', 'claude-desk:small']), false, 'an entry for one model does not lend its reading to another entry');
+  assert.equal(allowed('claude-desk:small', ['claude-*', 'claude-desk:small']), true);
+  assert.equal(allowed('desk:qwen', ['qwen', 'desk:small']), true);
+  assert.equal(allowed('groq:llama', ['groq*']), true, 'a preset\'s prefix is matched as written, as before');
+  assert.equal(allowed('claude-opus-5-6', ['claude-*']), true);
+});
+
 await check('the API-key rung of a chain is the first entry that names a backend, else the first that settles on one', () => {
   const two = [b('desk'), b('groq')];
   assert.deepEqual(apiKeyRung(['gpt-5.6-sol', 'credits:opus', 'groq:llama-3.3'], two), { entry: 'groq:llama-3.3', backend: two[1], model: 'llama-3.3' });
@@ -111,6 +127,7 @@ await check('credits come before the API-key rung when they stand before the ent
   assert.equal(order(['groq:llama', 'credits:claude-sonnet-5'], { allows, claude: allows, credits: allows }), false, 'the key is asked about llama, not groq:llama');
   assert.equal(order(['gpt-4o', 'credits:claude-sonnet-5']), true, 'no API-key rung at all');
   assert.equal(order(['groq:llama']), false, 'no credits entry');
+  assert.equal(order(['credits:claude-nope-9', 'groq:llama', 'credits:claude-sonnet-5']), false, 'a credits entry no model answers to holds no place');
 });
 
 // ── the real proxy ──
@@ -185,7 +202,7 @@ try {
     assert.deepEqual(counts(), before);
   });
 
-  await check('a Messages or Responses request that names a backend does not reach Claude under the name that is left', async () => {
+  await check('a Messages request that names a backend is that backend\'s, also under a Claude model name', async () => {
     // With an upstream API key Claude can be reached: the base URL is refused and recorded by the test.
     process.env.ANTHROPIC_UPSTREAM_API_KEY = 'claude-key';
     const withClaude = await start();
@@ -195,15 +212,36 @@ try {
     const reached = refused.filter((u) => u.includes('/v1/messages')).length;
     assert(reached > 0, 'Claude is reachable in this setup');
     const before = counts();
-    for (const model of ['desk:claude-sonnet-5', 'DESK:claude-opus-5-6', 'openai:claude-sonnet-5', 'groq:claude-sonnet-5']) {
-      const sent = await post('/v1/messages', { model, messages, max_tokens: 9 });
-      assert.deepEqual([sent.status, sent.headers.get('x-dario-upstream-rejection')], [400, 'model_unroutable'], model);
-      assert((await sent.text()).includes(model), 'the refusal quotes the model as asked for');
+    for (const model of ['desk:claude-sonnet-5', 'DESK:claude-opus-5-6', 'openai:claude-sonnet-5']) {
+      const sent = await post('/v1/messages', { model, messages, max_tokens: 9, stream: true });
+      assert.equal(sent.status, 200, model);
+      await sent.text();
     }
-    const responses = await post('/v1/responses', { model: 'desk:claude-sonnet-5', input: 'hi' });
+    const responses = await post('/v1/responses', { model: 'desk:claude-sonnet-5', input: 'hi', stream: true });
     assert.equal(responses.status, 400, await responses.text());
-    assert.equal(refused.filter((u) => u.includes('/v1/messages')).length, reached);
-    assert.deepEqual(counts(), before);
+    assert.deepEqual(counts(), [before[0] + 2, before[1] + 1]);
+    const none = await post('/v1/messages', { model: 'groq:claude-sonnet-5', messages, max_tokens: 9 });
+    assert.deepEqual([none.status, none.headers.get('x-dario-upstream-rejection')], [400, 'model_unroutable']);
+    assert((await none.text()).includes('groq:claude-sonnet-5'), 'the refusal quotes the model as asked for');
+    assert.deepEqual(counts(), [before[0] + 2, before[1] + 1]);
+    // Nested past what JSON.stringify can follow: the translation throws, and that is an error, not Claude's turn.
+    const deep = `${'{"a":'.repeat(40_000)}1${'}'.repeat(40_000)}`;
+    const thrown = await fetch(`${withClaude}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: `{"model":"desk:claude-sonnet-5","max_tokens":9,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"f","input":${deep}}]}]}` });
+    assert.equal(thrown.status, 500, await thrown.text());
+    assert.equal(refused.filter((u) => u.includes('/v1/messages')).length, reached, 'none of it reached Claude');
+  });
+
+  await check('a key\'s list reads a saved name in the model dario routes, and the names it only passes on as they are', async () => {
+    const keysPath = join(home, 'keys.json');
+    const made = execFileSync(process.execPath, ['dist/cli.js', 'keys', 'create', 'limited', '--models=gpt-4o,small'], { env: { ...process.env, DARIO_KEYS_PATH: keysPath }, encoding: 'utf8' });
+    const secret = /dk_[A-Za-z0-9_-]+/.exec(made)[0];
+    const keyed = await start({ keys: true, keysPath });
+    const as = async (body) => (await fetch(`${keyed}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` }, body: JSON.stringify({ messages, ...body }) })).status;
+    assert.equal(await as({ model: 'desk:small' }), 200);
+    assert.equal(await as({ model: 'desk:large' }), 403);
+    assert.equal(await as({ model: 'gpt-4o', fallbacks: ['small'] }), 200);
+    assert.equal(await as({ model: 'gpt-4o', fallbacks: ['desk:small'] }), 403, 'the backend would get that name as it is');
   });
 
   await check('a backend whose name starts with grok- is reached by it, with a Grok account stored too', async () => {

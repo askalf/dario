@@ -286,7 +286,8 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
       <tbody>
         <tr><td>Anthropic Messages</td><td><code>claude-*</code> / <code>opus</code> / <code>sonnet</code> / <code>haiku</code></td><td>Claude pool</td><td>OAuth swap and the Claude Code template, then <code>api.anthropic.com</code></td></tr>
         <tr><td>Anthropic Messages</td><td>a slug your ChatGPT account lists</td><td>Codex engine</td><td>Messages to Responses translation, subscription auth</td></tr>
-        <tr><td>Anthropic Messages</td><td><code>gpt-4o</code>, <code>llama-*</code>, any name no plan lists</td><td>Refused</td><td><code>400</code> with <code>x-dario-upstream-rejection: model_unroutable</code>; API-key backends take OpenAI Chat requests only</td></tr>
+        <tr><td>Anthropic Messages</td><td><code>gpt-4o</code>, <code>llama-*</code>, any name no plan lists</td><td>Refused</td><td><code>400</code> with <code>x-dario-upstream-rejection: model_unroutable</code>; an API-key backend is reached by its name, as in the next row</td></tr>
+        <tr><td>Anthropic Messages</td><td><code>&lt;saved backend&gt;:&lt;model&gt;</code></td><td>That backend</td><td>Translated to Chat Completions and back, tools, images and streaming included</td></tr>
         <tr><td>OpenAI Chat</td><td><code>gpt-*</code> / <code>o1-*</code> / <code>o3-*</code> / <code>o4-*</code></td><td>OpenAI-compatible backend</td><td>Auth swap, body forwarded byte-for-byte</td></tr>
         <tr><td>OpenAI Chat</td><td><code>&lt;saved backend&gt;:&lt;model&gt;</code></td><td>That backend, one of as many as you save</td><td>Auth swap, the prefix taken off <code>model</code></td></tr>
         <tr><td>OpenAI Chat</td><td>a slug your ChatGPT account lists</td><td>Codex engine</td><td>chat/completions to Responses translation, subscription auth</td></tr>

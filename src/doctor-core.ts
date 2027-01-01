@@ -1587,7 +1587,9 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
     const chain = raw.split(',').map((m) => m.trim()).filter(Boolean);
     const codexAliases = await listActiveCodexAliases().catch(() => [] as string[]);
     const { selectPoolFallbackModels } = await import('./pool-fallback-tier.js');
-    const rung = apiKeyRung(selectPoolFallbackModels(raw, 'default'), await listCompatBackends());
+    // A tier map (`haiku:<model>,default:<model>`) gives each tier a chain of its own; one that reaches a backend arms the rung.
+    const saved = await listCompatBackends();
+    const rung = ['default', 'haiku', 'sonnet', 'opus'].map((tier) => apiKeyRung(selectPoolFallbackModels(raw, tier), saved)).find((r) => r !== null);
 
     const verdict = failoverReadiness({
       chain,

@@ -18,6 +18,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { withoutCreditsEntries } from './credits-rung.js';
 import type { ModelAllows } from './claude-model.js';
+import { keyAllowsModel } from './keys.js';
 import { presetBaseUrl, catalogPresetForUrl, presetNameOf, PROVIDER_PREFIXES, RESERVED_PREFIXES, type ProviderRoute, type BackendPreset, type PresetCatalog } from './backend-presets.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -127,19 +128,24 @@ export function parseProviderPrefix(model: string, backends: readonly BackendCre
 }
 
 /**
- * The saved backend `<prefix>:<model>` goes to, or null when the prefix settles on none. The
- * caller refuses on null: a prompt and a key never go to a backend the request did not name.
- *
- * A single saved backend takes every compatible prefix. With several, a prefix reaches the one
- * saved under that name, else the one that is that provider under another name, by region or base
- * URL (`minimax:` finds `minimax-cn`). Two that fit are no answer.
+ * The saved backend a `<prefix>:` names, or null when it names none or two: the one saved under
+ * that name, else the one that is that provider under another name, by region or base URL
+ * (`minimax:` finds `minimax-cn`). The caller refuses on null: a prompt and a key never go to a
+ * backend the request did not name.
  */
-export function backendForPrefix(prefix: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
-  if (saved.length === 1) return saved[0]!;
+export function backendNamed(prefix: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
   const p = prefix.toLowerCase();
   const named = saved.filter((b) => savedName(b) === p);
   if (named.length > 0) return only(named);
   return only(saved.filter((b) => presetNameOf(savedName(b), String(b.baseUrl ?? '')) === p));
+}
+
+/**
+ * The backend a `<prefix>:` reaches on /v1/chat/completions: as backendNamed, except that a single
+ * saved backend takes every compatible prefix there, as it did while only one could be used.
+ */
+export function backendForPrefix(prefix: string, saved: readonly BackendCredentials[]): BackendCredentials | null {
+  return saved.length === 1 ? saved[0]! : backendNamed(prefix, saved);
 }
 
 /**
@@ -173,9 +179,22 @@ export function apiKeyRung(chain: readonly string[], saved: readonly BackendCred
   return found ? { entry: found.entry, backend: found.backend!, model: found.model } : null;
 }
 
+/**
+ * Whether a key's model list admits `model`, the request's own, as the client wrote it. For
+ * `<saved name>:<model>` each entry is asked by itself: one that spells the name out
+ * (`claude-desk:*`) about the whole, any other about the model the backend is asked for. So a key
+ * held to `claude-*` is not let into a backend saved as `claude-desk`. dario's own and the
+ * presets' prefixes are matched as written, as they always were.
+ */
+export function listAdmits(list: readonly string[], model: string, saved: readonly BackendCredentials[]): boolean {
+  const prefix = model.slice(0, Math.max(0, model.indexOf(':'))).toLowerCase();
+  const named = prefix === '' || Object.hasOwn(PROVIDER_PREFIXES, prefix) ? null : parseProviderPrefix(model, saved);
+  return list.some((entry) => keyAllowsModel({ models: [entry] }, named === null || entry.toLowerCase().startsWith(`${prefix}:`) ? model : named.model));
+}
+
 /** Why a request that settles on no saved backend is refused, for the client to act on. */
 export function noBackendMessage(model: string, saved: readonly BackendCredentials[]): string {
-  return `"${model}" does not settle on one of the ${saved.length} saved API-key backends; put the backend's name before the model, as in `
+  return `"${model}" does not settle on ${saved.length === 1 ? 'the saved API-key backend' : `one of the ${saved.length} saved API-key backends`}; put the backend's name before the model, as in `
     + `${saved.map((b) => `"${b.name}:<model>"`).join(' or ')}`;
 }
 

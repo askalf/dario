@@ -257,11 +257,11 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
   return { body, warnings, unsupported };
 }
 
-/** The 400 the Claude pool answers for a Responses feature it cannot serve. */
-export function unsupportedOnClaudeError(field: string): Record<string, unknown> {
+/** The 400 the Claude pool, or an API-key backend, answers for a Responses feature it cannot serve. */
+export function unsupportedOnClaudeError(field: string, where = 'the Claude pool'): Record<string, unknown> {
   const why = field === 'previous_response_id'
-    ? 'previous_response_id cannot be served from the Claude pool: dario is stateless there — send the full input each turn (store: false), or use a ChatGPT-subscription model, which passes the request through to a backend that keeps state'
-    : `${field} cannot be served from the Claude pool`;
+    ? `previous_response_id cannot be served from ${where}: dario is stateless there — send the full input each turn (store: false), or use a ChatGPT-subscription model, which passes the request through to a backend that keeps state`
+    : `${field} cannot be served from ${where}`;
   return { error: { message: why, type: 'invalid_request_error', param: field, code: null } };
 }
 
