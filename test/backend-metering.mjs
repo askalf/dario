@@ -214,17 +214,42 @@ await check('what a reply reports part of is estimated for the rest', () => {
   assert.deepEqual([partly.used(sent).outputTokens, partly.used(sent).estimated, partly.used(sent).reportedCost], [900, false, null], 'nor does it stand for a later count');
   partly.see({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 901, cost: 0 } });
   assert.equal(partly.used(sent).reportedCost, 0, 'and 0 is an amount');
-  // However the last report counts, the amount of an earlier one does not stand for it.
-  for (const counts of [{ prompt_tokens: 7, completion_tokens: 1000 }, { completion_tokens: 1000 }, { total_tokens: 1007 }, { prompt_tokens: 7, total_tokens: 1007 }]) {
-    for (const [stated, want] of [[{ cost: 0.1 }, 0.1], [{ cost: 0 }, 0], [{}, null], [{ cost: 0.1, is_byok: true }, null]]) {
-      const late = new ReplyMeter(false);
-      late.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8, cost: 0.001 } }));
-      late.see(say(4000));
-      late.see({ choices: [], usage: { ...counts, ...stated } });
-      const { inputTokens, outputTokens, reportedCost, estimated } = late.used(sent);
-      assert.deepEqual([inputTokens, outputTokens, reportedCost, estimated], [7, 1000, want, false], JSON.stringify({ ...counts, ...stated }));
+  // A whole report, in every way its fields can come apart and in any order, after each kind of partial one.
+  const whole = { prompt_tokens: 7, completion_tokens: 1000, total_tokens: 1007, cost: 0.1 };
+  const ways = (fields) => (fields.length === 0 ? [[]] : fields.flatMap((_, n) => pick(fields, n + 1).flatMap((first) => ways(fields.filter((f) => !first.includes(f))).map((rest) => [first, ...rest]))));
+  const pick = (fields, n) => (n === 0 ? [[]] : fields.flatMap((f, i) => pick(fields.slice(i + 1), n - 1).map((rest) => [f, ...rest])));
+  let tried = 0;
+  for (const early of [null, { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8, cost: 0.001 }, { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7, cost: 0 }, { completion_tokens: 1, cost: 0.001 }, { total_tokens: 8, cost: 0.001 }]) {
+    for (const fields of [1, 2, 3, 4].flatMap((n) => pick(Object.keys(whole), n))) {
+      const prompt = fields.includes('prompt_tokens') || early?.prompt_tokens > 0;
+      if (!fields.includes('completion_tokens') && !fields.includes('total_tokens')) continue;
+      for (const parts of ways(fields)) {
+        const split = new ReplyMeter(false);
+        split.see(say(4, early ? { usage: early } : {}));
+        split.see(say(3996));
+        for (const part of parts) split.see({ choices: [], usage: Object.fromEntries(part.map((f) => [f, whole[f]])) });
+        const got = split.used(sent);
+        const what = JSON.stringify([early, parts]);
+        const total = got.inputTokens + got.outputTokens;
+        if (prompt) assert.deepEqual([got.inputTokens, got.outputTokens, got.estimated], [7, 1000, false], what);
+        else assert(got.estimated && total === (fields.includes('total_tokens') ? 1007 : 1100), `${what}: ${total}`);
+        // The whole amount, or none and then the price: never that of a part. The last word has it always.
+        assert([0.1, null].includes(got.reportedCost) && (!prompt || !parts.at(-1).includes('cost') || got.reportedCost === 0.1), `${what}: $${got.reportedCost}`);
+        tried++;
+      }
     }
   }
+  assert(tried > 500, `${tried} ways`);
+  assert.deepEqual(read(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, total_tokens: 8 } }), say(3996), { choices: [], usage: { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 } }), [7, 1000, true], 'a report of no output counts none of the text');
+  assert.deepEqual(read(say(4000), { choices: [], usage: { total_tokens: 7 } }, { choices: [], usage: { prompt_tokens: 7 } }), [7, 1000, true], 'nor when that shows later');
+  for (const [total, want] of [[1007, [7, 1000, true]], [1050, [50, 1000, true]], [5000, [100, 4900, true]], [900, [1, 899, true]]]) assert.deepEqual(read(say(4000), { choices: [], usage: { total_tokens: total } }), want, `${total} in all is ${total} in all`);
+  const gratis = new ReplyMeter(false);
+  for (const more of [{}, { cost: 0 }, {}]) gratis.see(say(0, { usage: { prompt_tokens: 7, completion_tokens: 1, ...more } }));
+  assert.equal(gratis.used(sent).reportedCost, 0, 'an amount of 0 for counts that are known already, and the same counts again');
+  const byok = new ReplyMeter(false);
+  byok.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.1 } }));
+  byok.see({ choices: [], usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.1, is_byok: true } });
+  assert.equal(byok.used(sent).reportedCost, null, 'another bill comes with it');
   const more = new ReplyMeter(false);
   more.see(say(4, { usage: { prompt_tokens: 7, completion_tokens: 1, cost: 0.001 } }));
   more.see({ choices: [], usage: { prompt_tokens: 9000 } });
@@ -274,11 +299,16 @@ await check('with a budget in dollars only what a price per token covers goes ou
     assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', [field]: mine, tool_choice: choice }), { sent: { model: 'm', [field]: mine, tool_choice: choice }, left: [] }, field);
     for (const [tool, name] of [
       [{ type: 'function', googleSearch: {} }, 'googleSearch'], [{ googleSearch: {} }, 'googleSearch'], [{ type: 'custom', enterpriseWebSearch: {} }, 'enterpriseWebSearch'], [{ codeExecution: {}, type: 'function' }, 'codeExecution'],
-      [{ type: 'web_search', name: 'f', function: { name: 'f' } }, 'web_search'], [{ type: 'computer_use', name: 'f' }, 'computer_use'], [{ type: 'function' }, '?'], [{ type: 'function', function: 'f' }, '?'], [{ type: ['web_search'], name: 'f' }, 'name'], ['googleSearch', '?'], [null, '?'],
+      [{ type: 'web_search', name: 'f', function: { name: 'f' } }, 'web_search'], [{ type: 'computer_use', name: 'f' }, 'computer_use'], [{ type: 'function' }, '?'], [{ type: 'function', function: 'f' }, '?'], [{ type: ['web_search'], name: 'f' }, '?'], ['googleSearch', '?'], [null, '?'],
     ]) {
       assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', [field]: [tool, mine[0]], tool_choice: choice }), { sent: { model: 'm', [field]: [mine[0]], tool_choice: choice }, left: [`${field}.${name}`] }, `${field}: ${JSON.stringify(tool)}`);
     }
   }
+  // Beside a function, a field that is none of a tool's stays here and the function goes.
+  for (const [tool, kept] of [[{ ...mine[0], googleSearch: {}, urlContext: null }, mine[0]], [{ name: 'f', googleSearch: {} }, { name: 'f' }]]) for (const field of ['tools', 'functions']) {
+    assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', [field]: [tool, tool] }), { sent: { model: 'm', [field]: [kept, kept] }, left: [`${field}.googleSearch`] });
+  }
+  assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', functions: [{ name: 'f', cache_control: { type: 'ephemeral' } }] }), { sent: { model: 'm', functions: [{ name: 'f' }] }, left: ['cache_control'] });
   assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', functions: [{ googleSearch: {} }], function_call: 'auto' }), { sent: { model: 'm' }, left: ['functions.googleSearch'] });
   const mark = { type: 'ephemeral', ttl: '1h' };
   const cached = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x', cache_control: mark }] }, { role: 'user', content: 'y', cache_control: mark }, { role: 'assistant', tool_calls: [{ id: 'a', cache_control: mark, function: { name: 'f', cache_control: mark } }] }], tools: [{ ...own[0], cache_control: mark }, { type: 'function', function: { name: 'g', cache_control: mark, parameters: { properties: { cache_control: { type: 'string' } } } } }], prompt_cache_retention: '24h' };

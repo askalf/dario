@@ -138,19 +138,9 @@ const TOKEN_FIELDS = new Set([
   'reasoning_effort', 'reasoning', 'reasoning_format', 'include_reasoning', 'thinking', 'think', 'verbosity', 'user', 'metadata', 'store', 'usage',
   'prompt_cache_key', 'safety_identifier', 'cache_prompt', 'keep_alive', 'options', 'service_tier',
 ]);
+/** Tools the client runs, and the fields that describe one, in the forms of Chat Completions and Messages. */
 const TOKEN_TOOLS = new Set<unknown>(['function', 'custom']);
-/**
- * Whether the client runs this tool, so that it costs its tokens and no more. What it holds decides,
- * and not its `type` alone: Mistral takes a function without one, and LiteLLM drops it and goes by
- * the rest, which makes `{type: 'function', googleSearch: {}}` a search.
- */
-const clientRuns = (tool: unknown): boolean => isObj(tool) && TOKEN_TOOLS.has(tool.type ?? 'function')
-  && (isObj(tool.function) || isObj(tool.custom) || typeof tool.name === 'string');
-/** What a tool that stays here is called: its type, or the field that makes it what it is. */
-const toolLabel = (tool: unknown): string => {
-  if (!isObj(tool)) return '?';
-  return typeof tool.type === 'string' && !TOKEN_TOOLS.has(tool.type) ? tool.type : Object.keys(tool).find((f) => f !== 'type' && !TOKEN_TOOLS.has(f)) ?? '?';
-};
+const TOOL_FIELDS = new Set(['type', 'function', 'custom', 'name', 'description', 'parameters', 'input_schema', 'strict', 'format', 'cache_control']);
 const TOKEN_TIERS = new Set<unknown>(['auto', 'default', 'flex']);
 
 /** Where a message or a tool holds others that may carry a cache mark of their own. A tool's parameters are the client's and are left alone. */
@@ -164,6 +154,25 @@ function withoutCacheMarks(value: unknown, left: string[]): unknown {
   if (mark != null && !left.includes('cache_control')) left.push('cache_control');
   for (const field of MARKED_WITHIN) if (typeof rest[field] === 'object') rest[field] = withoutCacheMarks(rest[field], left);
   return rest;
+}
+
+/**
+ * The tools that cost their tokens and no more, since the client runs them. What a tool holds decides,
+ * and not its `type` alone: Mistral takes a function without one, and LiteLLM drops it and goes by the
+ * rest, which makes `{type: 'function', googleSearch: {}}` a search.
+ */
+function clientTools(field: string, tools: unknown[], left: string[]): unknown[] {
+  const leave = (name: unknown): void => { const label = `${field}.${typeof name === 'string' ? name : '?'}`; if (!left.includes(label)) left.push(label); };
+  return tools.flatMap((tool) => {
+    const type = isObj(tool) ? tool.type ?? 'function' : null;
+    if (!isObj(tool) || !TOKEN_TOOLS.has(type)) { leave(type); return []; }
+    const other = Object.keys(tool).filter((f) => !TOOL_FIELDS.has(f) && tool[f] != null);
+    other.forEach(leave);
+    const kept = Object.fromEntries(Object.entries(tool).filter(([f]) => TOOL_FIELDS.has(f)));
+    if (isObj(kept.function) || isObj(kept.custom) || typeof kept.name === 'string') return [kept];
+    if (other.length === 0) leave(null);
+    return [];
+  });
 }
 
 /**
@@ -182,13 +191,11 @@ export function atTokenPrice(backend: BackendCredentials, request: Obj): { sent:
   else if (tier != null) left.push('service_tier');
   if (search != null) left.push('web_search_options');
   if (kept != null) left.push('prompt_cache_retention');
-  if (!reportsCost(backend)) for (const field of ['messages', 'tools']) if (sent[field] !== undefined) sent[field] = withoutCacheMarks(sent[field], left);
+  if (!reportsCost(backend)) for (const field of ['messages', 'tools', 'functions']) if (sent[field] !== undefined) sent[field] = withoutCacheMarks(sent[field], left);
   // `functions` is the older form of `tools`, and gateways read both.
   for (const field of ['tools', 'functions']) {
     const tools = sent[field];
-    if (!Array.isArray(tools)) continue;
-    left.push(...tools.filter((t) => !clientRuns(t)).map((t) => `${field}.${toolLabel(t)}`));
-    sent[field] = tools.filter(clientRuns);
+    if (Array.isArray(tools)) sent[field] = clientTools(field, tools, left);
   }
   if (Array.isArray(sent.functions) && sent.functions.length === 0) for (const field of ['functions', 'function_call']) delete sent[field];
   if (Array.isArray(sent.tools)) {
@@ -251,6 +258,9 @@ function choiceChars(choice: Obj): number {
   return textChars(Object.fromEntries(fields.filter(([f]) => !REASONING.has(f))))
     + fields.reduce((most, [f, v]) => (REASONING.has(f) ? Math.max(most, textChars(v)) : most), 0);
 }
+
+/** The tokens a `usage` block counts, by whichever of its fields has them all. */
+const allTokens = (usage: Obj): number => Math.max(count(usage.total_tokens), count(usage.prompt_tokens) + count(usage.completion_tokens));
 
 /** The counts of a `usage` block that are read. */
 const USAGE_COUNTS = ['prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_tokens_details', 'completion_tokens_details'];
@@ -318,13 +328,13 @@ export class ReplyMeter {
     for (const choice of choices) this.chars += choiceChars(choice);
     if (isObj(chunk.usage)) {
       const said = chunk.usage;
+      const before = allTokens(this.reported);
       // A 0, a null or a text says nothing was counted, and replaces no count.
       for (const field of USAGE_COUNTS) if (count(said[field]) > 0 || isObj(said[field])) this.reported[field] = said[field];
-      const output = count(said.completion_tokens) + count(said.total_tokens);
-      if (output > 0 && (readChatUsage(this.reported)?.outputTokens ?? 0) > 0) this.counted = this.chars;
-      // An amount belongs to the counts it came with: newer ones, in any field, without it leave none, and 0 is an amount.
-      // It may also come after them by itself.
-      if (output + count(said.prompt_tokens) + count(said.cost) > 0) {
+      // Whether the prompt is known yet or comes later: what the output is follows from all reports together.
+      if (count(said.completion_tokens) > 0 || count(said.total_tokens) > count(this.reported.prompt_tokens)) this.counted = this.chars;
+      // An amount stands until the counts grow, or another comes, by itself too. 0 is one where anything was counted.
+      if (count(said.cost) > 0 || (said.cost != null && allTokens(said) > 0) || allTokens(this.reported) > before) {
         this.reported.cost = said.cost;
         this.reported.is_byok = said.is_byok;
       }
@@ -390,16 +400,22 @@ export class ReplyMeter {
     // What came in before a reply broke off.
     this.lastEvent();
     if (this.parts.length > 0) try { this.reply(); } catch { /* counted by its length */ }
-    const said = readChatUsage(this.reported);
     const noPrompt = count(this.reported.prompt_tokens) === 0;
-    const uncounted = estimateTokens(this.chars - this.counted);
-    if (said !== null && !noPrompt && uncounted === 0) return said;
+    const said = readChatUsage(noPrompt ? { ...this.reported, prompt_tokens: this.promptEstimate(sent) } : this.reported);
     const base = said ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, reasoningTokens: 0 };
-    return {
-      ...base, inputTokens: base.inputTokens + (noPrompt ? estimateTokens(sentChars(sent)) : 0), outputTokens: base.outputTokens + uncounted,
-      // An amount reported part way is not what the whole reply cost.
-      reportedCost: null, estimated: true,
-    };
+    // Reports that come to no output counted none of the text.
+    const uncounted = estimateTokens(this.chars - (base.outputTokens > 0 ? this.counted : 0));
+    if (said !== null && !noPrompt && uncounted === 0) return said;
+    // An amount reported part way is not what the whole reply cost.
+    return { ...base, outputTokens: base.outputTokens + uncounted, reportedCost: null, estimated: true };
+  }
+
+  /** The prompt by its length. Where a total was reported, no more than that leaves beside the output, so the two come to it. */
+  private promptEstimate(sent: unknown): number {
+    const guess = estimateTokens(sentChars(sent));
+    const total = count(this.reported.total_tokens);
+    const output = Math.max(count(this.reported.completion_tokens), estimateTokens(this.counted));
+    return total > count(this.reported.completion_tokens) ? Math.max(1, Math.min(guess, total - output)) : guess;
   }
 
   private seeEvent(event: StreamEvent): SeenEvent {
