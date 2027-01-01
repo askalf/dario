@@ -134,7 +134,9 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
       : userMessages(m.role === 'system' ? `<system-reminder>\n${systemText(m.content)}\n</system-reminder>` : m.content);
     for (const next of turn) {
       if (next.role !== 'user') {
-        endRun();
+        // A tool result goes before what the run has gathered: a call is answered before the user
+        // speaks again, also when the client splits its results over several turns.
+        if (next.role !== 'tool') endRun();
         messages.push(next);
         continue;
       }
