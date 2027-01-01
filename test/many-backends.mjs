@@ -118,7 +118,7 @@ const paidUrl = await fixture('paid');
 const proxies = [];
 const start = async (opts = {}) => {
   const port = await freePort();
-  proxies.push(await startProxy({ port, host: '127.0.0.1', noClaudeAuth: true, noLiveCapture: true, ...opts }));
+  proxies.push(await startProxy({ port, host: '127.0.0.1', noClaudeAuth: true, ...opts, noLiveCapture: true }));
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 100; i++) {
     try { await fetch(`${base}/health`); return base; } catch { await new Promise((r) => setTimeout(r, 20)); }
