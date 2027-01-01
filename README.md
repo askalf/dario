@@ -82,8 +82,9 @@ You point every tool at one URL. dario reads each request, decides which plan or
 |---|---|---|---|
 | Anthropic Messages | `claude-*` / `opus` / `sonnet` / `haiku` | Claude pool | OAuth swap + Claude Code template, then `api.anthropic.com` |
 | Anthropic Messages | a slug your ChatGPT account lists | Codex engine | Messages→Responses translation, subscription auth |
-| Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; reach an API-key backend from this shape with a provider prefix |
+| Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; API-key backends take OpenAI Chat requests only |
 | OpenAI Chat | `gpt-*` / `o1-*` / `o3-*` / `o4-*` | OpenAI-compat backend | Auth swap, body forwarded byte-for-byte |
+| OpenAI Chat | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend, one of as many as you save | Auth swap, the prefix taken off `model` ([several at once](docs/routing.md#api-key-backends-several-at-once)) |
 | OpenAI Chat | a slug your ChatGPT account lists | Codex engine | chat/completions→Responses translation, subscription auth |
 | OpenAI Chat | `claude-*` | Claude pool | OpenAI→Anthropic translation, then the Claude path |
 | Either | `<provider>:<model>` | Forced by prefix | Explicit override |

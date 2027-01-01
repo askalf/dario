@@ -121,7 +121,7 @@ try {
   const other = await post(otherBase, { model: 'aimlapi:openai/gpt-5-mini', messages });
   await other.text();
   const otherSent = captured.at(-1);
-  assert.equal(otherSent.url, 'https://openrouter.ai/api/v1/chat/completions', 'prefix uses the configured slot, it does not switch hosts');
+  assert.equal(otherSent.url, 'https://openrouter.ai/api/v1/chat/completions', 'the only saved backend takes every compatible prefix');
   assert.equal(captured.filter(c => c.headers.Authorization === 'Bearer other-key' && c.url.startsWith(AIMLAPI)).length, 0);
   await removeBackend('openrouter');
 

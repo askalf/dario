@@ -39,8 +39,10 @@ import { resolveSeatPin, SEAT_PIN_HEADER, SEAT_PIN_TOKEN_HEADER } from './seat-p
 import { loadAllAccounts, loadAccount, flushSeatTokens, refreshAccountToken, adoptSharedCredentials, credentialsAreNewer, grantedAfter, localAccountRemovals, resyncLoginFromCredentialsIfStale, ensureLoginCredentialsInPool, MIGRATED_LOGIN_ALIAS, mirrorLoginToCredentials, withObservedOrganization } from './accounts.js';
 import { handleAdminRequest, type AdminAccountLive, type AdminAuditEvent } from './admin-api.js';
 import { createTokenBucket } from './rate-limit.js';
-import { getOpenAIBackend, listBackends, isOpenAIModel, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
-import { PROVIDER_PREFIXES, SHORTHAND_PRESETS, type ProviderRoute } from './backend-presets.js';
+import { listCompatBackends, backendForPrefix, backendForBareModel, noBackendMessage, apiKeyRung, parseProviderPrefix, isOpenAIModel, type ApiKeyRung, forwardToOpenAI, catalogPresetFor, type BackendCredentials } from './openai-backend.js';
+import { SHORTHAND_PRESETS } from './backend-presets.js';
+
+export { parseProviderPrefix } from './openai-backend.js';
 import { responsesBodyFitsApiFallback, codexApiFallbackBackend, codexApiFallbackSeat, codexApiFallbackCap, takeCodexApiFallbackSlot, codexApiFallbackUsedToday } from './codex-api-fallback.js';
 import { forwardToCodex, forwardResponsesToCodex, apiKeySeatBase, getCodexModelSlugs, peekCodexModelSlugs, cachedCodexCatalog, codexSeatHasSameModels, isCodexModel, pickCodexFallback, pickClaudeTarget, CODEX_BACKEND_BASE_URL, CODEX_CLIENT_VERSION, type CodexForwardOutcome, type CodexDecline, type CodexCacheTrace } from './codex-backend.js';
 import type { ModelAllows, FallbackPolicy } from './claude-model.js';
@@ -457,16 +459,17 @@ export function budgetModelsFor(
     cliProviderOverride: 'openai' | 'claude' | 'codex' | null;
     cliModelRaw: string | null | undefined;
     isOpenAI: boolean;
-    compatBackend?: CompatBackendKind;
+    backends?: readonly BackendCredentials[];
     codexIssuerKnown?: boolean;
   },
 ): string[] {
   const out = new Set<string>();
   const clientTarget = applyModelAlias(clientModel, ctx.modelAliases) ?? clientModel;
-  const explicit = parseProviderPrefix(clientTarget);
+  const backends = ctx.backends ?? [];
+  const explicit = parseProviderPrefix(clientTarget, backends);
   const followsIssuer = ctx.codexIssuerKnown && (!explicit || explicit.provider === 'codex');
-  const aliased = followsIssuer ? clientTarget : presetShorthand(clientTarget, ctx.compatBackend ?? null);
-  const prefix = parseProviderPrefix(aliased);
+  const aliased = followsIssuer ? clientTarget : shorthandAmong(clientTarget, backends);
+  const prefix = parseProviderPrefix(aliased, backends);
   if (followsIssuer) {
     const model = prefix?.model ?? clientTarget;
     out.add(model);
@@ -487,9 +490,8 @@ export function budgetModelsFor(
 
 // Provider prefix in the `model` field — `<provider>:<model>`. Forces
 // routing regardless of model-name regex. Only recognized prefixes are
-// parsed (PROVIDER_PREFIXES, built from src/backend-presets.ts), so
-// ollama-style `llama3:8b` (without a recognized prefix) passes through
-// untouched and reaches the configured openai-compat backend as-is.
+// parsed (PROVIDER_PREFIXES, built from src/backend-presets.ts, and the names
+// of the saved backends), so an ollama-style `llama3:8b` is a model name.
 
 /**
  * Rebuild an OpenAI-shape request body with the model swapped to the pool-
@@ -509,7 +511,7 @@ export function buildPoolFallbackBody(body: Buffer, fallbackModel: string): Buff
 }
 
 /**
- * Which kind of OpenAI-compatible backend is configured: the name of the preset whose direct
+ * Which kind of OpenAI-compatible backend this is: the name of the preset whose direct
  * endpoint it is (one with a catalog, such as `minimax`), `gateway` for any other endpoint, or
  * null for none.
  */
@@ -531,21 +533,13 @@ export function presetShorthand(model: string, backend: CompatBackendKind): stri
   const preset = SHORTHAND_PRESETS.get(model.toLowerCase());
   if (!preset) return model;
   if (backend === preset.name) return `${preset.name}:${preset.catalog.models[0]}`;
-  if (backend !== null) return `openai:${model}`;
+  if (backend !== null) return `${preset.name}:${model}`;
   return model;
 }
 
-export function parseProviderPrefix(model: string): { provider: ProviderRoute; model: string } | null {
-  const idx = model.indexOf(':');
-  if (idx <= 0) return null;
-  const prefix = model.slice(0, idx).toLowerCase();
-  // Own keys only: PROVIDER_PREFIXES is a plain object, so `__proto__:x` or `constructor:x` would
-  // otherwise read Object.prototype's members as a provider (found by fuzz/reject_parsers.fuzz.js).
-  const provider = Object.hasOwn(PROVIDER_PREFIXES, prefix) ? PROVIDER_PREFIXES[prefix] : undefined;
-  if (!provider) return null;
-  const stripped = model.slice(idx + 1);
-  if (!stripped) return null;
-  return { provider, model: stripped };
+/** presetShorthand on the saved backend the name itself reaches as a prefix. */
+function shorthandAmong(model: string, backends: readonly BackendCredentials[]): string {
+  return presetShorthand(model, compatBackendKind(backendForPrefix(model, backends)));
 }
 
 // Beta prefixes that require Extra Usage to be ENABLED on the account.
@@ -647,15 +641,14 @@ function wireModelOf(body: Buffer): string {
 }
 
 /**
- * Whether the policy lets a chain entry's own rung send it: a credits entry through the credits
- * rung's resolution and test, a plain entry as the openai-compat backend sends it.
+ * Whether the credits rung is asked before the API-key one: a credits entry the policy lets that
+ * rung send stands before the entry `rung` serves. True also when there is no API-key rung.
+ * Exported for tests.
  */
-function meteredEligible(policy: FallbackPolicy, resolve: (m: string) => string): (entry: string) => boolean {
-  return (entry: string) => {
-    const model = creditsEntryModel(entry);
-    if (model === null) return policy.allows(entry);
-    return pickCreditsTarget([entry], getCachedBases(), resolve, policy.credits) !== null;
-  };
+export function creditsFirstIn(chain: readonly string[], rung: ApiKeyRung | null, policy: FallbackPolicy | undefined, resolve: (m: string) => string): boolean {
+  return creditsBeforePlain(chain, (entry) => (creditsEntryModel(entry) === null
+    ? entry === rung?.entry
+    : !policy || pickCreditsTarget([entry], getCachedBases(), resolve, policy.credits) !== null));
 }
 
 /**
@@ -2333,17 +2326,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
 
   // Multi-provider backends (v3.6.0+). Loaded once at startup; the CLI
   // `dario backend add openai --key=…` writes to ~/.dario/backends/.
-  // Routing: a GPT-family model arriving on /v1/chat/completions is
-  // dispatched to the openai-compat backend when one is configured,
-  // otherwise it falls through to the existing Claude-side handling
-  // (which used to map gpt-* names to Claude equivalents).
-  let openaiBackend: BackendCredentials | null = await getOpenAIBackend();
-  if (openaiBackend) {
-    console.log(`  OpenAI-compat backend: ${openaiBackend.name} → ${openaiBackend.baseUrl}`);
+  // Routing: a request on /v1/chat/completions whose model carries a saved
+  // backend's name as its prefix goes to that backend, and a GPT-family name
+  // without a prefix to the one backendForBareModel picks. With none saved it
+  // falls through to the existing Claude-side handling (which used to map
+  // gpt-* names to Claude equivalents).
+  const backends = await listCompatBackends();
+  for (const b of backends) console.log(`  OpenAI-compat backend: ${b.name} → ${b.baseUrl}`);
+  if (backends.length > 1) {
+    const bare = backendForPrefix('openai', backends);
+    console.log(`  ${backends.length} backends: a model is sent to the one its prefix names (${backends[0]!.name}:<model>); gpt-* names without a prefix ${bare ? `go to ${bare.name}` : 'are refused'}`);
   }
   // DARIO_CODEX_API_FALLBACK sends only to the backend saved under the name
   // `openai`, never to whichever compatible backend happens to be listed first.
-  const codexApiBackend: BackendCredentials | null = codexApiFallbackCap() > 0 ? codexApiFallbackBackend(await listBackends()) : null;
+  const codexApiBackend: BackendCredentials | null = codexApiFallbackCap() > 0 ? codexApiFallbackBackend(backends) : null;
   if (codexApiFallbackCap() > 0) {
     console.log(codexApiBackend
       ? `  ChatGPT seats out → OpenAI API at ${codexApiBackend.baseUrl}, up to ${codexApiFallbackCap()} requests a UTC day`
@@ -2420,9 +2416,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const targets: string[] = [];
     if (startupCodexAliases.length > 0 && plainFallbackModel) targets.push(`codex subscription (${startupCodexAliases.join(', ')}) as ${plainFallbackModel}, both wire shapes`);
     const metered: string[] = [];
-    if (openaiBackend && plainFallbackModel) metered.push(`${openaiBackend.name} as ${plainFallbackModel}, OpenAI shape only`);
+    const rung = apiKeyRung(poolFallbackModels, backends);
+    if (rung) metered.push(`${rung.backend.name} as ${rung.model}, OpenAI shape only`);
+    else if (backends.length > 1 && plainFallbackModel) console.warn('[dario] --pool-fallback has no API-key rung: no entry says which saved backend it is for. Name one in the chain, as in ' + `${backends[0]!.name}:<model>.`);
     if (creditsArmed) {
-      if (creditsBeforePlain(poolFallbackModels)) metered.unshift(creditsLine!);
+      if (creditsFirstIn(poolFallbackModels, rung, undefined, resolveClaudeAlias)) metered.unshift(creditsLine!);
       else metered.push(creditsLine!);
     }
     targets.push(...metered);
@@ -2886,14 +2884,20 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // Parse --model once at startup. Supports `<provider>:<model>` to force
   // a backend for every request (e.g. `--model=openai:gpt-4o`). Back-compat:
   // bare names like `opus` resolve via MODEL_ALIASES.
-  const modelPrefix = opts.model ? parseProviderPrefix(presetShorthand(opts.model, compatBackendKind(openaiBackend))) : null;
+  const cliModel = opts.model ? shorthandAmong(opts.model, backends) : null;
+  const modelPrefix = cliModel ? parseProviderPrefix(cliModel, backends) : null;
   const cliModelRaw = modelPrefix ? modelPrefix.model : opts.model;
   const cliProviderOverride: 'openai' | 'claude' | 'codex' | null = modelPrefix ? modelPrefix.provider : null;
+  /** The saved backend --model names, for requests that name none themselves. */
+  const cliBackend = cliProviderOverride === 'openai' ? backendForPrefix(cliModel!.slice(0, cliModel!.indexOf(':')), backends) : null;
+  if (cliProviderOverride === 'openai' && backends.length > 1 && !cliBackend) {
+    console.warn(`[dario] --model: ${noBackendMessage(opts.model!, backends)}. Until then every request without a prefix of its own is refused.`);
+  }
   const modelOverride = cliModelRaw ? resolveClaudeAlias(cliModelRaw) : null;
   // --fast-model: the model that Haiku-tier (Claude Code sub-agent) requests
   // route to instead of the forced `--model`, so sub-agents stay cheap. Parsed
   // like --model (alias + optional provider prefix). Null = disabled.
-  const fastModelPrefix = opts.fastModel ? parseProviderPrefix(presetShorthand(opts.fastModel, compatBackendKind(openaiBackend))) : null;
+  const fastModelPrefix = opts.fastModel ? parseProviderPrefix(shorthandAmong(opts.fastModel, backends), backends) : null;
   const fastModelRaw = fastModelPrefix ? fastModelPrefix.model : opts.fastModel;
   const fastModelOverride = fastModelRaw ? resolveClaudeAlias(fastModelRaw) : null;
   const identity = loadClaudeIdentity();
@@ -3604,7 +3608,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // An armed credits rung is a next option on both wire shapes.
     // Under a key's allowlist a rung counts only when it holds an entry the key allows: otherwise this
     // seat would decline its own 429 for a rung that then sends nothing.
-    const hasNextOption = (openaiBackend !== null && !keyHasBudget && shape === 'openai' && withoutCreditsEntries(fallbackModels).some((m) => !allows || allows(m)))
+    const hasNextOption = (!keyHasBudget && shape === 'openai' && apiKeyRung(fallbackModels, backends, allows) !== null)
       || (creditsApiKey.length > 0 && (policy
         ? pickCreditsTarget(fallbackModels, getCachedBases(), (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m), policy.credits) !== null
         : creditsEntries(fallbackModels).length > 0));
@@ -3787,21 +3791,21 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // The metered rungs, in the chain's own order. The credits rung is never
     // asked twice in one request: a 429 from the key falls through to the
     // openai-compat backend or to the honest 429.
-    const plainModel = withoutCreditsEntries(chain).find((m) => !allows || allows(m)) ?? null;
-    const creditsFirst = creditsBeforePlain(chain, policy && meteredEligible(policy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m)));
+    const rung = apiKeyRung(chain, backends, allows);
+    const creditsFirst = creditsFirstIn(chain, rung, policy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m));
     const tryCredits = (): boolean => armCredits !== undefined && !attempted.has('credits') && armCredits();
     if (creditsFirst && tryCredits()) return 'credits';
     // Not for a key with a daily budget: the backend's requests are not metered.
-    if (isOpenAI && plainModel && openaiBackend && !keyHasBudget) {
-      const fallbackBody = buildPoolFallbackBody(body, plainModel);
+    if (isOpenAI && rung && !keyHasBudget) {
+      const fallbackBody = buildPoolFallbackBody(body, rung.model);
       const fallbackWire = fallbackBody !== null && allows ? wireModelOf(fallbackBody) : '';
       const sendable = fallbackBody !== null && (!allows || (fallbackWire.length > 0 && allows(fallbackWire)));
       if (fallbackBody && sendable) {
-        console.log(`[dario] #${requestCount} pool exhausted mid-flight (429, no peer) → ${openaiBackend.name} as ${plainModel}`);
+        console.log(`[dario] #${requestCount} pool exhausted mid-flight (429, no peer) → ${rung.backend.name} as ${rung.model}`);
         requestCount++;
         await forwardToOpenAI(
-          req, res, fallbackBody, openaiBackend, corsOrigin,
-          { ...SECURITY_HEADERS, 'x-dario-pool-fallback': plainModel },
+          req, res, fallbackBody, rung.backend, corsOrigin,
+          { ...SECURITY_HEADERS, 'x-dario-pool-fallback': rung.model },
           upstreamTimeoutMs, verbose,
         );
         return 'served';
@@ -4615,8 +4619,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // them; already-advertised names aren't duplicated (an alias that
       // shadows a real id still applies at request time).
       // A preset's direct endpoint lists the preset's catalog (src/backend-presets.ts).
-      const presetCatalog = catalogPresetFor(openaiBackend)?.catalog ?? null;
-      const presetNames = presetCatalog ? [...presetCatalog.models] : [];
+      const presetOwners = Object.fromEntries(backends.flatMap((b) => {
+        const listed = catalogPresetFor(b)?.catalog;
+        return listed ? listed.models.map((m) => [m, listed.owner]) : [];
+      })) as Record<string, string>;
+      const presetNames = Object.keys(presetOwners);
       const advertised = withLongContextVariants(catalog.bases).concat(presetNames);
       const aliasNames = Object.keys(modelAliases).filter((n) => !advertised.includes(n));
       // Codex/ChatGPT-subscription slugs the backend lists for the stored
@@ -4635,7 +4642,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // Codex slugs are served by the ChatGPT subscription, not Anthropic, so
       // they advertise `owned_by: "openai"` (dario#1137).
       const codexOwners = Object.fromEntries(codexNames.map((s) => [s, 'openai']));
-      const presetOwners = Object.fromEntries(presetNames.map((s) => [s, presetCatalog!.owner]));
       const body = JSON.stringify(buildOpenAIModelsList(advertised.concat(aliasNames, codexNames), { ...codexOwners, ...presetOwners }));
       res.writeHead(200, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
       res.end(body);
@@ -5424,7 +5430,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           && /^claude-/i.test(guardModel)
           && budgetModelsFor(guardModel, {
             modelAliases, modelOverride, fastModelOverride, cliProviderOverride, cliModelRaw, isOpenAI,
-            compatBackend: compatBackendKind(openaiBackend),
+            backends,
           }).every((m) => /^claude-/i.test(m));
         const verdict = claudeCodeOnlyVerdict(parsedBody, {
           proxyOn: claudeCodeOnly,
@@ -5459,7 +5465,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         ? parsedBody.model.trim() : null;
       const followUpAlias = followUpClientModel === null ? null : applyModelAlias(followUpClientModel, modelAliases);
       const followUpTarget = followUpAlias ?? followUpClientModel;
-      const followUpPrefix = followUpTarget === null ? null : parseProviderPrefix(followUpTarget);
+      const followUpPrefix = followUpTarget === null ? null : parseProviderPrefix(followUpTarget, backends);
       const followUpNamesAnotherProvider = (followUpPrefix !== null && followUpPrefix.provider !== 'codex')
         || [followUpClientModel, followUpTarget].some((model) => model !== null
           && (parseGrokModel(model)?.prefixed || parseAntigravityModel(model) !== null));
@@ -5511,7 +5517,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             : resolveMaxTokens(opts.maxTokens, { max_tokens: clientMax });
           const billedAs = budgetModelsFor(typeof pb?.model === 'string' ? (rememberedIssuer ? pb.model.trim() : pb.model) : '', {
             modelAliases, modelOverride, fastModelOverride, cliProviderOverride, cliModelRaw, isOpenAI,
-            compatBackend: compatBackendKind(openaiBackend),
+            backends,
             codexIssuerKnown: rememberedIssuer !== undefined,
           });
           budgetReserved = requestBudgetReservation(
@@ -5600,7 +5606,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // The Antigravity route's own prefix is binding too, so a name that carries it is not
         // resolved as an alias for the Grok route: an alias of that very name whose target is a
         // Grok model would otherwise send an Antigravity-bound conversation to xAI.
-        return parseAntigravityModel(name) !== null ? null : parseGrokModel(applyModelAlias(name, modelAliases) ?? name);
+        if (parseAntigravityModel(name) !== null) return null;
+        const aimed = applyModelAlias(name, modelAliases) ?? name;
+        // `grok-desk:qwen` with a backend saved as grok-desk is that backend's, not a grok-* model.
+        return parseProviderPrefix(aimed, backends) === null ? parseGrokModel(aimed) : null;
       };
       const grokTargets = grokNames.map(grokTargetOf);
       const grokTarget = grokTargets.find((t) => t?.prefixed) ?? grokTargets[0] ?? null;
@@ -5832,6 +5841,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // built-in `claude-*` name collision (Cursor reroutes any name it
       // recognizes through its own Anthropic gateway, bypassing localhost).
       let forcedProvider: 'openai' | 'claude' | 'codex' | null = cliProviderOverride;
+      // The saved backend an API-key request goes to. Undefined until something names one.
+      let namedBackend: BackendCredentials | null | undefined = cliProviderOverride === 'openai' ? cliBackend : undefined;
+      // The model as asked for, prefix included, for the refusal when nothing settles on a backend.
+      let askedModel = '';
       let codexRequestModel = '';
       let responsesEffort: EffortValue | undefined;
       let requestEffort: EffortValue | undefined; // dario#419 — per-request effort parsed from a model-name suffix (model:high / model-high)
@@ -5859,10 +5872,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             body = Buffer.from(JSON.stringify(parsed));
             if (verbose && aliasTarget !== null) console.log('[dario] model alias: ' + clientModel + ' -> ' + aliasTarget);
           }
-          const prefix = parseProviderPrefix(rememberedIssuer ? rawModel : presetShorthand(rawModel, compatBackendKind(openaiBackend)));
+          askedModel = rawModel;
+          const named = rememberedIssuer ? rawModel : shorthandAmong(rawModel, backends);
+          const prefix = parseProviderPrefix(named, backends);
           codexRequestModel = prefix?.model ?? rawModel;
           if (prefix) {
             forcedProvider = prefix.provider;
+            if (prefix.provider === 'openai') namedBackend = backendForPrefix(named.slice(0, named.indexOf(':')), backends);
             // dario#419 — optional effort suffix (model:high / model-high). Claude
             // path ONLY: OpenAI backends keep their own -high/-low suffixes, so we
             // strip it before the alias lookup only when routing to the subscription.
@@ -5890,11 +5906,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             // route below sees the CLI-chosen model.
             parsed.model = cliModelRaw;
             body = Buffer.from(JSON.stringify(parsed));
-          } else if (isOpenAI && forcedProvider === null && catalogPresetFor(openaiBackend)?.catalog.bareModel?.test(rawModel)) {
+          } else if (isOpenAI && forcedProvider === null && backends.some((b) => catalogPresetFor(b)?.catalog.bareModel?.test(rawModel))) {
             // On a preset's direct endpoint, its own model ids (MiniMax-M*, including
             // saved legacy ids) use the compatible backend unchanged. Gateway ids still
-            // need a prefix.
+            // need a prefix, and so does an id two saved backends serve.
             forcedProvider = 'openai';
+            namedBackend = backendForBareModel(rawModel, backends);
           } else if (previousResponseId === null && !isOpenAIModel(rawModel) && forcedProvider !== 'openai') {
             // dario#419 — bare Claude model name carrying an effort suffix with no
             // provider prefix (e.g. Cursor's `claude-opus-4-8-high`). OpenAI-bound
@@ -6011,10 +6028,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       //
       // The decision itself lives in provider-adapter.ts (`route`): `route(...)
       // .provider === 'openai'` is exactly the prior inline condition
-      // (`openaiBackend && isOpenAI && forcedProvider !== 'claude' &&
+      // (`backends.length > 0 && isOpenAI && forcedProvider !== 'claude' &&
       // (forcedProvider === 'openai' || isOpenAIModel(model))`), consolidated so
-      // the routing rule is testable and lives in one place. `openaiBackend`
-      // stays in the guard for TS narrowing (route already implies it non-null).
+      // the routing rule is testable and lives in one place. Which of the saved
+      // backends takes it is settled by `namedBackend`.
       //
       // `codex` joins as a third provider (dario#1009/#1010): an OpenAI-shape
       // request naming a model the ChatGPT backend LISTS for the stored account
@@ -6169,7 +6186,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             isOpenAIPath: isOpenAI,
             model: codexRoute?.owned ? codexWireModel(requestedModel, codexModels).model : routingModel,
             forcedProvider,
-            hasOpenAIBackend: openaiBackend !== null,
+            hasOpenAIBackend: backends.length > 0,
             hasCodexAccount: codexRoute?.owned || codexCreds !== null || codexUnavailable !== null || codexRouteModels.length > 0 || (scopedFollowUp && forcedProvider === 'codex'),
             codexModels: routingModels,
             poolFallbackModel: requestPoolFallbackModel,
@@ -6654,8 +6671,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             res.setHeader('x-dario-pool-fallback', claudeTargetModel!);
             // fall through to Claude's turn below
           }
-          if (rawModel && openaiBackend && decision.provider === 'openai') {
+          if (rawModel && decision.provider === 'openai') {
             if (fallbackWireRefused(() => wireModelOf(body))) return;
+            const openaiBackend = namedBackend === undefined ? backendForBareModel(rawModel, backends) : namedBackend;
+            if (!openaiBackend) {
+              requestCount++;
+              const message = noBackendMessage(askedModel, backends);
+              if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} the model settles on no saved backend; refusing`);
+              res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+              res.end(JSON.stringify({ error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }));
+              return;
+            }
             // Its requests are not written to the ledger, so a key with a daily budget would spend none of it here.
             if (keyHasBudget) {
               const message = `this key has a daily budget, and requests to the ${openaiBackend.name} backend are not metered; use a key without a budget for its models`;
@@ -6699,7 +6725,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               codexRoute?.seat
                 ? `codex account ${codexRoute.seat.account.alias} (${destinationModels.length} listed slug${destinationModels.length === 1 ? '' : 's'} as Codex CLI ${CODEX_CLIENT_VERSION})`
                 : 'no codex account',
-              openaiBackend ? `openai backend ${openaiBackend.name}${isOpenAI ? '' : ' (OpenAI path only)'}` : 'no openai backend',
+              backends.length > 0 ? `openai backend${backends.length === 1 ? '' : 's'} ${backends.map((b) => b.name).join(', ')}${isOpenAI ? '' : ' (OpenAI path only)'}` : 'no openai backend',
               // A bare grok-* name the Grok block above left alone: no account on the chat path, the wrong path otherwise.
               ...(forcedProvider === null && parseGrokModel(rawModel) ? [isOpenAI ? 'no grok account' : 'a Grok account is served on /v1/chat/completions only'] : []),
               `claude catalog (${getCachedBases().length} bases)`,
@@ -6731,6 +6757,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         requestCount++;
         res.writeHead(400, { 'Content-Type': 'application/json', ...SECURITY_HEADERS });
         res.end(JSON.stringify(unsupportedOnClaudeError(responsesUnsupported[0])));
+        return;
+      }
+
+      // An API-key backend takes Chat Completions only, and naming one is binding: under the
+      // stripped name alone, `desk:claude-sonnet-5` would be Claude's.
+      if (!isOpenAI && forcedProvider === 'openai' && backends.length > 0) {
+        requestCount++;
+        const message = `"${askedModel}" names an API-key backend, which takes /v1/chat/completions requests only`;
+        res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message } }));
         return;
       }
 
@@ -6859,18 +6895,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // The metered rungs come after the subscription, in the chain's own
       // order: the credits rung (both wire shapes, since it rides the Claude
       // path) and the openai-compat backend (OpenAI shape only). A `credits:`
-      // entry is no model for that backend, so its model is the first plain
-      // entry.
+      // entry is no model for that backend; apiKeyRung picks the entry it serves.
       if (!upstreamApiKey && !poolAccount && !pinnedAccount) {
         const chainForBody = selectPoolFallbackForBody(body);
-        const plainModel = withoutCreditsEntries(chainForBody).find((m) => !fallbackAllows || fallbackAllows(m)) ?? null;
         // Not for a key with a daily budget: the backend's requests are not metered.
-        const openaiCanServe = openaiBackend !== null && isOpenAI && plainModel !== null && !keyHasBudget;
-        const creditsFirst = creditsBeforePlain(chainForBody, fallbackPolicy && meteredEligible(fallbackPolicy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m)));
+        const rung = isOpenAI && !keyHasBudget ? apiKeyRung(chainForBody, backends, fallbackAllows) : null;
+        const creditsFirst = creditsFirstIn(chainForBody, rung, fallbackPolicy, (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m));
         if (creditsFirst && armCreditsRung('pool exhausted')) {
           // Served below, on the key.
-        } else if (openaiCanServe) {
-          const fallbackBody = buildPoolFallbackBody(body, plainModel!);
+        } else if (rung) {
+          const fallbackBody = buildPoolFallbackBody(body, rung.model);
           // The body as built, at the send: under a key's allowlist its model must be one the key allows.
           const fallbackWire = fallbackBody !== null && fallbackAllows !== undefined ? wireModelOf(fallbackBody) : '';
           const refusedByKey = fallbackBody !== null && fallbackAllows !== undefined
@@ -6879,11 +6913,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             writePoolUnavailable();
             return;
           }
-          console.log(`[dario] #${requestCount} pool exhausted, /v1/chat/completions → ${openaiBackend!.name} as ${plainModel}`);
+          console.log(`[dario] #${requestCount} pool exhausted, /v1/chat/completions → ${rung.backend.name} as ${rung.model}`);
           requestCount++;
           await forwardToOpenAI(
-            req, res, fallbackBody, openaiBackend!, corsOrigin,
-            { ...SECURITY_HEADERS, 'x-dario-pool-fallback': plainModel! },
+            req, res, fallbackBody, rung.backend, corsOrigin,
+            { ...SECURITY_HEADERS, 'x-dario-pool-fallback': rung.model },
             upstreamTimeoutMs, verbose,
           );
           return;

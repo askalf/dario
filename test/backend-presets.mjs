@@ -75,7 +75,7 @@ check('only a direct catalog endpoint is a preset backend; any other is a gatewa
 check('the bare shorthand resolves as it did', () => {
   assert.equal(presetShorthand('minimax', 'minimax'), 'minimax:MiniMax-M3.1-Flash');
   assert.equal(presetShorthand('MiniMax', 'minimax'), 'minimax:MiniMax-M3.1-Flash');
-  assert.equal(presetShorthand('minimax', 'gateway'), 'openai:minimax');
+  assert.equal(presetShorthand('minimax', 'gateway'), 'minimax:minimax');
   assert.equal(presetShorthand('minimax', null), 'minimax');
   assert.equal(presetShorthand('MiniMax-M3', 'minimax'), 'MiniMax-M3');
   assert.equal(presetShorthand('groq', 'gateway'), 'groq', 'a preset without a catalog has no shorthand');
@@ -168,7 +168,7 @@ check('names, prefix aliases and region names are unique, lower case and valid b
 check('URLs are https with no trailing slash, and no endpoint belongs to two presets', () => {
   const owners = new Map();
   for (const preset of BACKEND_PRESETS) {
-    const urls = [preset.baseUrl, ...(preset.regions ?? []).map((r) => r.baseUrl), ...(preset.catalog?.alsoDirect ?? [])].filter(Boolean);
+    const urls = [preset.baseUrl, preset.endpoint, ...(preset.regions ?? []).map((r) => r.baseUrl), ...(preset.catalog?.alsoDirect ?? [])].filter(Boolean);
     for (const url of urls) {
       assert.match(url, /^https:\/\/[^/\s]+(\/[^\s]*)?$/, `${preset.name}: ${url}`);
       assert.ok(!url.endsWith('/'), `${preset.name}: ${url} ends with /`);
@@ -177,6 +177,8 @@ check('URLs are https with no trailing slash, and no endpoint belongs to two pre
         owners.set(url, preset.name);
       }
     }
+    assert.ok(!(preset.baseUrl && preset.endpoint), `${preset.name}: endpoint is for a preset without a base URL`);
+    if (preset.endpoint) assert.ok(preset.example?.includes(`--base-url=${preset.endpoint}`), `${preset.name}: its example saves its own endpoint`);
     if (preset.regions?.length) assert.ok(preset.baseUrl, `${preset.name}: regions need a default base URL`);
   }
 });
