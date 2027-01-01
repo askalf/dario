@@ -34,7 +34,7 @@ import { readFile, mkdir, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { durableWriteFile } from './durable-write.js';
-import { billingBucketFromClaim, costOfTokens, pricingModelForRequest, providerOfModel, type PricingProvider, type RequestRecord } from './analytics.js';
+import { billingBucketFromClaim, costOfTokens, hasPublishedRate, pricingModelForRequest, providerOfModel, type PricingProvider, type RequestRecord } from './analytics.js';
 
 export const LEDGER_VERSION = 1;
 /** The default proxy port; any other port gets its own ledger file. */
@@ -271,6 +271,16 @@ function cleanCell(c: LedgerCell): LedgerCell {
            ...(usd !== undefined ? { usd, ...(unpriced > 0 ? { unpriced } : {}) } : {}) };
 }
 
+/**
+ * A metered cell as read from the file. A dario from before 7.0 that wrote the file in between
+ * keeps a backend's row and drops what it cost: its price is unknown then, and never the one of
+ * the model a price list falls back to.
+ */
+function meteredCell(model: string, cell: LedgerCell): LedgerCell {
+  const clean = cleanCell(cell);
+  return clean.usd === undefined && model.includes(':') && !hasPublishedRate(model) ? { ...clean, usd: 0, unpriced: clean.requests } : clean;
+}
+
 /** One record's one-hour cache writes: 0 when absent, and never above its cache writes. */
 function oneHourWrites(record: Pick<RequestRecord, 'cacheCreateTokens' | 'cacheCreate1hTokens'>): number {
   const raw = record.cacheCreate1hTokens;
@@ -294,7 +304,7 @@ export function parseLedger(text: string): LedgerFile {
       if (!row || typeof row !== 'object') continue;
       const r: LedgerRow = {};
       if (isCell(row.covered)) r.covered = cleanCell(row.covered);
-      if (isCell(row.metered)) r.metered = cleanCell(row.metered);
+      if (isCell(row.metered)) r.metered = meteredCell(model, row.metered);
       if (r.covered || r.metered) clean[model] = r;
     }
     if (Object.keys(clean).length > 0) days[day] = clean;
@@ -314,7 +324,7 @@ export function parseLedger(text: string): LedgerFile {
           if (!row || typeof row !== 'object') continue;
           const r: LedgerRow = {};
           if (isCell(row.covered)) r.covered = cleanCell(row.covered);
-          if (isCell(row.metered)) r.metered = cleanCell(row.metered);
+          if (isCell(row.metered)) r.metered = meteredCell(model, row.metered);
           if (r.covered || r.metered) clean[model] = r;
         }
         if (Object.keys(clean).length > 0) cleanDay[consumer] = clean;

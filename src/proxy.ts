@@ -65,7 +65,7 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
 }
 import { applyClaudeFormat, toOutputFormat } from './claude-output-format.js';
 import { anthropicToOpenai, chatFinishReason, chatMessagesToAnthropic, chatToolsToAnthropic, chatUsage } from './chat-inbound.js';
-import { atTokenPrice, backendReservation, rateOn, type BackendOutcome } from './backend-meter.js';
+import { atTokenPrice, backendReservation, buysSearch, rateOn, type BackendOutcome } from './backend-meter.js';
 import { forwardMessagesToBackend, messagesToChat, notSentHeader, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
 import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
@@ -5640,32 +5640,41 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         keyInflight.set(key.name, addReservation(others, budgetReserved));
         return true;
       };
-      /** A budget in dollars needs a price that is known before the request is sent. */
-      const backendPriced = (backend: BackendCredentials, model: string): boolean => keyBudgetCap !== 'usd' || rateOn(backend, model) !== null;
       const reportBackend = (reqNo: number) => (o: BackendOutcome): void => reportBackendOutcome(o, {
         consumer, reqNo, method: req.method ?? '', urlPath, isOpenAI, queueMs, arrivedAt, continuationLeg,
       });
-      const refuseUnpriced = (message: string, param: string): void => {
+      /**
+       * What a budget in dollars lets go to a backend, asked with the body that goes out: the same for every
+       * request to one. It needs a price that is known beforehand, for all that the request can cost.
+       */
+      const withinPrice = (backend: BackendCredentials, model: string, request: () => Record<string, unknown>): { sent: Record<string, unknown> | null; left: string[] } | { message: string; param: string } => {
+        if (keyBudgetCap !== 'usd') return { sent: null, left: [] };
+        const key = 'this key has a daily budget in dollars, and';
+        if (buysSearch(backend, model)) return { param: 'model', message: `${key} ":online" buys a search, which no price per token covers: leave it out, or give the key a budget in tokens` };
+        if (rateOn(backend, model) === null) {
+          return { param: 'model', message: `${key} nobody has said what ${backend.name} charges for this model: set it with \`dario backend price ${backend.name} <in>/<out>\` (USD per million tokens, or \`free\`), or give the key a budget in tokens` };
+        }
+        const priced = atTokenPrice(backend, request());
+        return 'refused' in priced
+          ? { param: priced.refused, message: `${key} "${priced.refused}" can make a request cost what no price per token covers: leave it out, or give the key a budget in tokens` }
+          : priced;
+      };
+      const refuseUnpriced = ({ message, param }: { message: string; param: string }): void => {
         res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
         res.end(JSON.stringify(isOpenAI
           ? { error: { message, type: 'permission_error', param, code: 'key_budget_unpriced' } }
           : { type: 'error', error: { type: 'permission_error', message } }));
       };
-      /** A Chat request as a budget in dollars lets it go out, null without one. */
-      const atPrice = (chatBody: Buffer) => (keyBudgetCap === 'usd' ? atTokenPrice(JSON.parse(chatBody.toString()) as Record<string, unknown>) : null);
       const backendRoute: BackendRoute = {
-        rung: (chain) => apiKeyRung(chain, backends, fallbackAllows, (backend, model) => backendPriced(backend, model) && !(isOpenAI && atPrice(body)?.refused)),
+        rung: (chain) => apiKeyRung(chain, backends, fallbackAllows, (backend, model) => !('message' in withinPrice(backend, model, () => (isOpenAI ? JSON.parse(body.toString()) : {}) as Record<string, unknown>))),
         send: async (backend, model, chatBody, headers = {}) => {
-          const priced = atPrice(chatBody);
-          if (priced?.refused) {
-            refuseUnpriced(`this key has a daily budget in dollars, and "${priced.refused}" can make a request cost what no price per token covers: leave it out, or give the key a budget in tokens`, priced.refused);
-            return;
-          }
+          const priced = withinPrice(backend, model, () => JSON.parse(chatBody.toString()) as Record<string, unknown>);
+          if ('message' in priced) return refuseUnpriced(priced);
           if (!admitOnBackend(backend, model)) return;
           const reqNo = requestCount++;
           await forwardToOpenAI(
-            req, res, priced ? Buffer.from(JSON.stringify(priced.sent)) : chatBody, backend, corsOrigin,
-            { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...notSentHeader(priced?.left ?? []), ...headers },
+            req, res, priced.sent ? Buffer.from(JSON.stringify(priced.sent)) : chatBody, backend, corsOrigin,
+            { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...notSentHeader(priced.left), ...headers },
             upstreamTimeoutMs, verbose, false, {}, reportBackend(reqNo),
           );
         },
@@ -6806,12 +6815,6 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 : { type: 'error', error: { type: 'invalid_request_error', message } }));
               return;
             }
-            if (!backendPriced(openaiBackend, rawModel)) {
-              const message = `this key has a daily budget in dollars, and nobody has said what ${openaiBackend.name} charges for this model: `
-                + `set it with \`dario backend price ${openaiBackend.name} <in>/<out>\` (USD per million tokens, or \`free\`), or give the key a budget in tokens`;
-              refuseUnpriced(message, 'model');
-              return;
-            }
             if (verbose) {
               console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → openai backend`);
             }
@@ -6836,6 +6839,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
                 res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: err.message } }));
                 return;
               }
+              const priced = withinPrice(openaiBackend, rawModel, () => chat.body);
+              if ('message' in priced) return refuseUnpriced(priced);
+              if (priced.sent) chat = { body: priced.sent, notSent: [...chat.notSent, ...priced.left] };
               if (!admitOnBackend(openaiBackend, rawModel)) return;
               const thinking = (parsedBody!.thinking as { type?: unknown } | undefined)?.type;
               await forwardMessagesToBackend(res, chat, openaiBackend, {

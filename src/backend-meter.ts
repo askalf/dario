@@ -54,13 +54,28 @@ export const isOpenAIHost = (backend: BackendCredentials): boolean => hostOf(bac
 /** The backend whose replies say what each request cost. */
 export const reportsCost = (backend: BackendCredentials): boolean => hostOf(backend) === 'openrouter.ai';
 
+/**
+ * The name a price of `backend` is set, cleared and found by. Many backends read a model's name in
+ * any case, and dario shows it after the backend's own (`groq:llama-3.3`), so either may be given.
+ */
+export function priceId(backend: string, model: string): string {
+  const name = model.trim().toLowerCase(), prefix = `${backend.toLowerCase()}:`;
+  return name.startsWith(prefix) ? name.slice(prefix.length) : name;
+}
+
+/** On OpenRouter a model name with this ending buys a web search with each request. */
+export const buysSearch = (backend: BackendCredentials, model: string): boolean => reportsCost(backend) && /:online$/i.test(model.trim());
+
 /** What `backend` charges for `model`, known before the request is sent; null when nobody has said. */
-export function rateOn(backend: BackendCredentials, model: string, atMs: number = Date.now()): Rate | null {
+export function rateOn(backend: BackendCredentials, model: string, atMs: number = Date.now()): (Rate & { listed?: boolean }) | null {
+  if (buysSearch(backend, model)) return null;
   const prices: unknown = backend.prices;
   if (isObj(prices)) {
-    // The name is the client's. Many backends read it in any case, and then a dear model asked for in capitals is that model still.
-    const id = [model, ANY_MODEL].flatMap((name) => Object.keys(prices).filter((k) => k.toLowerCase() === name.trim().toLowerCase()))[0];
-    const p = id === undefined ? undefined : prices[id];
+    const own = Object.keys(prices).filter((id) => priceId(backend.name, id) === priceId(backend.name, model));
+    // Two prices for one model, which only an edit by hand can leave, are none.
+    if (own.length > 1) return null;
+    const id = own[0] ?? ANY_MODEL;
+    const p = Object.hasOwn(prices, id) ? prices[id] : undefined;
     if (p !== undefined) {
       // The file is the owner's to edit: a price that does not read as one is no price.
       const valid = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
@@ -68,7 +83,7 @@ export function rateOn(backend: BackendCredentials, model: string, atMs: number 
       return { input: p.input, output: p.output, cacheRead: p.cachedInput ?? p.input, cacheCreate: p.input, cacheCreate1h: p.input };
     }
   }
-  return isOpenAIHost(backend) && providerOfModel(model) === 'openai' && hasPublishedRate(model) ? pricingRateFor(model, atMs) : null;
+  return isOpenAIHost(backend) && providerOfModel(model) === 'openai' && hasPublishedRate(model) ? { ...pricingRateFor(model, atMs), listed: true } : null;
 }
 
 // ── usage ──
@@ -87,7 +102,8 @@ export interface ChatUsage extends PricedTokens {
 export function readChatUsage(usage: unknown): ChatUsage | null {
   if (!isObj(usage)) return null;
   const prompt = count(usage.prompt_tokens);
-  const output = count(usage.completion_tokens);
+  // Some servers leave reasoning out of the completion and have it in the total only.
+  const output = Math.max(count(usage.completion_tokens), prompt > 0 ? count(usage.total_tokens) - prompt : 0);
   if (prompt + output === 0) return null;
   const sent = isObj(usage.prompt_tokens_details) ? usage.prompt_tokens_details : {};
   const said = isObj(usage.completion_tokens_details) ? usage.completion_tokens_details : {};
@@ -102,11 +118,21 @@ export function readChatUsage(usage: unknown): ChatUsage | null {
   };
 }
 
+/**
+ * OpenAI lists a second price for a request with more input than this, cached input included:
+ * twice the input prices and one and a half times the output price, for all of the request. Its
+ * table names the models without one.
+ */
+const OPENAI_LONG_PROMPT = 272_000;
+const ONE_PRICE = /^gpt-5\.4-(mini|nano)/i;
+
 /** What `used` cost on `backend`, USD; null when its price is not known. */
 export function costOn(backend: BackendCredentials, model: string, used: ChatUsage): number | null {
   if (used.reportedCost !== null && reportsCost(backend)) return used.reportedCost;
   const rate = rateOn(backend, model);
-  return rate === null ? null : costAtRate(rate, used);
+  if (rate === null) return null;
+  const long = rate.listed === true && !ONE_PRICE.test(model.trim()) && used.inputTokens + used.cacheReadTokens + used.cacheCreateTokens > OPENAI_LONG_PROMPT;
+  return costAtRate(rate, used) + (long ? costAtRate(rate, { ...used, outputTokens: used.outputTokens / 2 }) : 0);
 }
 
 /** Fields of a request that cost the tokens of the model it names, and nothing else. */
@@ -116,25 +142,41 @@ const TOKEN_FIELDS = new Set([
   'stop', 'stop_token_ids', 'seed', 'logit_bias', 'logprobs', 'top_logprobs', 'min_tokens', 'ignore_eos', 'skip_special_tokens',
   'response_format', 'structured_outputs', 'guided_json', 'guided_regex', 'guided_choice', 'guided_grammar', 'grammar', 'json_schema', 'chat_template_kwargs', 'prediction',
   'reasoning_effort', 'reasoning', 'reasoning_format', 'include_reasoning', 'thinking', 'think', 'verbosity', 'user', 'metadata', 'store', 'usage',
-  'prompt_cache_key', 'prompt_cache_retention', 'safety_identifier', 'cache_prompt', 'keep_alive', 'options', 'service_tier',
+  'prompt_cache_key', 'safety_identifier', 'cache_prompt', 'keep_alive', 'options', 'service_tier',
 ]);
 /** Tools that cost their tokens: the client runs them, or a server of the client's. */
 const TOKEN_TOOLS = new Set<unknown>(['function', 'custom', 'mcp']);
 const TOKEN_TIERS = new Set<unknown>(['auto', 'default', 'flex']);
 
+/** A list of messages, parts or tools without the marks that have a gateway write them to a cache, at a price of its own. */
+function withoutCacheMarks(list: unknown, left: string[]): unknown {
+  if (!Array.isArray(list)) return list;
+  return list.map((item: unknown) => {
+    if (!isObj(item)) return item;
+    const { cache_control: mark, ...rest } = item;
+    if (mark != null && !left.includes('cache_control')) left.push('cache_control');
+    if (Array.isArray(rest.content)) rest.content = withoutCacheMarks(rest.content, left);
+    return rest;
+  });
+}
+
 /**
  * A request as a budget in dollars lets it go out, where a price per token has to cover it. The
  * key's holder writes the request, so what is not known to be covered does not go. `left`: what is
- * billed beside the tokens and was taken out, a search, a tool the backend runs, a faster tier.
+ * billed beside the tokens or at another price and was taken out: a search, a tool the backend
+ * runs, a faster tier, a cache that is kept longer or, where the backend does not report its cost,
+ * one the request itself asks to be written.
  * `refused`: a field that may cost anything, such as one that lets the backend answer with another
  * model; taking that out could change what the client relies on.
  */
-export function atTokenPrice(request: Obj): { sent: Obj; left: string[]; refused: string | null } {
-  const { service_tier: tier, web_search_options: search, ...sent } = request;
+export function atTokenPrice(backend: BackendCredentials, request: Obj): { sent: Obj; left: string[] } | { refused: string } {
+  const { service_tier: tier, web_search_options: search, prompt_cache_retention: kept, ...sent } = request;
   const left: string[] = [];
   if (TOKEN_TIERS.has(tier)) sent.service_tier = tier;
   else if (tier != null) left.push('service_tier');
   if (search != null) left.push('web_search_options');
+  if (kept != null) left.push('prompt_cache_retention');
+  if (!reportsCost(backend)) for (const field of ['messages', 'tools']) if (sent[field] !== undefined) sent[field] = withoutCacheMarks(sent[field], left);
   if (Array.isArray(sent.tools)) {
     sent.tools = sent.tools.filter((t: unknown) => {
       const type = isObj(t) ? t.type : undefined;
@@ -142,12 +184,12 @@ export function atTokenPrice(request: Obj): { sent: Obj; left: string[]; refused
       return TOKEN_TOOLS.has(type);
     });
     // A choice of a tool that is gone, or of none at all, is refused by the backend.
-    if (isObj(sent.tool_choice) && left.includes(`tools.${String(sent.tool_choice.type)}`)) delete sent.tool_choice;
+    const chosen = isObj(sent.tool_choice) ? sent.tool_choice.type : null;
+    if (typeof chosen === 'string' && left.includes(`tools.${chosen}`)) delete sent.tool_choice;
     if ((sent.tools as unknown[]).length === 0) for (const field of ['tools', 'tool_choice', 'parallel_tool_calls']) delete sent[field];
   }
-  // On OpenRouter a model's name alone buys a search.
-  const refused = Object.keys(sent).find((f) => !TOKEN_FIELDS.has(f) && sent[f] != null) ?? (/:online$/i.test(String(sent.model)) ? 'model' : null);
-  return { sent, left, refused };
+  const unknown = Object.keys(sent).filter((f) => !TOKEN_FIELDS.has(f) && sent[f] != null);
+  return unknown.length > 0 ? { refused: unknown[0]! } : { sent, left };
 }
 
 /**
@@ -189,7 +231,7 @@ function choiceChars(choice: Obj): number {
 }
 
 /** The counts of a `usage` block that are read. */
-const USAGE_COUNTS = ['prompt_tokens', 'completion_tokens', 'prompt_tokens_details', 'completion_tokens_details'];
+const USAGE_COUNTS = ['prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_tokens_details', 'completion_tokens_details'];
 
 /** The most of one event that is kept back to read it whole. The one dario may keep for itself is far smaller. */
 const EVENT_LIMIT = 1024 * 1024;
@@ -251,7 +293,7 @@ export class ReplyMeter {
     if (isObj(chunk.usage)) {
       // A 0 or a null says nothing was counted, and replaces no count.
       for (const field of USAGE_COUNTS) if (chunk.usage[field]) this.reported[field] = chunk.usage[field];
-      if (count(chunk.usage.completion_tokens) > 0) this.counted = this.chars;
+      if ((readChatUsage(chunk.usage)?.outputTokens ?? 0) > 0) this.counted = this.chars;
       // An amount belongs to the counts it came with: newer ones without it leave none, and 0 is an amount.
       if (count(chunk.usage.prompt_tokens) + count(chunk.usage.completion_tokens) > 0) {
         this.reported.cost = chunk.usage.cost;

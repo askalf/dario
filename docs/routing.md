@@ -57,7 +57,7 @@ Tokens are the ones the backend reports. A cost needs a price somebody stated; d
 | Backend | Price |
 |---|---|
 | any | what you set with `dario backend price` |
-| `api.openai.com` | else OpenAI's list price, for the models dario has one for |
+| `api.openai.com` | else OpenAI's list price, for the models dario has one for, and its higher one for a prompt over 272,000 tokens |
 | `openrouter.ai` | the cost OpenRouter reports with each reply, ahead of a price you set |
 
 ```bash
@@ -70,7 +70,7 @@ Restart the proxy afterwards. A price holds for the requests that follow it; row
 
 Without a price the tokens still count, so a budget in tokens holds on any backend. A budget in dollars cannot: the key is refused with `403` before anything is sent (`code: "key_budget_unpriced"` on `/v1/chat/completions`). That goes for OpenRouter too, whose cost is known only afterwards: set a price for it, and the reported cost replaces it where there is one.
 
-A price is for the tokens of the model a request names. What a backend bills beside them is in no usage report, and the ledger does not have it: a web search or another tool the backend runs, or a faster `service_tier`. So for a key with a budget in dollars, dario leaves those out of a `/v1/chat/completions` request and names them in `x-dario-fields-not-sent`. A field that could make the request cost anything else, such as LiteLLM's `fallbacks` or OpenRouter's `models` and `plugins`, is refused with the same `403`, and so is one dario does not know. A key whose budget is in tokens, or that has none, sends what it likes.
+A price is for the tokens of the model a request names. What a backend bills beside them is in no usage report, and the ledger does not have it: a web search or another tool the backend runs, or a faster `service_tier`. The same goes for a prompt cache that is kept longer (`prompt_cache_retention`), and on any backend but OpenRouter for one the request asks to have written (`cache_control`). So for a key with a budget in dollars, dario leaves those out of a `/v1/chat/completions` request and names them in `x-dario-fields-not-sent`. A field that could make the request cost anything else, such as LiteLLM's `fallbacks` or OpenRouter's `models` and `plugins`, is refused with the same `403`, and so is one dario does not know, and a model name that ends in `:online`, which buys a search on OpenRouter. A key whose budget is in tokens, or that has none, sends what it likes.
 
 A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that does not ask, and keeps the extra chunk to itself, so the client gets the stream it asked for. A backend that refuses the field is sent the request without it from then on. Where no usage comes, or only part of it, the rest is an estimate at four characters a token, and the request log says `tokens_estimated`. A request the client gives up on counts its prompt at least; one the backend refuses counts nothing.
 

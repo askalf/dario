@@ -67,7 +67,7 @@ import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
 import { listAntigravityAccountAliases, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias } from './antigravity-accounts.js';
 import { startAntigravitySignIn, exchangeAntigravityCode, ANTIGRAVITY_CLIENT_ID } from './antigravity-oauth.js';
 import { loadAntigravityProject } from './antigravity-backend.js';
-import { ANY_MODEL, formatBackendPrice, isOpenAIHost, parseBackendPrice, reportsCost } from './backend-meter.js';
+import { ANY_MODEL, formatBackendPrice, isOpenAIHost, parseBackendPrice, priceId, reportsCost } from './backend-meter.js';
 import { listBackends, listCompatBackends, backendForPrefix, saveBackend, setBackendPrice, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
 import { presetExamples, presetExample, ownBaseUrl, RESERVED_PREFIXES, UNLISTED_BASE_URL } from './backend-presets.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
@@ -2532,7 +2532,9 @@ async function backend() {
     }
 
     // A new key for the same server keeps the prices set for it.
-    const before = (await listBackends()).find((b) => b.name === name && b.baseUrl === baseUrl);
+    const old = (await listBackends()).find((b) => b.name === name);
+    const address = (url: string): string => url.trim().replace(/\/+$/, '');
+    const before = old && address(old.baseUrl) === address(baseUrl) ? old : undefined;
     const creds: BackendCredentials = {
       provider: 'openai',  // v3.6.0: only openai-compat backends are supported
       name,
@@ -2544,6 +2546,7 @@ async function backend() {
     await saveBackend(creds);
     console.log('');
     console.log(`  Backend "${name}" added (openai-compat, ${baseUrl}).`);
+    if (old?.prices && !before) console.log(`  Its prices were for ${old.baseUrl} and are gone. Set them again with \`dario backend price ${name}\`.`);
     const all = await listCompatBackends();
     if (all.length > 1) for (const line of severalBackendsLines(all)) console.log(`  ${line}`);
     console.log('  Restart \`dario proxy\` to pick up the new routing.');
@@ -2574,7 +2577,7 @@ async function backend() {
     // A misspelled --model must not turn one model's price into every model's.
     const understood = given.length === words.length + models.length + (clear ? 1 : 0) && models.length < 2;
     const price = words[1] === undefined ? null : parseBackendPrice(words[1]);
-    if (!understood || !words[0] || model === '' || clear === (price !== null) || words.length > (clear ? 1 : 2)) {
+    if (!understood || !words[0] || priceId(words[0], model) === '' || clear === (price !== null) || words.length > (clear ? 1 : 2)) {
       console.error('');
       console.error('  Usage: dario backend price <name> <in>/<out>[/<cached in>] [--model=<id>]');
       console.error('         dario backend price <name> free [--model=<id>]');
@@ -2587,11 +2590,16 @@ async function backend() {
       console.error('');
       process.exit(1);
     }
-    if (!(await setBackendPrice(words[0], price, model))) {
+    const set = await setBackendPrice(words[0], price, model);
+    if (set === null) {
       console.error(`[dario] No backend "${words[0]}" found.`);
       process.exit(1);
     }
-    console.log(`[dario] ${words[0]}, ${model === ANY_MODEL ? 'every model without a price of its own' : model}: ${price ? formatBackendPrice(price) : 'no price'}.`);
+    if (clear && !set.had) {
+      console.error(`[dario] ${words[0]} has no price for ${model === ANY_MODEL ? 'every other model' : `"${set.model}"`}, so there was none to forget. \`dario backend list\` shows what is saved.`);
+      process.exit(1);
+    }
+    console.log(`[dario] ${words[0]}, ${model === ANY_MODEL ? 'every model without a price of its own' : set.model}: ${price ? formatBackendPrice(price) : 'no price'}.`);
     console.log('  Restart `dario proxy` to use it. Requests already in the ledger keep the cost they were filed with.');
     return;
   }

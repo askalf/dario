@@ -19,7 +19,7 @@ Object.assign(process.env, {
   HOME: home, USERPROFILE: home, DARIO_LEDGER_PATH: join(home, 'ledger.json'), DARIO_KEYS_PATH: join(home, 'keys.json'),
   DARIO_CODEX_USAGE_POLL_MS: '0', DARIO_IGNORE_CC_CREDENTIALS: '1', DARIO_NO_BUN: '1',
 });
-refuseOutboundFetch();
+const outbound = refuseOutboundFetch();
 
 let pass = 0;
 const check = async (label, fn) => { await fn(); console.log(`  OK ${label}`); pass++; };
@@ -60,6 +60,10 @@ await check('a price holds for its model, then for every other, and a model name
 await check('a model in capitals has the price of that model, not the one of every other', () => {
   const b = at(LOCAL, { 'Dear-Model': { input: 10, output: 20 }, '*': { input: 1, output: 2 } });
   assert.deepEqual(['Dear-Model', 'dear-model', 'DEAR-MODEL ', 'dear'].map((m) => rateOn(b, m).input), [10, 10, 10, 1]);
+  const named = { ...at(LOCAL, { 'desk:big': { input: 10, output: 20 }, other: { input: 3, output: 4 }, '*': { input: 1, output: 2 } }), name: 'desk' };
+  assert.deepEqual(['big', 'desk:big', 'Desk:Other', 'x:big'].map((m) => rateOn(named, m).input), [10, 10, 3, 1], 'as dario shows it, and as the backend knows it');
+  const twice = at(LOCAL, { 'Dear-Model': { input: 0, output: 0 }, 'dear-model': { input: 10, output: 20 }, '*': { input: 1, output: 2 } });
+  assert.equal(rateOn(twice, 'dear-model'), null, 'two prices for one model are none');
 });
 
 await check('only OpenAI\'s own host is charged at OpenAI\'s list price, for a model on that list', () => {
@@ -72,6 +76,27 @@ await check('only OpenAI\'s own host is charged at OpenAI\'s list price, for a m
 });
 
 // ── usage ──
+
+await check('OpenAI\'s price for a long prompt holds for all of the request, and a price of the owner\'s for any length', () => {
+  const openai = (prices) => at('https://api.openai.com/v1', prices);
+  const used = (input, cached = 0) => readChatUsage({ prompt_tokens: input, completion_tokens: 100_000, prompt_tokens_details: { cached_tokens: cached } });
+  near(costOn(openai(), 'gpt-5.5', used(272_000)), 1.36 + 3);
+  near(costOn(openai(), 'gpt-5.5', used(272_001)), 2.72001 + 4.5);
+  near(costOn(openai(), 'gpt-5.5', used(300_000, 200_000)), 1 + 0.2 + 4.5, 'cached input counts toward the length');
+  near(costOn(openai(), 'gpt-5.4-mini', used(300_000)), 0.225 + 0.45, 'a model with one price');
+  near(costOn(openai({ '*': { input: 5, output: 30 } }), 'gpt-5.5', used(300_000)), 1.5 + 3);
+});
+
+await check('reasoning that is in the total only is output too', () => {
+  const said = (usage) => { const u = readChatUsage(usage); return [u.inputTokens, u.outputTokens, u.reasoningTokens]; };
+  assert.deepEqual(said({ prompt_tokens: 32, completion_tokens: 9, total_tokens: 135, completion_tokens_details: { reasoning_tokens: 94 } }), [32, 103, 94]);
+  assert.deepEqual(said({ prompt_tokens: 32, completion_tokens: 9, total_tokens: 41 }), [32, 9, 0]);
+  assert.deepEqual(said({ completion_tokens: 9, total_tokens: 41 }), [0, 9, 0], 'a total without its prompt says nothing of the output');
+  const meter = new ReplyMeter(false);
+  meter.see({ choices: [{ delta: { content: 'x'.repeat(36) } }], usage: { prompt_tokens: 32, completion_tokens: 9, total_tokens: 135 } });
+  const { outputTokens, estimated } = meter.used({});
+  assert.deepEqual([outputTokens, estimated], [103, false]);
+});
 
 await check('a usage block is split into what was new, read from a cache and written to one', () => {
   const used = readChatUsage({ prompt_tokens: 100, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 60, cache_write_tokens: 10 }, completion_tokens_details: { reasoning_tokens: 20 } });
@@ -208,13 +233,22 @@ await check('an event too long to hold back goes on in pieces, and is counted', 
 await check('with a budget in dollars only what a price per token covers goes out', () => {
   const own = [{ type: 'function', function: { name: 'f' } }, { type: 'custom', custom: { name: 'g' } }, { type: 'mcp' }];
   const plain = { model: 'm', messages: [], stream: true, tools: own, tool_choice: { type: 'function', function: { name: 'f' } }, service_tier: 'flex', models: null };
-  assert.deepEqual(atTokenPrice(plain), { sent: plain, left: [], refused: null });
+  assert.deepEqual(atTokenPrice(at(LOCAL), plain), { sent: plain, left: [] });
   const more = { model: 'm', tools: [...own, { type: 'web_search' }, 'odd'], tool_choice: { type: 'web_search' }, service_tier: 'priority', web_search_options: {} };
-  assert.deepEqual(atTokenPrice(more), { sent: { model: 'm', tools: own }, left: ['service_tier', 'web_search_options', 'tools.web_search', 'tools.?'], refused: null });
+  assert.deepEqual(atTokenPrice(at(LOCAL), more), { sent: { model: 'm', tools: own }, left: ['service_tier', 'web_search_options', 'tools.web_search', 'tools.?'] });
   assert.equal(more.tools.length, 5, 'the request itself is not changed');
-  assert.deepEqual(atTokenPrice({ tools: [{ type: 'web_search' }], tool_choice: 'required', parallel_tool_calls: true }).sent, {});
-  for (const field of ['models', 'fallbacks', 'context_window_fallbacks', 'content_policy_fallbacks', 'plugins', 'route', 'user_config', 'a field nobody knows']) assert.equal(atTokenPrice({ model: 'm', [field]: [{ m: ['dear'] }] }).refused, field);
-  assert.deepEqual([atTokenPrice({ model: 'openai/gpt-4o:online' }).refused, atTokenPrice({ model: 'qwen3:8b' }).refused], ['model', null]);
+  const mark = { type: 'ephemeral', ttl: '1h' };
+  const cached = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x', cache_control: mark }] }, { role: 'user', content: 'y', cache_control: mark }], tools: [{ ...own[0], cache_control: mark }], prompt_cache_retention: '24h' };
+  const bare = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x' }] }, { role: 'user', content: 'y' }], tools: [own[0]] };
+  assert.deepEqual(atTokenPrice(at(LOCAL), cached), { sent: bare, left: ['prompt_cache_retention', 'cache_control'] }, 'a cache write has a price of its own');
+  const { prompt_cache_retention: _kept, ...marked } = cached;
+  assert.deepEqual(atTokenPrice(at('https://openrouter.ai/api/v1'), marked), { sent: marked, left: [] }, 'and OpenRouter says what it was');
+  assert.deepEqual(atTokenPrice(at(LOCAL), { tools: [{ type: 'web_search' }], tool_choice: 'required', parallel_tool_calls: true }).sent, {});
+  for (const field of ['models', 'fallbacks', 'context_window_fallbacks', 'content_policy_fallbacks', 'plugins', 'route', 'user_config', 'a field nobody knows', '']) assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', [field]: [{ m: ['dear'] }] }), { refused: field });
+  const odd = JSON.parse('{"type":{"toString":1,"valueOf":1}}');
+  assert.deepEqual(atTokenPrice(at(LOCAL), { tools: [own[0], odd], tool_choice: odd }).left, ['tools.?'], 'a type that is no text, and cannot be made one');
+  const router = at('https://openrouter.ai/api/v1', { '*': { input: 1, output: 2 } });
+  assert.deepEqual(['openai/gpt-4o:online', 'openai/gpt-4o:ONLINE ', 'openai/gpt-4o:nitro'].map((m) => rateOn(router, m)?.input ?? null), [null, null, 1], 'a name that buys a search has no price');
 });
 
 await check('a request holds the whole budget, and dollars only where there are any', () => {
@@ -250,6 +284,10 @@ await check('the ledger keeps what a backend\'s row cost, and never prices it as
   near(consumerDayUsage(read, 'bot', now).usd, 10.75);
   assert.equal(consumerDayUsage(read, 'bot', now).tokens, 1_003_000);
   near(Object.values(priceLedger(read).days)[0]['desk:claude-sonnet-5'].metered, 0.75);
+  // As a dario from before 7.0 leaves the file when it writes it.
+  const older = parseLedger(JSON.stringify(file, (k, v) => (k === 'usd' || k === 'unpriced' ? undefined : v)));
+  assert.deepEqual(summarizeLedger(older, 'p', now).perBackend, { desk: { requests: 3, tokens: 3000, cost: 0, unpriced: 3 } });
+  assert.deepEqual([consumerDayUsage(older, 'bot', now).usd, consumerDayUsage(older, 'bot', now).tokens], [10, 1_003_000], 'what it cost is not known, and no other model\'s price is put there');
   const text = formatLedgerSummary(s).join('\n');
   assert.match(text, /desk +\$0\.75 +3 reqs, 3\.0k tokens +\(1 without a price: dario backend price desk/);
   assert.match(text, /covered by subscriptions/);
@@ -358,6 +396,7 @@ await serve('half', (body, res) => {
 }, PRICE);
 await serve('unended', (body, res) => { sse(res); res.end([...TEXT, USAGE].join('').trimEnd()); }, PRICE);
 await serve('shout', (body, res) => { res.writeHead(200, { 'content-type': 'Text/Event-Stream' }); res.end([...TEXT, USAGE, DONE].join('')); }, PRICE);
+await saveBackend({ provider: 'openai', name: 'router', apiKey: 'k', baseUrl: 'https://openrouter.ai/api/v1', prices: PRICE });
 await serve('idle', (body, res) => { sse(res); res.write(': waiting\n\n'); held.push(res); }, { '*': { input: 0, output: 0 } });
 await serve('cut', (body, res) => { sse(res); res.write(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n`); setTimeout(() => res.destroy(), 30); }, PRICE);
 await serve('hang', (body, res) => { sse(res); res.write(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n`); held.push(res); }, PRICE);
@@ -546,6 +585,10 @@ try {
     const no = await post('usd2', body);
     const { error } = JSON.parse(no.text);
     assert.deepEqual([no.status, error.code, error.param, seen.free.length], [403, 'key_budget_unpriced', 'context_window_fallbacks', free]);
+    for (const [request, path] of [[{ '': 1, ...body }, '/v1/chat/completions'], [{ model: 'router:x/y:online', max_tokens: 9 }, '/v1/chat/completions'], [{ model: 'router:x/y:online', max_tokens: 9 }, '/v1/messages']]) {
+      const r = await post('usd2', request, path);
+      assert.deepEqual([r.status, seen.free.length], [403, free], `${path} ${JSON.stringify(request)}: ${r.text}`);
+    }
     for (const key of ['plain', 'guardtokens']) assert.equal((await post(key, body)).status, 200);
     assert.deepEqual(seen.free.slice(free).map((b) => b.context_window_fallbacks), [body.context_window_fallbacks, body.context_window_fallbacks], 'no such budget, no such question');
     const left = await post('usd2', { model: 'free:m', service_tier: 'priority', web_search_options: {} });
@@ -588,6 +631,7 @@ try {
   await check('a spent plan falls back to a backend a budget can be held to, and passes over one it cannot', async () => {
     console.log = console.warn = () => {};
     const chained = await start({ poolFallbackModel: 'unpriced:m,paid:m' });
+    const searching = await start({ poolFallbackModel: 'router:x/y:online,paid:m' });
     console.log = say;
     const before = [seen.unpriced.length, seen.paid.length];
     // The first finds the plan spent on the way, the second knows it is.
@@ -604,6 +648,8 @@ try {
     assert.deepEqual([seen.unpriced.length, seen.paid.length], passed, 'nor does a fallback carry what may cost anything');
     const mine = (await (await fetch(`${chained}/analytics`, { headers: { 'x-api-key': ROOT } })).json()).budgets.rung;
     near(mine.usedUsd, 0.074);
+    const next = await post('rung', { model: 'claude-sonnet-5', max_tokens: 9 }, '/v1/chat/completions', searching);
+    assert.deepEqual([next.status, seen.paid.length], [200, passed[1] + 1], `past a name that buys a search: ${next.text}`);
   });
 
   await check('the request log and /metrics name the backend, its tokens and its cost', async () => {
@@ -629,17 +675,30 @@ try {
     assert.equal(cli('price', 'unpriced', 'free').status, 0);
     assert.deepEqual(await prices('unpriced'), { big: { input: 0.5, output: 1.5, cachedInput: 0.05 }, '*': { input: 0, output: 0 } });
     assert.match(cli('list').stdout, /big: \$0\.5 in, \$1\.5 out, \$0\.05 cached in per million tokens\n +any other model: free/);
+    assert.equal(cli('price', 'unpriced', '2/3', '--model=BIG').status, 0);
+    assert.deepEqual(await prices('unpriced'), { '*': { input: 0, output: 0 }, BIG: { input: 2, output: 3 } }, 'a price set again in another spelling takes the place of the first');
+    assert.equal(cli('price', 'unpriced', '--clear', '--model=big ').status, 0);
+    assert.deepEqual(Object.keys(await prices('unpriced')), ['*']);
+    assert.equal(cli('price', 'unpriced', '1/1', '--model=big').status, 0);
     const { baseUrl } = (await listBackends()).find((b) => b.name === 'unpriced');
     cli('add', 'unpriced', '--key=new', `--base-url=${baseUrl}`);
     assert.equal(Object.keys(await prices('unpriced')).length, 2);
-    cli('add', 'unpriced', '--key=new', '--base-url=https://elsewhere.example.invalid/v1');
+    assert.match(cli('add', 'unpriced', '--key=new', '--base-url=https://elsewhere.example.invalid/v1').stdout, /prices were for .* and are gone/);
     assert.equal(await prices('unpriced'), undefined, 'another server sets its own');
+    assert.match(cli('add', 'paid', '--key=new', `--base-url=${(await listBackends()).find((b) => b.name === 'paid').baseUrl}/`).stdout, /added/);
+    assert.notEqual(await prices('paid'), undefined, 'a slash at the end is the same server');
+    assert.equal(cli('price', 'paid', '7/8', '--model=paid:Big').status, 0);
+    assert.deepEqual((await prices('paid')).Big, { input: 7, output: 8 }, 'named as the ledger shows it');
+    const typo = cli('price', 'paid', '--clear', '--model=bgi');
+    assert(typo.status === 1 && typo.stderr.includes('no price for "bgi"'), typo.stderr);
+    assert.equal(cli('price', 'paid', '--clear', '--model=paid:big').status, 0);
     assert.equal(cli('price', 'paid', '--clear').status, 0);
     assert.equal(await prices('paid'), undefined);
     for (const bad of [[], ['paid'], ['paid', 'cheap'], ['paid', '1/2', '--clear'], ['paid', '1/2', '3'], ['nosuch', '1/2'], ['paid', 'free', '--modle=local'], ['paid', 'free', '--model=a', '--model=b'], ['paid', '--clear', '--clear']]) assert.equal(cli('price', ...bad).status, 1, bad.join(' '));
     assert.equal(await prices('paid'), undefined, 'and a mistyped option saves nothing');
   });
 
+  assert.deepEqual(outbound, [], 'nothing was sent to a host of somebody else');
   console.log(`\n${pass} checks passed`);
 } catch (err) {
   console.log = say;
