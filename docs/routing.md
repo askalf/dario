@@ -82,6 +82,8 @@ The backend has to be named. On `/v1/messages` and `/v1/responses` a bare `gpt-4
 
 A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. A backend that reports no usage reads as 0 tokens. A backend's redirect is not followed on this route.
 
+Claude Code 2.1.358 asks for up to 32,000 output tokens from a model it does not know, and for 128,000 under one of its own model names. A server that refuses more than its model's limit says so in its `400`; set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a number it takes.
+
 How well an agent does is up to the model: it has to support tools, and its context window has to hold the agent's own prompt and tool definitions, which are long in Claude Code.
 
 ## MiniMax API-key backend
