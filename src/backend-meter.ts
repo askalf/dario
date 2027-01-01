@@ -162,17 +162,21 @@ function withoutCacheMarks(value: unknown, left: string[]): unknown {
  * rest, which makes `{type: 'function', googleSearch: {}}` a search.
  */
 function clientTools(field: string, tools: unknown[], left: string[]): unknown[] {
-  const leave = (name: unknown): void => { const label = `${field}.${typeof name === 'string' ? name : '?'}`; if (!left.includes(label)) left.push(label); };
-  return tools.flatMap((tool) => {
+  // A set: the key's holder writes the names, and as many as fit in a request.
+  const names = new Set<string>();
+  const leave = (name: unknown): void => { names.add(`${field}.${typeof name === 'string' ? name : '?'}`); };
+  const kept = tools.flatMap((tool) => {
     const type = isObj(tool) ? tool.type ?? 'function' : null;
     if (!isObj(tool) || !TOKEN_TOOLS.has(type)) { leave(type); return []; }
     const other = Object.keys(tool).filter((f) => !TOOL_FIELDS.has(f) && tool[f] != null);
     other.forEach(leave);
-    const kept = Object.fromEntries(Object.entries(tool).filter(([f]) => TOOL_FIELDS.has(f)));
-    if (isObj(kept.function) || isObj(kept.custom) || typeof kept.name === 'string') return [kept];
+    const known = Object.fromEntries(Object.entries(tool).filter(([f]) => TOOL_FIELDS.has(f)));
+    if (isObj(known.function) || isObj(known.custom) || typeof known.name === 'string') return [known];
     if (other.length === 0) leave(null);
     return [];
   });
+  for (const name of names) left.push(name);
+  return kept;
 }
 
 /**

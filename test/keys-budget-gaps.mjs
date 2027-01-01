@@ -245,6 +245,10 @@ header('an inline image is not charged by its length');
   const body = (url) => ({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'what is this?' }, { type: 'input_image', image_url: url }] }] });
   const log = (text) => ({ input: [{ role: 'user', content: [{ type: 'input_text', text }] }], instructions: text });
   check('text that starts with `data:` is counted', sentChars(log(`data: ${'y'.repeat(1_000)}`)) - sentChars(log('')) === 2 * 1_006);
+  const nested = JSON.parse(`${'['.repeat(100_000)}${']'.repeat(100_000)}`);
+  check('a body nested deeper than the stack is counted', sentChars({ x: nested }) === 200_006);
+  const mixed = { a: [1, -1.5, 1e21, true, null, '', '"\n\u00e9\ud800'], '"': {}, b: [[], [{}]], url: 'u', c: { d: 'x', e: [0] } };
+  check('any other has the length of its JSON', sentChars(mixed) === JSON.stringify(mixed).length);
   check('a data URL adds nothing', sentChars(body(`data:image/png;base64,${'A'.repeat(1_000_000)}`)) === sentChars(body('')));
 }
 

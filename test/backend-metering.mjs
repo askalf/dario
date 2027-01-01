@@ -300,6 +300,11 @@ await check('with a budget in dollars only what a price per token covers goes ou
   }
   assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', functions: [{ name: 'f', cache_control: { type: 'ephemeral' } }] }), { sent: { model: 'm', functions: [{ name: 'f' }] }, left: ['cache_control'] });
   assert.deepEqual(atTokenPrice(at(LOCAL), { model: 'm', functions: [{ googleSearch: {} }], function_call: 'auto' }), { sent: { model: 'm' }, left: ['functions.googleSearch'] });
+  // As many names as fit in a request, each once. One by one against a list this took minutes, and the proxy serves nobody meanwhile.
+  const started = performance.now();
+  const names = Array.from({ length: 200_000 }, (_, i) => `t${i}`);
+  const many = atTokenPrice(at(LOCAL), { model: 'm', tools: [...names, ...names].map((type) => ({ type })), functions: [{ name: 'f', ...Object.fromEntries(names.map((n) => [n, 1])) }] });
+  assert(many.left.length === 400_000 && performance.now() - started < 20_000, `${many.left.length} names in ${Math.round(performance.now() - started)} ms`);
   const mark = { type: 'ephemeral', ttl: '1h' };
   const cached = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x', cache_control: mark }] }, { role: 'user', content: 'y', cache_control: mark }, { role: 'assistant', tool_calls: [{ id: 'a', cache_control: mark, function: { name: 'f', cache_control: mark } }] }], tools: [{ ...own[0], cache_control: mark }, { type: 'function', function: { name: 'g', cache_control: mark, parameters: { properties: { cache_control: { type: 'string' } } } } }], prompt_cache_retention: '24h' };
   const bare = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x' }] }, { role: 'user', content: 'y' }, { role: 'assistant', tool_calls: [{ id: 'a', function: { name: 'f' } }] }], tools: [own[0], { type: 'function', function: { name: 'g', parameters: { properties: { cache_control: { type: 'string' } } } } }] };
@@ -556,6 +561,9 @@ try {
     await post('two', { model: 'silent:m', stream: true });
     const silent = await usedBy('two', 1000);
     assert(silent.usedTokens >= 1000 && silent.usedTokens < 1100 && silent.usedUsd >= 10, JSON.stringify(silent));
+    // JSON.stringify with a function runs out of stack on this one.
+    await post('two', { model: 'silent:m', stream: true, metadata: { x: JSON.parse(`${'['.repeat(2000)}${']'.repeat(2000)}`) } });
+    assert((await usedBy('two', silent.usedTokens + 2000)).usedTokens >= silent.usedTokens + 2000, 'a request nested deep is counted like any other');
     await post('three', { model: 'cut:m', stream: true }).catch(() => {});
     assert((await usedBy('three', 1000)).usedTokens >= 1000);
     for (const [path, want] of [['/v1/chat/completions', 1000], ['/v1/messages', 2000]]) {

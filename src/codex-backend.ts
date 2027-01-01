@@ -1287,10 +1287,35 @@ export function estimatedCodexUsage(requestChars: number, answer: { started: boo
   return { input: estimateTokens(requestChars), output: estimateTokens(answer.chars), cacheRead: 0, cacheCreate: 0, reasoning: 0 };
 }
 
-/** The characters of a request body, less its attachments: the length of a data URL says nothing of its tokens. */
+/**
+ * The characters of a request body as JSON, less its attachments: the length of a data URL says nothing of its tokens.
+ * A loop and not JSON.stringify, which runs out of stack on a body nested some 1,500 deep: this counts a request
+ * that was answered already, so a body it could not count would be one nobody is charged for.
+ */
 export function sentChars(body: unknown): number {
-  return JSON.stringify(body, (key, v: unknown) =>
-    ((key === 'image_url' || key === 'url' || key === 'file_data') && typeof v === 'string' && v.startsWith('data:') ? '' : v)).length;
+  let chars = 0;
+  const left: object[] = [];
+  const add = (v: unknown): void => {
+    if (typeof v === 'object' && v !== null) left.push(v);
+    else chars += typeof v === 'string' ? JSON.stringify(v).length : String(v ?? null).length;
+  };
+  add(body);
+  for (let v = left.pop(); v !== undefined; v = left.pop()) {
+    // The brackets and the commas between, here and below.
+    if (Array.isArray(v)) {
+      chars += 2 + Math.max(0, v.length - 1);
+      for (const item of v) add(item);
+      continue;
+    }
+    const fields = Object.entries(v);
+    chars += 2 + Math.max(0, fields.length - 1);
+    for (const [key, value] of fields) {
+      chars += JSON.stringify(key).length + 1;
+      const attached = (key === 'image_url' || key === 'url' || key === 'file_data') && typeof value === 'string' && value.startsWith('data:');
+      add(attached ? '' : value);
+    }
+  }
+  return chars;
 }
 
 /**
