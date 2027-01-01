@@ -421,6 +421,6 @@ header('cold credentials failures preserve explicit provider precedence');
   check('all discovery and forwarding stayed offline', outbound.length === 0, outbound.join(', '));
 }
 codexStub.close();
-await rm(tmpHome, { recursive: true, force: true });
+await rm(tmpHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 console.log(`\n${pass} pass, ${fail} fail`);
 process.exit(fail === 0 ? 0 : 1);
