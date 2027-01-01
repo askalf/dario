@@ -150,8 +150,8 @@ parts.
 On an API-key backend (`dario backend add`) the budget works the same way, at
 the backend's own price. Plain text with an output limit is held at
 that price for every byte as a token and for the whole limit. Anything else (no
-limit, an image, a file, a web search) holds the whole budget, so the key runs
-one of those at a time. The `-usd` figures are what the backend
+limit, an image, a file, a web search), and every request to OpenRouter, which
+sets its own price, holds the whole budget: the key runs one of those at a time. The `-usd` figures are what the backend
 charges. A budget in dollars needs a [price](routing.md#what-a-backend-costs):
 without one the key is refused with `403` (`code: "key_budget_unpriced"` in the
 OpenAI shape), and a

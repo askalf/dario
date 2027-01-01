@@ -13,6 +13,7 @@
  */
 import { costAtRate, estimateTokens, hasPublishedRate, highestPublishedRate, pricingRateFor, providerOfModel, type PricedTokens, type Rate } from './analytics.js';
 import { sentChars } from './codex-backend.js';
+import { EventStream } from './event-stream.js';
 import { BUDGET_MOST_TOKENS, holdWithin, type KeyBudget, type KeyBudgetReservation } from './keys.js';
 import type { BackendCredentials } from './openai-backend.js';
 
@@ -129,13 +130,17 @@ function isPlainText(sent: Obj): boolean {
  * request, so it is an upper bound or the whole budget, never a guess. Plain text with an output
  * limit is held at a token for every byte, as no token is shorter than one, at the dearest rate a
  * prompt can be billed at, and at every token the limit lets each choice write. Anything else holds
- * the whole budget, and the key's next request waits for it.
+ * the whole budget, and the key's next request waits for it. So does every request to a backend that
+ * names its own price, where the rate saved here bounds nothing: on OpenRouter a model's name alone
+ * (`:online`) buys a search.
  */
 export function backendReservation(backend: BackendCredentials, model: string, sent: Obj, budget: KeyBudget): KeyBudgetReservation {
   const rate = rateOn(backend, model) ?? highestPublishedRate();
   const dearest = Math.max(rate.input, rate.cacheRead, rate.cacheCreate, rate.cacheCreate1h);
   const limit = Math.max(count(sent.max_tokens), count(sent.max_completion_tokens));
-  if (limit === 0 || !isPlainText(sent)) {
+  // `"4000"` is a limit to one server and none to another, and -1 is how some spell "no limit".
+  const unclear = ['max_tokens', 'max_completion_tokens', 'n'].some((f) => sent[f] != null && count(sent[f]) === 0);
+  if (limit === 0 || unclear || reportsCost(backend) || !isPlainText(sent)) {
     const free = dearest === 0 && rate.output === 0;
     return { count: 1, usd: free ? 0 : budget.usdPerDay ?? 0, tokens: budget.tokensPerDay ?? 0 };
   }
@@ -166,14 +171,6 @@ function choiceChars(choice: Obj): number {
   return texts.reduce<number>((n, t) => n + (typeof t === 'string' ? t.length : 0), 0);
 }
 
-/** Where the event that starts at `from` ends, its blank line included; -1 when it is not all there. */
-function eventEnd(bytes: Buffer, from: number): number {
-  const lf = bytes.indexOf('\n\n', from);
-  const crlf = bytes.indexOf('\n\r\n', from);
-  if (crlf !== -1 && (lf === -1 || crlf < lf)) return crlf + 3;
-  return lf === -1 ? -1 : lf + 2;
-}
-
 /** The counts of a `usage` block that are read. */
 const USAGE_COUNTS = ['prompt_tokens', 'completion_tokens', 'prompt_tokens_details', 'completion_tokens_details'];
 
@@ -188,7 +185,7 @@ export class ReplyMeter {
   /** Of `chars`, what had come in when the output was last counted. */
   private counted = 0;
   private began = false;
-  private held: Buffer = Buffer.alloc(0);
+  private readonly framing = new EventStream();
 
   /**
    * `hideUsage`: dario asked for the usage and the client did not, so the chunk that holds nothing
@@ -217,30 +214,22 @@ export class ReplyMeter {
 
   /** Bytes of an event stream: returns what the client is sent of them now. */
   stream(bytes: Buffer): Buffer {
-    this.held = Buffer.concat([this.held, bytes]);
     const out: Buffer[] = [];
-    let from = 0;
-    for (let end = eventEnd(this.held, from); end !== -1; end = eventEnd(this.held, from)) {
-      const event = this.held.subarray(from, end);
-      if (!this.seeEvent(event)) out.push(event);
-      from = end;
-    }
-    this.held = this.held.subarray(from);
-    if (this.held.length > EVENT_LIMIT) {
-      out.push(this.held);
-      this.chars += this.held.length;
+    for (const event of this.framing.push(bytes)) if (!this.seeData(event.data)) out.push(event.raw);
+    if (this.framing.heldBytes > EVENT_LIMIT) {
+      const { raw } = this.framing.take();
+      out.push(raw);
+      this.chars += raw.length;
       this.began = true;
-      this.held = Buffer.alloc(0);
     }
     return this.hideUsage ? Buffer.concat(out) : bytes;
   }
 
   /** The stream is over: what is still to be sent, an event without its closing blank line. */
   streamEnd(): Buffer {
-    const last = this.held;
-    this.held = Buffer.alloc(0);
-    const usageOnly = this.seeEvent(last);
-    return this.hideUsage && !usageOnly ? last : Buffer.alloc(0);
+    const last = this.framing.take();
+    const usageOnly = this.seeData(last.data);
+    return this.hideUsage && !usageOnly ? last.raw : Buffer.alloc(0);
   }
 
   /** A reply that came whole. */
@@ -271,8 +260,7 @@ export class ReplyMeter {
     };
   }
 
-  private seeEvent(event: Buffer): boolean {
-    const data = event.toString().split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5)).join('\n');
+  private seeData(data: string): boolean {
     try { return this.see(JSON.parse(data)); } catch { return false; }
   }
 }

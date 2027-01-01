@@ -1,0 +1,50 @@
+/**
+ * An event stream cut into its events, by the rules every client reads it with: a line ends at
+ * CR LF, at LF or at CR, and an event at an empty line. Each event comes with its own bytes, so
+ * what is passed on is what came in, wherever the network cut it.
+ */
+export interface StreamEvent {
+  raw: Buffer;
+  /** Its `data:` lines, joined. */
+  data: string;
+}
+
+const LINE_END = /\r\n|\n|\r/;
+/**
+ * The end of a line and an empty line after it. A CR is a line end of its own only when no LF
+ * follows, so one that ends what has come in waits for the next byte.
+ */
+const EVENT_END = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?=[^]))/g;
+
+const eventOf = (raw: Buffer): StreamEvent => ({
+  raw, data: raw.toString().split(LINE_END).filter((line) => line.startsWith('data:')).map((line) => line.slice(5)).join('\n'),
+});
+
+export class EventStream {
+  private held: Buffer = Buffer.alloc(0);
+
+  /** Takes in bytes and returns the events that are complete with them. */
+  push(bytes: Uint8Array): StreamEvent[] {
+    this.held = Buffer.concat([this.held, bytes]);
+    const events: StreamEvent[] = [];
+    let from = 0;
+    // A character a byte, so a place in the text is a place in the bytes.
+    for (const end of this.held.toString('latin1').matchAll(EVENT_END)) {
+      const to = end.index + end[0].length;
+      events.push(eventOf(this.held.subarray(from, to)));
+      from = to;
+    }
+    this.held = this.held.subarray(from);
+    return events;
+  }
+
+  /** How much has come in of an event that is not complete. */
+  get heldBytes(): number { return this.held.length; }
+
+  /** Hands over what is held as it is: the stream is over, or the event too long to wait for. */
+  take(): StreamEvent {
+    const last = eventOf(this.held);
+    this.held = Buffer.alloc(0);
+    return last;
+  }
+}

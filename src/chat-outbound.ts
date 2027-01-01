@@ -14,6 +14,7 @@ import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { upstreamDeadline } from './upstream-deadline.js';
 import { sendAskingForUsage, type BackendCredentials } from './openai-backend.js';
+import { EventStream, type StreamEvent } from './event-stream.js';
 import { ReplyMeter, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome } from './backend-meter.js';
 import {
   createAnthropicMessageAssembler, formatResponsesAnthropicSSE,
@@ -468,32 +469,25 @@ export async function forwardMessagesToBackend(
     };
 
     let complete = false;
-    if ((upstream.headers.get('content-type') ?? '').includes('text/event-stream') && upstream.body) {
-      const decoder = new TextDecoder();
-      let pending = '';
-      let data: string[] = [];
-      const line = (raw: string): void => {
-        if (raw.startsWith('data:')) { data.push(raw.slice(5)); return; }
-        if (raw !== '' || data.length === 0) return;
-        const event = data.join('\n').trim();
-        data = [];
-        if (event === '[DONE]') complete = true;
-        else if (event !== '') {
-          const chunk: unknown = JSON.parse(event);
-          meter.see(chunk);
-          deliver(reader.push(chunk));
+    if ((upstream.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream') && upstream.body) {
+      const framing = new EventStream();
+      const read = (events: StreamEvent[]): void => {
+        for (const event of events) {
+          const data = event.data.trim();
+          if (data === '[DONE]') complete = true;
+          else if (data !== '') {
+            const chunk: unknown = JSON.parse(data);
+            meter.see(chunk);
+            deliver(reader.push(chunk));
+          }
         }
       };
       for await (const bytes of upstream.body) {
         deadline.touch();
-        pending += decoder.decode(bytes, { stream: true });
-        const lines = pending.split(/\r?\n/);
-        pending = lines.pop()!;
-        for (const l of lines) line(l);
+        read(framing.push(bytes));
         if (complete || reader.failure !== null) break;
       }
-      line(pending);
-      line('');
+      if (!complete && reader.failure === null) read([framing.take()]);
     } else {
       // A whole reply: what was asked for, or a server that does not stream.
       const reply: unknown = JSON.parse(await upstream.text());

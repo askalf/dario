@@ -26,6 +26,7 @@ const check = async (label, fn) => { await fn(); console.log(`  OK ${label}`); p
 const near = (got, want, what) => assert(Math.abs(got - want) < 1e-9, `${what ?? 'usd'}: ${got}, not ${want}`);
 
 const { ReplyMeter, askForUsage, backendReservation, readChatUsage, costOn, parseBackendPrice, rateOn } = await import('../dist/backend-meter.js');
+const { EventStream } = await import('../dist/event-stream.js');
 const { addToLedger, consumerDayUsage, emptyLedger, formatLedgerSummary, parseLedger, priceLedger, summarizeLedger } = await import('../dist/ledger.js');
 const { Analytics, BACKEND_CLAIM } = await import('../dist/analytics.js');
 const { saveBackend, listBackends } = await import('../dist/openai-backend.js');
@@ -94,9 +95,28 @@ await check('a stream is asked for its usage once, and only a stream', () => {
 const TEXT = ['data: {"choices":[{"index":0,"delta":{"content":"caf\u00e9 \u{1F600}"}}]}\n\n', ': keep-alive\n\n', 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}\r\n\r\n'];
 const USAGE = 'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\n';
 const DONE = 'data: [DONE]\n\n';
+await check('events end where a client sees them end: at CR LF, LF or CR, in any mix, cut anywhere', () => {
+  const lines = ['event: a', 'data: one', '', ': note', '', 'data: two', 'data: more', '', '', 'data: caf\u00e9', ''];
+  const ends = { LF: () => '\n', CRLF: () => '\r\n', CR: () => '\r', mixed: (i) => ['\r', '\n', '\r\n'][i % 3] };
+  for (const [name, end] of Object.entries(ends)) {
+    // CR then LF is one line end, so a mix must not put an LF after a bare CR.
+    const whole = Buffer.from(lines.map((l, i) => l + (name === 'mixed' && l === '' ? '\r\n' : end(i))).join(''));
+    for (let size = 1; size <= whole.length; size++) {
+      const stream = new EventStream();
+      const events = [];
+      for (let i = 0; i < whole.length; i += size) events.push(...stream.push(whole.subarray(i, i + size)));
+      events.push(stream.take());
+      assert.deepEqual(events.map((e) => e.data).filter((d) => d !== ''), [' one', ' two\n more', ' caf\u00e9'], `${name} in pieces of ${size}`);
+      assert.equal(Buffer.concat(events.map((e) => e.raw)).toString(), whole.toString(), 'and no byte is lost');
+    }
+  }
+});
+
 await check('the chunk dario asked for stays with dario, wherever the network cuts the stream, and every other byte goes on', () => {
-  const sent = Buffer.from([...TEXT, USAGE, DONE].join(''));
-  for (let size = 1; size <= sent.length; size++) {
+  for (const end of ['\n', '\r\n', '\r']) {
+  const written = (parts) => parts.join('').replace(/\r?\n/g, end);
+  const sent = Buffer.from(written([...TEXT, USAGE, DONE]));
+  for (let size = 1; size <= sent.length; size += size < 40 ? 1 : 17) {
     const through = (hide) => {
       const meter = new ReplyMeter(hide);
       const out = [];
@@ -105,9 +125,10 @@ await check('the chunk dario asked for stays with dario, wherever the network cu
       return [Buffer.concat(out).toString(), meter.used({})];
     };
     const [hidden, used] = through(true);
-    assert.equal(hidden, [...TEXT, DONE].join(''), `in pieces of ${size}`);
+    assert.equal(hidden, written([...TEXT, DONE]), `in pieces of ${size}`);
     assert.deepEqual([used.inputTokens, used.outputTokens, used.estimated], [7, 3, false]);
     assert.equal(through(false)[0], sent.toString());
+  }
   }
   const open = new ReplyMeter(true);
   assert.equal(Buffer.concat([open.stream(Buffer.from(`${TEXT[0]}${USAGE.trimEnd()}`)), open.streamEnd()]).toString(), TEXT[0], 'a last event without its blank line');
@@ -185,11 +206,14 @@ await check('plain text with a limit is held at an upper bound, and everything e
   agent.messages.push({ role: 'assistant', content: null, tool_calls: [{ id: 'a', type: 'function', function: { name: 'f', arguments: '{}' } }] }, { role: 'tool', tool_call_id: 'a', content: '"url":"https://example.invalid"' });
   near(hold(b, agent).usd, 1, 'an agent\'s turn is plain text');
   const whole = { count: 1, usd: 40, tokens: 90_000 };
+  const router = at('https://openrouter.ai/api/v1', { '*': { input: 3, output: 15, cachedInput: 0.3 } });
+  for (const model of ['openai/gpt-4o:online', 'openai/gpt-4o']) assert.deepEqual(backendReservation(router, model, { ...small, max_tokens: 1 }, { usdPerDay: 40, tokensPerDay: 90_000 }), whole, `${model} is charged what OpenRouter says`);
   for (const [what, sent] of Object.entries({
     'no limit': { messages: small.messages }, 'an image by URL': say([{ type: 'image_url', image_url: { url: 'https://example.invalid/a.png' } }]),
     'an image in it': say([{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }]), 'audio': say([{ type: 'input_audio', input_audio: { data: 'AAAA' } }]),
     'audio from before': say('hi', { messages: [{ role: 'assistant', audio: { id: 'a' } }] }), 'a search': say('hi', { web_search_options: {} }), 'a dearer tier': say('hi', { service_tier: 'priority' }),
     'a tool of the backend\'s': say('hi', { tools: [{ type: 'web_search' }] }), 'a field nobody knows': say('hi', { extra: 1 }), 'no messages': { max_tokens: 10 }, 'an odd message': say('hi', { messages: ['hi'] }),
+    'a limit as text': say('hi', { max_tokens: 1, max_completion_tokens: '5000' }), 'a limit that means none': say('hi', { max_completion_tokens: -1 }), 'choices as text': say('hi', { n: '5' }), 'no choices': say('hi', { n: 0 }),
     'more choices than can be counted': say('hi', { n: 1e100 }), 'more than a number holds': say('hi', { max_tokens: 1e308, n: 1e308 }),
   })) assert.deepEqual(hold(b, sent), whole, what);
   const free = at(LOCAL, { '*': { input: 0, output: 0 } });
@@ -273,6 +297,7 @@ await check('a backend\'s row does not read as an empty plan window', () => {
 
 const servers = [];
 const seen = {};
+const raws = [];
 const held = [];
 /** A server under `name`; `answer` gets the request it was sent and the response to write. */
 const serve = async (name, answer, prices) => {
@@ -281,6 +306,7 @@ const serve = async (name, answer, prices) => {
     let raw = '';
     for await (const c of req) raw += c;
     const body = JSON.parse(raw);
+    raws.push(raw);
     seen[name].push(body);
     answer(body, res);
   });
@@ -305,6 +331,10 @@ await serve('free', likeOpenAI, { '*': { input: 0, output: 0 } });
 await serve('strict', (body, res) => (body.stream_options ? json(res, 422, { detail: [{ loc: ['body', 'stream_options'], msg: 'Extra inputs are not permitted' }] }) : likeOpenAI(body, res)), PRICE);
 await serve('picky', (_, res) => json(res, 400, { error: { message: 'no such model' } }), PRICE);
 await serve('silent', (body, res) => { sse(res); res.end(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n${DONE}`); }, PRICE);
+await serve('cr', (body, res) => { sse(res); res.end([...TEXT, USAGE, DONE].join('').replace(/\r?\n/g, '\r')); }, PRICE);
+await serve('unended', (body, res) => { sse(res); res.end([...TEXT, USAGE].join('').trimEnd()); }, PRICE);
+await serve('shout', (body, res) => { res.writeHead(200, { 'content-type': 'Text/Event-Stream' }); res.end([...TEXT, USAGE, DONE].join('')); }, PRICE);
+await serve('openai', likeOpenAI, PRICE);   // the one a bare gpt-* name reaches, without its body being rewritten
 await serve('cut', (body, res) => { sse(res); res.write(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n`); setTimeout(() => res.destroy(), 30); }, PRICE);
 await serve('hang', (body, res) => { sse(res); res.write(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n`); held.push(res); }, PRICE);
 
@@ -405,6 +435,21 @@ try {
     const used = await usedBy('messages', 20);
     assert.equal(used.usedTokens, 20);
     near(used.usedUsd, 0.074);
+    for (const path of ['/v1/messages', '/v1/chat/completions']) {
+      const r = await post('messages', { model: 'cr:m', stream: true, max_tokens: 9 }, path);
+      assert(r.status === 200 && r.text.includes('caf\u00e9') && !r.text.includes('event: error'), r.text);
+    }
+    assert.equal((await usedBy('messages', 40)).usedTokens, 40, 'a stream whose lines end at CR too, on both endpoints');
+    assert.equal((await post('one', { model: 'shout:m', stream: true })).text, [...TEXT, DONE].join(''), 'a content type in capitals is the same type');
+    for (const path of ['/v1/messages', '/v1/chat/completions']) assert.equal((await post('messages', { model: 'unended:m', stream: true, max_tokens: 9 }, path)).status, 200);
+    assert.equal((await usedBy('messages', 60)).usedTokens, 60, 'and one that stops after its last line');
+  });
+
+  await check('under a budget the body that was judged is the body that is sent', async () => {
+    const twice = '{"model":"gpt-m","max_tokens":90000,"messages":[{"role":"user","content":"hi"}],"max_tokens":9}';
+    const res = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${keys.one}` }, body: twice });
+    await res.text();
+    assert.equal(raws.at(-1).match(/max_tokens/g).length, 1);
   });
 
   await check('a budget in tokens holds on any backend, and says what is left', async () => {

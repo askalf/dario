@@ -364,7 +364,7 @@ export async function forwardToOpenAI(
     if (upstream.body) {
       if (upstream.ok) timeout.streaming();
       const metered = onDone !== undefined && upstream.ok;
-      const sse = (upstream.headers.get('content-type') ?? '').includes('text/event-stream');
+      const sse = (upstream.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
       const reader = upstream.body.getReader();
       try {
         while (true) {

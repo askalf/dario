@@ -5631,10 +5631,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       const backendRoute: BackendRoute = {
         rung: (chain) => apiKeyRung(chain, backends, fallbackAllows, backendPriced),
         send: async (backend, chatBody, headers = {}) => {
-          if (!admitOnBackend(backend, JSON.parse(chatBody.toString()) as Record<string, unknown>)) return;
+          const judged = JSON.parse(chatBody.toString()) as Record<string, unknown>;
+          if (!admitOnBackend(backend, judged)) return;
+          // Under a budget what was judged is what is sent: a body may name a field twice, and the backend may read the other one.
+          const sent = budgetInflightKey === null ? chatBody : Buffer.from(JSON.stringify(judged));
           const reqNo = requestCount++;
           await forwardToOpenAI(
-            req, res, chatBody, backend, corsOrigin, { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...headers },
+            req, res, sent, backend, corsOrigin, { ...SECURITY_HEADERS, ...keyBudgetHeaders, ...headers },
             upstreamTimeoutMs, verbose, false, {}, reportBackend(reqNo),
           );
         },
