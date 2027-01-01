@@ -54,14 +54,8 @@ export const isOpenAIHost = (backend: BackendCredentials): boolean => hostOf(bac
 /** The backend whose replies say what each request cost. */
 export const reportsCost = (backend: BackendCredentials): boolean => hostOf(backend) === 'openrouter.ai';
 
-/**
- * The name a price of `backend` is set, cleared and found by. Many backends read a model's name in
- * any case, and dario shows it after the backend's own (`groq:llama-3.3`), so either may be given.
- */
-export function priceId(backend: string, model: string): string {
-  const name = model.trim().toLowerCase(), prefix = `${backend.toLowerCase()}:`;
-  return name.startsWith(prefix) ? name.slice(prefix.length) : name;
-}
+/** Whether two names are one model's to a backend. Many read a name in any case, so a price is set, cleared and found by this. */
+export const sameModel = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /** On OpenRouter, and on a gateway in front of it, a model name with this ending buys a web search with each request. */
 export const buysSearch = (model: string): boolean => /:online$/i.test(model.trim());
@@ -71,7 +65,7 @@ export function rateOn(backend: BackendCredentials, model: string, atMs: number 
   if (buysSearch(model)) return null;
   const prices: unknown = backend.prices;
   if (isObj(prices)) {
-    const own = Object.keys(prices).filter((id) => priceId(backend.name, id) === priceId(backend.name, model));
+    const own = Object.keys(prices).filter((id) => sameModel(id, model));
     // Two prices for one model, which only an edit by hand can leave, are none.
     if (own.length > 1) return null;
     const id = own[0] ?? ANY_MODEL;
@@ -220,15 +214,22 @@ export function askForUsage(sent: Obj): Buffer | null {
 /** A tool call's arguments as text: most servers send a string, some the object itself. */
 export const argumentsText = (args: unknown): string => (typeof args === 'string' ? args : args == null ? '' : JSON.stringify(args));
 
-/** The characters one choice carries: text, shown reasoning, tool names and arguments. */
+/** What in a choice is no text the model wrote: what things are, and bytes. `reasoning_details` says again what `reasoning` did. */
+const NOT_TEXT = new Set(['role', 'id', 'type', 'index', 'tool_call_id', 'reasoning_details', 'signature', 'thought_signature', 'encrypted_content', 'extra_content', 'data', 'b64_json']);
+
+/** The characters of all else, in whatever form a server sends it: text, reasoning, a call to a tool of any kind. */
+function textChars(value: unknown): number {
+  if (typeof value === 'string') return value.startsWith('data:') ? 0 : value.length;
+  if (Array.isArray(value)) return value.reduce<number>((n, v) => n + textChars(v), 0);
+  if (!isObj(value)) return 0;
+  return Object.entries(value).reduce((n, [field, v]) => (NOT_TEXT.has(field) ? n : n + (field === 'arguments' || field === 'input' ? argumentsText(v).length : textChars(v))), 0);
+}
+
+/** The characters one choice carries. */
 function choiceChars(choice: Obj): number {
-  const part = isObj(choice.message) ? choice.message : isObj(choice.delta) ? choice.delta : {};
-  const texts: unknown[] = [part.content, part.reasoning_content ?? part.reasoning, part.refusal];
-  // The form tool calls had before `tool_calls`.
-  if (isObj(part.function_call)) texts.push(part.function_call.name, argumentsText(part.function_call.arguments));
-  if (Array.isArray(part.content)) for (const p of part.content) if (isObj(p)) texts.push(p.text);
-  if (Array.isArray(part.tool_calls)) for (const c of part.tool_calls) if (isObj(c) && isObj(c.function)) texts.push(c.function.name, argumentsText(c.function.arguments));
-  return texts.reduce<number>((n, t) => n + (typeof t === 'string' ? t.length : 0), 0);
+  const { reasoning, ...part } = isObj(choice.message) ? choice.message : isObj(choice.delta) ? choice.delta : {};
+  // Some servers send the reasoning under both names.
+  return textChars(part) + (part.reasoning_content == null ? textChars(reasoning) : 0);
 }
 
 /** The counts of a `usage` block that are read. */
@@ -294,7 +295,8 @@ export class ReplyMeter {
     if (isObj(chunk.usage)) {
       // A 0 or a null says nothing was counted, and replaces no count.
       for (const field of USAGE_COUNTS) if (chunk.usage[field]) this.reported[field] = chunk.usage[field];
-      if ((readChatUsage(chunk.usage)?.outputTokens ?? 0) > 0) this.counted = this.chars;
+      const counts = count(chunk.usage.completion_tokens) + count(chunk.usage.total_tokens) > 0;
+      if (counts && (readChatUsage(this.reported)?.outputTokens ?? 0) > 0) this.counted = this.chars;
       // An amount belongs to the counts it came with: newer ones without it leave none, and 0 is an amount.
       if (count(chunk.usage.prompt_tokens) + count(chunk.usage.completion_tokens) > 0) {
         this.reported.cost = chunk.usage.cost;

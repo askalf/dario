@@ -60,8 +60,8 @@ await check('a price holds for its model, then for every other, and a model name
 await check('a model in capitals has the price of that model, not the one of every other', () => {
   const b = at(LOCAL, { 'Dear-Model': { input: 10, output: 20 }, '*': { input: 1, output: 2 } });
   assert.deepEqual(['Dear-Model', 'dear-model', 'DEAR-MODEL ', 'dear'].map((m) => rateOn(b, m).input), [10, 10, 10, 1]);
-  const named = { ...at(LOCAL, { 'desk:big': { input: 10, output: 20 }, other: { input: 3, output: 4 }, '*': { input: 1, output: 2 } }), name: 'desk' };
-  assert.deepEqual(['big', 'desk:big', 'Desk:Other', 'x:big'].map((m) => rateOn(named, m).input), [10, 10, 3, 1], 'as dario shows it, and as the backend knows it');
+  const qwen3 = { ...at(LOCAL, { '8b': { input: 0, output: 0 }, '*': { input: 1, output: 2 } }), name: 'qwen3' };
+  assert.deepEqual(['8b', 'qwen3:8b'].map((m) => rateOn(qwen3, m).input), [0, 1], 'a model whose name starts like the backend\'s is another one');
   const twice = at(LOCAL, { 'Dear-Model': { input: 0, output: 0 }, 'dear-model': { input: 10, output: 20 }, '*': { input: 1, output: 2 } });
   assert.equal(rateOn(twice, 'dear-model'), null, 'two prices for one model are none');
 });
@@ -96,6 +96,10 @@ await check('reasoning that is in the total only is output too', () => {
   meter.see({ choices: [{ delta: { content: 'x'.repeat(36) } }], usage: { prompt_tokens: 32, completion_tokens: 9, total_tokens: 135 } });
   const { outputTokens, estimated } = meter.used({});
   assert.deepEqual([outputTokens, estimated], [103, false]);
+  const late = new ReplyMeter(false);
+  late.see({ choices: [{ delta: { content: 'x'.repeat(36) } }], usage: { prompt_tokens: 32 } });
+  late.see({ choices: [], usage: { total_tokens: 41 } });
+  assert.deepEqual([late.used({}).outputTokens, late.used({}).estimated], [9, false], 'the total may come by itself');
 });
 
 await check('a usage block is split into what was new, read from a cache and written to one', () => {
@@ -212,11 +216,15 @@ await check('what a reply reports part of is estimated for the rest', () => {
   old.see({ choices: [{ message: { content: null, function_call: { name: 'read', arguments: 'z'.repeat(396) } } }] });
   assert.equal(old.used(sent).outputTokens, 100, 'a call in the form from before tool_calls');
   const args = { file: 'a', content: 'z'.repeat(4000) };
-  for (const say of [{ tool_calls: [{ function: { name: 'Write', arguments: args } }] }, { function_call: { name: 'Write', arguments: args } }]) {
+  for (const say of [{ content: null, tool_calls: [{ id: 'x'.repeat(80), type: 'custom', custom: { name: 'patch', input: 'z'.repeat(4000) } }] }, { tool_calls: [{ type: 'new', new: { text: 'z'.repeat(4000) } }] }, { thinking: 'z'.repeat(4000) }, { tool_calls: [{ function: { name: 'Write', arguments: args } }] }, { function_call: { name: 'Write', arguments: args } }]) {
     const object = new ReplyMeter(false);
     object.see({ choices: [{ message: say }] });
-    assert(object.used(sent).outputTokens > 1000, 'arguments sent as an object, not as its text');
+    const { outputTokens } = object.used(sent);
+    assert(outputTokens >= 1000 && outputTokens < 1020, `${JSON.stringify(say).slice(0, 60)}: ${outputTokens}`);
   }
+  const bytes = new ReplyMeter(false);
+  bytes.see({ choices: [{ message: { role: 'assistant', content: 'four', reasoning: 'abcd', reasoning_content: 'abcd', audio: { id: 'a', data: 'A'.repeat(9000), transcript: 'four' }, images: [{ image_url: { url: `data:image/png;base64,${'A'.repeat(9000)}` } }] } }] });
+  assert.equal(bytes.used(sent).outputTokens, 3, 'a picture or a sound is not counted by its length, nor reasoning twice');
 });
 
 await check('an event too long to hold back goes on in pieces, and is counted', () => {

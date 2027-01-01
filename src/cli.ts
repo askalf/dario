@@ -67,7 +67,7 @@ import { requestGrokDeviceCode, pollGrokDeviceToken } from './grok-oauth.js';
 import { listAntigravityAccountAliases, loadAntigravityAccount, addAntigravityAccount, removeAntigravityAccount, isValidAntigravityAlias } from './antigravity-accounts.js';
 import { startAntigravitySignIn, exchangeAntigravityCode, ANTIGRAVITY_CLIENT_ID } from './antigravity-oauth.js';
 import { loadAntigravityProject } from './antigravity-backend.js';
-import { ANY_MODEL, formatBackendPrice, isOpenAIHost, parseBackendPrice, priceId, reportsCost } from './backend-meter.js';
+import { ANY_MODEL, formatBackendPrice, isOpenAIHost, parseBackendPrice, reportsCost } from './backend-meter.js';
 import { listBackends, listCompatBackends, backendForPrefix, saveBackend, setBackendPrice, removeBackend, defaultBackendBaseUrl, type BackendCredentials } from './openai-backend.js';
 import { presetExamples, presetExample, ownBaseUrl, RESERVED_PREFIXES, UNLISTED_BASE_URL } from './backend-presets.js';
 import { parseOutboundProxy, installOutboundProxyWrapper, type OutboundProxyConfig } from './outbound-proxy.js';
@@ -2573,11 +2573,13 @@ async function backend() {
     const words = given.filter((a) => !a.startsWith('--'));
     const models = given.filter((a) => a.startsWith('--model='));
     const clear = given.filter((a) => a === '--clear').length === 1;
-    const model = models[0]?.slice('--model='.length) ?? ANY_MODEL;
+    const asked = models[0]?.slice('--model='.length).trim() ?? ANY_MODEL;
+    // dario shows a model after its backend's name (`groq:llama-3.3`), and the backend knows it without.
+    const model = words[0] && asked.toLowerCase().startsWith(`${words[0].toLowerCase()}:`) ? asked.slice(words[0].length + 1) : asked;
     // A misspelled --model must not turn one model's price into every model's.
     const understood = given.length === words.length + models.length + (clear ? 1 : 0) && models.length < 2;
     const price = words[1] === undefined ? null : parseBackendPrice(words[1]);
-    if (!understood || !words[0] || priceId(words[0], model) === '' || clear === (price !== null) || words.length > (clear ? 1 : 2)) {
+    if (!understood || !words[0] || model === '' || clear === (price !== null) || words.length > (clear ? 1 : 2)) {
       console.error('');
       console.error('  Usage: dario backend price <name> <in>/<out>[/<cached in>] [--model=<id>]');
       console.error('         dario backend price <name> free [--model=<id>]');
@@ -2596,10 +2598,10 @@ async function backend() {
       process.exit(1);
     }
     if (clear && !set.had) {
-      console.error(`[dario] ${words[0]} has no price for ${model === ANY_MODEL ? 'every other model' : `"${set.model}"`}, so there was none to forget. \`dario backend list\` shows what is saved.`);
+      console.error(`[dario] ${words[0]} has no price for ${model === ANY_MODEL ? 'every other model' : `"${model}"`}, so there was none to forget. \`dario backend list\` shows what is saved.`);
       process.exit(1);
     }
-    console.log(`[dario] ${words[0]}, ${model === ANY_MODEL ? 'every model without a price of its own' : set.model}: ${price ? formatBackendPrice(price) : 'no price'}.`);
+    console.log(`[dario] ${words[0]}, ${model === ANY_MODEL ? 'every model without a price of its own' : model}: ${price ? formatBackendPrice(price) : 'no price'}.`);
     console.log('  Restart `dario proxy` to use it. Requests already in the ledger keep the cost they were filed with.');
     return;
   }

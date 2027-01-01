@@ -19,7 +19,7 @@ import { upstreamDeadline } from './upstream-deadline.js';
 import { withoutCreditsEntries } from './credits-rung.js';
 import type { ModelAllows } from './claude-model.js';
 import { keyAllowsModel } from './keys.js';
-import { ANY_MODEL, priceId, ReplyMeter, askForUsage, outcomeOf, type BackendOutcome, type BackendPrice } from './backend-meter.js';
+import { ANY_MODEL, sameModel, ReplyMeter, askForUsage, outcomeOf, type BackendOutcome, type BackendPrice } from './backend-meter.js';
 import { presetBaseUrl, catalogPresetForUrl, presetNameOf, PROVIDER_PREFIXES, RESERVED_PREFIXES, type ProviderRoute, type BackendPreset, type PresetCatalog } from './backend-presets.js';
 
 const DARIO_DIR = join(homedir(), '.dario');
@@ -89,20 +89,18 @@ export async function saveBackend(creds: BackendCredentials): Promise<void> {
 }
 
 /**
- * Saves what a backend charges for `model`, or with null forgets it. Returns what stands for that
- * model afterwards, and whether there was a price before; null when no such backend is saved.
+ * Saves what a backend charges for `model`, as the backend knows it, or with null forgets it. Says
+ * whether there was a price before; null when no such backend is saved.
  */
-export async function setBackendPrice(name: string, price: BackendPrice | null, model: string = ANY_MODEL): Promise<{ model: string; had: boolean } | null> {
+export async function setBackendPrice(name: string, price: BackendPrice | null, model: string = ANY_MODEL): Promise<{ had: boolean } | null> {
   const creds = (await listBackends()).find((b) => b.name === name);
   if (!creds) return null;
   const saved = Object.entries(creds.prices ?? {});
-  const prices = saved.filter(([id]) => priceId(name, id) !== priceId(name, model));
+  const prices = saved.filter(([id]) => !sameModel(id, model));
   const had = prices.length < saved.length;
-  // Saved as the backend knows it, in the spelling that was given.
-  const own = model.trim().slice(model.trim().length - priceId(name, model).length);
-  if (price) prices.push([own, price]);
+  if (price) prices.push([model, price]);
   await saveBackend({ ...creds, prices: prices.length > 0 ? Object.fromEntries(prices) : undefined });
-  return { model: own, had };
+  return { had };
 }
 
 export async function removeBackend(name: string): Promise<boolean> {
