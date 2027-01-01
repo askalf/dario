@@ -6678,7 +6678,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             if (!openaiBackend) {
               requestCount++;
               const message = noBackendMessage(askedModel, backends);
-              if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${modelForLog(askedModel)}) settles on no saved backend; refusing`);
+              if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} the model settles on no saved backend; refusing`);
               res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
               res.end(JSON.stringify(isOpenAI
                 ? { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }
@@ -6695,7 +6695,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               return;
             }
             if (verbose) {
-              console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → openai backend ${openaiBackend.name}`);
+              console.log(`[dario] #${requestCount} ${req.method} ${urlPath} (model: ${rawModel}) → openai backend`);
             }
             requestCount++;
             if (!isOpenAI) {
