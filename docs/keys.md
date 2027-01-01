@@ -155,6 +155,9 @@ what a backend will bill, since a model's name alone can buy a search. A backend
 you priced as `free` holds no dollars, only tokens, unless it is OpenRouter,
 which bills what it reports.
 
+A retry that dario makes by itself for such a key, after a limit or a broken
+stream, goes to your plans and to no API-key backend, where nothing would hold it.
+
 A budget in dollars needs a [price](routing.md#what-a-backend-costs): without one
 the key is refused with `403` (`code: "key_budget_unpriced"` in the OpenAI
 shape), and a fallback chain passes that backend over. It also keeps the request

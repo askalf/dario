@@ -615,7 +615,7 @@ export const STORED_THREAD_LEG_HEADER = 'x-dario-stored-thread-leg';
  * client that sends it only limits its own fallbacks.
  */
 export const KEY_MODELS_HEADER = 'x-dario-key-models';
-/** What the daily budget of the client's key caps, `usd` or `tokens`, on dario's own replay of a request: the hop's root key has none. */
+/** Set on dario's own replay of a request whose key has a daily budget: the hop's root key has none. */
 export const KEY_BUDGET_HEADER = 'x-dario-key-budget';
 /**
  * Set on the request that resumes a ChatGPT stream through dario's own front door: the seat the client's
@@ -4208,11 +4208,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const policyModels: readonly string[] | null = requestAuth.ok && requestAuth.key?.models?.length
       ? requestAuth.key.models
       : requestAuth.ok ? parseKeyModelsHeader(req.headers[KEY_MODELS_HEADER]) : null;
-    // What the key's daily budget caps, its own or the one a replay carries; null without a budget.
-    // Anything but `tokens` in the header is read as dollars, which asks more of a backend.
-    const keyBudgetCap: 'usd' | 'tokens' | null = !requestAuth.ok ? null
-      : requestAuth.key?.budget ? (requestAuth.key.budget.usdPerDay !== undefined ? 'usd' : 'tokens')
-        : req.headers[KEY_BUDGET_HEADER] === undefined ? null : req.headers[KEY_BUDGET_HEADER] === 'tokens' ? 'tokens' : 'usd';
+    // What the key's daily budget caps; null without one.
+    const keyBudgetCap: 'usd' | 'tokens' | null = !requestAuth.ok || !requestAuth.key?.budget ? null : requestAuth.key.budget.usdPerDay !== undefined ? 'usd' : 'tokens';
+    // A request dario sends again by itself, for a key with such a budget: it comes with the root key and holds nothing.
+    const budgetReplay = requestAuth.ok && !requestAuth.key?.budget && req.headers[KEY_BUDGET_HEADER] !== undefined;
     const keyFallbackAllows: ModelAllows | undefined = policyModels
       ? (model: string) => policyModels.length > 0 && keyAllowsModel({ models: [...policyModels] }, model)
       : undefined;
@@ -5215,7 +5214,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // A named key is the consumer of the replay too, whatever header its client sent.
         const c = requestAuth.key?.name ?? req.headers[CONSUMER_HEADER];
         if (typeof c === 'string' && c.length > 0) h[CONSUMER_HEADER] = c;
-        if (keyBudgetCap !== null) h[KEY_BUDGET_HEADER] = keyBudgetCap;
+        if (keyBudgetCap !== null || budgetReplay) h[KEY_BUDGET_HEADER] = '1';
         // The hop authenticates with the root key; the client's key's allowlist goes with it.
         if (policyModels) h[KEY_MODELS_HEADER] = encodeKeyModelsHeader(policyModels);
         return h;
@@ -5648,9 +5647,10 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
        * request to one. It needs a price that is known beforehand, for all that the request can cost.
        */
       const withinPrice = (backend: BackendCredentials, model: string, request: () => Record<string, unknown>): { sent: Record<string, unknown> | null; left: string[] } | { message: string; param: string } => {
+        if (budgetReplay) return { param: 'model', message: 'dario sends this request again by itself for a key with a daily budget, and that goes to no API-key backend: nothing would hold it to the budget' };
         if (keyBudgetCap !== 'usd') return { sent: null, left: [] };
         const key = 'this key has a daily budget in dollars, and';
-        if (buysSearch(backend, model)) return { param: 'model', message: `${key} ":online" buys a search, which no price per token covers: leave it out, or give the key a budget in tokens` };
+        if (buysSearch(model)) return { param: 'model', message: `${key} ":online" buys a search, which no price per token covers: leave it out, or give the key a budget in tokens` };
         if (rateOn(backend, model) === null) {
           return { param: 'model', message: `${key} nobody has said what ${backend.name} charges for this model: set it with \`dario backend price ${backend.name} <in>/<out>\` (USD per million tokens, or \`free\`), or give the key a budget in tokens` };
         }

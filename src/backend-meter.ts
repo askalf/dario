@@ -63,12 +63,12 @@ export function priceId(backend: string, model: string): string {
   return name.startsWith(prefix) ? name.slice(prefix.length) : name;
 }
 
-/** On OpenRouter a model name with this ending buys a web search with each request. */
-export const buysSearch = (backend: BackendCredentials, model: string): boolean => reportsCost(backend) && /:online$/i.test(model.trim());
+/** On OpenRouter, and on a gateway in front of it, a model name with this ending buys a web search with each request. */
+export const buysSearch = (model: string): boolean => /:online$/i.test(model.trim());
 
 /** What `backend` charges for `model`, known before the request is sent; null when nobody has said. */
 export function rateOn(backend: BackendCredentials, model: string, atMs: number = Date.now()): (Rate & { listed?: boolean }) | null {
-  if (buysSearch(backend, model)) return null;
+  if (buysSearch(model)) return null;
   const prices: unknown = backend.prices;
   if (isObj(prices)) {
     const own = Object.keys(prices).filter((id) => priceId(backend.name, id) === priceId(backend.name, model));
@@ -148,16 +148,17 @@ const TOKEN_FIELDS = new Set([
 const TOKEN_TOOLS = new Set<unknown>(['function', 'custom', 'mcp']);
 const TOKEN_TIERS = new Set<unknown>(['auto', 'default', 'flex']);
 
-/** A list of messages, parts or tools without the marks that have a gateway write them to a cache, at a price of its own. */
-function withoutCacheMarks(list: unknown, left: string[]): unknown {
-  if (!Array.isArray(list)) return list;
-  return list.map((item: unknown) => {
-    if (!isObj(item)) return item;
-    const { cache_control: mark, ...rest } = item;
-    if (mark != null && !left.includes('cache_control')) left.push('cache_control');
-    if (Array.isArray(rest.content)) rest.content = withoutCacheMarks(rest.content, left);
-    return rest;
-  });
+/** Where a message or a tool holds others that may carry a cache mark of their own. A tool's parameters are the client's and are left alone. */
+const MARKED_WITHIN = ['content', 'tool_calls', 'function'];
+
+/** Messages or tools without the marks that have a gateway write them to a cache, at a price of its own. */
+function withoutCacheMarks(value: unknown, left: string[]): unknown {
+  if (Array.isArray(value)) return value.map((item: unknown) => withoutCacheMarks(item, left));
+  if (!isObj(value)) return value;
+  const { cache_control: mark, ...rest } = value;
+  if (mark != null && !left.includes('cache_control')) left.push('cache_control');
+  for (const field of MARKED_WITHIN) if (typeof rest[field] === 'object') rest[field] = withoutCacheMarks(rest[field], left);
+  return rest;
 }
 
 /**

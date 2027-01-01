@@ -238,8 +238,8 @@ await check('with a budget in dollars only what a price per token covers goes ou
   assert.deepEqual(atTokenPrice(at(LOCAL), more), { sent: { model: 'm', tools: own }, left: ['service_tier', 'web_search_options', 'tools.web_search', 'tools.?'] });
   assert.equal(more.tools.length, 5, 'the request itself is not changed');
   const mark = { type: 'ephemeral', ttl: '1h' };
-  const cached = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x', cache_control: mark }] }, { role: 'user', content: 'y', cache_control: mark }], tools: [{ ...own[0], cache_control: mark }], prompt_cache_retention: '24h' };
-  const bare = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x' }] }, { role: 'user', content: 'y' }], tools: [own[0]] };
+  const cached = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x', cache_control: mark }] }, { role: 'user', content: 'y', cache_control: mark }, { role: 'assistant', tool_calls: [{ id: 'a', cache_control: mark, function: { name: 'f', cache_control: mark } }] }], tools: [{ ...own[0], cache_control: mark }, { type: 'function', function: { name: 'g', cache_control: mark, parameters: { properties: { cache_control: { type: 'string' } } } } }], prompt_cache_retention: '24h' };
+  const bare = { messages: [{ role: 'system', content: [{ type: 'text', text: 'x' }] }, { role: 'user', content: 'y' }, { role: 'assistant', tool_calls: [{ id: 'a', function: { name: 'f' } }] }], tools: [own[0], { type: 'function', function: { name: 'g', parameters: { properties: { cache_control: { type: 'string' } } } } }] };
   assert.deepEqual(atTokenPrice(at(LOCAL), cached), { sent: bare, left: ['prompt_cache_retention', 'cache_control'] }, 'a cache write has a price of its own');
   const { prompt_cache_retention: _kept, ...marked } = cached;
   assert.deepEqual(atTokenPrice(at('https://openrouter.ai/api/v1'), marked), { sent: marked, left: [] }, 'and OpenRouter says what it was');
@@ -585,7 +585,7 @@ try {
     const no = await post('usd2', body);
     const { error } = JSON.parse(no.text);
     assert.deepEqual([no.status, error.code, error.param, seen.free.length], [403, 'key_budget_unpriced', 'context_window_fallbacks', free]);
-    for (const [request, path] of [[{ '': 1, ...body }, '/v1/chat/completions'], [{ model: 'router:x/y:online', max_tokens: 9 }, '/v1/chat/completions'], [{ model: 'router:x/y:online', max_tokens: 9 }, '/v1/messages']]) {
+    for (const [request, path] of [[{ '': 1, ...body }, '/v1/chat/completions'], [{ model: 'router:x/y:online', max_tokens: 9 }, '/v1/chat/completions'], [{ model: 'router:x/y:online', max_tokens: 9 }, '/v1/messages'], [{ model: 'free:openrouter/x:online' }, '/v1/chat/completions']]) {
       const r = await post('usd2', request, path);
       assert.deepEqual([r.status, seen.free.length], [403, free], `${path} ${JSON.stringify(request)}: ${r.text}`);
     }
@@ -595,9 +595,9 @@ try {
     assert.deepEqual([left.status, left.headers.get('x-dario-fields-not-sent'), seen.free.at(-1).service_tier], [200, 'service_tier, web_search_options', undefined]);
   });
 
-  await check('one of dario\'s own replays brings the cap of the key it stands for', async () => {
-    const replay = async (cap) => (await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': ROOT, ...(cap ? { 'x-dario-key-budget': cap } : {}) }, body: JSON.stringify({ model: 'unpriced:m', messages }) })).status;
-    assert.deepEqual([await replay('usd'), await replay('tokens'), await replay('1'), await replay()], [403, 200, 403, 200]);
+  await check('a request dario sends again for a key with a budget goes to no backend, where nothing would hold it', async () => {
+    const replay = async (cap) => (await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': ROOT, ...(cap ? { 'x-dario-key-budget': cap } : {}) }, body: JSON.stringify({ model: 'free:m', messages }) })).status;
+    assert.deepEqual([await replay('1'), await replay()], [403, 200]);
   });
 
   await check('a key with a budget has one request out at a time, and is told to come back soon', async () => {
@@ -650,6 +650,9 @@ try {
     near(mine.usedUsd, 0.074);
     const next = await post('rung', { model: 'claude-sonnet-5', max_tokens: 9 }, '/v1/chat/completions', searching);
     assert.deepEqual([next.status, seen.paid.length], [200, passed[1] + 1], `past a name that buys a search: ${next.text}`);
+    const again = await fetch(`${chained}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': ROOT, 'x-dario-key-budget': '1' }, body: JSON.stringify({ model: 'claude-sonnet-5', max_tokens: 9, messages }) });
+    await again.text();
+    assert.deepEqual([again.status, seen.paid.length, seen.unpriced.length], [429, passed[1] + 1, passed[0]], 'nor does a replay take the rung');
   });
 
   await check('the request log and /metrics name the backend, its tokens and its cost', async () => {

@@ -2533,7 +2533,7 @@ async function backend() {
 
     // A new key for the same server keeps the prices set for it.
     const old = (await listBackends()).find((b) => b.name === name);
-    const address = (url: string): string => url.trim().replace(/\/+$/, '');
+    const address = (url: unknown): string => String(url ?? '').trim().replace(/\/+$/, '');
     const before = old && address(old.baseUrl) === address(baseUrl) ? old : undefined;
     const creds: BackendCredentials = {
       provider: 'openai',  // v3.6.0: only openai-compat backends are supported
