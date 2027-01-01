@@ -314,7 +314,8 @@ try {
     const before = counts();
     const stateful = await post(base, '/v1/responses', { model: 'desk:qwen', input: 'more', previous_response_id: 'resp_1' });
     assert.equal(stateful.status, 400);
-    assert.match(stateful.json().error.message, /previous_response_id/);
+    assert.equal(stateful.json().error.param, 'previous_response_id');
+    assert.match(stateful.json().error.message, /cannot be served from an API-key backend/);
     assert.deepEqual(counts(), before);
   });
 

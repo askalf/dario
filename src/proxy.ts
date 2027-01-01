@@ -6701,9 +6701,13 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             if (!isOpenAI) {
               // A Messages client, or a Responses one translated into Messages above: `res` turns
               // the answer back into its shape.
+              if (responsesUnsupported.length > 0) {
+                res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+                res.end(JSON.stringify(unsupportedOnClaudeError(responsesUnsupported[0]!, 'an API-key backend')));
+                return;
+              }
               let chat: ChatTranslation;
               try {
-                if (responsesUnsupported.length > 0) throw new NotOnBackendError(`${responsesUnsupported[0]} needs a backend that keeps the conversation, and an API-key backend does not; send the full input each turn`);
                 chat = messagesToChat(parsedBody!, openaiBackend.baseUrl);
               } catch (err) {
                 if (!(err instanceof NotOnBackendError)) throw err;
