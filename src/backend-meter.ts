@@ -13,7 +13,7 @@
  */
 import { costAtRate, estimateTokens, hasPublishedRate, highestPublishedRate, pricingRateFor, providerOfModel, type PricedTokens, type Rate } from './analytics.js';
 import { sentChars } from './codex-backend.js';
-import { holdWithin, type KeyBudget, type KeyBudgetReservation } from './keys.js';
+import { BUDGET_MOST_TOKENS, holdWithin, type KeyBudget, type KeyBudgetReservation } from './keys.js';
 import type { BackendCredentials } from './openai-backend.js';
 
 type Obj = Record<string, unknown>;
@@ -140,7 +140,7 @@ export function backendReservation(backend: BackendCredentials, model: string, s
     return { count: 1, usd: free ? 0 : budget.usdPerDay ?? 0, tokens: budget.tokensPerDay ?? 0 };
   }
   const prompt = Buffer.byteLength(JSON.stringify(sent));
-  const output = Math.min(limit * Math.max(1, count(sent.n)), Number.MAX_SAFE_INTEGER);
+  const output = Math.min(limit * Math.max(1, count(sent.n)), BUDGET_MOST_TOKENS);
   return holdWithin(budget, { count: 1, usd: (prompt * dearest + output * rate.output) / 1_000_000, tokens: prompt + output });
 }
 

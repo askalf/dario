@@ -150,6 +150,8 @@ export interface KeyBudgetReservation {
 export const BUDGET_BYTES_PER_TOKEN = 3;
 /** Reserved output when the client sends no max_tokens / max_completion_tokens / max_output_tokens. */
 export const BUDGET_DEFAULT_MAX_TOKENS = 8_192;
+/** The most output a reservation counts: far past what a model writes, and small enough to be added to a key's other reservations and taken off again exactly. */
+export const BUDGET_MOST_TOKENS = 1e12;
 
 /** How soon to ask again when the day's use is under the cap and what is reserved for requests in flight is not. */
 export const BUDGET_INFLIGHT_RETRY_SEC = 5;
@@ -173,7 +175,7 @@ export function requestBudgetReservation(
   extraPromptBytes: number = 0,
 ): KeyBudgetReservation {
   const inputTokens = Math.ceil((Math.max(0, bodyBytes) + Math.max(0, extraPromptBytes)) / BUDGET_BYTES_PER_TOKEN);
-  const outputTokens = Number.isFinite(maxTokens as number) && (maxTokens as number) > 0 ? Math.ceil(maxTokens as number) : BUDGET_DEFAULT_MAX_TOKENS;
+  const outputTokens = Number.isFinite(maxTokens as number) && (maxTokens as number) > 0 ? Math.min(Math.ceil(maxTokens as number), BUDGET_MOST_TOKENS) : BUDGET_DEFAULT_MAX_TOKENS;
   // The whole prompt as a one-hour cache write: the costliest bucket a prompt token can land in.
   const cell = { requests: 1, inputTokens: 0, outputTokens, cacheReadTokens: 0, cacheCreateTokens: inputTokens, cacheCreate1hTokens: inputTokens };
   const models = typeof model === 'string' ? [model] : model.length > 0 ? model : [''];
