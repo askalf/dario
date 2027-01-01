@@ -31,14 +31,16 @@
  * Idempotent: scrub(scrub(x)) === scrub(x).
  */
 
+import { homedir } from 'node:os';
 import type { TemplateData } from './live-fingerprint.js';
 
 /**
  * Full scrub pass on a captured template. Returns a new object; the input
- * is not mutated. Safe to run on an already-scrubbed template.
+ * is not mutated. Safe to run on an already-scrubbed template. `home` is the
+ * capturing account's home directory.
  */
-export function scrubTemplate(data: TemplateData): TemplateData {
-  const cloned: TemplateData = JSON.parse(JSON.stringify(data));
+export function scrubTemplate(data: TemplateData, home: string = homedir()): TemplateData {
+  const cloned: TemplateData = JSON.parse(maskHome(JSON.stringify(data), home));
   cloned.system_prompt = scrubText(removeHostContextSections(cloned.system_prompt));
   cloned.agent_identity = scrubText(cloned.agent_identity);
   cloned.tools = cloned.tools
@@ -52,6 +54,20 @@ export function scrubTemplate(data: TemplateData): TemplateData {
     }));
   cloned.tool_names = cloned.tools.map((t) => t.name);
   return cloned;
+}
+
+/**
+ * Write a home directory the path rules below do not know as `/home/user`.
+ * They know a home by its parent (`/root`, `/home`, `/Users`, `C:\\Users`). A
+ * service account's home can be anywhere, such as a CI runner's under `/srv`,
+ * and a capture made there kept its path: the host's name for it in the bundle,
+ * and a difference from every other host's capture that reads as drift.
+ */
+function maskHome(text: string, home: string): string {
+  const dir = home.replace(/\/+$/, '');
+  if (!dir.startsWith('/') || /^\/(?:root|home|Users)(?:\/|$)/.test(dir)) return text;
+  const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(`${escaped}(?![^/\\\\\\s\`'")\\]])`, 'g'), '/home/user');
 }
 
 /**
