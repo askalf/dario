@@ -47,6 +47,8 @@ export interface HealthStatusLike {
    * #1224), which is why the caller, not this function, resolves presence.
    */
   codexServes?: boolean;
+  /** API-key backends are saved and no Claude seat is loaded: they serve, and OAuth state says nothing about them. */
+  backendServes?: boolean;
   expiresIn?: string;
   refreshFailures?: number;
   lastRefreshError?: string;
@@ -260,6 +262,7 @@ export function buildHealthResponse(
   const structurallyDead =
     s.upstreamApiKeyMode !== true &&
     s.codexServes !== true &&
+    s.backendServes !== true &&
     (s.status === 'broken' ||
      s.status === 'none' ||
      (s.status === 'expired' && s.canRefresh === false));
