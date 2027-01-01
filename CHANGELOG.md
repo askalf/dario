@@ -14,6 +14,10 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.37.0] - 2027-01-01
+
+- **dario starts on what you gave it: an API key or your own server is enough.** With a backend saved, `dario proxy` starts without a Claude login or a ChatGPT plan, and `/health` and `dario doctor` read healthy. Before, it stopped with "Not authenticated" unless you knew to add `--no-claude-auth`, and `/health` answered `503`. Models of Claude's are refused until you run `dario login`. The startup banner names what answers, a plan, a backend or both, and prints the OpenAI settings beside the Anthropic ones.
+
 ## [6.36.1] - 2027-01-01
 
 - **Tool results sent in several user turns reach an API-key backend together.** When the first of them held an image, the image went out as a user message before the next result, and a backend that wants every call answered first refused the request.
