@@ -476,7 +476,8 @@ sudo npm i -g @anthropic-ai/claude-code @askalf/dario
 #    the directory that the repository secret DARIO_SEAT_POOL_DIR names into the
 #    runner's own ~/.claude and ~/.dario. They read whatever's current at fire
 #    time and never refresh from the runner side, so that directory can hold a
-#    copy with the refresh token taken out.
+#    copy with other text in place of the refresh token. Leave the field there:
+#    dario skips a credential whose refresh token is missing or empty.
 #
 #    History: v4.4.1 isolated the runner's credential at /root/.claude-runner
 #    to avoid OAuth refresh-token rotation races between the runner and other
