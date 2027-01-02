@@ -151,7 +151,7 @@ await check('a stream is asked for its usage once, and only a stream, and the re
   const ask = (text) => askForUsage(JSON.parse(text), Buffer.from(text))?.toString() ?? null;
   const field = ',"stream_options":{"include_usage":true}}';
   const text = '{ "model":"m", "stream":true, "seed":9007199254740993, "x":1.0, "messages":[{"content":"caf\\u00e9 }"}] ';
-  assert.equal(ask(`${text}}\n `), text + field);
+  assert.equal(ask(`${text}}\n `), `${text}${field}\n `);
   assert.equal(JSON.parse(ask(`${text}}`)).messages[0].content, 'caf\u00e9 }');
   for (const own of ['{"include_usage":true}', '{"include_usage":false}', '{"other":1}', '{}', 'null']) assert.equal(ask(`{"stream":true,"stream_options":${own}}`), null, 'a client that says it itself is left alone');
   for (const other of ['{}', '{"stream":false}', '{"stream":"true"}', '{"stream":1}']) assert.equal(ask(other), null);
@@ -201,6 +201,8 @@ await check('the chunk dario asked for stays with dario, wherever the network cu
   assert.equal(open.used().inputTokens, 7);
   const cut = new ReplyMeter(true);
   assert.equal(Buffer.concat([cut.stream(Buffer.from(`${TEXT[0]}data: {"cho`)), cut.streamEnd()]).toString(), `${TEXT[0]}data: {"cho`);
+  const failed = 'data: {"error":{"message":"no"},"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\n';
+  assert.equal(new ReplyMeter(true).stream(Buffer.from(failed)).toString(), failed, 'an error beside the usage is the client\'s to see');
   const both = new ReplyMeter(true);
   const withChoice = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\n';
   assert.equal(both.stream(Buffer.from(withChoice)).toString(), withChoice, 'usage beside a choice is the client\'s too');
@@ -218,10 +220,10 @@ await check('what a request used is what its backend says, and unknown when it d
   const running = [text({ prompt_tokens: 7, completion_tokens: 40 }), text({ prompt_tokens: 7, completion_tokens: 80 })];
   assert.deepEqual(read(...running), [7, 80]);
   assert.equal(read(...running, text()), null);
-  for (const nothing of [{ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } }, { prompt_tokens: null, completion_tokens: '1' }, {}, null]) {
+  for (const nothing of [{ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } }, { prompt_tokens: null, completion_tokens: '', completion_tokens_details: [] }, {}, null]) {
     assert.deepEqual(read(text(), end(whole), end(nothing)), [7, 90], `a report is not undone by ${JSON.stringify(nothing)}`);
   }
-  for (const other of [{ prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 }, { completion_tokens: 900 }, { total_tokens: 9000 }, { ...whole, total_tokens: 900 }, { prompt_tokens_details: { cached_tokens: 5 } }]) {
+  for (const other of [{ prompt_tokens: '7', completion_tokens: '900' }, { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 }, { completion_tokens: 900 }, { total_tokens: 9000 }, { ...whole, total_tokens: 900 }, { prompt_tokens_details: { cached_tokens: 5 } }]) {
     assert.equal(read(text(), end(whole), end(other)), null, `${JSON.stringify(other)} leaves it open`);
     assert.equal(read(text(), end(whole), end(other), end({ prompt_tokens: 7, completion_tokens: 0 })), null, 'and less than before does not settle it');
     assert.deepEqual(read(text(), end(whole), end(other), end(whole)), [7, 90]);
@@ -241,6 +243,7 @@ await check('what a request used is what its backend says, and unknown when it d
   const last = { choices: [{ delta: {}, finish_reason: 'stop' }], usage: whole };
   assert.equal(meterOf(going, '').used(), null, 'the client left, or the stream broke');
   const closed = (chunks) => { const m = meterOf(chunks, ''); m.lastEvent(); return m.used()?.outputTokens ?? null; };
+  assert.equal(closed([{ choices: [{ index: 0, delta: { content: 'x' }, finish_reason: '' }], usage: whole }]), null, 'an empty reason is none');
   assert.deepEqual([closed(going), closed([...going, last]), meterOf([...going, last], '').used()], [null, 90, null]);
   // And a reply that ended in an error is none, whatever it reported.
   for (const bad of [{ error: { message: 'no' } }, { error: 'no' }, { choices: [{ delta: {}, finish_reason: 'error' }] }]) assert.equal(read(text(), bad, end(whole)), null, JSON.stringify(bad));
@@ -516,6 +519,7 @@ await serve('cut', (body, res) => { sse(res); res.write(going); setTimeout(() =>
 // Replies that are no good, under a status that says they are.
 const noGood = {
   closed: (res) => { sse(res); res.end(going); },
+  blank: (res) => { sse(res); res.end(going.replace('"delta"', '"finish_reason":"","delta"')); },
   failed: (res) => { sse(res); res.end(`${going}data: {"error":{"message":"no"}}\n\n${USAGE}${DONE}`); },
   error: (res) => { sse(res); res.end(`${going}data: {"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}\n\n${USAGE}${DONE}`); },
   json: (res) => json(res, 200, { error: { message: 'no' }, usage: reply.usage }),

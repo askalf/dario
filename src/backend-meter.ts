@@ -135,7 +135,8 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
  */
 export function askForUsage(sent: Obj, body: Buffer): Buffer | null {
   if (sent.stream !== true || sent.stream_options !== undefined) return null;
-  return Buffer.concat([body.subarray(0, body.lastIndexOf('}')), Buffer.from(',"stream_options":{"include_usage":true}}')]);
+  const end = body.lastIndexOf('}');
+  return Buffer.concat([body.subarray(0, end), Buffer.from(',"stream_options":{"include_usage":true}'), body.subarray(end)]);
 }
 
 /** Whether a choice of a stream brings more of the answer: anything but its role, empty fields and its end. */
@@ -143,8 +144,8 @@ function saysMore(choice: Obj): boolean {
   return isObj(choice.delta) && Object.entries(choice.delta).some(([field, v]) => field !== 'role' && v != null && v !== '' && !(Array.isArray(v) && v.length === 0));
 }
 
-/** Whether a `usage` block counts anything. Some servers send zeros or null until they know. */
-const counts = (usage: Obj): boolean => Object.values(usage).some((v) => count(v) > 0 || (isObj(v) && Object.values(v).some((part) => count(part) > 0)));
+/** Whether a `usage` block says anything. Some servers send zeros or null until they know. */
+const saysAnything = (usage: Obj): boolean => Object.values(usage).some((v) => (typeof v === 'object' && v !== null ? Object.values(v).some(Boolean) : Boolean(v)));
 
 const tokensOf = (used: ChatUsage): number => used.inputTokens + used.cacheReadTokens + used.cacheCreateTokens + used.outputTokens;
 
@@ -213,7 +214,7 @@ export class ReplyMeter {
    * open what the request used.
    */
   report(usage: unknown): void {
-    if (!isObj(usage) || !counts(usage)) return;
+    if (!isObj(usage) || !saysAnything(usage)) return;
     const said = readChatUsage(usage, this.backend);
     this.usage = said !== null && tokensOf(said) >= this.most ? said : null;
     if (said !== null) this.most = Math.max(this.most, tokensOf(said));
@@ -228,12 +229,12 @@ export class ReplyMeter {
     this.report(chunk.usage);
     for (const { index = 0, finish_reason: reason } of choices) {
       this.begun.add(index);
-      if (reason != null) this.finished.add(index);
+      if (typeof reason === 'string' && reason !== '') this.finished.add(index);
       if (reason === 'error') this.failed = true;
     }
     if (chunk.error != null) this.failed = true;
     if (typeof chunk.service_tier === 'string') this.tier = chunk.service_tier;
-    return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
+    return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0 && chunk.error == null;
   }
 
   /** Bytes of an event stream: the events that are complete with them, the usage of all of them read before one is used. */

@@ -58,7 +58,7 @@ Tokens are the ones the backend reports, and usage it does not report is shown a
 |---|---|
 | any | what you set with `dario backend price` |
 | `api.openai.com` | else OpenAI's list price for its standard `service_tier`, for the models dario has one for, and its higher one for a prompt over 272,000 tokens |
-| `openrouter.ai` | the cost OpenRouter reports with each reply, ahead of a price you set |
+| `openrouter.ai` | the cost OpenRouter reports with each reply, ahead of a price you set; with a provider's key of your own there, only the price you set |
 
 ```bash
 dario backend price groq 0.59/0.79 --model=llama-3.3-70b-versatile   # input/output, USD per million tokens

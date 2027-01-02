@@ -495,7 +495,7 @@ export async function forwardMessagesToBackend(
     }
     deliver(reader.end(complete));
     // A reply that could not be used keeps the 502: the backend was paid for it all the same.
-    if (reader.failure === null) status = upstream.status;
+    if (reader.failure === null && meter.whole) status = upstream.status;
 
     if (reader.failure !== null) {
       // Asked again as it is, a request with too small a limit ends the same way: that is a 400.
