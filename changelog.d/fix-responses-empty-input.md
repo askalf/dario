@@ -1,0 +1,1 @@
+- **A Responses request with an empty `input` is refused with a `400` on an API-key backend.** One with no message in it, or with nothing but earlier reasoning, reached the backend as an empty conversation. Two `--verbose` lines also named the wrong API for requests from Codex CLI.
