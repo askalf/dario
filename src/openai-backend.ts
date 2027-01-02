@@ -15,7 +15,7 @@ import { readFile, writeFile, mkdir, unlink, readdir } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { chunksUntil, textUntil, upstreamDeadline } from './upstream-deadline.js';
+import { chunksUntil, upstreamDeadline } from './upstream-deadline.js';
 import { withoutCreditsEntries } from './credits-rung.js';
 import type { ModelAllows } from './claude-model.js';
 import { keyAllowsModel } from './keys.js';
@@ -250,31 +250,28 @@ export function isOpenAIModel(model: string): boolean {
 }
 
 /**
- * Models that refused `stream_options`, each with its backend's URL: a gateway has models that take
- * the field beside one that does not. The client writes the names, so the set has an end; a model past
- * it is asked each time.
+ * Models that take a request without `stream_options` and refuse it with, each with its backend's URL:
+ * a gateway has models that take the field beside one that does not. The client writes the names, so
+ * the set has an end; a model past it is asked each time.
  */
 const WITHOUT_STREAM_OPTIONS = new Set<string>();
 const MOST_REMEMBERED = 1000;
 const LONGEST_REMEMBERED = 500;
 
 /**
- * Sends a request dario added `stream_options` to, and once more without it when the backend
- * refuses the field. It refuses before it generates, so nothing is paid for twice.
+ * Sends a request dario adds `stream_options` to, and once more without it when the backend refuses the
+ * request, whatever it says of why: without the field the request is the client's own, and the answer to
+ * that is the client's. A backend refuses before it generates, so nothing is paid for twice.
  */
-export async function sendAskingForUsage(target: string, model: string, asking: boolean, signal: AbortSignal, send: (ask: boolean) => Promise<Response>): Promise<{ upstream: Response; asked: boolean }> {
+export async function sendAskingForUsage(target: string, model: string, asking: boolean, send: (ask: boolean) => Promise<Response>): Promise<{ upstream: Response; asked: boolean }> {
   const pair = `${target} ${model}`;
   const ask = asking && !WITHOUT_STREAM_OPTIONS.has(pair);
   const upstream = await send(ask);
   if (!ask || (upstream.status !== 400 && upstream.status !== 422)) return { upstream, asked: ask };
-  const said = await textUntil(signal, upstream);
-  if (said.includes('stream_options')) {
-    const again = await send(false);
-    // Only a model that takes the request without the field was refusing the field.
-    if (again.ok && pair.length <= LONGEST_REMEMBERED && WITHOUT_STREAM_OPTIONS.size < MOST_REMEMBERED) WITHOUT_STREAM_OPTIONS.add(pair);
-    return { upstream: again, asked: false };
-  }
-  return { upstream: new Response(said, { status: upstream.status, headers: upstream.headers }), asked: ask };
+  upstream.body?.cancel().catch(() => {});
+  const again = await send(false);
+  if (again.ok && pair.length <= LONGEST_REMEMBERED && WITHOUT_STREAM_OPTIONS.size < MOST_REMEMBERED) WITHOUT_STREAM_OPTIONS.add(pair);
+  return { upstream: again, asked: false };
 }
 
 /**
@@ -329,8 +326,8 @@ export async function forwardToOpenAI(
   // A client that leaves stops the generation, as on the Claude and ChatGPT routes: nobody
   // reads the rest, and this backend bills for it. It may have left before this point, and
   // then no 'close' is coming.
-  // The route that meters has parsed this body to pick the backend.
-  const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
+  // The route that meters has parsed this body to pick the backend, and as there a byte order mark may come first.
+  const sent = onDone ? JSON.parse(new TextDecoder().decode(body)) as Record<string, unknown> : {};
   const meter = new ReplyMeter(false, sent.n, backend);
   let clientGone = false;
   const onClientClose = (): void => {
@@ -351,7 +348,7 @@ export async function forwardToOpenAI(
       console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
     const withUsage = askForUsage(sent, body);
-    const { upstream, asked } = await sendAskingForUsage(target, String(sent.model), withUsage !== null, abort.signal, (ask) => meter.send(abort.signal, () => fetch(target, {
+    const { upstream, asked } = await sendAskingForUsage(target, String(sent.model), withUsage !== null, (ask) => meter.send(abort.signal, () => fetch(target, {
       method: 'POST',
       headers,
       body: body.length > 0 ? new Uint8Array(ask ? withUsage! : body) : undefined,
@@ -385,7 +382,9 @@ export async function forwardToOpenAI(
     if (upstream.body) {
       if (upstream.ok) timeout.streaming();
       const metered = onDone !== undefined && upstream.ok;
-      const sse = (upstream.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
+      const type = (upstream.headers.get('content-type') ?? '').toLowerCase();
+      // Some servers send a stream as plain text, or do not say what it is.
+      const sse = type.includes('text/event-stream') || (sent.stream === true && !type.includes('json'));
       for await (const value of chunksUntil(abort.signal, upstream)) {
         timeout.touch();
         let bytes: Buffer = Buffer.from(value);

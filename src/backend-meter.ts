@@ -234,7 +234,7 @@ export class ReplyMeter {
     }
     if (chunk.error != null) this.failed = true;
     if (typeof chunk.service_tier === 'string') this.tier = chunk.service_tier;
-    return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0 && chunk.error == null;
+    return isObj(chunk.usage) && chunk.error == null && (chunk.choices == null || (Array.isArray(chunk.choices) && chunk.choices.length === 0));
   }
 
   /** Bytes of an event stream: the events that are complete with them, the usage of all of them read before one is used. */

@@ -6,6 +6,7 @@
 // their usage, refuse to be asked for it, never report it, or break off.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -32,7 +33,7 @@ const { EventStream } = await import('../dist/event-stream.js');
 const { addToLedger, consumerDayUsage, emptyLedger, formatLedgerConsumers, formatLedgerSummary, parseLedger, priceLedger, renderLedgerCard, summarizeLedger } = await import('../dist/ledger.js');
 const { renderAnalyticsView } = await import('../dist/donuts.js');
 const { Analytics, BACKEND_CLAIM } = await import('../dist/analytics.js');
-const { saveBackend, listBackends } = await import('../dist/openai-backend.js');
+const { forwardToOpenAI, saveBackend, listBackends } = await import('../dist/openai-backend.js');
 const { createKey } = await import('../dist/keys.js');
 const { startProxy } = await import('../dist/proxy.js');
 
@@ -203,6 +204,8 @@ await check('the chunk dario asked for stays with dario, wherever the network cu
   assert.equal(Buffer.concat([cut.stream(Buffer.from(`${TEXT[0]}data: {"cho`)), cut.streamEnd()]).toString(), `${TEXT[0]}data: {"cho`);
   const failed = 'data: {"error":{"message":"no"},"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\n';
   assert.equal(new ReplyMeter(true).stream(Buffer.from(failed)).toString(), failed, 'an error beside the usage is the client\'s to see');
+  const bare = 'data: {"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\n';
+  assert.equal(new ReplyMeter(true).stream(Buffer.from(bare)).toString(), '', 'without the word choices it is such a chunk too');
   const both = new ReplyMeter(true);
   const withChoice = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}\n\n';
   assert.equal(both.stream(Buffer.from(withChoice)).toString(), withChoice, 'usage beside a choice is the client\'s too');
@@ -471,6 +474,10 @@ await serve('unpriced', likeOpenAI);
 await serve('free', likeOpenAI, { '*': { input: 0, output: 0 } });
 await serve('strict', (body, res) => (body.stream_options ? json(res, 422, { detail: [{ loc: ['body', 'stream_options'], msg: 'Extra inputs are not permitted' }] }) : likeOpenAI(body, res)), PRICE);
 await serve('mixed', (body, res) => (body.stream_options && body.model.startsWith('old') ? json(res, 400, { error: { message: 'Unrecognized request argument supplied: stream_options' } }) : likeOpenAI(body, res)), PRICE);
+// Answers a request for a stream with a whole reply.
+await serve('whole', (_, res) => json(res, 200, reply), PRICE);
+await serve('vague', (body, res) => (body.stream_options ? json(res, 400, { error: 'Bad Request' }) : likeOpenAI(body, res)), PRICE);
+await serve('slow', (body, res) => { if (!body.stream_options) return likeOpenAI(body, res); res.writeHead(400, { 'content-type': 'application/json' }); res.write('{'); held.push(res); }, PRICE);
 await serve('picky', (_, res) => json(res, 400, { error: { message: 'no such model' } }), PRICE);
 await serve('silent', (body, res) => { sse(res); res.end(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n${DONE}`); }, PRICE);
 await serve('cr', (body, res) => { sse(res); res.end([...TEXT, USAGE, DONE].join('').replace(/\r?\n/g, '\r')); }, PRICE);
@@ -494,6 +501,8 @@ await serve('mute', (body, res) => {
   res.on('close', () => { res.left = true; });
   held.push(Object.assign(res, { say }));
 }, PRICE);
+await serve('plain', (body, res) => { res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }); res.end([...TEXT, USAGE, DONE].join('')); }, PRICE);
+await serve('untyped', (body, res) => { res.writeHead(200); res.end([...TEXT, USAGE, DONE].join('')); }, PRICE);
 await saveBackend({ provider: 'openai', name: 'down', apiKey: 'k', baseUrl: `http://127.0.0.1:${await freePort()}/v1`, prices: PRICE });
 // Says no at once, and never ends saying why.
 await serve('stalls', (body, res) => { res.writeHead(body.max_tokens === 400 ? 400 : 429, { 'content-type': 'application/json' }); res.write('{"error":{"message":"stream_options'); held.push(res); }, PRICE);
@@ -608,8 +617,16 @@ try {
     const long = `old${'x'.repeat(600)}`;
     for (let i = 0; i < 2; i++) await post('plain', { model: `mixed:${long}`, stream: true });
     assert.deepEqual(seen.mixed.splice(0).map((b) => b.stream_options !== undefined), [true, false, true, false], 'a name too long to keep is asked each time');
+    await post('plain', { model: 'picky:m', stream: true });
     const other = await post('plain', { model: 'picky:m', stream: true });
-    assert.deepEqual([other.status, other.text, seen.picky.length], [400, '{"error":{"message":"no such model"}}', 1]);
+    assert.deepEqual([other.status, other.text, seen.picky.map((b) => b.stream_options !== undefined)], [400, '{"error":{"message":"no such model"}}', [true, false, true, false]], 'what is wrong with the request itself is the client\'s to see');
+    // One that does not say what it refuses, and one that takes its time to.
+    for (const model of ['vague', 'slow']) {
+      const started = Date.now();
+      assert.equal((await post('plain', { model: `${model}:m`, stream: true })).text, [...TEXT, DONE].join(''));
+      assert(Date.now() - started < 20_000, model);
+    }
+    for (const res of held.splice(0)) res.destroy();
   });
 
   await check('a request the backend took and did not report is unknown, and one it refused is nothing, however it ends', async () => {
@@ -676,11 +693,12 @@ try {
         assert(marked.status === 200 && marked.text.includes(stream ? 'caf\u00e9' : 'ok'), marked.text);
       }
     }
-    assert.equal((await post('two', { model: 'shout:m', stream: true })).text, [...TEXT, DONE].join(''), 'a content type in capitals is the same type');
-    const lines = await filed('two', 11);
+    for (const model of ['shout', 'plain', 'untyped']) assert.equal((await post('two', { model: `${model}:m`, stream: true })).text, [...TEXT, DONE].join(''), 'a content type in capitals, another or none');
+    for (const path of ['/v1/messages', '/v1/chat/completions']) assert.equal((await post('two', { model: 'whole:m', stream: true, max_tokens: 9 }, path)).status, 200);
+    const lines = await filed('two', 15);
     // Lines that end at CR, a stream that stops after its last one, a byte order mark first: each is read like any other.
     assert.deepEqual(lines.map((l) => [l.model, ...used(l)]), lines.map((l) => [l.model, 7, 3, 0.037, false, 200]));
-    assert.equal(lines.length, 11);
+    assert.equal(lines.length, 15);
   });
 
   await check('a key with a budget is refused, sent again by dario or not, and never falls back to a backend', async () => {
@@ -705,6 +723,25 @@ try {
     const served = await post('plain', { model: 'claude-sonnet-5', max_tokens: 9 }, '/v1/chat/completions', chained);
     assert.deepEqual([served.status, served.headers.get('x-dario-pool-fallback'), seen.paid.length], [200, 'm', before + 1]);
     assert.deepEqual([await again('paid:m', false, base), await post('plain', { model: 'paid:m' }, '/v1/chat/completions', uncounted).then((r) => r.status)], [200, 200], 'and one without a budget is served, with the ledger off too');
+  });
+
+  await check('a request that begins with a byte order mark goes through as it did', async () => {
+    for (const stream of [true, false]) {
+      const body = Buffer.from(`\ufeff${JSON.stringify({ model: 'paid:m', stream, messages })}`);
+      const r = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${keys.plain}` }, body });
+      assert.deepEqual([r.status, await r.text()], [200, stream ? [...TEXT, DONE].join('') : JSON.stringify(reply)]);
+    }
+    // One whose model names no backend goes on with every byte it came with.
+    const got = [];
+    const server = createServer(async (req, res) => { const parts = []; for await (const c of req) parts.push(c); got.push(Buffer.concat(parts)); json(res, 200, reply); });
+    const port = await freePort();
+    await new Promise((r) => server.listen(port, '127.0.0.1', r));
+    servers.push(server);
+    const out = Object.assign(new EventEmitter(), { writeHead() {}, write() {}, end() { this.writableEnded = true; }, writableEnded: false, destroyed: false });
+    const raw = Buffer.from('\ufeff{ "model":"gpt-4o", "seed":9007199254740993 }\n');
+    let outcome;
+    await forwardToOpenAI({ headers: {} }, out, raw, at(`http://127.0.0.1:${port}/v1`), '*', {}, 5000, false, false, {}, (o) => { outcome = o; });
+    assert.deepEqual([got[0].equals(raw), outcome.status, outcome.used.outputTokens], [true, 200, 3]);
   });
 
   await check('a name of a model is filed up to a length', async () => {

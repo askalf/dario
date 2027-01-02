@@ -430,7 +430,7 @@ export async function forwardMessagesToBackend(
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
     let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
-    const send = async (): Promise<Response> => (await sendAskingForUsage(target, str(chat.body.model), streaming, abort.signal, (ask) => meter.send(abort.signal, () => fetch(target, {
+    const send = async (): Promise<Response> => (await sendAskingForUsage(target, str(chat.body.model), streaming, (ask) => meter.send(abort.signal, () => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
       body: JSON.stringify({ ...chat.body, ...(ask ? { stream_options: { include_usage: true } } : {}), ...(reasoningOff ? { reasoning_effort: 'none' } : {}) }),
