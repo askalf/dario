@@ -127,7 +127,7 @@ jobs:
     # watcher run it dispatches.
     timeout-minutes: 35
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@74437b4030314666e30df64a3458d3039fa402ac # main 2026-12-30, askalf/ci#342
+      - uses: askalf/ci/actions/checkout-with-retry@f17d3f14ccdb4466650cca343e387581307011ad # main 2027-01-02, askalf/ci#346
         with:
           # Persist the drift-bot PAT so the later `git push origin bot/cc-drift-*`
           # and `gh pr create` are attributed to a real user identity rather than
@@ -211,7 +211,7 @@ jobs:
       # issue per CC version, refreshed with each run's report, closed by title on the first clean
       # run against that version (the next dario release picked up the change and the pin moved).
       - name: Report drift
-        uses: askalf/ci/actions/drift-report@74437b4030314666e30df64a3458d3039fa402ac # main 2026-12-30, askalf/ci#342
+        uses: askalf/ci/actions/drift-report@f17d3f14ccdb4466650cca343e387581307011ad # main 2027-01-02, askalf/ci#346
         with:
           label: cc-drift
           label-color: FBCA04
@@ -497,7 +497,7 @@ jobs:
       # clean-run step of its own, so these issues are closed by hand.
       - name: Report authorize-probe drift
         if: steps.probe_report.outcome == 'success'
-        uses: askalf/ci/actions/drift-report@74437b4030314666e30df64a3458d3039fa402ac # main 2026-12-30, askalf/ci#342
+        uses: askalf/ci/actions/drift-report@f17d3f14ccdb4466650cca343e387581307011ad # main 2027-01-02, askalf/ci#346
         with:
           label: cc-drift
           label-color: FBCA04
