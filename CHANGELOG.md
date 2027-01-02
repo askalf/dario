@@ -14,6 +14,16 @@ deletes the entry files, and CI fails a bump that strands one.
 
 ## [Unreleased]
 
+## [6.38.0] - 2027-01-02
+
+- **The README and the landing page start from what you have.** A plan, an API key or a model of your own: each has its command, and one table says which model name goes where.
+- **The stability policy no longer promises long-term support branches.** It announced one with 12 months of backports for each major, and none was ever cut. Fixes go into the current major; [SECURITY.md](https://github.com/askalf/dario/blob/master/SECURITY.md#supported-versions) says which versions still get security fixes.
+- **Codex CLI and every other Responses client run on any API-key backend you save.** `model = "desk:qwen3-coder"` in Codex's config reaches the server saved as `desk`. Before, `/v1/responses` answered from the Claude and ChatGPT plans only. OpenAI's own host gets every field of the request, custom tools and reasoning included; any other backend gets it translated to Chat Completions and back. What it cannot be given is refused by name, and settings left out are listed in `x-dario-fields-not-sent`. See [routing](https://github.com/askalf/dario/blob/master/docs/routing.md#codex-cli-on-an-api-key-backend).
+- **Codex CLI's sub-agents, goals and questions work on a Claude plan.** Codex sends those tools in groups and runs a call to one only when its group is named. dario left the group out, so Codex answered `unsupported call`. Two grouped tools with one name no longer collide either.
+- **`/health` reads healthy with a ChatGPT plan alone.** It answered `503` there unless the proxy ran with `--no-claude-auth`, though requests were served.
+- **A Responses request with an empty `input` is refused with a `400` on an API-key backend.** One with no message in it, or with nothing but earlier reasoning, reached the backend as an empty conversation. Two `--verbose` lines also named the wrong API for requests from Codex CLI.
+- **A stalled reply from an API-key backend or from xAI no longer waits for ever on Node 20 and 22.** When a backend stopped in the middle of a reply to Claude Code, or xAI in one on a Grok plan, the upstream timeout could pass without ending the request, and a request whose client had left could go on at the backend. Node loses the signal in some fetches once it has collected garbage; dario now ends the read itself. Node 24 and later, which the Docker image runs, did not have this.
+
 ## [6.37.0] - 2027-01-01
 
 - **dario starts on what you gave it: an API key or your own server is enough.** With a backend saved, `dario proxy` starts without a Claude login or a ChatGPT plan, and `/health` and `dario doctor` read healthy. Before, it stopped with "Not authenticated" unless you knew to add `--no-claude-auth`, and `/health` answered `503`. Models of Claude's are refused until you run `dario login`. The startup banner names what answers, a plan, a backend or both, and prints the OpenAI settings beside the Anthropic ones.

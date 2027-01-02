@@ -1,6 +1,6 @@
 {
   "name": "@askalf/dario",
-  "version": "6.37.0",
+  "version": "6.38.0",
   "description": "One local URL for every AI tool you use: Claude Code, Codex CLI, Cline, Aider, the SDKs. It answers from your Claude or ChatGPT plan, any API key (OpenAI, OpenRouter, Groq) or your own models (Ollama, vLLM), with a key for each tool, daily budgets on your plans and a ledger of what they saved you.",
   "type": "module",
   "bin": {
