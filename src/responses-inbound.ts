@@ -36,14 +36,93 @@ import { SseFrameSplitter, type SseFrame } from './midstream.js';
 //  Request: Responses → Anthropic Messages
 // ---------------------------------------------------------------------------
 
+const listed = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? v.filter((t) => t !== null && typeof t === 'object') : []);
+
+/** The tools of a Responses request: its own list, and those Codex CLI declares inside the input for models it has metadata for. */
+export function offeredTools(request: Record<string, unknown>): Record<string, unknown>[] {
+  return [...listed(request.tools), ...listed(request.input).filter((item) => item.type === 'additional_tools').flatMap((item) => listed(item.tools))];
+}
+
+/** One function a client offered, with the group it was in, if any. */
+export interface ClientFunction {
+  /** The name it goes upstream under, where tools have no groups: its own, or `<group>__<name>` when two share it. */
+  wire: string;
+  name: string;
+  namespace?: string;
+  tool: Record<string, unknown>;
+}
+
+/** The longest function name that Chat Completions servers take, and what of it is left free for a number behind a name made here. */
+const LONGEST_NAME = 64;
+const NUMBER_ROOM = 8;
+
+/**
+ * The tools of a Responses request. Codex CLI sends some in groups (`namespace`) and takes a call
+ * to one only with its group named beside it, so a name that went upstream alone has to find its
+ * group again on the way back.
+ */
+export class ToolNames {
+  readonly functions: ClientFunction[] = [];
+  /** What is no function: hosted tools by type, custom ones by name. */
+  readonly others: string[] = [];
+  /** By name, then by group. The two are never joined: one long group name would be copied for every tool in it. */
+  private readonly byName = new Map<string, Map<unknown, ClientFunction>>();
+  private readonly byWire = new Map<string, ClientFunction>();
+
+  constructor(request: Record<string, unknown>) {
+    const add = (t: Record<string, unknown>, namespace?: string): void => {
+      if (t.type === 'namespace') for (const inner of listed(t.tools)) add(inner, typeof t.name === 'string' ? t.name : undefined);
+      else if (t.type === 'function' && typeof t.name === 'string' && t.name !== '') this.functions.push({ wire: t.name, name: t.name, ...(namespace ? { namespace } : {}), tool: t });
+      else {
+        const what = t.type === 'custom' || t.type === 'function' ? t.name : t.type;
+        this.others.push(typeof what === 'string' ? what : '?');
+      }
+    };
+    for (const t of offeredTools(request)) add(t);
+    const times = new Map<string, number>();
+    for (const f of this.functions) times.set(f.name, (times.get(f.name) ?? 0) + 1);
+    const taken = new Set(this.functions.map((f) => f.name));
+    // The next number to try for a name: a client may list one tool any number of times.
+    const tried = new Map<string, number>();
+    for (const f of this.functions) {
+      if (f.namespace && times.get(f.name)! > 1) {
+        // The group is what is cut, so the model still reads what the tool is called.
+        const room = LONGEST_NAME - NUMBER_ROOM - 2 - f.name.length;
+        const group = room > 0 ? `${f.namespace.slice(0, room).replace(/[^\w-]/g, '_')}__` : '';
+        const name = f.wire = `${group}${f.name}`.slice(0, LONGEST_NAME - NUMBER_ROOM);
+        let n = tried.get(name) ?? 2;
+        while (taken.has(f.wire)) f.wire = `${name}_${n++}`;
+        tried.set(name, n);
+        taken.add(f.wire);
+      }
+      const groups = this.byName.get(f.name) ?? new Map<unknown, ClientFunction>();
+      this.byName.set(f.name, groups.set(f.namespace, f));
+      this.byWire.set(f.wire, f);
+    }
+  }
+
+  /** The name a client's own tool goes upstream under. */
+  wireOf(name: string, namespace?: unknown): string {
+    return this.byName.get(name)?.get(namespace ?? undefined)?.wire ?? name;
+  }
+
+  /** How the client knows a tool the model called. */
+  clientOf(wire: string): { name: string; namespace?: string } {
+    const f = this.byWire.get(wire);
+    return f ? { name: f.name, ...(f.namespace ? { namespace: f.namespace } : {}) } : { name: wire };
+  }
+}
+
 export interface InboundTranslation {
   body: Record<string, unknown>;
+  /** The client's tools, for the names of the calls that come back. */
+  names: ToolNames;
   /** Things that did not survive the translation, one line each. */
   warnings: string[];
   /**
    * Request features the Messages shape has no honest answer for — the
    * route that serves the request decides what to do: the codex passthrough
-   * forwards the original body and never sees this; the Claude pool answers
+   * and an API-key backend go by the original body and never see this; the Claude pool answers
    * a 400 naming the field rather than silently ignoring it.
    */
   unsupported: string[];
@@ -122,31 +201,13 @@ export function parseArguments(args: unknown, name: string, warnings: string[]):
   return {};
 }
 
-/** Function tools, with `namespace` groups flattened; hosted tool types dropped. */
-function translateTools(tools: unknown, warnings: string[]): Part[] {
-  if (!Array.isArray(tools)) return [];
-  const out: Part[] = [];
-  const add = (t: Record<string, unknown>): void => {
-    switch (t?.type) {
-      case 'function': {
-        if (typeof t.name !== 'string' || t.name.length === 0) { warnings.push('function tool without a name dropped'); break; }
-        const tool: Part = { name: t.name, input_schema: (t.parameters && typeof t.parameters === 'object') ? t.parameters : { type: 'object', properties: {} } };
-        if (typeof t.description === 'string') tool.description = t.description;
-        out.push(tool);
-        break;
-      }
-      case 'namespace':
-        for (const inner of (Array.isArray(t.tools) ? t.tools : []) as Record<string, unknown>[]) add(inner);
-        break;
-      case 'custom':
-        warnings.push(`custom tool ${String(t.name)} dropped (freeform tools have no Anthropic equivalent)`);
-        break;
-      default:
-        warnings.push(`${String(t?.type)} tool dropped (hosted tools do not run on the Claude pool)`);
-    }
-  };
-  for (const t of tools as Record<string, unknown>[]) add(t);
-  return out;
+/** Function tools under their upstream names; the other types dropped. */
+function translateTools(names: ToolNames, warnings: string[]): Part[] {
+  for (const other of names.others) warnings.push(`tool ${other} dropped (only function tools run on the Claude pool)`);
+  return names.functions.map(({ wire, tool: t }) => ({
+    name: wire, input_schema: (t.parameters && typeof t.parameters === 'object') ? t.parameters : { type: 'object', properties: {} },
+    ...(typeof t.description === 'string' ? { description: t.description } : {}),
+  }));
 }
 
 export function translateToolChoice(choice: unknown, parallel: unknown): Part | undefined {
@@ -181,9 +242,7 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
   if (typeof req.instructions === 'string' && req.instructions.length > 0) systemParts.push(req.instructions);
 
   const messages: Msg[] = [];
-  // Tools declared inside the input (`additional_tools` items — what Codex
-  // CLI sends for models it has metadata for) join the top-level list.
-  const extraTools: unknown[] = [];
+  const names = new ToolNames(req);
   const push = (role: 'user' | 'assistant', parts: Part[]): void => {
     if (parts.length === 0) return;
     const last = messages[messages.length - 1];
@@ -208,7 +267,7 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
           break;
         }
         case 'function_call': {
-          const name = String(raw.name ?? '');
+          const name = names.wireOf(String(raw.name ?? ''), raw.namespace);
           const callId = String(raw.call_id ?? raw.id ?? '');
           if (!name || !callId) { warnings.push('function_call without name/call_id dropped'); break; }
           push('assistant', [{ type: 'tool_use', id: callId, name, input: parseArguments(raw.arguments, name, warnings) }]);
@@ -223,8 +282,7 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
         case 'reasoning':
           break;   // OpenAI's encrypted reasoning; the pool has its own
         case 'additional_tools':
-          if (Array.isArray(raw.tools)) extraTools.push(...(raw.tools as unknown[]));
-          break;
+          break;   // in `names` already
         default:
           warnings.push(`input item ${type || '(untyped)'} dropped`);
       }
@@ -232,7 +290,11 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
   } else {
     throw new ResponsesRequestError('input must be a string or an array of items', 'input');
   }
-  if (messages.length === 0) throw new ResponsesRequestError('input carries no user or assistant content', 'input');
+  // Nothing of it in Claude's shape, a file alone say. A backend that takes it as written may still serve it.
+  if (messages.length === 0) {
+    unsupported.push('input');
+    messages.push({ role: 'user', content: [textPart('(continue)')] });
+  }
   if (messages[0].role !== 'user') messages.unshift({ role: 'user', content: [textPart('(continue)')] });
 
   const body: Record<string, unknown> = { model, messages };
@@ -244,9 +306,13 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
   if (req.stream === true) body.stream = true;
   if (typeof req.temperature === 'number') body.temperature = req.temperature;
   if (typeof req.top_p === 'number') body.top_p = req.top_p;
-  const tools = translateTools([...(Array.isArray(req.tools) ? req.tools as unknown[] : []), ...extraTools], warnings);
+  const tools = translateTools(names, warnings);
   if (tools.length > 0) body.tools = tools;
-  const choice = translateToolChoice(req.tool_choice, req.parallel_tool_calls);
+  const asked = req.tool_choice as { type?: unknown; name?: unknown; namespace?: unknown } | null | undefined;
+  const choice = translateToolChoice(
+    asked?.type === 'function' && typeof asked.name === 'string' ? { ...asked, name: names.wireOf(asked.name, asked.namespace) } : req.tool_choice,
+    req.parallel_tool_calls,
+  );
   if (choice && tools.length > 0) body.tool_choice = choice;
   const effort = (req.reasoning as { effort?: unknown } | undefined)?.effort;
   if (typeof effort === 'string' && EFFORTS[effort]) {
@@ -254,14 +320,15 @@ export function responsesRequestToAnthropic(req: Record<string, unknown>): Inbou
     // Claude path and the codex path alike — see parseEffortSuffix.
     body.model = `${model}:${EFFORTS[effort]}`;
   }
-  return { body, warnings, unsupported };
+  return { body, names, warnings, unsupported };
 }
 
 /** The 400 the Claude pool, or an API-key backend, answers for a Responses feature it cannot serve. */
 export function unsupportedOnClaudeError(field: string, where = 'the Claude pool'): Record<string, unknown> {
   const why = field === 'previous_response_id'
     ? `previous_response_id cannot be served from ${where}: dario is stateless there — send the full input each turn (store: false), or use a ChatGPT-subscription model, which passes the request through to a backend that keeps state`
-    : `${field} cannot be served from ${where}`;
+    : field === 'input' ? `input carries no user or assistant content that ${where} can be given`
+      : `${field} cannot be served from ${where}`;
   return { error: { message: why, type: 'invalid_request_error', param: field, code: null } };
 }
 
@@ -317,8 +384,10 @@ function baseResponse(id: string, createdAt: number, model: string): Record<stri
   };
 }
 
+const clientName = (names: ToolNames | undefined, name: unknown): { name: string; namespace?: string } => names?.clientOf(String(name ?? '')) ?? { name: String(name ?? '') };
+
 /** A buffered Anthropic message → a Responses response object. */
-export function anthropicMessageToResponses(msg: Record<string, unknown>, createdAt = Math.floor(Date.now() / 1000)): Record<string, unknown> {
+export function anthropicMessageToResponses(msg: Record<string, unknown>, createdAt = Math.floor(Date.now() / 1000), names?: ToolNames): Record<string, unknown> {
   const id = responseIdFrom(msg.id);
   const model = typeof msg.model === 'string' ? msg.model : '';
   const output: OutItem[] = [];
@@ -330,7 +399,7 @@ export function anthropicMessageToResponses(msg: Record<string, unknown>, create
         output.push({ id: `msg_${id.slice(5)}_${n}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: String(block.text ?? ''), annotations: [] }] });
         break;
       case 'tool_use':
-        output.push({ id: `fc_${id.slice(5)}_${n}`, type: 'function_call', status: 'completed', call_id: String(block.id ?? ''), name: String(block.name ?? ''), arguments: JSON.stringify(block.input ?? {}) });
+        output.push({ id: `fc_${id.slice(5)}_${n}`, type: 'function_call', status: 'completed', call_id: String(block.id ?? ''), ...clientName(names, block.name), arguments: JSON.stringify(block.input ?? {}) });
         break;
       case 'thinking': {
         const t = typeof block.thinking === 'string' ? block.thinking : '';
@@ -360,7 +429,7 @@ export function anthropicErrorToResponses(body: Record<string, unknown>): Record
 /**
  * Anthropic SSE → Responses SSE, incrementally. One instance per response.
  * Comments (`: dario continuation …`) ride through untouched; `ping` is
- * dropped; `error` becomes `response.failed` + an `error` event.
+ * `response.in_progress` again; `error` becomes `response.failed` + an `error` event.
  */
 export class ResponsesOutStream {
   private seq = 0;
@@ -374,6 +443,8 @@ export class ResponsesOutStream {
   private stopReason: string | null = null;
   private done = false;
   private readonly splitter = new SseFrameSplitter();
+  /** The request's tools, once it is read: a call goes back under the name and group the client gave it. */
+  names?: ToolNames;
 
   constructor(requestModel: string) { this.model = requestModel; }
 
@@ -401,7 +472,8 @@ export class ResponsesOutStream {
     const d = f.data;
     if (!d) return '';
     switch (d.type) {
-      case 'ping': return '';
+      // Codex CLI gives up on a stream that is silent for minutes, and a comment does not count as a sign of life.
+      case 'ping': return this.started && !this.done ? this.ev('response.in_progress', { response: this.snapshot('in_progress') }) : '';
       case 'message_start': {
         const m = (d.message ?? {}) as Record<string, unknown>;
         this.id = responseIdFrom(m.id);
@@ -457,7 +529,7 @@ export class ResponsesOutStream {
           + this.ev('response.content_part.added', { item_id: item.id, output_index: outputIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
       }
       case 'tool_use': {
-        const item: OutItem = { id: `fc_${this.id.slice(5)}_${n}`, type: 'function_call', status: 'in_progress', call_id: String(cb.id ?? ''), name: String(cb.name ?? ''), arguments: '' };
+        const item: OutItem = { id: `fc_${this.id.slice(5)}_${n}`, type: 'function_call', status: 'in_progress', call_id: String(cb.id ?? ''), ...clientName(this.names, cb.name), arguments: '' };
         this.output.push(item);
         this.open.set(idx, { item, kind: 'function_call', text: '', summaryOpened: false });
         return this.ev('response.output_item.added', { output_index: outputIndex, item: { ...item } });
@@ -551,6 +623,9 @@ export class ResponsesOut {
 
   constructor(requestModel: string) { this.stream = new ResponsesOutStream(requestModel); }
 
+  /** See ResponsesOutStream.names. */
+  set names(names: ToolNames) { this.stream.names = names; }
+
   write(chunk: string | Uint8Array): string {
     const text = typeof chunk === 'string' ? chunk : this.decoder.decode(chunk, { stream: true });
     if (this.mode === 'undecided') {
@@ -569,7 +644,7 @@ export class ResponsesOut {
       this.json += this.decoder.decode();
       try {
         const parsed = JSON.parse(this.json) as Record<string, unknown>;
-        if (parsed.type === 'message' && Array.isArray(parsed.content)) return JSON.stringify(anthropicMessageToResponses(parsed));
+        if (parsed.type === 'message' && Array.isArray(parsed.content)) return JSON.stringify(anthropicMessageToResponses(parsed, undefined, this.stream.names));
         // Already the OpenAI envelope (dario answered this route in the
         // client's shape itself): leave it alone.
         if (parsed.type !== 'error' && parsed.error && typeof parsed.error === 'object' && 'param' in (parsed.error as object)) return this.json;

@@ -42,11 +42,11 @@ On `/v1/chat/completions`, `desk:qwen3:8b` reaches the first as `qwen3:8b` and `
 
 A request that settles on none, or on two, is refused with `400` and `x-dario-upstream-rejection: model_unroutable`; the message lists the saved names. No backend is sent anything: with `desk` and `openai` saved, a `local:` request is refused, not handed to OpenAI. A prefix that is neither dario's nor a saved name is part of the model's name, as in `llama3:8b`. A backend that fails answers with its own error: dario does not try the next one.
 
-`--model=<name>:<model>` sends a request that names no provider to that one. In a `--pool-fallback` chain, the API-key rung is the first entry that names a backend, or, when none does, the first one that settles on a backend without a prefix. So `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
+`--model=<name>:<model>` sends a request that names no provider to that one, on any of the three endpoints. In a `--pool-fallback` chain, the API-key rung is the first entry that names a backend, or, when none does, the first one that settles on a backend without a prefix. So `--pool-fallback=gpt-5.6-sol,openrouter:moonshotai/kimi-k2` asks a ChatGPT seat first and OpenRouter last.
 
 dario's own prefixes stay its own: a backend saved as `claude`, `anthropic`, `codex`, `chatgpt`, `grok`, `xai`, `antigravity` or `credits` is not reached by that name, and `dario backend add` says so.
 
-`/v1/messages` goes by the last column, without the names that carry no prefix. `/v1/responses` reaches no API-key backend.
+`/v1/messages` and `/v1/responses` go by the last column, without the names that carry no prefix.
 
 Requests to an API-key backend are not in the ledger, so a key with a daily budget is refused there.
 
@@ -61,7 +61,7 @@ dario proxy
 ANTHROPIC_BASE_URL=http://localhost:3456 ANTHROPIC_API_KEY=dario claude --model desk:qwen3:8b
 ```
 
-`dario proxy --model=desk:qwen3:8b` does it from the other side: a `/v1/messages` or `/v1/chat/completions` request that names no provider goes there, whatever model the client asks for.
+`dario proxy --model=desk:qwen3:8b` does it from the other side: a request that names no provider goes there, whatever model the client asks for.
 
 The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach one, and neither does another provider's prefix, even with a single backend saved.
 
@@ -70,7 +70,7 @@ The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach on
 - PDFs and any other content that is not text, an image, a tool call or a tool result
 - a hosted tool (`web_search`) that is the only tool or the one `tool_choice` forces
 
-`count_tokens` answers `404`, as it does for a ChatGPT model. A `/v1/responses` request that names a backend is refused too.
+`count_tokens` answers `404`, as it does for a ChatGPT model.
 
 **Left out, and named in the response's `x-dario-fields-not-sent`:** settings Chat Completions has no field for (`thinking`, `top_k`, `metadata`, an effort), hosted tools beside ordinary ones, and `strict` on a tool, which means another kind of schema there.
 
@@ -87,6 +87,34 @@ A reply that breaks off, or a tool call whose arguments are not JSON, is an erro
 Claude Code 2.1.358 asks for up to 32,000 output tokens from a model it does not know, and for 128,000 under one of its own model names. A server that refuses more than its model's limit says so in its `400`; set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a number it takes.
 
 How well an agent does is up to the model: it has to support tools, and its context window has to hold the agent's own prompt and tool definitions, which are long in Claude Code.
+
+## Codex CLI on an API-key backend
+
+Codex CLI speaks the Responses API and nothing else. Name a saved backend and it runs there:
+
+```toml
+# ~/.codex/config.toml
+model = "desk:qwen3-coder"
+model_provider = "dario"
+
+[model_providers.dario]
+name = "dario"
+base_url = "http://127.0.0.1:3456/v1"
+env_key = "DARIO_API_KEY"
+wire_api = "responses"
+```
+
+Codex reads the key from that variable: `export DARIO_API_KEY=dario`, or the key you set on the proxy.
+
+**On `api.openai.com`** (`openai:gpt-5.5`) the request goes out with the model's own name and the reply comes back as it is, so custom tools, hosted tools and reasoning with tools work. What is refused on every backend is listed below. Its image tool draws with a model of its own, so a [key held to a list of models](keys.md) gets the tool only when the tool names its model and the list has that one (`openai:gpt-image-1`); otherwise it is left out and named in `x-dario-fields-not-sent`.
+
+**On any other backend** dario translates to Chat Completions and back, by the rules of the section above:
+
+- **Refused with a `400` that names it:** a file, an image by id, a call to a tool that is no function, a `tool_choice` that names one, and tools of which none is a function.
+- **Left out and named in `x-dario-fields-not-sent`:** hosted and custom tools beside functions, the description of a tool group, `store`, `include`, `prompt_cache_key`, `text.verbosity` and other settings Chat Completions has no field for. Codex works without them: for a model it does not know it edits files through its shell tool.
+- **Changed on the way:** sealed reasoning from earlier turns stays behind, and a `developer` message after the start goes into the user turn. `reasoning.effort` goes as `reasoning_effort`, and the tokens of the reasoning come back within the output's and not apart. Codex's grouped tools (sub-agents, goals) go under their own names and come back in their groups.
+
+On every backend, `previous_response_id`, `conversation`, a stored `prompt`, an input item that is only a reference to a stored one (`item_reference`), and `background: true` are refused: dario keeps no state, so send the full input, as Codex does. What a request to `api.openai.com` names by OpenAI's own id still works there: a file, a container, a vector store, an item sent back with its id. Every key that reaches that backend uses the one OpenAI account, so such an id works from all of them.
 
 ## MiniMax API-key backend
 
