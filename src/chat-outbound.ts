@@ -12,7 +12,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
-import { upstreamDeadline } from './upstream-deadline.js';
+import { chunksUntil, textUntil, upstreamDeadline } from './upstream-deadline.js';
 import type { BackendCredentials } from './openai-backend.js';
 import {
   createAnthropicMessageAssembler, formatResponsesAnthropicSSE,
@@ -383,8 +383,8 @@ function errorText(error: unknown): string {
   return (typeof inner === 'string' && inner !== '' ? inner : JSON.stringify(error ?? '')).slice(0, 500);
 }
 
-async function errorBody(upstream: Response): Promise<unknown> {
-  const text = await upstream.text();
+async function errorBody(signal: AbortSignal, upstream: Response): Promise<unknown> {
+  const text = await textUntil(signal, upstream);
   try { return JSON.parse(text); } catch { return text; }
 }
 
@@ -454,14 +454,14 @@ export async function forwardMessagesToBackend(
       redirect: 'error',
     });
     let upstream = await send();
-    let said = upstream.ok ? null : await errorBody(upstream);
+    let said = upstream.ok ? null : await errorBody(abort.signal, upstream);
     // Not where the client chose an effort itself: then the refusal is its to read.
     if (upstream.status === 400 && chat.body.tools && !reasoningOff && chat.body.reasoning_effort === undefined && isObj(said) && isObj(said.error) && said.error.param === 'reasoning_effort') {
       // Refused before it generated anything, so nothing is paid for twice.
       TOOLS_WITHOUT_REASONING.add(pair);
       reasoningOff = true;
       upstream = await send();
-      said = upstream.ok ? null : await errorBody(upstream);
+      said = upstream.ok ? null : await errorBody(abort.signal, upstream);
     }
     if (!upstream.ok) {
       const retryAfter = upstream.headers.get('retry-after');
@@ -494,7 +494,7 @@ export async function forwardMessagesToBackend(
         if (event === '[DONE]') complete = true;
         else if (event !== '') deliver(reader.push(JSON.parse(event)));
       };
-      for await (const bytes of upstream.body) {
+      for await (const bytes of chunksUntil(abort.signal, upstream)) {
         deadline.touch();
         pending += decoder.decode(bytes, { stream: true });
         const lines = pending.split(/\r?\n/);
@@ -506,7 +506,7 @@ export async function forwardMessagesToBackend(
       line('');
     } else {
       // A whole reply: what was asked for, or a server that does not stream.
-      deliver(reader.push(JSON.parse(await upstream.text())));
+      deliver(reader.push(JSON.parse(await textUntil(abort.signal, upstream))));
       complete = true;
     }
     deliver(reader.end(complete));
