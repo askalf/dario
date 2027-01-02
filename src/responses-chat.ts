@@ -146,6 +146,7 @@ export function responsesToChat(request: Obj, baseUrl: string, names: ToolNames)
   if (held !== null) refuse(`\`${held}\``);
   const notSent = Object.keys(request).filter((f) => !CARRIED.has(f) && request[f] != null);
   const body: Obj = { model: request.model, messages: conversation(request, names) };
+  if ((body.messages as Obj[]).length === 0) refuse('an `input` with nothing to answer');
 
   const choice = request.tool_choice ?? 'auto';
   const named = isObj(choice) && choice.type === 'function' ? names.wireOf(str(choice.name), choice.namespace) : null;

@@ -203,7 +203,7 @@ export function parseArguments(args: unknown, name: string, warnings: string[]):
 
 /** Function tools under their upstream names; the other types dropped. */
 function translateTools(names: ToolNames, warnings: string[]): Part[] {
-  for (const other of names.others) warnings.push(`tool ${other} dropped (only function tools run on the Claude pool)`);
+  for (const other of names.others) warnings.push(`tool ${other} dropped (only function tools can be translated)`);
   return names.functions.map(({ wire, tool: t }) => ({
     name: wire, input_schema: (t.parameters && typeof t.parameters === 'object') ? t.parameters : { type: 'object', properties: {} },
     ...(typeof t.description === 'string' ? { description: t.description } : {}),
