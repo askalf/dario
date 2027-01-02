@@ -15,7 +15,7 @@ import { readFile, writeFile, mkdir, unlink, readdir } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { upstreamDeadline } from './upstream-deadline.js';
+import { chunksUntil, upstreamDeadline } from './upstream-deadline.js';
 import { withoutCreditsEntries } from './credits-rung.js';
 import type { ModelAllows } from './claude-model.js';
 import { keyAllowsModel } from './keys.js';
@@ -321,17 +321,10 @@ export async function forwardToOpenAI(
 
     if (upstream.body) {
       if (upstream.ok) timeout.streaming();
-      const reader = upstream.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          timeout.touch();
-          if (done) break;
-          if (clientGone) break;
-          if (value) res.write(Buffer.from(value));
-        }
-      } finally {
-        reader.releaseLock();
+      for await (const value of chunksUntil(abort.signal, upstream)) {
+        timeout.touch();
+        if (clientGone) break;
+        res.write(Buffer.from(value));
       }
     }
     res.end();
