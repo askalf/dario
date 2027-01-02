@@ -106,7 +106,7 @@ wire_api = "responses"
 
 Codex reads the key from that variable: `export DARIO_API_KEY=dario`, or the key you set on the proxy.
 
-**On `api.openai.com`** (`openai:gpt-5.5`) the request goes out with the model's own name and the reply comes back as it is, so custom tools, hosted tools and reasoning with tools work. What is refused on every backend is listed below. Its image tool draws with a model of its own, so a [key held to a list of models](keys.md) gets the tool only when the list has that model as it would be asked for (`openai:gpt-image-1`), and one that names no model only when the list takes every model there; otherwise it is left out and named in `x-dario-fields-not-sent`.
+**On `api.openai.com`** (`openai:gpt-5.5`) the request goes out with the model's own name and the reply comes back as it is, so custom tools, hosted tools and reasoning with tools work. What is refused on every backend is listed below. Its image tool draws with a model of its own, so a [key held to a list of models](keys.md) gets the tool only when the tool names its model and the list has that one (`openai:gpt-image-1`); otherwise it is left out and named in `x-dario-fields-not-sent`.
 
 **On any other backend** dario translates to Chat Completions and back, by the rules of the section above:
 

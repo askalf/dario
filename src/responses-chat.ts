@@ -33,16 +33,19 @@ export function heldElsewhere(request: Obj): string | null {
 }
 
 /**
- * The request without the image tools `admits` says no to, and the name of what was left out. OpenAI
- * draws with a model of its own, which the tool may name, and a key may be held to a list of models.
+ * The request without the image tools that draw with a model `admits` says no to, and the names of
+ * what was left out. OpenAI draws with a model of its own, and a key may be held to a list of models:
+ * a tool that does not say which model it draws with stays here too.
  */
 export function keepImageTools(request: Obj, admits: (model: string) => boolean): { sent: Obj; left: string[] } {
-  let left = false;
-  const goes = (tool: unknown): boolean => {
-    if (!isObj(tool) || tool.type !== 'image_generation' || admits(typeof tool.model === 'string' ? tool.model : tool.type)) return true;
-    left = true;
-    return false;
-  };
+  const left = new Set<string>();
+  const kept = (tools: unknown[]): unknown[] => tools.flatMap((tool): unknown[] => {
+    if (!isObj(tool)) return [tool];
+    if (tool.type !== 'image_generation') return [Array.isArray(tool.tools) ? { ...tool, tools: kept(tool.tools) } : tool];
+    if (typeof tool.model === 'string' && admits(tool.model)) return [tool];
+    left.add('tools.image_generation');
+    return [];
+  });
   const sent = { ...request };
   // The input can bring tools too: Codex CLI lists some there, a tool search ends in some, and a
   // configuration update has lists of what it adds, each tool or the name of one in an entry.
@@ -50,23 +53,28 @@ export function keepImageTools(request: Obj, admits: (model: string) => boolean)
     sent.input = request.input.map((item: unknown) => {
       if (!isObj(item)) return item;
       const { tools } = item;
-      if (Array.isArray(tools)) return { ...item, tools: tools.filter(goes) };
+      if (Array.isArray(tools)) return { ...item, tools: kept(tools) };
       if (!isObj(tools)) return item;
-      return { ...item, tools: Object.fromEntries(Object.entries(tools).map(([how, entries]) => [how, Array.isArray(entries) ? entries.filter((e: unknown) => goes(isObj(e) ? e.definition ?? e.reference ?? e : e)) : entries])) };
+      const entry = (e: unknown): boolean => kept([isObj(e) ? e.definition ?? e.reference ?? e : e]).length > 0;
+      return { ...item, tools: Object.fromEntries(Object.entries(tools).map(([how, entries]) => [how, Array.isArray(entries) ? entries.filter(entry) : entries])) };
     });
   }
-  if (Array.isArray(request.tools)) sent.tools = request.tools.filter(goes);
-  if (!left) return { sent: request, left: [] };
-  // OpenAI refuses a choice of a tool that is not there, and one where there are no tools at all.
+  if (Array.isArray(request.tools)) sent.tools = kept(request.tools);
+  if (left.size === 0) return { sent: request, left: [] };
+  // OpenAI refuses a choice of a tool that is not there, one of no tool, and any where there are no tools.
   const offered = offeredTools(sent);
   const draws = offered.some((tool) => tool.type === 'image_generation');
-  const there = (choice: unknown): boolean => draws || !isObj(choice) || choice.type !== 'image_generation';
   const choice = sent.tool_choice;
-  if (offered.length === 0 || !there(choice)) delete sent.tool_choice;
-  else if (isObj(choice) && Array.isArray(choice.tools)) sent.tool_choice = { ...choice, tools: choice.tools.filter(there) };
-  if (offered.length === 0) delete sent.parallel_tool_calls;
+  if (isObj(choice)) {
+    const among = (Array.isArray(choice.tools) ? choice.tools : [choice]).filter((one: unknown) => draws || !isObj(one) || one.type !== 'image_generation');
+    if (among.length === 0) {
+      delete sent.tool_choice;
+      left.add('tool_choice');
+    } else if (Array.isArray(choice.tools)) sent.tool_choice = { ...choice, tools: among };
+  }
+  if (offered.length === 0) for (const field of ['tool_choice', 'parallel_tool_calls']) delete sent[field];
   if (Array.isArray(sent.tools) && sent.tools.length === 0) delete sent.tools;
-  return { sent, left: ['tools.image_generation'] };
+  return { sent, left: [...left] };
 }
 
 /** Fields that are carried, or that say nothing a backend needs to be told. */

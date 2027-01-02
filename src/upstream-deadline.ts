@@ -95,3 +95,36 @@ export function upstreamDeadline(
     get fired() { return fired; },
   };
 }
+
+/**
+ * The chunks of a reply, to its end. Throws once `signal` aborts.
+ *
+ * fetch says it does this by itself. On Node 20 and 22 it does not with `redirect: 'error'`: when
+ * garbage is collected after the head came in, fetch no longer hears the signal, and a read waits
+ * for as long as the server keeps the connection open. So the signal ends the read here.
+ */
+export async function* chunksUntil(signal: AbortSignal, reply: Response): AsyncGenerator<Uint8Array, void, undefined> {
+  if (!reply.body) return;
+  const reader = reply.body.getReader();
+  // Closes the connection too, which stops a generation. A body that failed already has nothing to cancel.
+  const cancel = (): void => { reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  if (signal.aborted) cancel();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) { signal.throwIfAborted(); return; }
+      yield value;
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
+  }
+}
+
+/** The same as one text. */
+export async function textUntil(signal: AbortSignal, reply: Response): Promise<string> {
+  const parts: Uint8Array[] = [];
+  for await (const part of chunksUntil(signal, reply)) parts.push(part);
+  return new TextDecoder().decode(Buffer.concat(parts));
+}
