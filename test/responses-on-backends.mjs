@@ -165,9 +165,25 @@ await check('a group\'s name is not copied for each of its tools', () => {
   const before = process.memoryUsage().heapUsed;
   const names = new ToolNames({ tools: [{ type: 'namespace', name: long, tools: [...tools(5000, (i) => `t${i}`), fn('same')] }, { type: 'namespace', name: `${long}y`, tools: [fn('same')] }] });
   assert(process.memoryUsage().heapUsed - before < 100e6, 'together that would be 2 GB');
-  assert.deepEqual(['t4999', 'same'].map((name) => names.wireOf(name, long)), ['t4999', `${'x'.repeat(64)}__same`]);
-  assert.deepEqual([names.wireOf('same', `${long}y`), names.clientOf(`${'x'.repeat(64)}__same_2`).namespace.length], [`${'x'.repeat(64)}__same_2`, 400_001], 'and two that begin alike stay two');
+  assert.deepEqual(['t4999', 'same'].map((name) => names.wireOf(name, long)), ['t4999', `${'x'.repeat(50)}__same`]);
+  assert.deepEqual([names.wireOf('same', `${long}y`), names.clientOf(`${'x'.repeat(50)}__same_2`).namespace.length], [`${'x'.repeat(50)}__same_2`, 400_001], 'and two that begin alike stay two');
   assert.equal(names.wireOf('same', null), 'same');
+});
+
+await check('a name made for a grouped tool is one every server takes, and leads back to the tool', () => {
+  const groups = ['g'.repeat(30), 'h'.repeat(30), `${'g'.repeat(30)}2`, 'mcp.server/one', 'mcp server one', '\u{1F600}'.repeat(20), 'a'];
+  for (const name of ['n'.repeat(40), 'n'.repeat(53), 'n'.repeat(54), 'n'.repeat(64), 'n']) {
+    // The client's own tools may have a name like the ones made here.
+    const own = [`a__${name}`.slice(0, 64), `${name.slice(0, 56)}_2`.slice(0, 64)];
+    const names = new ToolNames({ tools: [...groups.map((g) => ({ type: 'namespace', name: g, tools: [fn(name)] })), fn(name), ...own.map((o) => fn(o))] });
+    const wires = names.functions.map((f) => f.wire);
+    assert.equal(new Set(wires).size, wires.length, wires.join());
+    for (const wire of wires) assert.match(wire, /^[\w-]{1,64}$/);
+    for (const g of groups) assert.deepEqual(names.clientOf(names.wireOf(name, g)), { name, namespace: g });
+    assert.deepEqual([names.wireOf(name), names.clientOf(name), ...own.map((o) => names.wireOf(o))], [name, { name }, ...own], 'a name of the client is not changed');
+  }
+  const many = new ToolNames({ tools: Array.from({ length: 1200 }, (_, i) => ({ type: 'namespace', name: `${'g'.repeat(60)}${i}`, tools: [fn('n'.repeat(40))] })) });
+  assert.deepEqual([new Set(many.functions.map((f) => f.wire)).size, Math.max(...many.functions.map((f) => f.wire.length)) <= 64], [1200, true]);
 });
 
 await check('a long conversation over many tools is read in one pass', () => {
@@ -177,6 +193,8 @@ await check('a long conversation over many tools is read in one pass', () => {
   assert.equal(toChat({ input, tools }).body.messages[1].tool_calls.length, 30_000);
   const same = { type: 'namespace', name: 'a', tools: Array.from({ length: 100_000 }, () => fn('b')) };
   assert.equal(new Set(new ToolNames({ tools: [same] }).functions.map((f) => f.wire)).size, 100_000, 'one tool listed any number of times');
+  const alike = Array.from({ length: 30_000 }, (_, i) => ({ type: 'namespace', name: `${'g'.repeat(64)}${i}`, tools: [fn('b')] }));
+  assert.equal(new Set(new ToolNames({ tools: alike }).functions.map((f) => f.wire)).size, 30_000, 'and groups that begin alike');
   const seconds = process.cpuUsage(began).user / 1e6;
   assert(seconds < 15, `${seconds} s of work`);
 });
@@ -205,9 +223,15 @@ await check('an image tool of a model the key may not use is left out, wherever 
       { type: 'configuration_update', tools: { add: tools.map((definition) => ({ definition })), remove: [{ type: 'function', name: 'f' }] } }, { type: 'configuration_update', tools: { replace: tools.map((reference) => ({ reference })) } },
     ],
   });
-  for (const no of [draw(), draw('no')]) {
+  const group = (...tools) => ({ type: 'namespace', name: 'g', tools });
+  for (const no of [draw(), draw('no'), { type: 'image_generation', model: '' }, { type: 'image_generation', model: ['ok'] }, { type: 'image_generation', model: null }, { type: 'image_generation', tools: [] }]) {
+    assert.deepEqual(keepImageTools({ tools: [group(no, fn('f')), group(group(no))] }, admits).sent, { tools: [group(fn('f')), group(group())] });
     assert.deepEqual(keepImageTools(brings(no, fn('f'), draw('ok')), admits), { sent: brings(fn('f'), draw('ok')), left: ['tools.image_generation'] });
     assert.deepEqual(keepImageTools({ tools: [no, fn('f')], tool_choice: { type: 'image_generation' }, parallel_tool_calls: true }, admits).sent, { tools: [fn('f')], parallel_tool_calls: true }, 'nor is it chosen');
+    for (const mode of ['auto', 'required']) {
+      const only = keepImageTools({ tools: [no, fn('f')], tool_choice: { type: 'allowed_tools', mode, tools: [{ type: 'image_generation' }] } }, admits);
+      assert.deepEqual(only, { sent: { tools: [fn('f')] }, left: ['tools.image_generation', 'tool_choice'] }, 'nor the only one that may be');
+    }
     assert.deepEqual(keepImageTools({ tools: [no], tool_choice: 'auto', parallel_tool_calls: true, store: false }, admits).sent, { store: false }, 'and no empty list is sent');
     const more = { input: [{ type: 'additional_tools', tools: [fn('f')] }], parallel_tool_calls: false };
     const forced = { type: 'function', name: 'f' }, either = (...tools) => ({ type: 'allowed_tools', mode: 'required', tools });
@@ -257,7 +281,7 @@ globalThis.fetch = async (url, init) => {
 const file = { version: 1, keys: [] };
 const keys = {};
 for (const [name, opts] of Object.entries({
-  plain: {}, listed: { models: ['openai:gpt-5.5', 'openai:gpt-image-listed', 'desk:m'] },
+  plain: {}, listed: { models: ['openai:gpt-5.5', 'openai:gpt-image-listed', 'desk:m'] }, wild: { models: ['openai:gpt-5.5', 'openai:i*'] }, whole: { models: ['openai:*'] },
   dollars: { budget: { usdPerDay: 100 } }, tokens: { budget: { tokensPerDay: 9e6 } }, spent: { budget: { tokensPerDay: 10 } },
 })) {
   const made = createKey(file, name, opts);
@@ -385,6 +409,11 @@ try {
       const { body } = openai.at(-1);
       assert.deepEqual([r.status, r.headers.get('x-dario-fields-not-sent'), inInput ? body.input[1].tools : body.tools],
         [200, stays ? null : 'tools.image_generation', stays ? listed(model) : [fn('f')]], 'a key may use the models on its list');
+    }
+    // No list is asked about the kind of the tool: that is no model.
+    for (const [key, model, stays] of [['wild', null, false], ['wild', 'gpt-image-1', false], ['whole', null, false], ['whole', 'gpt-image-1', true], ['plain', null, true]]) {
+      await post(key, { ...draws, tools: listed(model) });
+      assert.deepEqual(openai.at(-1).body.tools, stays ? listed(model) : [fn('f')], `${key} ${model}`);
     }
     const whole = JSON.stringify({ id: 'resp_2', object: 'response', output: [], usage: { input_tokens: 10, output_tokens: 5 } });
     openaiAnswer = () => new Response(whole, { headers: { 'content-type': 'application/json' } });

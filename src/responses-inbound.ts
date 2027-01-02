@@ -52,6 +52,10 @@ export interface ClientFunction {
   tool: Record<string, unknown>;
 }
 
+/** The longest function name that Chat Completions servers take, and what of it is left free for a number behind a name made here. */
+const LONGEST_NAME = 64;
+const NUMBER_ROOM = 8;
+
 /**
  * The tools of a Responses request. Codex CLI sends some in groups (`namespace`) and takes a call
  * to one only with its group named beside it, so a name that went upstream alone has to find its
@@ -82,8 +86,10 @@ export class ToolNames {
     const tried = new Map<string, number>();
     for (const f of this.functions) {
       if (f.namespace && times.get(f.name)! > 1) {
-        // No API takes a name near this long, and the cut keeps a group's name from growing the request.
-        const name = f.wire = `${f.namespace.slice(0, 64)}__${f.name}`;
+        // The group is what is cut, so the model still reads what the tool is called.
+        const room = LONGEST_NAME - NUMBER_ROOM - 2 - f.name.length;
+        const group = room > 0 ? `${f.namespace.slice(0, room).replace(/[^\w-]/g, '_')}__` : '';
+        const name = f.wire = `${group}${f.name}`.slice(0, LONGEST_NAME - NUMBER_ROOM);
         let n = tried.get(name) ?? 2;
         while (taken.has(f.wire)) f.wire = `${name}_${n++}`;
         tried.set(name, n);
