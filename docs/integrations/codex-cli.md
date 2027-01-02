@@ -1,5 +1,7 @@
 # Codex CLI on your Claude plan
 
+> On an API key or a model of your own instead: [Codex CLI on an API-key backend](../routing.md#codex-cli-on-an-api-key-backend).
+
 OpenAI's Codex CLI runs on a Claude subscription through dario, with its
 tools, since 6.3. The other way round — Claude Code on a ChatGPT plan — has
 worked since 5.5.89. Both on one machine, one `dario proxy`, is the whole
@@ -69,7 +71,8 @@ Translated on the Claude pool: `instructions` and `developer` messages
 (hoisted to the system prompt, in order), `message` items with `input_text`,
 `output_text` and `input_image` parts (data-URL and https images),
 `function_call` / `function_call_output` (tool_use / tool_result, call ids
-preserved), `function` tools (and `namespace` groups, flattened),
+preserved), `function` tools (and those in `namespace` groups, whose calls come
+back in their group, which Codex needs to run them),
 `tool_choice` including `required` and a named function,
 `parallel_tool_calls: false`, `max_output_tokens`, `temperature`, `top_p`,
 `reasoning.effort` (as dario's own `model:high` effort spelling), `text.format`

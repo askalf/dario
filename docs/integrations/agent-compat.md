@@ -31,7 +31,7 @@ Anthropic's `advisor` tool (`advisor_20260301`) is the exception. Its name is in
 
 If your agent's tool names aren't pre-mapped and its tools carry fields CC's schema doesn't have, there are two escape hatches: **`--preserve-tools`** (forward your schema verbatim, lose the CC wire shape) or **`--hybrid-tools`** (keep the CC wire shape, fill request-context fields from headers). See [Custom tool schemas](#custom-tool-schemas).
 
-The OpenAI-compat backend forwards tool definitions byte-for-byte and doesn't need any of this.
+An OpenAI-compat backend gets your agent's own tool definitions and doesn't need any of this.
 
 ## Per-tool setup
 
@@ -254,7 +254,7 @@ dario proxy --preserve-tools
 
 The cost: requests no longer look like CC on the wire, so the subscription-billing wire shape is gone. On a subscription plan, that means the request may be counted against your API usage rather than your subscription quota. Hybrid tool mode below is the compromise that keeps both.
 
-The OpenAI-compat backend is unaffected — it forwards tool definitions byte-for-byte and doesn't need this flag.
+An OpenAI-compat backend is unaffected: it gets your agent's own tool definitions and doesn't need this flag.
 
 ## Hybrid tool mode
 

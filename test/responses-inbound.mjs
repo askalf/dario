@@ -85,7 +85,7 @@ header('responsesRequestToAnthropic — a tool round trip and the rest of the su
   check('the Claude-pool refusal names the field and the way out', (() => { const e = unsupportedOnClaudeError('previous_response_id'); return e.error.param === 'previous_response_id' && /ChatGPT-subscription/.test(e.error.message); })());
   check('nothing unsupported on a plain request', responsesRequestToAnthropic({ model: 'x', input: 'hi' }).unsupported.length === 0);
   check('missing model → error', t(() => responsesRequestToAnthropic({ input: 'hi' })) instanceof ResponsesRequestError);
-  check('empty input → error', t(() => responsesRequestToAnthropic({ model: 'x', input: [] })) instanceof ResponsesRequestError);
+  check('input with nothing for Claude is left to the route', responsesRequestToAnthropic({ model: 'x', input: [] }).unsupported.join() === 'input');
 }
 
 // ---------------------------------------------------------------------------

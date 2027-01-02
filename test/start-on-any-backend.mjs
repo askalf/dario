@@ -72,14 +72,15 @@ let proxy = null;
 /** Starts the proxy and returns what it printed, up to the end of the banner. Throws when it stops first. */
 const start = async (more = {}) => {
   const child = spawn(process.execPath, ['dist/cli.js', 'proxy', `--port=${port}`, '--no-live-capture'], { env: { ...env, ...more }, stdio: ['ignore', 'pipe', 'pipe'] });
-  const run = { child, gone: false, exit: new Promise((r) => child.on('exit', r)) };
+  let out = '';
+  const run = { child, gone: false, exit: new Promise((r) => { child.on('exit', r); child.on('error', (err) => { out += err; r(); }); }) };
   run.exit.then(() => { run.gone = true; });
   proxy = run;
-  let out = '';
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
-  for (let i = 0; i < 200 && !run.gone && !out.includes('Model: '); i++) await new Promise((r) => setTimeout(r, 100));
-  assert(!run.gone && out.includes('Model: '), `it did not start: ${out}`);
+  const whole = /Model: [^]*\n\n/;   // an empty line ends the banner
+  for (let i = 0; i < 200 && !run.gone && !whole.test(out); i++) await new Promise((r) => setTimeout(r, 100));
+  assert(!run.gone && whole.test(out), `it did not start: ${out}`);
   return out;
 };
 const stop = async () => {
@@ -101,6 +102,7 @@ try {
     assert.match(out, /`desk` answers here\.\n +A backend's model goes by its name: desk:<model>/);
     for (const line of clientSettings('127.0.0.1', port, false)) assert(out.includes(`    ${line}\n`), line);
     assert.match(out, /Claude: no login, so Claude models are refused/);
+    assert.match(out, /2 backends: .* \(desk:<model>\)/);
     assert.doesNotMatch(out, /Extra Usage|OAuth:|subscription is now/);
     assert.equal((await fetch(`${base}/health`)).status, 200);
     const ask = (model) => fetch(`${base}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, max_tokens: 9, messages: [{ role: 'user', content: 'hi' }] }) });

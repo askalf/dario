@@ -3,7 +3,7 @@
 Two base URLs, one key. Anthropic-shaped clients talk to `http://localhost:3456`; OpenAI-shaped clients — chat/completions and, since 6.3, the Responses API — talk to `http://localhost:3456/v1`. The key is `dario` (any value works until you set `DARIO_API_KEY`, which then has to match).
 
 <details>
-<summary><strong>Codex CLI</strong> — OpenAI's agent, on your Claude plan</summary>
+<summary><strong>Codex CLI</strong>: OpenAI's agent, on your Claude plan or any backend</summary>
 
 ```toml
 # ~/.codex/config.toml
@@ -17,7 +17,7 @@ env_key = "DARIO_API_KEY"
 wire_api = "responses"
 ```
 
-Codex CLI 0.154 dropped the chat wire for custom providers, so dario speaks the Responses API: the request is translated once at the front door and served like any Claude request — pool, failover, mid-stream continuation, the 17 KB Codex system prompt cached on the Claude side. The full agent loop runs: Claude calls `exec_command`, Codex executes it, the result goes back, Claude answers from it. Add a ChatGPT account too and `-m gpt-5.6-sol` on the same block goes to that plan through the same proxy. [Walkthrough and what is dropped](integrations/codex-cli.md).
+Codex CLI 0.154 dropped the chat wire for custom providers, so dario speaks the Responses API: the request is translated once at the front door and served like any Claude request — pool, failover, mid-stream continuation, the 17 KB Codex system prompt cached on the Claude side. The full agent loop runs: Claude calls `exec_command`, Codex executes it, the result goes back, Claude answers from it. Add a ChatGPT account too and `-m gpt-5.6-sol` on the same block goes to that plan through the same proxy. [Walkthrough and what is dropped](integrations/codex-cli.md). On an API key or your own models, `model = "desk:qwen3-coder"` names the [saved backend](routing.md#codex-cli-on-an-api-key-backend).
 </details>
 
 <details>

@@ -247,8 +247,9 @@ export async function forwardToOpenAI(
   verbose: boolean,
   subscription: boolean = false,
   extraHeaders: Record<string, string> = {},
+  path: '/chat/completions' | '/responses' = '/chat/completions',
 ): Promise<void> {
-  const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const target = `${backend.baseUrl.replace(/\/$/, '')}${path}`;
   const clientBeta = req.headers['anthropic-beta'];
 
   // Headers: drop anything Anthropic-specific, keep only the essentials
@@ -348,8 +349,10 @@ export async function forwardToOpenAI(
     if (verbose) console.error(`[dario] openai backend (${backend.name}) error: ${detail}`);
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'application/json', ...securityHeaders });
+      const message = 'Upstream OpenAI-compat backend error';
       res.end(JSON.stringify({
-        error: 'Upstream OpenAI-compat backend error',
+        // A Responses client reads the message out of an object.
+        error: path === '/responses' ? { message, type: 'api_error', param: null, code: null } : message,
         backend: backend.name,
       }));
     } else {

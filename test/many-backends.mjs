@@ -218,12 +218,13 @@ try {
       await sent.text();
     }
     const responses = await post('/v1/responses', { model: 'desk:claude-sonnet-5', input: 'hi', stream: true });
-    assert.equal(responses.status, 400, await responses.text());
-    assert.deepEqual(counts(), [before[0] + 2, before[1] + 1]);
+    assert.equal(responses.status, 200, await responses.text());
+    assert.equal(seen.desk.at(-1).url, '/v1/chat/completions');
+    assert.deepEqual(counts(), [before[0] + 3, before[1] + 1]);
     const none = await post('/v1/messages', { model: 'groq:claude-sonnet-5', messages, max_tokens: 9 });
     assert.deepEqual([none.status, none.headers.get('x-dario-upstream-rejection')], [400, 'model_unroutable']);
     assert((await none.text()).includes('groq:claude-sonnet-5'), 'the refusal quotes the model as asked for');
-    assert.deepEqual(counts(), [before[0] + 2, before[1] + 1]);
+    assert.deepEqual(counts(), [before[0] + 3, before[1] + 1]);
     // Nested past what JSON.stringify can follow: the translation throws, and that is an error, not Claude's turn.
     const deep = `${'{"a":'.repeat(40_000)}1${'}'.repeat(40_000)}`;
     const thrown = await fetch(`${withClaude}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' },
