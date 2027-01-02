@@ -4,7 +4,7 @@ You point every tool at one URL. dario reads each request, decides which plan or
 
 | Client speaks | Model | Routes to | What happens |
 |---|---|---|---|
-| Anthropic Messages | `claude-*` / `opus` / `sonnet` / `haiku` | Claude pool | OAuth swap + Claude Code template, then `api.anthropic.com` |
+| Anthropic Messages | `claude-*` / `claude:opus` / `claude:sonnet` / `claude:haiku` | Claude pool | OAuth swap + Claude Code template, then `api.anthropic.com` |
 | Anthropic Messages | a slug your ChatGPT account lists | Codex engine | Messages→Responses translation, subscription auth |
 | Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; an API-key backend is reached by its name, as in the next row |
 | Anthropic Messages | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend | Translated to Chat Completions and back ([Claude Code on any backend](#claude-code-on-an-api-key-backend)) |
@@ -61,7 +61,7 @@ dario proxy
 ANTHROPIC_BASE_URL=http://localhost:3456 ANTHROPIC_API_KEY=dario claude --model desk:qwen3:8b
 ```
 
-`dario proxy --model=desk:qwen3:8b` does it from the other side: a `/v1/messages` or `/v1/chat/completions` request that names no provider goes there, whatever model the client asks for.
+`dario proxy --model=desk:qwen3:8b` does it from the other side: a `/v1/messages` or `/v1/chat/completions` request that names no provider goes there, whatever model the client asks for. That also takes the requests Claude Code makes to a Haiku model by itself, which a `--model` in Claude Code does not change.
 
 The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach one, and neither does another provider's prefix, even with a single backend saved.
 

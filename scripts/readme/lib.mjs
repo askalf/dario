@@ -1,4 +1,4 @@
-// Shared pieces for the README asset generators (hero, quickstart, tui).
+// Shared pieces for the README asset generators (hero, tui).
 //
 // Everything here exists so the SVGs are self-contained: GitHub serves README
 // images through its camo proxy inside an <img>, which loads no external

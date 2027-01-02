@@ -193,18 +193,17 @@ const THEME_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" s
 const installTerminal = () => `<div class="term solo" aria-label="Install and run">
   <div class="chrome"><i></i><i></i><i></i><span>terminal</span></div>
 <pre><span class="cmd"><span><span class="p">$</span> npm install -g @askalf/dario</span><button class="copy" type="button" data-copy="npm install -g @askalf/dario">copy</button></span>
-<span class="cmd"><span><span class="p">$</span> dario login        <span class="c"># your Claude plan: Pro, Max 5x or Max 20x</span></span><button class="copy" type="button" data-copy="dario login">copy</button></span>
-<span class="o">  Login successful.</span>
-<span class="cmd"><span><span class="p">$</span> dario proxy        <span class="c"># leave it running</span></span><button class="copy" type="button" data-copy="dario proxy">copy</button></span>
+<span class="cmd"><span><span class="p">$</span> dario login --no-proxy   <span class="c"># your Claude plan; or an API key, a local model: see the docs</span></span><button class="copy" type="button" data-copy="dario login --no-proxy">copy</button></span>
+<span class="cmd"><span><span class="p">$</span> dario proxy              <span class="c"># leave it running</span></span><button class="copy" type="button" data-copy="dario proxy">copy</button></span>
 <span class="o">  dario ${MIDDOT} http://localhost:3456</span>
-<span class="c">  Your Claude subscription is now an API.</span></pre>
+<span class="c">  Your Claude plan answers here.</span></pre>
 </div>`;
 
 const installSection = () => `<section>
   <div class="wrap">
     <div class="eyebrow">Before that</div>
-    <h2>Install dario, log in, leave it running</h2>
-    <p class="sub">Three commands, once. The proxy binds <code>127.0.0.1:3456</code> and holds your login; every tool on the machine shares it. Add a ChatGPT plan with <code>dario add altman</code> and the two fail over to each other.</p>
+    <h2>Install dario, add what you have, leave it running</h2>
+    <p class="sub">Three commands, once. The proxy listens on <code>127.0.0.1:3456</code> and every tool on the machine shares it. A ChatGPT plan is <code>dario add altman</code>; an API key or your own server is <code>dario backend add</code>, asked for as <code>&lt;name&gt;:&lt;model&gt;</code>.</p>
     ${installTerminal()}
     <div class="facts">
       <span><b>0</b> runtime dependencies</span>

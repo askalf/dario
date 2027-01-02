@@ -7,7 +7,7 @@ art (`*.jpg`) is briefed, not generated; see the last section.
 
 | Script | Produces | Source of truth |
 |---|---|---|
-| `terminal.mjs` | `quickstart-{dark,light}.svg` | `quickstart.cast.json`. The proxy banner lines are copied from `src/proxy.ts`; the login lines from `src/cli.ts`. Typed commands and line-by-line output, looping. |
+| `hero.mjs` | `hero-{dark,light}.svg` | The lists at its top: the tools on the left and the backends on the right. A change to what dario routes is an edit there. |
 | `tui.mjs` | `tui-analytics-*.svg`, `tui-accounts-*.svg` | **The real TUI.** Drives `startTuiApp()` from `dist/` through a fake TTY against a fixture proxy (same technique as `tools/tui-audit`), then renders the ANSI frame to SVG. Fixture numbers are illustrative; the layout, colours and text are whatever `src/tui/` renders today. Needs `npm run build` first. |
 | `dashboard.mjs` | `dashboard-{dark,light}.png` | **The real dashboard.** Opens `dist/analytics-ui.html` from disk in headless Chrome (a fresh profile in a temp dir, 1440×1150), where the page runs on its own sample data because it decides by protocol; the theme is forced through the `data-theme` attribute the page's toggle sets. Needs `npm run build` and a Chrome (`DARIO_CHROME` when it is not in a usual place). Not part of `readme:assets`, which stays Chrome-free. |
 
@@ -43,12 +43,11 @@ fails it when the "~Nk lines" claim drifts from `src/`. Run both with
 
 ## Diagram art and the social preview
 
-`hero.jpg`, `failover.jpg`, `pool.jpg`, `drift.jpg`, `overage.jpg`,
-`trust.jpg` and `social.jpg` are the one kind of asset here that no script
-produces. Each was illustrated by ChatGPT's image model from a written brief
+`failover.jpg`, `pool.jpg`, `drift.jpg` and `overage.jpg` are the one kind of
+asset here that no script produces. Each was illustrated by ChatGPT's image model from a written brief
 that names every label in the picture, then JPEG-encoded at quality 95 to keep
-the README light. `social.jpg` is additionally scaled to 1280×640 for GitHub's
-1 MB social-preview cap and uploaded by hand at Settings → General → Social
-preview; there is no API for it. Every word in the art is a claim the README
+the README light. `social.jpg` is `hero-dark.svg` at its own size, 1280×640, as a JPEG: the link
+preview of the landing page, and GitHub's, which is uploaded by hand at Settings,
+General, Social preview, because there is no API for it. Every word in the art is a claim the README
 makes in text next to it, so when the routing story changes, re-brief the
 picture in the same pass that edits the prose.

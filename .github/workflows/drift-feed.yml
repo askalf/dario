@@ -65,7 +65,7 @@ jobs:
           cp -r site/. dist-feed/
           node scripts/site-tools.mjs --out dist-feed/tools --site "https://askalf.github.io/dario"
           mkdir -p dist-feed/art dist-feed/fonts
-          cp .github/readme/*.jpg .github/readme/*.png dist-feed/art/
+          cp .github/readme/hero-*.svg .github/readme/*.jpg .github/readme/*.png dist-feed/art/
           cp scripts/readme/fonts/*.woff2 dist-feed/fonts/
           touch dist-feed/.nojekyll
           # Last, so it lists every page the artifact holds.
