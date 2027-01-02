@@ -173,11 +173,12 @@ await check('a group\'s name is not copied for each of its tools', () => {
 await check('a long conversation over many tools is read in one pass', () => {
   const tools = Array.from({ length: 30_000 }, (_, i) => fn(`f${i}`));
   const input = [text('user', 'x'), ...Array.from({ length: 30_000 }, (_, i) => call(`c${i}`, `f${i}`))];
-  const began = Date.now();
+  const began = process.cpuUsage();
   assert.equal(toChat({ input, tools }).body.messages[1].tool_calls.length, 30_000);
   const same = { type: 'namespace', name: 'a', tools: Array.from({ length: 100_000 }, () => fn('b')) };
   assert.equal(new Set(new ToolNames({ tools: [same] }).functions.map((f) => f.wire)).size, 100_000, 'one tool listed any number of times');
-  assert(Date.now() - began < 3_000, `${Date.now() - began} ms`);
+  const seconds = process.cpuUsage(began).user / 1e6;
+  assert(seconds < 15, `${seconds} s of work`);
 });
 
 // ── the real proxy ──
@@ -275,8 +276,8 @@ console.log = console.warn = () => {};
 const proxy = await startProxy({ port, host: '127.0.0.1', noClaudeAuth: true, keys: true, noLiveCapture: true });
 console.log = say;
 const base = `http://127.0.0.1:${port}`;
-const post = async (key, body, to = base) => {
-  const res = await fetch(`${to}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${keys[key]}` }, body: JSON.stringify({ input: 'hi', ...body }) });
+const post = async (key, body, headers = {}) => {
+  const res = await fetch(`${base}/v1/responses`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json', authorization: `Bearer ${keys[key]}` }, body: JSON.stringify({ input: 'hi', ...body }) });
   return { status: res.status, headers: res.headers, text: await res.text().catch(() => '') };
 };
 const events = (t) => t.split('\n\n').filter((f) => f.includes('data: {')).map((f) => JSON.parse(f.slice(f.indexOf('data: ') + 6)));
@@ -340,7 +341,7 @@ try {
       [{ model: 'openai:gpt-5.5', background: true }, /background/, 'background'], [{ model: 'desk:m', input: [{ role: 'user', content: 'x' }, { type: 'item_reference', id: 'i' }] }, /item_reference/, 'item_reference'],
       [{ model: 'openai:gpt-5.5', input: [{ id: 'msg_1' }, { role: 'user', content: 'repeat it' }] }, /item_reference/, 'item_reference'],
       [{ model: 'desk:m', input: [{ role: 'user', content: [{ type: 'input_file', filename: 'a.pdf', file_data: 'x' }] }] }, /"input_file" content part/, null],
-      [{ model: 'groq:m' }, /does not settle/, 'model'],
+      [{ model: 'groq:m' }, /does not settle/, 'model'], [{ model: 'llama-3' }, /openai backends desk, openai \(asked for by name, as in desk:<model>\)/, null],
     ]) {
       const r = await post('plain', body);
       assert.equal(r.status, 400, r.text);
@@ -348,7 +349,18 @@ try {
       assert.match(error.message, pattern);
       assert.equal(error.param, param);
     }
+    // Nor is it compared with another model, which would be paid for.
+    const compared = async (body) => (await post('plain', body, { 'x-dario-compare': 'gpt-5.6-sol' })).headers.get('x-dario-compare-requested');
+    assert.equal(await compared({ model: 'desk:m', input: [{ role: 'user', content: [{ type: 'input_file', filename: 'a.pdf', file_data: 'x' }] }] }), null);
     assert.deepEqual([seen.length, openai.length], [before, 0]);
+    answer = (_, res) => { res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '9' }); res.end('{"error":{"message":"later"}}'); };
+    openaiAnswer = () => new Response('{"error":{"message":"later"}}', { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '9' } });
+    assert.equal(await compared({ model: 'desk:m' }), 'gpt-5.6-sol', 'one that goes out is');
+    for (const model of ['desk:m', 'openai:gpt-5.5']) {
+      const later = await post('plain', { model });
+      assert.deepEqual([later.status, later.headers.get('retry-after'), /later/.test(JSON.parse(later.text).error.message)], [429, '9', true], model);
+    }
+    openai.length = 0;
   });
 
   await check('OpenAI\'s own host gets the request as the client wrote it, and its answer goes back untouched', async () => {

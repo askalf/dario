@@ -106,13 +106,13 @@ wire_api = "responses"
 
 Codex reads the key from that variable: `export DARIO_API_KEY=dario`, or the key you set on the proxy.
 
-**On `api.openai.com`** (`openai:gpt-5.5`) the request goes out with the model's own name and the reply comes back as it is, so custom tools, hosted tools and reasoning with tools work. What is refused on every backend is listed below. Its image tool draws with a model of its own, so a [key held to a list of models](keys.md) gets the tool only when the list has that model, and one that names no model only when the list takes every model there; otherwise it is left out and named in `x-dario-fields-not-sent`.
+**On `api.openai.com`** (`openai:gpt-5.5`) the request goes out with the model's own name and the reply comes back as it is, so custom tools, hosted tools and reasoning with tools work. What is refused on every backend is listed below. Its image tool draws with a model of its own, so a [key held to a list of models](keys.md) gets the tool only when the list has that model as it would be asked for (`openai:gpt-image-1`), and one that names no model only when the list takes every model there; otherwise it is left out and named in `x-dario-fields-not-sent`.
 
 **On any other backend** dario translates to Chat Completions and back, by the rules of the section above:
 
-- **Refused with a `400` that names it:** a file, an image by id, an input item that is no message, function call or its output, a `tool_choice` that is no function, and tools of which none is a function.
+- **Refused with a `400` that names it:** a file, an image by id, a call to a tool that is no function, a `tool_choice` that names one, and tools of which none is a function.
 - **Left out and named in `x-dario-fields-not-sent`:** hosted and custom tools beside functions, the description of a tool group, `store`, `include`, `prompt_cache_key`, `text.verbosity` and other settings Chat Completions has no field for. Codex works without them: for a model it does not know it edits files through its shell tool.
-- **Changed on the way:** sealed reasoning from earlier turns stays behind, and a `developer` message after the start goes into the user turn. `reasoning.effort` goes as `reasoning_effort`. Codex's grouped tools (sub-agents, goals) go under their own names and come back in their groups.
+- **Changed on the way:** sealed reasoning from earlier turns stays behind, and a `developer` message after the start goes into the user turn. `reasoning.effort` goes as `reasoning_effort`, and the tokens of the reasoning come back within the output's and not apart. Codex's grouped tools (sub-agents, goals) go under their own names and come back in their groups.
 
 On every backend, `previous_response_id`, `conversation`, a stored `prompt`, an input item that is only a reference to a stored one (`item_reference`), and `background: true` are refused: dario keeps no state, so send the full input, as Codex does. What a request to `api.openai.com` names by OpenAI's own id still works there: a file, a container, a vector store, an item sent back with its id. Every key that reaches that backend uses the one OpenAI account, so such an id works from all of them.
 

@@ -116,7 +116,7 @@ export interface InboundTranslation {
   /**
    * Request features the Messages shape has no honest answer for — the
    * route that serves the request decides what to do: the codex passthrough
-   * forwards the original body and never sees this; the Claude pool answers
+   * and an API-key backend go by the original body and never see this; the Claude pool answers
    * a 400 naming the field rather than silently ignoring it.
    */
   unsupported: string[];

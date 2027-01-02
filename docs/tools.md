@@ -3,7 +3,7 @@
 Two base URLs, one key. Anthropic-shaped clients talk to `http://localhost:3456`; OpenAI-shaped clients — chat/completions and, since 6.3, the Responses API — talk to `http://localhost:3456/v1`. The key is `dario` (any value works until you set `DARIO_API_KEY`, which then has to match).
 
 <details>
-<summary><strong>Codex CLI</strong>: OpenAI's agent, on your Claude plan or any backend</summary>
+<summary><strong>Codex CLI</strong>: OpenAI's agent, on your Claude plan or an API-key backend</summary>
 
 ```toml
 # ~/.codex/config.toml

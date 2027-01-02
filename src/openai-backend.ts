@@ -306,13 +306,14 @@ export async function forwardToOpenAI(
       'Access-Control-Allow-Origin': corsOrigin,
       ...securityHeaders,
     };
-    // Forward rate-limit + request-id headers from the upstream
+    // Forward the upstream's rate-limit and request-id headers, and when to come back.
     for (const [key, value] of upstream.headers.entries()) {
       if (
         key.startsWith('x-ratelimit') ||
         key.startsWith('openai-') ||
         key === 'request-id' ||
-        key === 'x-request-id'
+        key === 'x-request-id' ||
+        key === 'retry-after'
       ) {
         respHeaders[key] = value;
       }
