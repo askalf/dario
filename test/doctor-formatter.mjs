@@ -249,6 +249,16 @@ header('failoverReadiness — every branch, including the ones this host cannot 
     rc(['gpt-5.6-sol'], 1, [], true).detail.includes('no chain entry names credits:<model>'));
   check('an unarmed chain mentions a set key the same way',
     rc([], 0, [], true).detail.includes('no chain entry names credits:<model>'));
+  const capped = (chain, creditsCap, codexAccounts = 0) => failoverReadiness({ chain, codexAccounts, backends: [], creditsKey: true, creditsCap });
+  check('a daily cap is named wherever the armed rung is', [[['credits:claude-sonnet-5'], 0], [['gpt-5.6-sol', 'credits:claude-sonnet-5'], 0], [['gpt-5.6-sol', 'credits:claude-sonnet-5'], 1]]
+    .every(([chain, codex]) => capped(chain, 20, codex).detail.includes('at most 20 requests a UTC day')));
+  const tiers = ['default:gpt-5.6-sol', 'opus:credits:claude-opus-5'];
+  check('a tier map\'s credits entry is found behind its tier name, with the cap and with the reason it is off',
+    capped(tiers, 20, 1).detail.includes('API credits as claude-opus-5') && capped(tiers, 20, 1).detail.includes('at most 20 requests')
+    && capped(tiers, 0, 1).detail.includes('DARIO_CREDITS_DAILY_CAP is not') && !capped(tiers, 20, 1).detail.includes('no chain entry names'));
+  check('a cap of 0 makes the rung inert, and the cap is the reason given',
+    capped(['credits:claude-sonnet-5'], 0).status === 'warn' && capped(['credits:claude-sonnet-5'], 0).detail.includes('INERT: DARIO_CREDITS_DAILY_CAP is not')
+    && capped(['gpt-5.6-sol', 'credits:claude-sonnet-5'], 0, 1).detail.includes('DARIO_CREDITS_DAILY_CAP is not'));
   check('no entry and no key: nothing about credits at all',
     !rc(['gpt-5.6-sol'], 1, [], false).detail.includes('credits'));
 }

@@ -3093,6 +3093,10 @@ export const FULL_HELP = `
                              and the dashboard file it under credits, the
                              ledger counts it as metered. Without the key
                              the entry is inert and dario doctor says so.
+                             DARIO_CREDITS_DAILY_CAP=<n> lets at most n
+                             requests a UTC day go to that key (requests,
+                             not dollars; a retry of one is not counted
+                             again). Without it there is no cap.
     --family-fallback=<family=model,...>
                              When every pool seat is parked for a model
                              family, serve its requests as <model> on the

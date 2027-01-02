@@ -11,10 +11,17 @@
  * `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-reserve` (dario#1272);
  * `gpt-5.4-mini`, the previous example here, is no longer on that list.
  */
+const TIER_ENTRY = /^(haiku|sonnet|opus|default):/i;
+
+/** The chain's entries without their tier names when it is a tier map, else as they are. */
+export function withoutTierNames(chain: readonly string[]): string[] {
+  return chain.every((entry) => TIER_ENTRY.test(entry)) ? chain.map((entry) => entry.slice(entry.indexOf(':') + 1).trim()) : [...chain];
+}
+
 export function selectPoolFallbackModels(spec: string | undefined, requestedModel: string): string[] {
   const entries = (spec ?? '').trim().split(',').map((entry) => entry.trim()).filter(Boolean);
   if (entries.length === 0) return [];
-  const mapped = entries.every((entry) => /^(haiku|sonnet|opus|default):/i.test(entry));
+  const mapped = entries.every((entry) => TIER_ENTRY.test(entry));
   if (!mapped) return entries;
 
   const tiers = new Map<string, string>();
