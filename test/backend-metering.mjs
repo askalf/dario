@@ -223,6 +223,10 @@ await check('what a request used is what its backend says, and unknown when it d
   const running = [text({ prompt_tokens: 7, completion_tokens: 40 }), text({ prompt_tokens: 7, completion_tokens: 80 })];
   assert.deepEqual(read(...running), [7, 80]);
   assert.equal(read(...running, text()), null);
+  assert.equal(read(...running, { choices: [{ message: { role: 'assistant', content: 'more' } }] }), null, 'nor when it came as a message');
+  const unread = new ReplyMeter(false);
+  unread.events(Buffer.from(`data: ${JSON.stringify(running[1])}\n\ndata: {"choices":[{"delta":{"content":"mo\n\n${DONE}`));
+  assert.equal(unread.used(), null, 'nor when something came that does not read');
   for (const nothing of [{ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } }, { prompt_tokens: null, completion_tokens: '', completion_tokens_details: [] }, {}, null]) {
     assert.deepEqual(read(text(), end(whole), end(nothing)), [7, 90], `a report is not undone by ${JSON.stringify(nothing)}`);
   }
@@ -529,6 +533,7 @@ await serve('cut', (body, res) => { sse(res); res.write(going); setTimeout(() =>
 const noGood = {
   closed: (res) => { sse(res); res.end(going); },
   blank: (res) => { sse(res); res.end(going.replace('"delta"', '"finish_reason":"","delta"')); },
+  unread: (res) => { sse(res); res.end(`${going}data: {"choices":[\n\n${USAGE}${DONE}`); },
   failed: (res) => { sse(res); res.end(`${going}data: {"error":{"message":"no"}}\n\n${USAGE}${DONE}`); },
   error: (res) => { sse(res); res.end(`${going}data: {"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}\n\n${USAGE}${DONE}`); },
   json: (res) => json(res, 200, { error: { message: 'no' }, usage: reply.usage }),

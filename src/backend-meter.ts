@@ -141,7 +141,9 @@ export function askForUsage(sent: Obj, body: Buffer): Buffer | null {
 
 /** Whether a choice of a stream brings more of the answer: anything but its role, empty fields and its end. */
 function saysMore(choice: Obj): boolean {
-  return isObj(choice.delta) && Object.entries(choice.delta).some(([field, v]) => field !== 'role' && v != null && v !== '' && !(Array.isArray(v) && v.length === 0));
+  // Some servers send a whole message in place of a piece.
+  const part = isObj(choice.message) ? choice.message : choice.delta;
+  return isObj(part) && Object.entries(part).some(([field, v]) => field !== 'role' && v != null && v !== '' && !(Array.isArray(v) && v.length === 0));
 }
 
 /** Whether a `usage` block says anything. Some servers send zeros or null until they know. */
@@ -180,7 +182,7 @@ export class ReplyMeter {
   private readonly finished = new Set<unknown>();
   /** The reply came to its end. */
   private ended = false;
-  /** The backend said that it failed, in a reply that began as a good one. */
+  /** The backend said that it failed, in a reply that began as a good one, or sent what does not read. */
   private failed = false;
   private readonly framing = new EventStream();
   /** The start of the event that is coming in went on already. */
@@ -315,7 +317,11 @@ export class ReplyMeter {
     try {
       const chunk: unknown = JSON.parse(data);
       return { raw, data, chunk, usageOnly: this.see(chunk) };
-    } catch { return unread; }
+    } catch {
+      // Nobody knows what was in it.
+      this.failed = true;
+      return unread;
+    }
   }
 }
 
