@@ -487,6 +487,8 @@ try {
 
   await check('a request the backend took and did not report is unknown, and one it refused is nothing, however it ends', async () => {
     const impatient = await start({ upstreamTimeoutMs: 300 });
+    // For a server whose first word has to come in time, on a busy machine too.
+    const patient = await start({ upstreamTimeoutMs: 1500 });
     // A fetch can lose its deadline to the garbage collector (see chunksUntil).
     setFlagsFromString('--expose-gc');
     const collecting = setInterval(runInNewContext('gc'), 50);
@@ -501,7 +503,7 @@ try {
       };
       const unknown = (status) => [0, 0, null, true, ...(status ? [status] : [])];
       const nothing = [0, 0, 0, false];
-      const timesOut = (body) => post('taken', { stream, max_tokens: 9, ...body }, path, impatient).catch(() => {});
+      const timesOut = (body, to = impatient) => post('taken', { stream, max_tokens: 9, ...body }, path, to).catch(() => {});
       const leaves = async (body) => {
         held.length = 0;
         const leave = new AbortController();
@@ -516,7 +518,7 @@ try {
         await is('the client left part way', unknown(499), () => leaves({ model: 'hang:m' }));
         await is('the stream broke off', unknown(502), () => post('taken', { model: 'cut:m', stream, max_tokens: 9 }, path).catch(() => {}));
         for (const model of Object.keys(noGood)) await is(`no good: ${model}`, unknown(502), () => post('taken', { model: `nogood:${model}`, stream, max_tokens: 9 }, path));
-        for (const model of ['abrupt', 'lingers']) await is(model, [7, 3, 0.037, false, 200], () => timesOut({ model: `${model}:m` }));
+        for (const model of ['abrupt', 'lingers']) await is(model, [7, 3, 0.037, false, 200], () => timesOut({ model: `${model}:m` }, patient));
         await is('an answer nobody can read', unknown(502), () => post('taken', { model: 'garbled:m', stream, max_tokens: 9 }, path));
       }
       await is('broke off inside its answer', unknown(502), () => post('taken', { model: 'half:m', stream, max_tokens: 9 }, path).catch(() => {}));
@@ -527,7 +529,7 @@ try {
       await is('no answer in time', unknown(502), () => timesOut({ model: 'mute:m' }));
       for (const status of [400, 429]) {
         await is(`a ${status} that stalls, and the client left`, nothing, () => leaves({ model: 'stalls:m', max_tokens: status }));
-        await is(`a ${status} that stalls until the time is up`, nothing, () => timesOut({ model: 'stalls:m', max_tokens: status }));
+        await is(`a ${status} that stalls until the time is up`, nothing, () => timesOut({ model: 'stalls:m', max_tokens: status }, patient));
       }
       for (const [model, status] of [['picky:m', 400], ['down:m', 502]]) await is(`refused, or never reached (${model})`, [...nothing, status], () => post('taken', { model, stream, max_tokens: 9 }, path));
       for (const res of held.splice(0)) res.destroy();

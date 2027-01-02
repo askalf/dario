@@ -341,7 +341,6 @@ export async function forwardToOpenAI(
 
   // The route that meters has parsed this body to pick the backend.
   const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
-  const withUsage = askForUsage(sent, body);
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
@@ -351,6 +350,7 @@ export async function forwardToOpenAI(
     if (verbose) {
       console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
+    const withUsage = askForUsage(sent, body);
     const { upstream, asked } = await sendAskingForUsage(target, String(sent.model), withUsage !== null, abort.signal, (ask) => meter.send(abort.signal, () => fetch(target, {
       method: 'POST',
       headers,

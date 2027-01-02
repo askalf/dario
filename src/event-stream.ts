@@ -21,33 +21,46 @@ const eventOf = (raw: Buffer, first: boolean): StreamEvent => ({
 });
 
 export class EventStream {
-  private held: Buffer = Buffer.alloc(0);
+  private held: Buffer[] = [];
   private first = true;
+  /** How much has come in of an event that is not complete. */
+  heldBytes = 0;
+  /** The last three bytes held: the most of an event's end that can have come in without being one. */
+  private tail: Buffer = Buffer.alloc(0);
 
   /** Takes in bytes and returns the events that are complete with them. */
   push(bytes: Uint8Array): StreamEvent[] {
-    this.held = Buffer.concat([this.held, bytes]);
+    const seam = Buffer.concat([this.tail, bytes]);
+    this.held.push(Buffer.from(bytes));
+    this.heldBytes += bytes.length;
+    this.tail = seam.subarray(-3);
+    // An event of many megabytes, a picture say, comes in thousands of pieces: only the new one is looked through.
+    if (seam.toString('latin1').search(EVENT_END) < 0) return [];
+    const all = Buffer.concat(this.held);
     const events: StreamEvent[] = [];
     let from = 0;
     // A character a byte, so a place in the text is a place in the bytes.
-    for (const end of this.held.toString('latin1').matchAll(EVENT_END)) {
+    for (const end of all.toString('latin1').matchAll(EVENT_END)) {
       const to = end.index + end[0].length;
-      events.push(eventOf(this.held.subarray(from, to), this.first));
+      events.push(eventOf(all.subarray(from, to), this.first));
       this.first = false;
       from = to;
     }
-    this.held = this.held.subarray(from);
+    this.hold(all.subarray(from));
     return events;
   }
 
-  /** How much has come in of an event that is not complete. */
-  get heldBytes(): number { return this.held.length; }
-
   /** Hands over what is held as it is: the stream is over, or the event too long to wait for. */
   take(): StreamEvent {
-    const last = eventOf(this.held, this.first);
+    const last = eventOf(Buffer.concat(this.held), this.first);
     this.first = false;
-    this.held = Buffer.alloc(0);
+    this.hold(Buffer.alloc(0));
     return last;
+  }
+
+  private hold(rest: Buffer): void {
+    this.held = [rest];
+    this.heldBytes = rest.length;
+    this.tail = rest.subarray(-3);
   }
 }
