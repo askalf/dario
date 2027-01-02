@@ -345,6 +345,7 @@ export async function forwardToOpenAI(
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
+  let good = 0;
 
   try {
     if (verbose) {
@@ -360,6 +361,7 @@ export async function forwardToOpenAI(
     })));
     ttfbMs = Date.now() - startedAt;
     meter.hideUsage = asked;
+    if (upstream.ok) good = upstream.status;
 
     const respHeaders: Record<string, string> = {
       'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
@@ -397,7 +399,7 @@ export async function forwardToOpenAI(
         if (rest.length > 0) res.write(rest);
       }
     }
-    status = upstream.status;
+    if (!upstream.ok) status = upstream.status;
     res.end();
   } catch (err) {
     timeout.clear();
@@ -423,6 +425,6 @@ export async function forwardToOpenAI(
   } finally {
     timeout.clear();
     res.removeListener('close', onClientClose);
-    onDone?.(outcomeOf(backend, sent, meter, abort.signal.aborted, { status: clientGone ? 499 : status, ttfbMs, ms: Date.now() - startedAt }));
+    onDone?.(outcomeOf(backend, sent, meter, abort.signal.aborted, { status: clientGone ? 499 : meter.whole ? good : status, ttfbMs, ms: Date.now() - startedAt }));
   }
 }

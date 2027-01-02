@@ -45,8 +45,10 @@ for them.
 
 ## What counts
 
-Only responses with a 2xx status. A 429 carries no tokens and a 5xx bills
-nothing.
+Responses with a 2xx status, and an answer that began and did not reach its end,
+because the client left or it broke off. A request to an API-key backend counts
+too when dario gave up on it, since the backend may bill for it. A 429 carries no
+tokens and a 5xx bills nothing.
 
 Two columns per row:
 

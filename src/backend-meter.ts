@@ -128,7 +128,8 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
 /**
  * The body of a streamed request with the field that asks for its usage, or null for one that asks
  * already or does not stream. Without it OpenAI, and the servers that copy it, end a stream with no
- * count. `sent` is the body as JSON, which goes out as the client wrote it, with the field at its end.
+ * count. `sent` is the body as JSON. It goes out as the client wrote it, with the field at its end,
+ * unless the client has options of its own there.
  */
 export function askForUsage(sent: Obj, body: Buffer): Buffer | null {
   if (sent.stream !== true) return null;
@@ -172,8 +173,10 @@ export class ReplyMeter {
   private usage: ChatUsage | null = null;
   /** A choice said why it stopped. */
   private finished = false;
-  /** The reply came to its end: until then a server that reports as it goes has reported a part. */
+  /** The reply came to its end. */
   private ended = false;
+  /** The backend said that it failed, in a reply that began as a good one. */
+  private failed = false;
   private readonly framing = new EventStream();
   /** The start of the event that is coming in went on already. */
   private torn = false;
@@ -213,7 +216,9 @@ export class ReplyMeter {
   see(chunk: unknown): boolean {
     if (!isObj(chunk)) return false;
     this.report(chunk.usage);
-    if (Array.isArray(chunk.choices) && chunk.choices.some((choice) => isObj(choice) && choice.finish_reason != null)) this.finished = true;
+    const reasons = Array.isArray(chunk.choices) ? chunk.choices.filter(isObj).map((choice) => choice.finish_reason) : [];
+    if (reasons.some((reason) => reason != null)) this.finished = true;
+    if (chunk.error != null || reasons.includes('error')) this.failed = true;
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }
 
@@ -256,14 +261,22 @@ export class ReplyMeter {
     const text = new TextDecoder().decode(Buffer.concat(this.parts.splice(0)));
     const chunk: unknown = JSON.parse(text);
     this.see(chunk);
-    this.ended = true;
+    this.ended = isObj(chunk);
     return chunk;
   }
 
-  /** What the request used, or null when the backend did not say, or had not come to the end of its reply. */
+  /** Whether the reply came to its end and was no error. */
+  get whole(): boolean {
+    if (this.parts.length > 0) try { this.reply(); } catch { /* cut off, or no JSON */ }
+    return this.ended && !this.failed;
+  }
+
+  /**
+   * What the request used, or null when the backend did not say. That is known of a whole reply only:
+   * before its end a server that reports as it goes has reported a part.
+   */
   used(): ChatUsage | null {
-    if (this.parts.length > 0) try { this.reply(); } catch { /* not a whole reply */ }
-    return this.ended ? this.usage : null;
+    return this.whole ? this.usage : null;
   }
 
   private seeEvent(event: StreamEvent): SeenEvent {

@@ -204,6 +204,9 @@ await check('what a request used is what its backend says, and unknown when it d
   assert.equal(meterOf(going, '').used(), null, 'the client left, or the stream broke');
   const closed = (chunks) => { const m = meterOf(chunks, ''); m.lastEvent(); return m.used()?.outputTokens ?? null; };
   assert.deepEqual([closed(going), closed([...going, last]), meterOf([...going, last], '').used()], [null, 90, null]);
+  // And a reply that ended in an error is none, whatever it reported.
+  for (const bad of [{ error: { message: 'no' } }, { error: 'no' }, { choices: [{ delta: {}, finish_reason: 'error' }] }]) assert.equal(read(text(), bad, end(whole)), null, JSON.stringify(bad));
+  assert.deepEqual(read({ error: null, ...text() }, end(whole)), [7, 90]);
   const odd = new ReplyMeter(false);
   for (const part of ['not json ', 'at all!']) odd.part(Buffer.from(part));
   assert.throws(() => odd.reply());
@@ -391,6 +394,18 @@ await serve('shout', (body, res) => { res.writeHead(200, { 'content-type': 'Text
 // These two report as they go, and do not come to the end.
 const going = `data: {"choices":[{"index":0,"delta":{"content":"some"}}],"usage":{"prompt_tokens":7,"completion_tokens":1,"total_tokens":8}}\n\n`;
 await serve('cut', (body, res) => { sse(res); res.write(going); setTimeout(() => res.destroy(), 30); }, PRICE);
+// Replies that are no good, under a status that says they are.
+const noGood = {
+  closed: (res) => { sse(res); res.end(going); },
+  failed: (res) => { sse(res); res.end(`${going}data: {"error":{"message":"no"}}\n\n${USAGE}${DONE}`); },
+  error: (res) => { sse(res); res.end(`${going}data: {"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}\n\n${USAGE}${DONE}`); },
+  json: (res) => json(res, 200, { error: { message: 'no' }, usage: reply.usage }),
+  text: (res) => json(res, 200, 'no'),
+};
+await serve('nogood', (body, res) => noGood[body.model](res), PRICE);
+// All is said, and the connection breaks, or stays.
+await serve('abrupt', (body, res) => { sse(res); res.write([...TEXT, USAGE, DONE].join('')); setTimeout(() => res.destroy(), 30); }, PRICE);
+await serve('lingers', (body, res) => { sse(res); res.write([...TEXT, USAGE, DONE].join('')); held.push(res); }, PRICE);
 await serve('hang', (body, res) => { sse(res); res.write(going); held.push(res); }, PRICE);
 
 const file = { version: 1, keys: [] };
@@ -500,7 +515,9 @@ try {
         await is('no usage in the stream', unknown(200), () => post('taken', { model: 'silent:m', stream, max_tokens: 9 }, path));
         await is('the client left part way', unknown(499), () => leaves({ model: 'hang:m' }));
         await is('the stream broke off', unknown(502), () => post('taken', { model: 'cut:m', stream, max_tokens: 9 }, path).catch(() => {}));
-        await is('an answer nobody can read', unknown(), () => post('taken', { model: 'garbled:m', stream, max_tokens: 9 }, path));
+        for (const model of Object.keys(noGood)) await is(`no good: ${model}`, unknown(502), () => post('taken', { model: `nogood:${model}`, stream, max_tokens: 9 }, path));
+        for (const model of ['abrupt', 'lingers']) await is(model, [7, 3, 0.037, false, 200], () => timesOut({ model: `${model}:m` }));
+        await is('an answer nobody can read', unknown(502), () => post('taken', { model: 'garbled:m', stream, max_tokens: 9 }, path));
       }
       await is('broke off inside its answer', unknown(502), () => post('taken', { model: 'half:m', stream, max_tokens: 9 }, path).catch(() => {}));
       await is('the client left before any answer', unknown(499), () => leaves({ model: 'mute:m' }));
@@ -512,7 +529,7 @@ try {
         await is(`a ${status} that stalls, and the client left`, nothing, () => leaves({ model: 'stalls:m', max_tokens: status }));
         await is(`a ${status} that stalls until the time is up`, nothing, () => timesOut({ model: 'stalls:m', max_tokens: status }));
       }
-      for (const model of ['picky:m', 'down:m']) await is(`refused, or never reached (${model})`, nothing, () => post('taken', { model, stream, max_tokens: 9 }, path));
+      for (const [model, status] of [['picky:m', 400], ['down:m', 502]]) await is(`refused, or never reached (${model})`, [...nothing, status], () => post('taken', { model, stream, max_tokens: 9 }, path));
       for (const res of held.splice(0)) res.destroy();
     }
     clearInterval(collecting);
