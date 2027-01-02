@@ -58,13 +58,17 @@ export function toolAnswer(id: string, texts: string[], images: Obj[], before = 
   ];
 }
 
-/** A user turn: its tool results, each answering the call it names, and the rest as user messages. */
+/**
+ * A user turn: its tool results first, each a `tool` message answering the call it names, then the
+ * rest as one user message, with the images its tools returned.
+ */
 function userMessages(content: unknown): Obj[] {
   if (typeof content === 'string') return [{ role: 'user', content }];
-  const turns: Obj[] = [];
+  const results: Obj[] = [];
+  const parts: Obj[] = [];
   for (const block of list(content)) {
-    if (block.type === 'text') turns.push({ role: 'user', content: [{ type: 'text', text: str(block.text) }] });
-    else if (block.type === 'image') turns.push({ role: 'user', content: [imagePart(block)] });
+    if (block.type === 'text') parts.push({ type: 'text', text: str(block.text) });
+    else if (block.type === 'image') parts.push(imagePart(block));
     else if (block.type === 'tool_result') {
       const texts: string[] = typeof block.content === 'string' ? [block.content] : [];
       const images: Obj[] = [];
@@ -73,10 +77,12 @@ function userMessages(content: unknown): Obj[] {
         else if (inner.type === 'image') images.push(imagePart(inner));
         else throw unsendable(inner.type);
       }
-      for (const turn of toolAnswer(str(block.tool_use_id), texts, images, block.is_error === true ? 'Error: ' : '')) turns.push(turn);
+      const [answer, shown] = toolAnswer(str(block.tool_use_id), texts, images, block.is_error === true ? 'Error: ' : '');
+      results.push(answer!);
+      for (const part of list(shown?.content)) parts.push(part);
     } else throw unsendable(block.type);
   }
-  return turns;
+  return parts.length > 0 ? [...results, { role: 'user', content: chatContent(parts) }] : results;
 }
 
 /** An assistant turn. Its thinking stays behind: it is signed for Claude and means nothing elsewhere. */
