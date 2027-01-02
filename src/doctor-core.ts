@@ -15,7 +15,8 @@ import { grantAge, grantThresholds, worstGrantLevel, describeGrantAge, type Gran
 import { maskEmail } from './pool.js';
 import type { RateLimitSnapshot } from './pool.js';
 import { BAKED_BASE_MODELS, dropSuspendedModels, resolveFamilyBase } from './model-catalog.js';
-import { creditsEntries, withoutCreditsEntries, creditsCapNote, creditsDailyCap, creditsInertReason } from './credits-rung.js';
+import { creditsCapNote, creditsDailyCap, creditsEntries, creditsInertReason, isCreditsEntry } from './credits-rung.js';
+import { withoutTierNames } from './pool-fallback-tier.js';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -189,8 +190,10 @@ export function failoverReadiness(input: {
   // The subscription and openai-compat rungs read the chain without its
   // credits entries; the credits rung is reported on the end of whichever
   // verdict those earn.
-  const plain = withoutCreditsEntries(chain);
-  const credits = creditsEntries(chain);
+  // Without tier names, so that a tier map's `opus:credits:<model>` is a credits entry here too.
+  const bare = withoutTierNames(chain);
+  const plain = chain.filter((_, i) => !isCreditsEntry(bare[i]!));
+  const credits = creditsEntries(bare);
   const inert = creditsInertReason(creditsKey, input.creditsCap ?? null);
   const capNote = creditsCapNote(input.creditsCap ?? null);
   const creditsArmed = credits.length > 0 && inert === null;

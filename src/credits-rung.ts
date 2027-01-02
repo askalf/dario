@@ -33,9 +33,10 @@
  * chain's own left-to-right order decides.
  *
  * DARIO_CREDITS_DAILY_CAP bounds it: the most requests a UTC day may send on
- * the key. It counts requests, not dollars, in memory and from 0 after each
- * start, so the spending limit on the Console account is the hard stop. Once
- * the cap is spent the rung is passed over as if the chain did not name it.
+ * the key (creditsPlaces below). It counts requests, not dollars, in memory and
+ * from 0 after each start, so the spending limit on the Console account is the
+ * hard stop. Once the cap is spent the rung is passed over as if the chain did
+ * not name it.
  */
 
 import { resolveClaudeTarget, type ClaudeTarget, type ModelResolver, type ModelAllows } from './claude-model.js';
@@ -153,26 +154,49 @@ export function creditsHeaders(
 }
 
 /**
- * DARIO_CREDITS_DAILY_CAP: null when unset (no cap), else a whole number up to
- * 9999999. 0 and anything that is no such number are 0, which turns the rung
- * off: a mistyped cap must not mean no cap.
+ * DARIO_CREDITS_DAILY_CAP: null when the variable is not there (no cap), else a
+ * whole number up to 9999999. 0 and anything that is no such number, an empty
+ * value too, are 0, which turns the rung off: a cap that got lost on the way
+ * must not mean no cap.
  */
 export function creditsDailyCap(env: NodeJS.ProcessEnv = process.env): number | null {
-  const raw = (env.DARIO_CREDITS_DAILY_CAP ?? '').trim();
-  if (raw === '') return null;
+  const raw = env.DARIO_CREDITS_DAILY_CAP?.trim();
+  if (raw === undefined) return null;
   return /^[0-9]{1,7}$/.test(raw) ? Number(raw) : 0;
 }
 
-/** Today's requests on the key: `spent` looks, `take` counts one and returns how many that makes. */
-export function creditsCounter(cap: number | null, now: () => number = Date.now): { spent: () => boolean; take: () => number } {
+export interface CreditsPlaces {
+  /** Today's requests, sent or holding a place, make the cap. */
+  spent(): boolean;
+  /** Keeps a place for this request; true when it has one. */
+  hold(request: object): boolean;
+  /** The request goes to the key now: its number today, or null when it held no place (a retry of one sent, or no cap). */
+  send(request: object): number | null;
+  /** Gives back a place that was not used. */
+  release(request: object): void;
+}
+
+/**
+ * The cap's places. A request holds one from the moment it turns to the key, so
+ * that a rung promised to it cannot be taken by another, and is counted when it
+ * is sent, on the UTC day it is sent.
+ */
+export function creditsPlaces(cap: number | null, now: () => number = Date.now): CreditsPlaces {
+  const held = new Set<object>();
   let day = '';
-  let used = 0;
+  let sent = 0;
   const today = (): number => {
     const d = new Date(now()).toISOString().slice(0, 10);
-    if (d !== day) { day = d; used = 0; }
-    return used;
+    if (d > day) { day = d; sent = 0; }   // forward only: a clock set back does not reopen a day
+    return sent;
   };
-  return { spent: () => cap !== null && today() >= cap, take: () => (used = today() + 1) };
+  const spent = (): boolean => cap !== null && today() + held.size >= cap;
+  return {
+    spent,
+    hold: (request) => cap === null || held.has(request) || (!spent() && held.add(request).size > 0),
+    send: (request) => held.delete(request) ? (sent = today() + 1) : null,
+    release: (request) => { held.delete(request); },
+  };
 }
 
 /** Why a credits entry in the chain is inert, or null when it is armed. */

@@ -82,9 +82,9 @@ import { codexUsageView, codexUsageFor, resolveCodexUsagePollMs } from './codex-
 import { buildUsageReport } from './usage-report.js';
 import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
-import { selectPoolFallbackModels } from './pool-fallback-tier.js';
+import { selectPoolFallbackModels, withoutTierNames } from './pool-fallback-tier.js';
 import { OncePerKey, describeThinkingDrops, historyCarriesThinking, seatMoveNote, thinkingDropLogFields, thinkingDropsFrom, thinkingDropsKey, type ThinkingDrops } from './thinking-binding.js';
-import { ACCOUNT_KEY_CREDITS, creditsBeforePlain, creditsCounter, creditsDailyCap, creditsEntries, creditsEntryModel, creditsFallbackMarker, creditsHeaders, describeCreditsRung, pickCreditsTarget, withoutCreditsEntries } from './credits-rung.js';
+import { ACCOUNT_KEY_CREDITS, creditsBeforePlain, creditsDailyCap, creditsEntries, creditsEntryModel, creditsFallbackMarker, creditsHeaders, creditsPlaces, describeCreditsRung, pickCreditsTarget, withoutCreditsEntries } from './credits-rung.js';
 import { DEFAULT_MAX_BODY_MB, resolveMaxBodyBytes } from './body-limit.js';
 import { parseFamilyFallback, familyFallbackModel, describeFamilyFallback, type FamilyFallbackMap } from './family-fallback.js';
 import { RequestQueue, QueueFullError, QueueTimeoutError, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_QUEUED, DEFAULT_QUEUE_TIMEOUT_MS, resolveMaxConcurrent } from './request-queue.js';
@@ -2177,11 +2177,16 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   const creditsCap = creditsDailyCap();
   // A cap of 0 turns the rung off, as no key does.
   const creditsApiKey = creditsCap === 0 ? '' : creditsKeySet;
-  const creditsToday = creditsCounter(creditsCap);
-  // True while today's cap is spent: the rung is passed over, and the response says so.
-  const creditsCapSpent = (res: ServerResponse): boolean => {
-    if (!creditsToday.spent()) return false;
-    res.setHeader('x-dario-credits-cap', 'spent');
+  const creditsToday = creditsPlaces(creditsCap);
+  // Whether the rung may serve this request under the cap: it then holds a place until it is sent or
+  // its response ends. If not, the rung is passed over, and the response says so. Counting tokens
+  // costs nothing, so such a request takes no place, but it too waits while the cap is spent.
+  const creditsAdmit = (res: ServerResponse, countTokens = false): boolean => {
+    if (res.destroyed) return false;
+    if (countTokens ? creditsToday.spent() : !creditsToday.hold(res)) {
+      res.setHeader('x-dario-credits-cap', 'spent');
+      return false;
+    }
     return true;
   };
   if (upstreamApiKey) console.error('[dario] upstream auth: per-token API key (x-api-key) — OAuth/Max + account pool bypassed');
@@ -2456,6 +2461,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       console.warn('[dario] --pool-fallback is set but there is nothing to fall back TO: add a Codex account (`dario codex add …`), an OpenAI-compat backend (`dario backend add …`), or a credits:<model> entry with DARIO_CREDITS_API_KEY set. Fallback is inert.');
     }
     if (creditsLine && !creditsArmed) console.warn(`[dario] --pool-fallback ${creditsLine}`);
+    // A tier map can name the credits for a tier that is not the one described above.
+    const tierLine = creditsLine === null ? describeCreditsRung(withoutTierNames((poolFallbackSpec ?? '').split(',').map((e) => e.trim()).filter(Boolean)), creditsKeySet.length > 0, creditsCap) : null;
+    if (tierLine) (creditsApiKey ? console.log : console.warn)(`[dario] --pool-fallback, for one tier of its map: ${tierLine}`);
   } else if (creditsApiKey) {
     console.warn('[dario] DARIO_CREDITS_API_KEY is set but no --pool-fallback entry names credits:<model>, so nothing spends it');
   }
@@ -3636,10 +3644,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // An armed credits rung is a next option on both wire shapes.
     // Under a key's allowlist a rung counts only when it holds an entry the key allows: otherwise this
     // seat would decline its own 429 for a rung that then sends nothing.
-    const hasNextOption = (!keyHasBudget && shape === 'openai' && apiKeyRung(fallbackModels, backends, allows) !== null)
-      || (creditsApiKey.length > 0 && (policy
+    // Asked when a seat has refused, not before: under a daily cap the credits rung is an option only
+    // with a place for this request, and another request can take the last one while this seat answers.
+    const nextOption = (): boolean => (!keyHasBudget && shape === 'openai' && apiKeyRung(fallbackModels, backends, allows) !== null)
+      || (creditsApiKey.length > 0 && !attempted.has('credits') && (policy
         ? pickCreditsTarget(fallbackModels, getCachedBases(), (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m), policy.credits) !== null
-        : creditsEntries(fallbackModels).length > 0) && !creditsCapSpent(res));
+        : creditsEntries(fallbackModels).length > 0) && creditsAdmit(res));
 
     // The next seat that could serve one of these fallback models, excluding
     // everything already tried. `peek` is the cached read, so the scan costs no
@@ -3729,7 +3739,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       served = await forwardToCodex(
         req, res, fallbackBody, seat, corsOrigin,
         { ...SECURITY_HEADERS, 'x-dario-pool-fallback': fallbackModel },
-        upstreamTimeoutMs, verbose, shape, fetch, hasNextOption || peer !== null,
+        upstreamTimeoutMs, verbose, shape, fetch, () => peer !== null || nextOption(),
         // The row files under the model the seat served as; the substituted
         // one when the seat named none. The client's own model is the Claude
         // one, which this request never reached.
@@ -3755,7 +3765,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       if (served) break;
       seat = peer;
     }
-    if (!served && !hasNextOption && decline) return writeExhaustedCodexRetry(res, shape, decline);
+    if (!served && decline && !nextOption()) return writeExhaustedCodexRetry(res, shape, decline);
     if (served) {
       providerCooldowns.clear('codex');
     }
@@ -3844,6 +3854,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   };
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    // A place under the credits cap that was not used goes back when the response is over, however it ends.
+    if (creditsCap !== null) for (const end of ['finish', 'close']) res.once(end, () => creditsToday.release(res));
     // The request's first stamp (src/timing.ts): every split below is
     // measured from here, before any parsing, auth or queueing.
     const arrivedAt = Date.now();
@@ -6921,9 +6933,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m),
           fallbackPolicy?.credits,
         );
-        if (!target || creditsCapSpent(res)) return false;
-        // Counting tokens costs nothing, so it takes none of the cap.
-        const nth = isCountTokens ? 0 : creditsToday.take();
+        if (!target || !creditsAdmit(res, isCountTokens)) return false;
         attemptedProviders.add('credits');
         creditsRung = target;
         poolAccount = null;
@@ -6932,7 +6942,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         requestFamily = modelFamily(target.model);
         if (target.effort) requestEffort = target.effort;
         res.setHeader('x-dario-pool-fallback', creditsFallbackMarker(target.model));
-        console.log(`[dario] #${requestCount} ${why} → API credits as ${target.model}${target.effort ? ` (effort: ${target.effort})` : ''} (x-api-key)${creditsCap === null || nth === 0 ? '' : `, ${nth} of ${creditsCap} today`}`);
+        console.log(`[dario] #${requestCount} ${why} → API credits as ${target.model}${target.effort ? ` (effort: ${target.effort})` : ''} (x-api-key)`);
         return true;
       };
 
@@ -7781,6 +7791,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         // At each send, on the body exactly as it goes up: after every rewrite above, as sent when the
         // transformation threw, and after a mid-flight switch to the credits rung rebuilt it.
         if (fallbackWireRefused(() => (finalBody ? wireModelOf(finalBody) : ''))) return;
+        // Counted here, past the pacing delay and every check. A client that left meanwhile holds no place any more.
+        if (creditsRung) {
+          const nth = creditsToday.send(res);
+          if (nth !== null) console.log(`[dario] #${requestCount} credits rung: request ${nth} of ${creditsCap} today`);
+        }
         fetchStartedAt ??= Date.now();
         upstream = await upstreamFetch(targetBase, {
           method: req.method ?? 'POST',

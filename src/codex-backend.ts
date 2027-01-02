@@ -2100,7 +2100,8 @@ async function forwardToCodexUntracked(
   verbose: boolean,
   shape: CodexRequestShape = 'openai',
   fetchImpl: typeof fetch = fetch,
-  deferOnUnavailable = false,
+  /** A function is asked when the seat has refused, and may then reserve what it promises. */
+  deferOnUnavailable: boolean | (() => boolean) = false,
   onDone?: (outcome: CodexForwardOutcome) => void,
   onDecline?: (info: CodexDecline) => void,
   /**
@@ -2122,6 +2123,7 @@ async function forwardToCodexUntracked(
   retryPeer?: CodexRetryPeer,
   protectRouteLogin = false,
 ): Promise<boolean> {
+  const mayDefer = (): boolean => typeof deferOnUnavailable === 'function' ? deferOnUnavailable() : deferOnUnavailable;
   void req;
   const isAnthropic = shape === 'anthropic';
   // Reported exactly once, on every exit that answered the client. Without
@@ -2376,7 +2378,7 @@ async function forwardToCodexUntracked(
           onDecline(codexDecline(upstream, creds.alias, (status) => report(status, null, clientWantsStream, model)));
         } catch { /* a reporting failure must never break a request */ }
       }
-      if (deferOnUnavailable && unavailable) {
+      if (unavailable && mayDefer()) {
         console.log(`[dario] codex account ${creds.alias} unavailable (${upstream.status}) — deferring to the next provider`);
         // A decline is the only exit that tells the caller nothing was served,
         // and until now it carried no WHY: a 429 and a 503 were the same false.
@@ -2571,7 +2573,7 @@ async function forwardToCodexUntracked(
     // even with an idle Claude pool beside it. The headersSent guard keeps the
     // contract intact: once a stream is in flight it is far too late to hand
     // the request to anyone else.
-    if (deferOnUnavailable && !res.headersSent) {
+    if (!res.headersSent && mayDefer()) {
       console.log(`[dario] codex account ${creds.alias} unreachable (${detail}) — deferring to the next provider`);
       // status 0: no HTTP status ever arrived. Reported so the caller can tell
       // an outage from a rate limit — an unreachable backend is not quota.
