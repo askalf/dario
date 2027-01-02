@@ -120,9 +120,7 @@ await check('a stream is asked for its usage once, and only a stream, and the re
   const text = '{ "model":"m", "stream":true, "seed":9007199254740993, "x":1.0, "messages":[{"content":"caf\\u00e9 }"}] ';
   assert.equal(ask(`${text}}\n `), text + field);
   assert.equal(JSON.parse(ask(`${text}}`)).messages[0].content, 'caf\u00e9 }');
-  assert.deepEqual(JSON.parse(ask('{"model":"m","stream":true,"stream_options":{"other":1,"include_usage":false}}')), { model: 'm', stream: true, stream_options: { other: 1, include_usage: true } });
-  assert.deepEqual(JSON.parse(ask('{"stream":true,"stream_options":null}')).stream_options, { include_usage: true });
-  assert.equal(ask('{"stream":true,"stream_options":{"include_usage":true}}'), null);
+  for (const own of ['{"include_usage":true}', '{"include_usage":false}', '{"other":1}', '{}', 'null']) assert.equal(ask(`{"stream":true,"stream_options":${own}}`), null, 'a client that says it itself is left alone');
   for (const other of ['{}', '{"stream":false}', '{"stream":"true"}', '{"stream":1}']) assert.equal(ask(other), null);
 });
 
@@ -184,8 +182,10 @@ await check('what a request used is what its backend says, and unknown when it d
   assert.deepEqual(read(text(), end(whole)), [7, 90]);
   assert.deepEqual(read(text({ prompt_tokens: 7, total_tokens: 97 })), [7, 90], 'an output that is in the total only');
   assert.deepEqual(read(text({ prompt_tokens: 7, completion_tokens: 0 })), [7, 0], 'a reply of nothing is a report too');
-  // Some servers report as they go: the counts grow, and the last one that holds any stands.
-  assert.deepEqual(read(text({ prompt_tokens: 7, completion_tokens: 40 }), text({ prompt_tokens: 7, completion_tokens: 80 }), text()), [7, 80]);
+  // Some servers report as they go: the last report stands, when no more of the answer came after it.
+  const running = [text({ prompt_tokens: 7, completion_tokens: 40 }), text({ prompt_tokens: 7, completion_tokens: 80 })];
+  assert.deepEqual(read(...running), [7, 80]);
+  assert.equal(read(...running, text()), null);
   for (const after of [{ prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 }, { prompt_tokens: 0, completion_tokens: 0 }, { completion_tokens: 900 }, { total_tokens: 9000 }, { prompt_tokens: null, completion_tokens: '1' }, null]) {
     assert.deepEqual(read(text(), end(whole), end(after)), [7, 90], `a whole report is not undone by ${JSON.stringify(after)}`);
   }
@@ -212,6 +212,70 @@ await check('what a request used is what its backend says, and unknown when it d
   assert.throws(() => odd.reply());
   odd.stream(Buffer.from('data: nor is this one\n\n: a note\n\ndata: [DONE]\n\n'));
   assert.equal(odd.used(), null);
+});
+
+await check('what is filed is all that the request used, or unknown, and never a part', () => {
+  let seed = 11;
+  const upTo = (n) => {   // mulberry32: the same streams in every run
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+  let [known, unknown] = [0, 0];
+  for (let i = 0; i < 40_000; i++) {
+    const n = [undefined, null, 1, 2, 3][upTo(5)];
+    // Now and then a choice more than was asked for, which begins first.
+    const more = upTo(8) === 0 ? 1 : 0;
+    const left = Array.from({ length: (n ?? 1) + more }, () => 1 + upTo(3));
+    const all = left.reduce((a, b) => a + b, 0);
+    const goes = upTo(2);           // a server that reports in most chunks, or none before the end
+    const chunks = [];
+    let last;                       // what came with the last of the answer
+    for (let out = 0; out < all;) {
+      const index = more && out === 0 ? left.length - 1 : upTo(left.length);
+      if (left[index] === 0) continue;
+      left[index]--;
+      out++;
+      const usage = goes && upTo(4) ? { prompt_tokens: 7, completion_tokens: out } : undefined;
+      last = usage;
+      const delta = [{ content: 'x' }, { role: 'assistant', content: 'x' }, { tool_calls: [{ index: 0, function: { arguments: '1' } }] }, { reasoning_content: 'x' }][upTo(4)];
+      const ends = left[index] === 0;
+      const together = upTo(2);
+      chunks.push({ choices: [{ index, delta, finish_reason: ends && together ? 'stop' : null }], usage });
+      if (ends && !together) chunks.push({ choices: [{ index, delta: [{}, { content: '' }, { role: 'assistant', content: null, tool_calls: [] }][upTo(3)], finish_reason: 'stop' }] });
+    }
+    const reported = upTo(3) > 0;
+    if (reported) chunks.push({ choices: [], usage: { prompt_tokens: 7, completion_tokens: all } });
+    const says = upTo(2) === 1;     // [DONE], or the connection just closes
+    const whole = upTo(2) === 1;
+    const sent = whole ? chunks : chunks.slice(0, upTo(chunks.length));
+    const m = new ReplyMeter(true, n);
+    for (const c of sent) m.events(Buffer.from(`data: ${JSON.stringify(c)}\n\n`));
+    if (whole && says) m.events(Buffer.from(DONE));
+    if (upTo(4)) m.lastEvent();     // closed, or broken off
+    else if (!(whole && says)) { assert.equal(m.used(), null, 'broken off'); continue; }
+    const used = m.used();
+    const what = JSON.stringify([n, sent, whole, says]);
+    if (used === null) unknown++; else known++;
+    assert(used === null || (used.inputTokens === 7 && used.outputTokens === all), `${what}: ${used?.outputTokens} of ${all}`);
+    assert(!(whole && (reported || last)) || used !== null, `${what}: it was said`);
+  }
+  assert(known > 8_000 && unknown > 8_000, `${known} known, ${unknown} unknown`);
+  // A count of choices that is none: only [DONE] says that all have come.
+  const end = { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 1 } };
+  for (const choices of [[], [{ index: 0, delta: {} }]]) {
+    const unfinished = new ReplyMeter(false, 0);
+    unfinished.events(Buffer.from(`data: ${JSON.stringify({ ...end, choices })}\n\n`));
+    unfinished.lastEvent();
+    assert.equal(unfinished.used(), null, 'and none that finished is no end');
+  }
+  for (const [n, want] of [[undefined, 1], [0, 1], [-1, 1], ['1', null], [{ valueOf: 1, toString: 1 }, null], [2, null]]) {
+    const m = new ReplyMeter(false, n);
+    m.events(Buffer.from(`data: ${JSON.stringify(end)}\n\n`));
+    m.lastEvent();
+    assert.equal(m.used()?.outputTokens ?? null, want, JSON.stringify(n));
+  }
 });
 
 await check('an event too long to hold back goes on in pieces, and the usage after it is read', () => {
@@ -403,6 +467,8 @@ const noGood = {
   text: (res) => json(res, 200, 'no'),
 };
 await serve('nogood', (body, res) => noGood[body.model](res), PRICE);
+// Asked for two choices, it closes when one is done and the other has not begun.
+await serve('two', (body, res) => { sse(res); res.end(`${going}data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":40}}\n\n`); }, PRICE);
 // All is said, and the connection breaks, or stays.
 await serve('abrupt', (body, res) => { sse(res); res.write([...TEXT, USAGE, DONE].join('')); setTimeout(() => res.destroy(), 30); }, PRICE);
 await serve('lingers', (body, res) => { sse(res); res.write([...TEXT, USAGE, DONE].join('')); held.push(res); }, PRICE);
@@ -518,6 +584,7 @@ try {
         await is('the client left part way', unknown(499), () => leaves({ model: 'hang:m' }));
         await is('the stream broke off', unknown(502), () => post('taken', { model: 'cut:m', stream, max_tokens: 9 }, path).catch(() => {}));
         for (const model of Object.keys(noGood)) await is(`no good: ${model}`, unknown(502), () => post('taken', { model: `nogood:${model}`, stream, max_tokens: 9 }, path));
+        if (path === '/v1/chat/completions') await is('one choice of two', unknown(502), () => post('taken', { model: 'two:m', stream, n: 2 }, path));
         for (const model of ['abrupt', 'lingers']) await is(model, [7, 3, 0.037, false, 200], () => timesOut({ model: `${model}:m` }, patient));
         await is('an answer nobody can read', unknown(502), () => post('taken', { model: 'garbled:m', stream, max_tokens: 9 }, path));
       }

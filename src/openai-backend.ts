@@ -282,9 +282,9 @@ export async function sendAskingForUsage(target: string, model: string, asking: 
  * Pass-through: the client is already speaking OpenAI format, we just swap
  * the API key and the target URL. No template, no identity, no scrubbing.
  *
- * With `onDone` the request is metered: a stream that does not ask for its
- * usage is sent with `stream_options.include_usage`, and the chunk that brings
- * it is kept from the client. OpenAI then has `"usage": null` in the others.
+ * With `onDone` the request is metered: a stream without `stream_options` is
+ * sent with `include_usage` there, and the chunk that brings the usage is kept
+ * from the client. OpenAI then has `"usage": null` in the others.
  */
 export async function forwardToOpenAI(
   req: IncomingMessage,
@@ -329,7 +329,9 @@ export async function forwardToOpenAI(
   // A client that leaves stops the generation, as on the Claude and ChatGPT routes: nobody
   // reads the rest, and this backend bills for it. It may have left before this point, and
   // then no 'close' is coming.
-  const meter = new ReplyMeter(false);
+  // The route that meters has parsed this body to pick the backend.
+  const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
+  const meter = new ReplyMeter(false, sent.n);
   let clientGone = false;
   const onClientClose = (): void => {
     if (res.writableEnded) return;
@@ -339,8 +341,6 @@ export async function forwardToOpenAI(
   res.on('close', onClientClose);
   if (res.destroyed) onClientClose();
 
-  // The route that meters has parsed this body to pick the backend.
-  const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;

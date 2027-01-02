@@ -126,17 +126,13 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
 }
 
 /**
- * The body of a streamed request with the field that asks for its usage, or null for one that asks
- * already or does not stream. Without it OpenAI, and the servers that copy it, end a stream with no
- * count. `sent` is the body as JSON. It goes out as the client wrote it, with the field at its end,
- * unless the client has options of its own there.
+ * The body of a streamed request with the field that asks for its usage at its end, or null for one that
+ * does not stream or sets `stream_options` itself. Without it OpenAI, and the servers that copy it, end
+ * a stream with no count. `sent` is the body as JSON; it goes out as the client wrote it.
  */
 export function askForUsage(sent: Obj, body: Buffer): Buffer | null {
-  if (sent.stream !== true) return null;
-  if (sent.stream_options === undefined) return Buffer.concat([body.subarray(0, body.lastIndexOf('}')), Buffer.from(',"stream_options":{"include_usage":true}}')]);
-  const options = isObj(sent.stream_options) ? sent.stream_options : {};
-  if (options.include_usage === true) return null;
-  return Buffer.from(JSON.stringify({ ...sent, stream_options: { ...options, include_usage: true } }));
+  if (sent.stream !== true || sent.stream_options !== undefined) return null;
+  return Buffer.concat([body.subarray(0, body.lastIndexOf('}')), Buffer.from(',"stream_options":{"include_usage":true}}')]);
 }
 
 /**
@@ -145,6 +141,11 @@ export function askForUsage(sent: Obj, body: Buffer): Buffer | null {
  */
 function wholeUsage(usage: Obj): ChatUsage | null {
   return count(usage.prompt_tokens) > 0 && (typeof usage.completion_tokens === 'number' || outputOf(usage) > 0) ? readChatUsage(usage) : null;
+}
+
+/** Whether a choice of a stream brings more of the answer: anything but its role, empty fields and its end. */
+function saysMore(choice: Obj): boolean {
+  return isObj(choice.delta) && Object.entries(choice.delta).some(([field, v]) => field !== 'role' && v != null && v !== '' && !(Array.isArray(v) && v.length === 0));
 }
 
 const tokensOf = (used: ChatUsage): number => used.inputTokens + used.cacheReadTokens + used.cacheCreateTokens + used.outputTokens;
@@ -171,8 +172,9 @@ export class ReplyMeter {
   /** Whether the backend took the request: false before it is sent, null while the backend has not said. */
   private taken: boolean | null = false;
   private usage: ChatUsage | null = null;
-  /** A choice said why it stopped. */
-  private finished = false;
+  /** The choices that began, and those that said why they stopped, by their index. */
+  private readonly begun = new Set<unknown>();
+  private readonly finished = new Set<unknown>();
   /** The reply came to its end. */
   private ended = false;
   /** The backend said that it failed, in a reply that began as a good one. */
@@ -186,8 +188,9 @@ export class ReplyMeter {
   /**
    * `hideUsage`: dario asked for the usage and the client did not, so the chunk that holds nothing
    * else stays here. A client that never asked for it may not expect a chunk without choices.
+   * `asked`: the request's `n`, how many choices it asks for.
    */
-  constructor(public hideUsage: boolean) {}
+  constructor(public hideUsage: boolean, private readonly asked: unknown = 1) {}
 
   /** Sends the request, or sends it again, and keeps what the backend says to it before its answer is read. */
   async send(signal: AbortSignal, request: () => Promise<Response>): Promise<Response> {
@@ -204,8 +207,8 @@ export class ReplyMeter {
 
   /**
    * What the backend says the request has used so far. Most say it once. Some say it as they go, and
-   * counts only grow, so the report with the most tokens stands. Each is taken by itself: a cost
-   * belongs to the counts it came with.
+   * counts only grow, so of several the one with the most tokens stands. Each is taken by itself: a
+   * cost belongs to the counts it came with.
    */
   report(usage: unknown): void {
     const said = isObj(usage) ? wholeUsage(usage) : null;
@@ -215,10 +218,16 @@ export class ReplyMeter {
   /** One chunk, or a whole reply. True for the chunk that carries the usage and no choices. */
   see(chunk: unknown): boolean {
     if (!isObj(chunk)) return false;
+    const choices = Array.isArray(chunk.choices) ? chunk.choices.filter(isObj) : [];
+    // What was reported before more of the answer came is not all of it.
+    if (choices.some(saysMore)) this.usage = null;
     this.report(chunk.usage);
-    const reasons = Array.isArray(chunk.choices) ? chunk.choices.filter(isObj).map((choice) => choice.finish_reason) : [];
-    if (reasons.some((reason) => reason != null)) this.finished = true;
-    if (chunk.error != null || reasons.includes('error')) this.failed = true;
+    for (const { index = 0, finish_reason: reason } of choices) {
+      this.begun.add(index);
+      if (reason != null) this.finished.add(index);
+      if (reason === 'error') this.failed = true;
+    }
+    if (chunk.error != null) this.failed = true;
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }
 
@@ -227,10 +236,16 @@ export class ReplyMeter {
     return this.framing.push(bytes).map((event) => this.seeEvent(event));
   }
 
-  /** The stream closed: what came in of an event without its closing blank line. Some servers never send `[DONE]`. */
+  /**
+   * The stream closed: what came in of an event without its closing blank line. A server that sends no
+   * `[DONE]` has come to the end when every choice has, the ones asked for and the ones that began.
+   */
   lastEvent(): SeenEvent {
     const last = this.seeEvent(this.framing.take());
-    if (this.finished) this.ended = true;
+    const asked = this.asked ?? 1;
+    let all = typeof asked === 'number' && this.finished.size === this.begun.size;
+    for (let index = 0; all && index < Math.max(1, Number(asked)); index++) all = this.finished.has(index);
+    if (all) this.ended = true;
     return last;
   }
 
