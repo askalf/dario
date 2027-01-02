@@ -88,6 +88,8 @@ Claude Code 2.1.358 asks for up to 32,000 output tokens from a model it does not
 
 How well an agent does is up to the model: it has to support tools, and its context window has to hold the agent's own prompt and tool definitions, which are long in Claude Code.
 
+Ollama starts with [4k tokens of context](https://docs.ollama.com/context-length) on a machine with less than 24 GiB of video memory, and cuts a longer prompt without telling the client. Only its own log says `truncating input prompt`, and the agent answers something else than it was asked. Ollama's page advises at least 64,000 tokens for agents: `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`, which takes more memory. Without a graphics card, Claude Code's first answer can take minutes; `claude --bare -p "hello"` is a quicker first try.
+
 ## Codex CLI on an API-key backend
 
 Codex CLI speaks the Responses API and nothing else. Name a saved backend and it runs there:

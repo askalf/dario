@@ -49,6 +49,13 @@ Add what you have. One is enough, and they all work side by side:
 dario proxy
 ```
 
+One request shows that it works. Name a model you have:
+
+```bash
+curl http://localhost:3456/v1/chat/completions -H "content-type: application/json" \
+  -d '{"model":"desk:qwen3-coder","messages":[{"role":"user","content":"Hello!"}]}'
+```
+
 Using a plan? Read [what that means for your account](#before-you-use-a-plan-with-it) first. Something off? `dario doctor` prints one report you can paste. Prefer Docker? [`ghcr.io/askalf/dario`](docs/docker.md).
 
 ## Point a tool at it
@@ -62,12 +69,14 @@ export ANTHROPIC_BASE_URL=http://localhost:3456 ANTHROPIC_API_KEY=dario
 claude --model desk:qwen3-coder
 ```
 
+On Ollama, `ollama pull qwen3-coder` first, and start the server with `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`. Its default on most machines is 4k tokens. Claude Code's own prompt is longer than that, and Ollama cuts it without telling the tool, so the answers make no sense.
+
 Claude Code also asks for a Haiku model by itself, whatever `--model` says. `dario proxy --model=desk:qwen3-coder` answers those on your machine too.
 
 **Codex CLI**, after `export DARIO_API_KEY=dario`, in `~/.codex/config.toml`, here on a Claude plan:
 
 ```toml
-model = "claude-opus-5-6"
+model = "claude-opus-5-6"       # or desk:qwen3-coder, or any other name from the table below
 model_provider = "dario"
 
 [model_providers.dario]
