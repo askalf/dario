@@ -1,2 +1,0 @@
-- **The README and the landing page start from what you have.** A plan, an API key or a model of your own: each has its command, and one table says which model name goes where.
-- **The stability policy no longer promises long-term support branches.** It announced one with 12 months of backports for each major, and none was ever cut. Fixes go into the current major; [SECURITY.md](https://github.com/askalf/dario/blob/master/SECURITY.md#supported-versions) says which versions still get security fixes.
