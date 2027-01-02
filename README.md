@@ -56,11 +56,11 @@ curl http://localhost:3456/v1/chat/completions -H "content-type: application/jso
   -d '{"model":"desk:qwen3-coder","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Using a plan? Read [what that means for your account](#before-you-use-a-plan-with-it) first. Something off? `dario doctor` prints one report you can paste. Prefer Docker? [`ghcr.io/askalf/dario`](docs/docker.md).
+Using a plan? Read [what that means for your account](#before-you-use-a-plan-with-it) first. Not using your Claude plan, but signed in to Claude Code on this machine? Start with `dario proxy --no-claude-auth`, or dario picks up that login and refreshes it. Something off? `dario doctor` prints one report you can paste. Prefer Docker? [`ghcr.io/askalf/dario`](docs/docker.md).
 
 ## Point a tool at it
 
-The key is `dario` until you set one of your own.
+`dario` as the key is a placeholder: on your own machine no key is asked for until you set a `DARIO_API_KEY`.
 
 **Claude Code**, here on a local model:
 
@@ -101,10 +101,11 @@ Step by step for Cline, Roo Code, Kilo Code, Aider, Continue, Zed, OpenHands, Op
 |---|---|
 | any `claude-` name, as in `claude-opus-5-6`, or short: `claude:opus`, `claude:sonnet`, `claude:haiku` | your Claude plan |
 | any model your ChatGPT plan lists | your ChatGPT plan |
-| `desk:qwen3-coder`, `openrouter:moonshotai/kimi-k2` | the backend you saved as `desk` or `openrouter` |
-| a name no plan or backend has | nobody: it is refused, and nothing is sent anywhere |
+| `desk:qwen3-coder`, `openrouter:moonshotai/kimi-k2` | the backend you saved as `desk` or `openrouter`; if it lacks the model, its own error comes back |
+| any other name | nobody: it is refused and sent nowhere, with the two exceptions below |
 
-It is the same table for all three APIs, except that Chat Completions takes [a few more names](docs/routing.md): your Claude plan answers some old OpenAI ones, such as `gpt-4`. Write `claude:opus` and not `opus`: the bare word goes to your Claude plan as it is and fails there.
+- **On Chat Completions**, an OpenAI name that your ChatGPT plan does not list, such as `gpt-4`, goes to the API-key backend you saved and is billed there. With several saved, the one that is OpenAI gets it; with none, your Claude plan answers a few old names.
+- **The bare word `opus`** goes to your Claude plan as it is and fails there. Write `claude:opus`.
 
 Where the tool and the model speak different APIs, dario translates both ways: tools, images, streaming. When it translates for an API-key backend, content that cannot go along is refused by name, and a setting that stays behind is listed in a response header. [Routing in full](docs/routing.md)
 
@@ -115,7 +116,9 @@ dario keys create aider --budget=5/day              # dollars a day, or --budget
 dario keys create nightly --models='desk:*'         # your own models and nothing else
 ```
 
-A budget is for your Claude and ChatGPT plans: it counts what the key used there, at API prices, and once it is spent the key gets a `429` until midnight UTC. Everywhere else (an API-key backend, Grok, Antigravity) a key with a budget is refused, so give a tool that goes there a key without one. Any key can be held to certain models, prefer one account, and expire. [Keys and budgets](docs/keys.md)
+A budget is for your Claude and ChatGPT plans: it counts what the key used there, at API prices, and once it is spent the key gets a `429` until midnight UTC. Everywhere else (an API-key backend, Grok, Antigravity) a key with a budget is refused, so give a tool that goes there a key without one. Any key can be held to certain models, prefer one account, and expire.
+
+A request without one of these keys is still served, and no budget or model list holds it. To let only keys in, set `DARIO_API_KEY` to a long random value. [Keys and budgets](docs/keys.md)
 
 ## See what your plans saved you
 

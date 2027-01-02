@@ -44,7 +44,7 @@ fails it when the "~Nk lines" claim drifts from `src/`. Run both with
 ## Diagram art and the social preview
 
 `failover.jpg`, `pool.jpg`, `drift.jpg` and `overage.jpg` come from no script.
-Each was illustrated by ChatGPT's image model from a written brief
+Each was illustrated from a written brief
 that names every label in the picture, then JPEG-encoded at quality 95 to keep
 the README light. `social.jpg` is `hero-dark.svg` at its own size, 1280×640, as a JPEG: the link
 preview of the landing page, and GitHub's, which is uploaded by hand at Settings,
