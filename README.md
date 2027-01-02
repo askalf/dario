@@ -182,10 +182,7 @@ npm test
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the map of the code and the review bar. Two easy ways to help: star the repo, and open an issue when a tool that worked yesterday breaks today. Everyone whose issue, pull request or audit shaped dario is in [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
-### Sponsors
-
 <!-- sponsors:start -->
-dario is funded by its users through [GitHub Sponsors](https://github.com/sponsors/askalf): the live-test seats it is checked against before every release are the biggest line item. Sponsors at $25/month and up are listed here.
 <!-- sponsors:end -->
 
 ## License and disclaimer

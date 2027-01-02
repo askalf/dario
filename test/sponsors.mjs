@@ -48,7 +48,8 @@ header('renderThanks: the release-notes line');
 header('renderReadmeBlock: the $25+ monthly tiers, wrapped in markers');
 {
   const empty = renderReadmeBlock([]);
-  check('no sponsors → the pointer sentence, inside the markers', empty.startsWith(README_START) && empty.endsWith(README_END) && empty.includes(`Sponsors at $${README_TIER_MIN_USD}/month and up are listed here`), empty);
+  check('no sponsors → the markers and nothing between them: no claim and no link', empty === `${README_START}\n${README_END}`, empty);
+  check('nor for sponsors below the tier', renderReadmeBlock(normalizeSponsors([node('zed', README_TIER_MIN_USD - 1)])) === empty);
   const block = renderReadmeBlock(normalizeSponsors([
     node('amy', 100, { sponsorEntity: { __typename: 'Organization', login: 'amy', name: 'Amy Corp' } }),
     node('bob', 25), node('zed', 5),
@@ -56,6 +57,7 @@ header('renderReadmeBlock: the $25+ monthly tiers, wrapped in markers');
   ]));
   check('$100 and $25 listed, highest first, with the name when there is one', block.includes('- [@amy](https://github.com/amy) (Amy Corp)\n- [@bob](https://github.com/bob)'), block);
   check('the $5 tier and a one-time $50 are not listed (the tier promised no README line)', !block.includes('@zed') && !block.includes('@dan'), block);
+  check('the heading comes with the first name', block.includes(`${README_START}\n### Sponsors\n\ndario is funded by its users`), block);
   check('markers on both ends', block.startsWith(README_START) && block.endsWith(README_END));
   // The README is public text, and the public text gate refuses these dashes: a block that
   // carries one fails its own PR, every time the sponsor list changes.
@@ -69,9 +71,9 @@ header('renderReadmeBlock: the $25+ monthly tiers, wrapped in markers');
 
 header('replaceReadmeBlock');
 {
-  const readme = `# dario\n\nintro\n\n### Sponsors\n\n${README_START}\nold\n${README_END}\n\n## License\n`;
+  const readme = `# dario\n\nintro\n\n${README_START}\nold\n${README_END}\n\n## License\n`;
   const out = replaceReadmeBlock(readme, renderReadmeBlock([]));
-  check('replaces exactly the marked block, leaves the rest', out.startsWith('# dario\n\nintro\n\n### Sponsors\n\n') && out.endsWith('\n\n## License\n') && !out.includes('\nold\n') && out.includes('Sponsors at $'), out);
+  check('replaces exactly the marked block, leaves the rest', out === `# dario\n\nintro\n\n${README_START}\n${README_END}\n\n## License\n`, out);
   check('idempotent', replaceReadmeBlock(out, renderReadmeBlock([])) === out);
   let threw = false;
   try { replaceReadmeBlock('# no markers here', renderReadmeBlock([])); } catch { threw = true; }
