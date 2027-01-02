@@ -240,6 +240,10 @@ await check('what a request used is what its backend says, and unknown when it d
     assert.equal(read(text(none)), null, `${JSON.stringify(none)} does not say what the request used`);
   }
   assert.equal(read(text({ prompt_tokens: 7 }), end({ completion_tokens: 90 })), null, 'nothing is put together from two reports');
+  // A usage that is no object and no null is a report that does not read: the running count before it is not the whole.
+  for (const other of ['unavailable', 'x', 7, 0, true, [7, 40], { prompt_tokens: 7, completion_tokens: 1.5 }]) {
+    assert.equal(read(text({ prompt_tokens: 7, completion_tokens: 40 }), end(other)), null, `${JSON.stringify(other)} leaves it open`);
+  }
   assert.equal(read(), null);
   // A cost goes with the counts it came with.
   const cost = (...chunks) => meterOf(chunks).used().reportedCost;
@@ -387,6 +391,39 @@ await check('the ledger keeps what a backend\'s row cost, and never prices it as
   assert.match(text, /desk +\$0\.75 +6 reqs, 3\.0k tokens +\(1 without a price: dario backend price desk <in>\/<out>; 3 with unknown usage\)/);
   assert.match(text, /covered by subscriptions/);
   assert.match(formatLedgerConsumers(s).join('\n'), /bot .* 7 reqs, .*, \$0\.75 metered, 1 without a price, 3 with unknown usage/);
+});
+
+await check('a report whose counts are no counts is unknown usage, and the ledger keeps the requests before it', async () => {
+  // JSON reads 1e400 as Infinity, which JSON writes back as null.
+  const text = '{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":1e400}}';
+  const m = new ReplyMeter(false);
+  await m.send(new AbortController().signal, async () => new Response('{}'));
+  m.part(Buffer.from(text));
+  const o = outcomeOf(at(LOCAL, { '*': { input: 1, output: 1 } }), { model: 'claude-sonnet-5' }, m, false, { status: 200, ttfbMs: 0, ms: 0 });
+  assert.deepEqual([o.used, o.usageUnknown, o.costUsd], [null, true, null]);
+  const file = emptyLedger(now);
+  addToLedger(file, row());
+  addToLedger(file, row({ inputTokens: o.used?.inputTokens ?? 0, outputTokens: o.used?.outputTokens ?? 0, thinkingTokens: 0, costUsd: o.costUsd, usageUnknown: o.usageUnknown }));
+  const read = parseLedger(JSON.stringify(file));
+  assert.deepEqual(read.days, file.days);
+  assert.deepEqual(read.consumers, file.consumers);
+  const s = summarizeLedger(read, 'p', now);
+  assert.deepEqual(s.perBackend.desk, { requests: 2, tokens: 1000, cost: 0.5, unpriced: 0, usageUnknown: 1 });
+  near(s.perConsumer.bot.meteredCost, 0.5);
+  assert.equal(s.perConsumer.bot.requests, 2);
+  for (const bad of [1e400, -1e400, 1.5, 2 ** 53, -3]) assert.equal(readChatUsage({ prompt_tokens: 7, completion_tokens: bad }), null, String(bad));
+  for (const bad of ['{"prompt_tokens":1e400,"completion_tokens":1}', '{"prompt_tokens":7,"completion_tokens":1,"total_tokens":1e400}',
+    '{"prompt_tokens":7,"completion_tokens":1,"completion_tokens_details":{"reasoning_tokens":1e400}}', '{"prompt_tokens":7,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":-1}}']) {
+    assert.equal(readChatUsage(JSON.parse(bad)), null, bad);
+  }
+});
+
+await check('a backend\'s reasoning is not in a key\'s thinking share, whose cost its row does not say', () => {
+  const file = emptyLedger(now);
+  addToLedger(file, row({ costUsd: 0.5 }));
+  const s = summarizeLedger(file, 'p', now);
+  assert.deepEqual([s.perConsumer.bot.thinkingTokens, s.perConsumer.bot.thinkingCost, s.perConsumer.bot.outputTokens], [0, 0, 400]);
+  assert.doesNotMatch(formatLedgerConsumers(s).join('\n'), /thinking/);
 });
 
 await check('without a plan the summary says nothing about one', () => {

@@ -16,7 +16,11 @@ import type { BackendCredentials } from './openai-backend.js';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
-const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+/**
+ * A token count as a report gives it: undefined when it gives no number, NaN when the number is no
+ * count. A count is a nonnegative whole number a double holds exactly: JSON's 1e400 reads as Infinity.
+ */
+const tokensIn = (v: unknown): number | undefined => (typeof v !== 'number' ? undefined : Number.isSafeInteger(v) && v >= 0 ? v : NaN);
 
 // ── price ──
 
@@ -86,22 +90,26 @@ export interface ChatUsage extends PricedTokens {
   reportedCost: number | null;
 }
 
-const within = (usage: Obj, group: string, part: string): number => { const g = usage[group]; return isObj(g) ? count(g[part]) : 0; };
+const within = (usage: Obj, group: string, part: string): number => { const g = usage[group]; return isObj(g) ? tokensIn(g[part]) ?? 0 : 0; };
 
 /**
- * The `usage` of a whole Chat Completions reply, or null for one that lacks the prompt or the output, or
- * whose counts do not add up. A total above the two is reasoning where the report says so. Anywhere else
- * nobody knows what it is: Mistral has the sound that was sent in it.
+ * The `usage` of a whole Chat Completions reply, or null for one that lacks the prompt or the output, has a
+ * number that is no count, or whose counts do not add up. A total above the two is reasoning where the
+ * report says so. Anywhere else nobody knows what it is: Mistral has the sound that was sent in it.
  */
 export function readChatUsage(usage: unknown, backend?: BackendCredentials): ChatUsage | null {
-  if (!isObj(usage) || typeof usage.completion_tokens !== 'number') return null;
-  const prompt = count(usage.prompt_tokens);
+  if (!isObj(usage)) return null;
+  const prompt = tokensIn(usage.prompt_tokens);
+  const completion = tokensIn(usage.completion_tokens);
+  const total = tokensIn(usage.total_tokens) ?? 0;
   const reasoningTokens = within(usage, 'completion_tokens_details', 'reasoning_tokens');
   // Moonshot, and Together for some models, have it beside the other counts.
-  const cacheReadTokens = Math.max(within(usage, 'prompt_tokens_details', 'cached_tokens'), count(usage.cached_tokens));
+  const cacheReadTokens = Math.max(within(usage, 'prompt_tokens_details', 'cached_tokens'), tokensIn(usage.cached_tokens) ?? 0);
   const cacheCreateTokens = within(usage, 'prompt_tokens_details', 'cache_write_tokens');
-  const beside = count(usage.total_tokens) > 0 ? count(usage.total_tokens) - prompt - usage.completion_tokens : 0;
-  const outputTokens = usage.completion_tokens + beside;
+  // Every count is checked before any arithmetic: NaN marks one that is no count.
+  if (prompt === undefined || completion === undefined || ![prompt, completion, total, reasoningTokens, cacheReadTokens, cacheCreateTokens].every(Number.isFinite)) return null;
+  const beside = total > 0 ? total - prompt - completion : 0;
+  const outputTokens = completion + beside;
   if (prompt === 0 || cacheReadTokens + cacheCreateTokens > prompt || reasoningTokens > outputTokens) return null;
   if (beside < 0 || (beside > 0 && beside !== reasoningTokens && !thinksInTotal(backend))) return null;
   return {
@@ -146,8 +154,14 @@ function saysMore(choice: Obj): boolean {
   return isObj(part) && Object.entries(part).some(([field, v]) => field !== 'role' && v != null && v !== '' && !(Array.isArray(v) && v.length === 0));
 }
 
-/** Whether a `usage` block says anything. Some servers send zeros or null until they know. */
-const saysAnything = (usage: Obj): boolean => Object.values(usage).some((v) => (typeof v === 'object' && v !== null ? Object.values(v).some(Boolean) : Boolean(v)));
+/** A value that holds nothing: null, zero, empty, false, or a group of such. */
+const holdsNothing = (v: unknown): boolean => v == null || v === 0 || v === '' || v === false || (typeof v === 'object' && Object.values(v).every(holdsNothing));
+
+/**
+ * Whether `usage` is no report at all: absent, null, or an object of zeros and nulls, which some servers
+ * send until they know. Anything else, a string such as "unavailable" included, is a report.
+ */
+const noReport = (usage: unknown): boolean => usage == null || (isObj(usage) && holdsNothing(usage));
 
 const tokensOf = (used: ChatUsage): number => used.inputTokens + used.cacheReadTokens + used.cacheCreateTokens + used.outputTokens;
 
@@ -213,10 +227,10 @@ export class ReplyMeter {
   /**
    * What the backend says the request has used so far: most say it once, some as they go. The last
    * report stands, by itself. One that cannot be read, or that has less than one before it, leaves
-   * open what the request used.
+   * open what the request used, and so does a `usage` that is no object.
    */
   report(usage: unknown): void {
-    if (!isObj(usage) || !saysAnything(usage)) return;
+    if (noReport(usage)) return;
     const said = readChatUsage(usage, this.backend);
     this.usage = said !== null && tokensOf(said) >= this.most ? said : null;
     if (said !== null) this.most = Math.max(this.most, tokensOf(said));

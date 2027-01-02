@@ -124,7 +124,10 @@ export interface LedgerConsumerSummary {
   cacheCreateTokens: number;
   /** Of cacheCreateTokens, how many were written to the one-hour cache. */
   cacheCreate1hTokens: number;
-  /** Of outputTokens, how many were thinking; and what that thinking would have cost at the model's output rate (both buckets). */
+  /**
+   * Of outputTokens, how many were thinking; and what that thinking would have cost at the model's output rate (both buckets).
+   * An API-key backend's rows are in neither: their cost is one sum that does not say what the thinking came to.
+   */
   thinkingTokens: number;
   thinkingCost: number;
   recent: { today: number; last7d: number; last30d: number };
@@ -424,7 +427,8 @@ export function summarizeLedgerConsumers(file: LedgerFile, now: number = Date.no
           c.requests += row.metered.requests;
           c.unpriced += row.metered.unpriced ?? 0;
           c.usageUnknown += row.metered.usageUnknown ?? 0;
-          addTokens(c, row.metered);
+          // A backend's row keeps one sum, which does not say what its thinking cost: its thinking is not in the share.
+          addTokens(c, row.metered.usd === undefined ? row.metered : { ...row.metered, thinkingTokens: 0 });
           c._models[model] = (c._models[model] ?? 0) + row.metered.requests;
         }
       }
