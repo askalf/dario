@@ -793,7 +793,7 @@ export function formatLedgerSummary(s: LedgerSummary): string[] {
   // A proxy from before 7.0 that is still running answers the command without it.
   const backends = Object.entries(s.perBackend ?? {}).sort((a, b) => b[1].cost - a[1].cost || b[1].tokens - a[1].tokens);
   // Without a plan there is nothing a plan covered.
-  const plans = providers.length > 0 || backends.length === 0;
+  const plans = hasPlans(s);
   if (plans) lines.push(`    ${formatUsd(s.apiEquivalentCost)} would have been billed on the metered API — covered by subscriptions`);
   for (const [provider, p] of providers) {
     const models = Object.entries(s.perModel)
@@ -845,6 +845,9 @@ export function formatLedgerConsumers(s: LedgerSummary, limit: number = 20): str
 
 const escapeXml = (s: string): string => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 
+/** Whether there is a plan to speak of: requests one covered, or none at all yet. */
+export const hasPlans = (s: LedgerSummary): boolean => Object.values(s.perProvider).some((p) => p.requests > 0) || Object.keys(s.perBackend ?? {}).length === 0;
+
 /**
  * A share card: one SVG, 640×320, dark, the number in the middle. Plain
  * system monospace so it renders the same in a README, a tweet screenshot
@@ -857,10 +860,12 @@ export function renderLedgerCard(s: LedgerSummary): string {
     .map(([provider, p]) => `${providerLabel[provider]} ${formatUsd(p.apiEquivalentCost)}`)
     .join('   ·   ');
   const since = s.since.slice(0, 10);
-  const headline = formatUsd(s.apiEquivalentCost);
+  // Without a plan the number is what API-key backends were paid.
+  const plans = hasPlans(s);
+  const headline = formatUsd(plans ? s.apiEquivalentCost : s.meteredCost);
   const size = headline.length > 9 ? 56 : headline.length > 7 ? 68 : 80;
   const meta = `${s.requests.toLocaleString('en-US')} requests  ·  since ${since}  ·  ${s.days} day${s.days === 1 ? '' : 's'}`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320" role="img" aria-label="${escapeXml(headline)} of API-equivalent usage covered by subscriptions through dario">
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320" role="img" aria-label="${escapeXml(headline)} ${plans ? 'of API-equivalent usage covered by subscriptions' : 'paid per token to API-key backends'} through dario">
   <defs>
     <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#7c3aed"/>
@@ -871,9 +876,9 @@ export function renderLedgerCard(s: LedgerSummary): string {
   <rect width="640" height="320" rx="20" fill="#0a0a0f"/>
   <rect x="0" y="0" width="640" height="6" fill="url(#accent)" clip-path="url(#card)"/>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#e5e7eb">
-    <text x="40" y="66" font-size="15" fill="#9ca3af" letter-spacing="2">API-EQUIVALENT SPEND · COVERED BY SUBSCRIPTIONS</text>
+    <text x="40" y="66" font-size="15" fill="#9ca3af" letter-spacing="2">${plans ? 'API-EQUIVALENT SPEND · COVERED BY SUBSCRIPTIONS' : 'SPEND · PAID PER TOKEN'}</text>
     <text x="40" y="160" font-size="${size}" font-weight="700" fill="#ffffff">${escapeXml(headline)}</text>
-    <text x="40" y="200" font-size="17" fill="#d1d5db">would have been billed on the metered API</text>
+    <text x="40" y="200" font-size="17" fill="#d1d5db">${plans ? 'would have been billed on the metered API' : 'to API-key backends, where the cost is known'}</text>
     <text x="40" y="244" font-size="15" fill="#a78bfa">${escapeXml(providers)}</text>
     <text x="40" y="284" font-size="13" fill="#6b7280">${escapeXml(meta)}</text>
     <text x="600" y="284" font-size="13" fill="#6b7280" text-anchor="end">dario</text>

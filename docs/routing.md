@@ -57,7 +57,7 @@ Tokens are the ones the backend reports, and usage it does not report is shown a
 | Backend | Price |
 |---|---|
 | any | what you set with `dario backend price` |
-| `api.openai.com` | else OpenAI's list price, for the models dario has one for, and its higher one for a prompt over 272,000 tokens |
+| `api.openai.com` | else OpenAI's list price for its standard `service_tier`, for the models dario has one for, and its higher one for a prompt over 272,000 tokens |
 | `openrouter.ai` | the cost OpenRouter reports with each reply, ahead of a price you set |
 
 ```bash
@@ -70,9 +70,9 @@ Restart the proxy afterwards. A price holds for the requests that follow it; row
 
 Without a price the tokens still count, and the cost does not.
 
-A price is for the tokens of the model a request names, all of them at one rate for input and one for output: where a model charges more for audio than for text, one of the two is off. What a backend bills beside the tokens, such as a web search, a tool it runs itself, a faster `service_tier` or a prompt cache that is kept longer, is not in a cost that is worked out from a price.
+A price is for the tokens of the model a request names, all of them at one rate for input and one for output: where a model charges more for audio than for text, one of the two is off. What a backend bills beside the tokens, such as a web search, a tool it runs itself or a prompt cache that is kept longer, is not in a cost that is worked out from a price, and neither is a dearer or cheaper `service_tier`: on OpenAI's list price such a request has no cost, on a price of yours it has that one.
 
-A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that has no `stream_options`, and keeps the extra chunk that brings it to itself. OpenAI then also puts `"usage": null` in every other chunk, and the client does see that. A client that sets `stream_options` itself gets what it asks for, and when that is no usage, dario has none either. A model that refuses the field is sent its requests without it from then on. The usage is unknown when a reply does not come to its end, because the client left or the stream broke, even if the backend had reported a part, when it ends in an error, and when a report lacks the prompt or the output. Such a request still counts as one: `dario usage` says how many there were, and the request log says `usage_unknown`. A request the backend refuses is not in the ledger.
+A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that has no `stream_options`, and keeps the extra chunk that brings it to itself. OpenAI then also puts `"usage": null` in every other chunk, and the client does see that. A client that sets `stream_options` itself gets what it asks for, and when that is no usage, dario has none either. A model that refuses the field is sent its requests without it from then on. The usage is unknown when a reply does not come to its end, because the client left or the stream broke, even if the backend had reported a part, when it ends in an error, and when a report lacks the prompt or the output or its counts do not add up. Such a request still counts as one: `dario usage` says how many there were, and the request log says `usage_unknown`. A request the backend refuses is not in the ledger.
 
 ## Claude Code on an API-key backend
 

@@ -50,11 +50,12 @@ export class EventStream {
     return events;
   }
 
-  /** Hands over what is held as it is: the stream is over, or the event too long to wait for. */
-  take(): StreamEvent {
-    const last = eventOf(Buffer.concat(this.held), this.first);
+  /** Hands over what is held as it is, less its last `keep` bytes: the stream is over, or the event too long to wait for. */
+  take(keep = 0): StreamEvent {
+    const all = Buffer.concat(this.held);
+    const last = eventOf(all.subarray(0, all.length - keep), this.first);
     this.first = false;
-    this.hold(Buffer.alloc(0));
+    this.hold(all.subarray(all.length - keep));
     return last;
   }
 

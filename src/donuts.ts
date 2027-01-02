@@ -12,7 +12,7 @@
  */
 import { readFileSync } from 'node:fs';
 import type { LedgerSummary } from './ledger.js';
-import { formatUsd } from './ledger.js';
+import { hasPlans, formatUsd } from './ledger.js';
 import type { AnalyticsSummary } from './analytics.js';
 import type { QueueSnapshot } from './request-queue.js';
 
@@ -121,7 +121,7 @@ export function renderAnalyticsView(summary: AnalyticsView, lifetime: LedgerSumm
   const w = summary.window;
   const stat = (label: string, value: string) => `<div class="stat"><div class="v">${escapeHtml(value)}</div><div class="l">${escapeHtml(label)}</div></div>`;
   const headline = lifetime
-    ? `<div class="headline">${escapeHtml(formatUsd(lifetime.apiEquivalentCost))}<span> API-equivalent · covered by subscriptions · since ${escapeHtml(lifetime.since.slice(0, 10))} · ${lifetime.requests.toLocaleString('en-US')} requests</span></div>`
+    ? `<div class="headline">${escapeHtml(formatUsd(hasPlans(lifetime) ? lifetime.apiEquivalentCost : lifetime.meteredCost))}<span> ${hasPlans(lifetime) ? 'API-equivalent · covered by subscriptions' : 'paid per token to API-key backends'} · since ${escapeHtml(lifetime.since.slice(0, 10))} · ${lifetime.requests.toLocaleString('en-US')} requests</span></div>`
     : '<div class="headline muted">ledger disabled <span>start without --no-ledger to keep lifetime spend</span></div>';
   const rings = lifetime ? renderSpendDonuts(lifetime) : '';
   const models = lifetime

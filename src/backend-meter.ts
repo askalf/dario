@@ -49,6 +49,8 @@ function hostOf(backend: BackendCredentials): string {
 export const isOpenAIHost = (backend: BackendCredentials): boolean => hostOf(backend) === 'api.openai.com';
 /** The backend whose replies say what each request cost. */
 export const reportsCost = (backend: BackendCredentials): boolean => hostOf(backend) === 'openrouter.ai';
+/** Gemini's own endpoint counts what the model thought in the total and nowhere else, and bills it as output. */
+const thinksInTotal = (backend: BackendCredentials | undefined): boolean => backend !== undefined && hostOf(backend) === 'generativelanguage.googleapis.com';
 
 /** Whether two names are one model's to a backend. Many read a name in any case, so a price is set, cleared and found by this. */
 export const sameModel = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase();
@@ -85,24 +87,25 @@ export interface ChatUsage extends PricedTokens {
 }
 
 const within = (usage: Obj, group: string, part: string): number => { const g = usage[group]; return isObj(g) ? count(g[part]) : 0; };
-/** What a `usage` block says was sent: never less than the parts of it that were read from a cache or written to one. */
-const promptOf = (usage: Obj): number =>
-  Math.max(count(usage.prompt_tokens), within(usage, 'prompt_tokens_details', 'cached_tokens') + within(usage, 'prompt_tokens_details', 'cache_write_tokens'));
-/** What it says came back, by that count or by the total: some servers have reasoning in the total only. */
-const outputOf = (usage: Obj): number =>
-  Math.max(count(usage.completion_tokens), promptOf(usage) > 0 ? count(usage.total_tokens) - promptOf(usage) : 0);
 
-/** The `usage` of a Chat Completions reply, or null when it holds no count. No count in it is made smaller to fit another. */
-export function readChatUsage(usage: unknown): ChatUsage | null {
-  if (!isObj(usage)) return null;
-  const prompt = promptOf(usage);
+/**
+ * The `usage` of a whole Chat Completions reply, or null for one that lacks the prompt or the output, or
+ * whose counts do not add up. A total above the two is reasoning where the report says so. Anywhere else
+ * nobody knows what it is: Mistral has the sound that was sent in it.
+ */
+export function readChatUsage(usage: unknown, backend?: BackendCredentials): ChatUsage | null {
+  if (!isObj(usage) || typeof usage.completion_tokens !== 'number') return null;
+  const prompt = count(usage.prompt_tokens);
   const reasoningTokens = within(usage, 'completion_tokens_details', 'reasoning_tokens');
-  const output = Math.max(outputOf(usage), reasoningTokens);
-  if (prompt + output === 0) return null;
-  const cacheReadTokens = within(usage, 'prompt_tokens_details', 'cached_tokens');
+  // Moonshot, and Together for some models, have it beside the other counts.
+  const cacheReadTokens = Math.max(within(usage, 'prompt_tokens_details', 'cached_tokens'), count(usage.cached_tokens));
   const cacheCreateTokens = within(usage, 'prompt_tokens_details', 'cache_write_tokens');
+  const beside = count(usage.total_tokens) > 0 ? count(usage.total_tokens) - prompt - usage.completion_tokens : 0;
+  const outputTokens = usage.completion_tokens + beside;
+  if (prompt === 0 || cacheReadTokens + cacheCreateTokens > prompt || reasoningTokens > outputTokens) return null;
+  if (beside < 0 || (beside > 0 && beside !== reasoningTokens && !thinksInTotal(backend))) return null;
   return {
-    inputTokens: prompt - cacheReadTokens - cacheCreateTokens, outputTokens: output, cacheReadTokens, cacheCreateTokens, reasoningTokens,
+    inputTokens: prompt - cacheReadTokens - cacheCreateTokens, outputTokens, cacheReadTokens, cacheCreateTokens, reasoningTokens,
     // With the user's own provider key behind OpenRouter, that provider bills too and the amount is not the whole cost.
     reportedCost: typeof usage.cost === 'number' && Number.isFinite(usage.cost) && usage.cost >= 0 && usage.is_byok !== true ? usage.cost : null,
   };
@@ -116,11 +119,11 @@ export function readChatUsage(usage: unknown): ChatUsage | null {
 const OPENAI_LONG_PROMPT = 272_000;
 const ONE_PRICE = /^gpt-5\.4-(mini|nano)/i;
 
-/** What `used` cost on `backend`, USD; null when its price is not known. */
-export function costOn(backend: BackendCredentials, model: string, used: ChatUsage): number | null {
+/** What `used` cost on `backend`, USD; null when its price is not known. OpenAI's list is for its default `tier`: flex costs less, priority more. */
+export function costOn(backend: BackendCredentials, model: string, used: ChatUsage, tier: unknown = null): number | null {
   if (used.reportedCost !== null && reportsCost(backend)) return used.reportedCost;
   const rate = rateOn(backend, model);
-  if (rate === null) return null;
+  if (rate === null || (rate.listed === true && tier !== null && tier !== 'default')) return null;
   const long = rate.listed === true && !ONE_PRICE.test(model.trim()) && used.inputTokens + used.cacheReadTokens + used.cacheCreateTokens > OPENAI_LONG_PROMPT;
   return costAtRate(rate, used) + (long ? costAtRate(rate, { ...used, outputTokens: used.outputTokens / 2 }) : 0);
 }
@@ -133,14 +136,6 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
 export function askForUsage(sent: Obj, body: Buffer): Buffer | null {
   if (sent.stream !== true || sent.stream_options !== undefined) return null;
   return Buffer.concat([body.subarray(0, body.lastIndexOf('}')), Buffer.from(',"stream_options":{"include_usage":true}}')]);
-}
-
-/**
- * The `usage` of a whole reply, or null. A report of the prompt alone, or of no more than a total, leaves
- * open what the reply used.
- */
-function wholeUsage(usage: Obj): ChatUsage | null {
-  return count(usage.prompt_tokens) > 0 && (typeof usage.completion_tokens === 'number' || outputOf(usage) > 0) ? readChatUsage(usage) : null;
 }
 
 /** Whether a choice of a stream brings more of the answer: anything but its role, empty fields and its end. */
@@ -172,6 +167,8 @@ export class ReplyMeter {
   /** Whether the backend took the request: false before it is sent, null while the backend has not said. */
   private taken: boolean | null = false;
   private usage: ChatUsage | null = null;
+  /** The `service_tier` the backend says it served the request in. */
+  tier: string | null = null;
   /** The choices that began, and those that said why they stopped, by their index. */
   private readonly begun = new Set<unknown>();
   private readonly finished = new Set<unknown>();
@@ -190,7 +187,7 @@ export class ReplyMeter {
    * else stays here. A client that never asked for it may not expect a chunk without choices.
    * `asked`: the request's `n`, how many choices it asks for.
    */
-  constructor(public hideUsage: boolean, private readonly asked: unknown = 1) {}
+  constructor(public hideUsage: boolean, private readonly asked: unknown = 1, private readonly backend?: BackendCredentials) {}
 
   /** Sends the request, or sends it again, and keeps what the backend says to it before its answer is read. */
   async send(signal: AbortSignal, request: () => Promise<Response>): Promise<Response> {
@@ -211,7 +208,7 @@ export class ReplyMeter {
    * cost belongs to the counts it came with.
    */
   report(usage: unknown): void {
-    const said = isObj(usage) ? wholeUsage(usage) : null;
+    const said = readChatUsage(usage, this.backend);
     if (said !== null && (this.usage === null || tokensOf(said) >= tokensOf(this.usage))) this.usage = said;
   }
 
@@ -228,6 +225,7 @@ export class ReplyMeter {
       if (reason === 'error') this.failed = true;
     }
     if (chunk.error != null) this.failed = true;
+    if (typeof chunk.service_tier === 'string') this.tier = chunk.service_tier;
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }
 
@@ -253,9 +251,11 @@ export class ReplyMeter {
   stream(bytes: Buffer): Buffer {
     const out = this.events(bytes).filter((event) => !event.usageOnly).map((event) => event.raw);
     if (this.framing.heldBytes > EVENT_LIMIT) {
-      const { raw } = this.framing.take();
+      // Not the last three bytes, which may begin the event's end. It may hold more of the answer.
+      const { raw } = this.framing.take(3);
       out.push(raw);
       this.torn = true;
+      this.usage = null;
     }
     return this.hideUsage ? Buffer.concat(out) : bytes;
   }
@@ -333,6 +333,6 @@ export function outcomeOf(backend: BackendCredentials, sent: Obj, meter: ReplyMe
   const model = typeof sent.model === 'string' ? sent.model : '';
   const billed = meter.billed(cutOff);
   const used = billed ? meter.used() : null;
-  const costUsd = used !== null ? costOn(backend, model, used) : billed ? null : 0;
+  const costUsd = used !== null ? costOn(backend, model, used, meter.tier ?? sent.service_tier) : billed ? null : 0;
   return { backend, model, stream: sent.stream === true, used, usageUnknown: billed && used === null, costUsd, ...at };
 }

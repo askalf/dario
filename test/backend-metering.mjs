@@ -27,9 +27,10 @@ let pass = 0;
 const check = async (label, fn) => { await fn(); console.log(`  OK ${label}`); pass++; };
 const near = (got, want, what) => assert(Math.abs(got - want) < 1e-9, `${what ?? 'usd'}: ${got}, not ${want}`);
 
-const { ReplyMeter, askForUsage, readChatUsage, costOn, parseBackendPrice, rateOn } = await import('../dist/backend-meter.js');
+const { ReplyMeter, askForUsage, outcomeOf, readChatUsage, costOn, parseBackendPrice, rateOn } = await import('../dist/backend-meter.js');
 const { EventStream } = await import('../dist/event-stream.js');
-const { addToLedger, consumerDayUsage, emptyLedger, formatLedgerConsumers, formatLedgerSummary, parseLedger, priceLedger, summarizeLedger } = await import('../dist/ledger.js');
+const { addToLedger, consumerDayUsage, emptyLedger, formatLedgerConsumers, formatLedgerSummary, parseLedger, priceLedger, renderLedgerCard, summarizeLedger } = await import('../dist/ledger.js');
+const { renderAnalyticsView } = await import('../dist/donuts.js');
 const { Analytics, BACKEND_CLAIM } = await import('../dist/analytics.js');
 const { saveBackend, listBackends } = await import('../dist/openai-backend.js');
 const { createKey } = await import('../dist/keys.js');
@@ -90,18 +91,50 @@ await check('OpenAI\'s price for a long prompt holds for all of the request, and
   near(costOn(openai({ '*': { input: 5, output: 30 } }), 'gpt-5.5', used(300_000)), 1.5 + 3);
 });
 
-await check('reasoning that is in the total only is output too', () => {
-  const said = (usage) => { const u = readChatUsage(usage); return [u.inputTokens, u.outputTokens, u.reasoningTokens]; };
-  assert.deepEqual(said({ prompt_tokens: 32, completion_tokens: 9, total_tokens: 135, completion_tokens_details: { reasoning_tokens: 94 } }), [32, 103, 94]);
-  assert.deepEqual(said({ prompt_tokens: 32, completion_tokens: 9, total_tokens: 41 }), [32, 9, 0]);
-  assert.deepEqual(said({ completion_tokens: 9, total_tokens: 41 }), [0, 9, 0], 'a total without its prompt says nothing of the output');
+await check('a report counts when its counts add up, as each server writes it', () => {
+  const said = (usage, url) => { const u = readChatUsage(usage, url && at(url)); return u && [u.inputTokens, u.cacheReadTokens, u.cacheCreateTokens, u.outputTokens, u.reasoningTokens]; };
+  // From the servers' own pages, and for Gemini from what its users posted.
+  const openai = { prompt_tokens: 19, completion_tokens: 10, total_tokens: 29, prompt_tokens_details: { cached_tokens: 0, audio_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 0 } };
+  const kimi = { completion_tokens: 112, prompt_tokens: 373, total_tokens: 485, completion_tokens_details: { reasoning_tokens: 90 }, prompt_tokens_details: { cache_write_tokens: 256 } };
+  const together = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110, cached_tokens: 64 };
+  const deepseek = { prompt_tokens: 70, completion_tokens: 9, total_tokens: 79, prompt_cache_hit_tokens: 64, prompt_cache_miss_tokens: 6, prompt_tokens_details: { cached_tokens: 64 } };
+  const mistral = { prompt_audio_seconds: 19, prompt_tokens: 10, total_tokens: 452, completion_tokens: 67 };
+  const beside = { prompt_tokens: 32, completion_tokens: 9, total_tokens: 135, completion_tokens_details: { reasoning_tokens: 94 } };
+  const gemini = { completion_tokens: 102, prompt_tokens: 758, total_tokens: 1725 };
+  assert.deepEqual([openai, kimi, together, deepseek, beside].map((u) => said(u)), [[19, 0, 0, 10, 0], [117, 0, 256, 112, 90], [36, 64, 0, 10, 0], [6, 64, 0, 9, 0], [32, 0, 0, 103, 94]]);
+  assert.deepEqual([said(mistral), said(gemini)], [null, null], 'nobody says what the rest of the total is');
+  assert.deepEqual(said(gemini, 'https://generativelanguage.googleapis.com/v1beta/openai'), [758, 0, 0, 967, 0], 'Gemini has what it thought in the total alone');
+  assert.equal(said(mistral, 'https://api.mistral.ai/v1'), null);
+  const whole = { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 };
+  for (const off of [{ total_tokens: 149 }, { total_tokens: 151 }, { prompt_tokens_details: { cached_tokens: 101 } }, { prompt_tokens_details: { cached_tokens: 60, cache_write_tokens: 41 } }, { cached_tokens: 101 }, { completion_tokens_details: { reasoning_tokens: 51 } }, { completion_tokens: null }, { completion_tokens: -1, total_tokens: null }, { prompt_tokens: 0 }, { prompt_tokens: null }]) {
+    assert.equal(said({ ...whole, ...off }), null, JSON.stringify(off));
+  }
+  for (const same of [{ total_tokens: null }, { total_tokens: 0 }, { total_tokens: undefined }, { cached_tokens: '9' }, { prompt_tokens_details: null }, { completion_tokens_details: [] }]) assert.deepEqual(said({ ...whole, ...same }), [100, 0, 0, 50, 0], JSON.stringify(same));
+});
+
+await check('OpenAI\'s list price is for its standard tier, and a price of the owner\'s for any', () => {
+  const openai = at('https://api.openai.com/v1');
+  const used = readChatUsage({ prompt_tokens: 100_000, completion_tokens: 10_000 });
+  for (const tier of [undefined, null, 'default']) near(costOn(openai, 'gpt-5.5', used, tier), 0.8);
+  for (const tier of ['flex', 'priority', 'scale', 'fast', 'auto', {}]) {
+    assert.equal(costOn(openai, 'gpt-5.5', used, tier), null, String(tier));
+    near(costOn(at(LOCAL, { '*': { input: 1, output: 1 } }), 'm', used, tier), 0.11);
+  }
+  // What the backend says it was, and else what was asked for.
+  const cost = (asked, said) => {
+    const m = new ReplyMeter(false);
+    m.part(Buffer.from(JSON.stringify({ choices: [], usage: { prompt_tokens: 100_000, completion_tokens: 10_000 }, ...(said ? { service_tier: said } : {}) })));
+    m.send(new AbortController().signal, async () => new Response('{}'));
+    return outcomeOf(openai, { model: 'gpt-5.5', service_tier: asked }, m, true, { status: 200, ttfbMs: 0, ms: 0 }).costUsd;
+  };
+  assert.deepEqual([cost('flex', 'flex'), cost('flex'), cost('auto', 'priority')], [null, null, null]);
+  for (const standard of [cost('auto', 'default'), cost('flex', 'default'), cost()]) near(standard, 0.8);
 });
 
 await check('a usage block is split into what was new, read from a cache and written to one', () => {
   const used = readChatUsage({ prompt_tokens: 100, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 60, cache_write_tokens: 10 }, completion_tokens_details: { reasoning_tokens: 20 } });
   assert.deepEqual(used, { inputTokens: 30, outputTokens: 50, cacheReadTokens: 60, cacheCreateTokens: 10, reasoningTokens: 20, reportedCost: null });
-  assert.equal(readChatUsage({ prompt_tokens: 10, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 99 } }).inputTokens, 0, 'never below zero');
-  for (const none of [null, undefined, {}, [], { prompt_tokens: 0, completion_tokens: 0 }, { prompt_tokens: 'x' }]) assert.equal(readChatUsage(none), null);
+  for (const none of [null, undefined, 'x', {}, [], { prompt_tokens: 0, completion_tokens: 0 }, { prompt_tokens: 'x', completion_tokens: 1 }]) assert.equal(readChatUsage(none), null);
 });
 
 await check('a cost the reply states counts on OpenRouter alone, and not when another bill comes with it', () => {
@@ -180,7 +213,6 @@ await check('what a request used is what its backend says, and unknown when it d
   const read = (...chunks) => { const u = meterOf(chunks).used(); return u && [u.inputTokens, u.outputTokens]; };
   const whole = { prompt_tokens: 7, completion_tokens: 90, total_tokens: 97 };
   assert.deepEqual(read(text(), end(whole)), [7, 90]);
-  assert.deepEqual(read(text({ prompt_tokens: 7, total_tokens: 97 })), [7, 90], 'an output that is in the total only');
   assert.deepEqual(read(text({ prompt_tokens: 7, completion_tokens: 0 })), [7, 0], 'a reply of nothing is a report too');
   // Some servers report as they go: the last report stands, when no more of the answer came after it.
   const running = [text({ prompt_tokens: 7, completion_tokens: 40 }), text({ prompt_tokens: 7, completion_tokens: 80 })];
@@ -189,7 +221,7 @@ await check('what a request used is what its backend says, and unknown when it d
   for (const after of [{ prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 }, { prompt_tokens: 0, completion_tokens: 0 }, { completion_tokens: 900 }, { total_tokens: 9000 }, { prompt_tokens: null, completion_tokens: '1' }, null]) {
     assert.deepEqual(read(text(), end(whole), end(after)), [7, 90], `a whole report is not undone by ${JSON.stringify(after)}`);
   }
-  for (const none of [undefined, null, {}, 'x', [], { prompt_tokens: 7 }, { prompt_tokens: 7, completion_tokens: null, total_tokens: 7 }, { completion_tokens: 90 }, { total_tokens: 97 }, { prompt_tokens: '7', completion_tokens: 90 }, { prompt_tokens: -7, completion_tokens: 90 }]) {
+  for (const none of [undefined, null, {}, 'x', [], { prompt_tokens: 7 }, { prompt_tokens: 7, total_tokens: 97 }, { prompt_tokens: 7, completion_tokens: null, total_tokens: 7 }, { completion_tokens: 90 }, { total_tokens: 97 }, { prompt_tokens: '7', completion_tokens: 90 }, { prompt_tokens: -7, completion_tokens: 90 }]) {
     assert.equal(read(text(none)), null, `${JSON.stringify(none)} does not say what the request used`);
   }
   assert.equal(read(text({ prompt_tokens: 7 }), end({ completion_tokens: 90 })), null, 'nothing is put together from two reports');
@@ -292,6 +324,18 @@ await check('an event too long to hold back goes on in pieces, and the usage aft
   out.push(after.stream(Buffer.from(USAGE + DONE)), after.streamEnd());
   assert.equal(Buffer.concat(out).toString(), long + DONE);
   assert.deepEqual([after.used().inputTokens, after.used().outputTokens], [7, 3]);
+  // What was reported before it is a part, and an end that comes in two pieces ends this event and not the next.
+  for (const tail of [1, 2, 3]) for (const end of ['\n\n', '\r\n\r\n']) {
+    const m = new ReplyMeter(true);
+    const early = `data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":7,"completion_tokens":1}}\n\n`;
+    const bytes = Buffer.from(`${early}data: ${'z'.repeat(1_100_000)}${end}`);
+    const got = [m.stream(bytes.subarray(0, bytes.length - tail)), m.stream(bytes.subarray(bytes.length - tail))];
+    got.push(m.stream(Buffer.from(DONE)));
+    assert.equal(m.used(), null, 'the long event may be more of the answer');
+    got.push(m.stream(Buffer.from(USAGE)), m.streamEnd());
+    assert.equal(Buffer.concat(got).toString(), bytes.toString() + DONE, `the usage stays here: ${tail} ${JSON.stringify(end)}`);
+    assert.equal(m.used().outputTokens, 3);
+  }
 });
 
 // ── ledger ──
@@ -341,6 +385,9 @@ await check('without a plan the summary says nothing about one', () => {
   const unknown = emptyLedger(now);
   addToLedger(unknown, silent());
   assert.match(formatLedgerSummary(summarizeLedger(unknown, 'p', now)).join('\n'), /desk +unknown +1 req, 0 tokens +\(1 with unknown usage\)/);
+  for (const [f, said] of [[file, /SPEND · PAID PER TOKEN/], [emptyLedger(now), /COVERED BY SUBSCRIPTIONS/]]) assert.match(renderLedgerCard(summarizeLedger(f, 'p', now)), said);
+  const page = renderAnalyticsView(new Analytics().summary(), summarizeLedger(file, 'p', now), '7');
+  assert(page.includes('paid per token to API-key backends') && !page.includes('covered by subscriptions'));
   const { perBackend: _, ...older } = summarizeLedger(emptyLedger(now), 'p', now);
   assert.match(formatLedgerSummary(older).join('\n'), /covered by subscriptions/, 'a proxy from before this still answers the command');
 });
@@ -575,7 +622,7 @@ try {
         const leave = new AbortController();
         const gone = fetch(`${base}${path}`, { method: 'POST', signal: leave.signal, headers: { 'content-type': 'application/json', authorization: `Bearer ${keys.taken}` }, body: JSON.stringify({ stream, max_tokens: 9, messages, ...body }) }).then((r) => r.text()).catch(() => {});
         for (let n = 0; n < 100 && held.length === 0; n++) await new Promise((r) => setTimeout(r, 25));
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => setTimeout(r, 250));
         leave.abort();
         await gone;
       };

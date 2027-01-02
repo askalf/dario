@@ -3,7 +3,7 @@
  * Completions and the reply comes back as Messages.
  *
  * The backend speaks Chat Completions only (src/openai-backend.ts), and /v1/chat/completions
- * clients reach it as they are. This is the way in for Claude Code and the Anthropic SDKs.
+ * clients need no translation. This is the way in for Claude Code and the Anthropic SDKs.
  *
  * What the backend cannot be told is never dropped in silence. Content it would have to have seen
  * to answer (a PDF, a hosted tool's results) refuses the request by name. A setting with no Chat
@@ -14,7 +14,7 @@ import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { chunksUntil, textUntil, upstreamDeadline } from './upstream-deadline.js';
 import { sendAskingForUsage, type BackendCredentials } from './openai-backend.js';
-import { ReplyMeter, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome, type SeenEvent } from './backend-meter.js';
+import { ReplyMeter, isOpenAIHost, outcomeOf, type BackendOutcome, type SeenEvent } from './backend-meter.js';
 import {
   createAnthropicMessageAssembler, formatResponsesAnthropicSSE,
   type AnthropicStopReason, type ResponsesAnthropicStreamEvent as MessagesEvent,
@@ -278,15 +278,15 @@ export class ChatReplyReader {
     const stop: AnthropicStopReason = this.finish === 'length' ? 'max_tokens'
       : this.finish === 'content_filter' ? 'refusal'
         : calls.length > 0 ? 'tool_use' : 'end_turn';
-    const used = readChatUsage(this.usage);
+    const count = (v: unknown): number => (typeof v === 'number' && v > 0 ? v : 0);
+    const cached = count(isObj(this.usage?.prompt_tokens_details) ? this.usage.prompt_tokens_details.cached_tokens : 0);
     events.push({
       type: 'message_delta',
       delta: { stop_reason: stop, stop_sequence: null },
       usage: {
-        input_tokens: used?.inputTokens ?? 0,
-        output_tokens: used?.outputTokens ?? 0,
-        cache_read_input_tokens: used?.cacheReadTokens ?? 0,
-        ...(used !== null && used.cacheCreateTokens > 0 ? { cache_creation_input_tokens: used.cacheCreateTokens } : {}),
+        input_tokens: Math.max(0, count(this.usage?.prompt_tokens) - cached),
+        output_tokens: count(this.usage?.completion_tokens),
+        cache_read_input_tokens: cached,
       },
     }, { type: 'message_stop' });
     return events;
@@ -410,7 +410,7 @@ export async function forwardMessagesToBackend(
   const abort = new AbortController();
   const deadline = upstreamDeadline(opts.timeoutMs, () => abort.abort());
   // dario builds the whole reply itself here, so there is no chunk to keep from the client.
-  const meter = new ReplyMeter(false);
+  const meter = new ReplyMeter(false, 1, backend);
   // As in forwardToOpenAI: a client that leaves stops a generation the backend bills for.
   let clientGone = false;
   const onClose = (): void => {

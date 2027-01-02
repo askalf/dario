@@ -116,14 +116,14 @@ export function renderPrometheus(input: MetricsInput): string {
   const models = Object.entries(summary.perModel);
   metric('dario_model_requests_total', 'Requests per model since the proxy started.',
     models.map(([model, m]) => [{ model }, m.requests]));
-  metric('dario_model_estimated_cost_usd', 'API-equivalent cost per model since the proxy started, USD.',
+  metric('dario_model_estimated_cost_usd', 'API-equivalent cost per model since the proxy started, USD; for an API-key backend what it charges.',
     models.map(([model, m]) => [{ model }, m.estimatedCost]));
 
   // ---- per consumer (named key / header) ---------------------------------
   const consumers = Object.entries(summary.perConsumer);
   metric('dario_consumer_requests_total', 'Requests per consumer (named key or x-dario-consumer) since the proxy started.',
     consumers.map(([consumer, c]) => [{ consumer }, c.requests]));
-  metric('dario_consumer_estimated_cost_usd', 'API-equivalent cost per consumer since the proxy started, USD.',
+  metric('dario_consumer_estimated_cost_usd', 'API-equivalent cost per consumer since the proxy started, USD; for an API-key backend what it charges.',
     consumers.map(([consumer, c]) => [{ consumer }, c.estimatedCost]));
 
   // ---- queue ---------------------------------------------------------------

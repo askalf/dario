@@ -331,7 +331,7 @@ export async function forwardToOpenAI(
   // then no 'close' is coming.
   // The route that meters has parsed this body to pick the backend.
   const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
-  const meter = new ReplyMeter(false, sent.n);
+  const meter = new ReplyMeter(false, sent.n, backend);
   let clientGone = false;
   const onClientClose = (): void => {
     if (res.writableEnded) return;
