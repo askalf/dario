@@ -984,6 +984,7 @@ export class Analytics extends EventEmitter {
       const cacheCreateTokens = recs.reduce((s, r) => s + r.cacheCreateTokens, 0);
       result[consumer] = {
         requests: recs.length,
+        usageUnknown: recs.filter((r) => r.usageUnknown).length,
         inputTokens,
         outputTokens: recs.reduce((s, r) => s + r.outputTokens, 0),
         cacheReadTokens,
@@ -1008,13 +1009,16 @@ export class Analytics extends EventEmitter {
       const inputTokens = recs.reduce((s, r) => s + r.inputTokens, 0);
       const cacheReadTokens = recs.reduce((s, r) => s + r.cacheReadTokens, 0);
       const cacheCreateTokens = recs.reduce((s, r) => s + r.cacheCreateTokens, 0);
+      const usageUnknown = recs.filter((r) => r.usageUnknown).length;
+      const known = Math.max(1, recs.length - usageUnknown);
       result[model] = {
         requests: recs.length,
-        avgInputTokens: Math.round(inputTokens / recs.length),
-        avgOutputTokens: Math.round(recs.reduce((s, r) => s + r.outputTokens, 0) / recs.length),
-        avgThinkingTokens: Math.round(recs.reduce((s, r) => s + r.thinkingTokens, 0) / recs.length),
-        avgCacheReadTokens: Math.round(cacheReadTokens / recs.length),
-        avgCacheCreateTokens: Math.round(cacheCreateTokens / recs.length),
+        usageUnknown,
+        avgInputTokens: Math.round(inputTokens / known),
+        avgOutputTokens: Math.round(recs.reduce((s, r) => s + r.outputTokens, 0) / known),
+        avgThinkingTokens: Math.round(recs.reduce((s, r) => s + r.thinkingTokens, 0) / known),
+        avgCacheReadTokens: Math.round(cacheReadTokens / known),
+        avgCacheCreateTokens: Math.round(cacheCreateTokens / known),
         cachedPromptPercent: cachedPromptPercent(inputTokens, cacheReadTokens, cacheCreateTokens),
         estimatedCost: Math.round(recs.reduce((s, r) => s + estimateCost(r), 0) * 10000) / 10000,
       };
@@ -1133,6 +1137,8 @@ interface PerBackendStat {
 
 interface PerConsumerStat {
   requests: number;
+  /** Of `requests`, how many an API-key backend did not say the usage of: in no sum here. */
+  usageUnknown: number;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -1147,6 +1153,8 @@ interface PerConsumerStat {
 
 interface PerModelStat {
   requests: number;
+  /** Of `requests`, how many an API-key backend did not say the usage of: in no average or sum here. */
+  usageUnknown: number;
   avgInputTokens: number;
   avgOutputTokens: number;
   avgThinkingTokens: number;

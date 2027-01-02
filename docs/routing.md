@@ -50,7 +50,7 @@ dario's own prefixes stay its own: a backend saved as `claude`, `anthropic`, `co
 
 ### What a backend costs
 
-Requests to an API-key backend are in the ledger, in `/analytics`, `/metrics` and the request log, under `<saved name>:<model>`. A key with a [daily budget](keys.md#budgets) is refused there.
+Requests to an API-key backend are in the ledger, in `/analytics`, `/metrics` and the request log, under `<saved name>:<model>`. A key with a [daily budget](keys.md#budgets) is refused there. What [`DARIO_CODEX_API_FALLBACK`](multi-account-pool.md#when-every-chatgpt-seat-refuses-the-api-key) sends to OpenAI's API is filed as before, under the model's own name.
 
 Tokens are the ones the backend reports, and usage it does not report is shown as unknown. A cost needs a price somebody stated. dario guesses neither:
 
@@ -72,7 +72,7 @@ Without a price the tokens still count, and the cost does not.
 
 A price is for the tokens of the model a request names, all of them at one rate for input and one for output: where a model charges more for audio than for text, one of the two is off. What a backend bills beside the tokens, such as a web search, a tool it runs itself, a faster `service_tier` or a prompt cache that is kept longer, is not in a cost that is worked out from a price.
 
-A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that does not ask, and keeps the extra chunk to itself, so the client gets the stream it asked for. A model that refuses the field is sent its requests without it from then on. The usage is unknown when a reply ends before its report, because the client left or the stream broke, and when the report lacks the prompt or the output. Such a request still counts as one: `dario usage` says how many there were, and the request log says `usage_unknown`. A request the backend refuses is not in the ledger.
+A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that does not ask, and keeps the extra chunk that brings it to itself. OpenAI then also puts `"usage": null` in every other chunk, and the client does see that. A model that refuses the field is sent its requests without it from then on. The usage is unknown when a reply does not come to its end, because the client left or the stream broke, even if the backend had reported a part, and when a report lacks the prompt or the output. Such a request still counts as one: `dario usage` says how many there were, and the request log says `usage_unknown`. A request the backend refuses is not in the ledger.
 
 ## Claude Code on an API-key backend
 

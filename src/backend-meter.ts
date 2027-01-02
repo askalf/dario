@@ -126,11 +126,13 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
 }
 
 /**
- * A streamed request that also asks for its usage, or null for one that asks already or does not
- * stream. Without the option OpenAI, and the servers that copy it, end a stream with no count.
+ * The body of a streamed request with the field that asks for its usage, or null for one that asks
+ * already or does not stream. Without it OpenAI, and the servers that copy it, end a stream with no
+ * count. `sent` is the body as JSON, which goes out as the client wrote it, with the field at its end.
  */
-export function askForUsage(sent: Obj): Buffer | null {
+export function askForUsage(sent: Obj, body: Buffer): Buffer | null {
   if (sent.stream !== true) return null;
+  if (sent.stream_options === undefined) return Buffer.concat([body.subarray(0, body.lastIndexOf('}')), Buffer.from(',"stream_options":{"include_usage":true}}')]);
   const options = isObj(sent.stream_options) ? sent.stream_options : {};
   if (options.include_usage === true) return null;
   return Buffer.from(JSON.stringify({ ...sent, stream_options: { ...options, include_usage: true } }));
@@ -168,6 +170,10 @@ export class ReplyMeter {
   /** Whether the backend took the request: false before it is sent, null while the backend has not said. */
   private taken: boolean | null = false;
   private usage: ChatUsage | null = null;
+  /** A choice said why it stopped. */
+  private finished = false;
+  /** The reply came to its end: until then a server that reports as it goes has reported a part. */
+  private ended = false;
   private readonly framing = new EventStream();
   /** The start of the event that is coming in went on already. */
   private torn = false;
@@ -207,6 +213,7 @@ export class ReplyMeter {
   see(chunk: unknown): boolean {
     if (!isObj(chunk)) return false;
     this.report(chunk.usage);
+    if (Array.isArray(chunk.choices) && chunk.choices.some((choice) => isObj(choice) && choice.finish_reason != null)) this.finished = true;
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }
 
@@ -215,9 +222,11 @@ export class ReplyMeter {
     return this.framing.push(bytes).map((event) => this.seeEvent(event));
   }
 
-  /** The stream is over, or broke off: what came in of an event without its closing blank line. */
+  /** The stream closed: what came in of an event without its closing blank line. Some servers never send `[DONE]`. */
   lastEvent(): SeenEvent {
-    return this.seeEvent(this.framing.take());
+    const last = this.seeEvent(this.framing.take());
+    if (this.finished) this.ended = true;
+    return last;
   }
 
   /** The same bytes as the client gets them: without the usage it did not ask for, and a long event in pieces. */
@@ -231,7 +240,7 @@ export class ReplyMeter {
     return this.hideUsage ? Buffer.concat(out) : bytes;
   }
 
-  /** And what the client still gets when the stream is over. */
+  /** And what the client still gets when the stream closed. */
   streamEnd(): Buffer {
     const last = this.lastEvent();
     return this.hideUsage && !last.usageOnly ? last.raw : Buffer.alloc(0);
@@ -247,15 +256,14 @@ export class ReplyMeter {
     const text = new TextDecoder().decode(Buffer.concat(this.parts.splice(0)));
     const chunk: unknown = JSON.parse(text);
     this.see(chunk);
+    this.ended = true;
     return chunk;
   }
 
-  /** What the request used, or null when the backend did not say. */
+  /** What the request used, or null when the backend did not say, or had not come to the end of its reply. */
   used(): ChatUsage | null {
-    // What came in before a reply broke off.
-    this.lastEvent();
     if (this.parts.length > 0) try { this.reply(); } catch { /* not a whole reply */ }
-    return this.usage;
+    return this.ended ? this.usage : null;
   }
 
   private seeEvent(event: StreamEvent): SeenEvent {
@@ -266,6 +274,7 @@ export class ReplyMeter {
       this.torn = false;
       return unread;
     }
+    if (data === '[DONE]') this.ended = true;
     if (data === '' || data === '[DONE]') return unread;
     try {
       const chunk: unknown = JSON.parse(data);

@@ -147,8 +147,8 @@ is not in that estimate. An answer dario resumed is charged to the key in both
 parts.
 
 A key with a budget is refused on an API-key backend (`dario backend add`), on Grok
-and on Antigravity with `403` and `key_budget_unmetered`, and never falls back to
-one. Requests to an API-key
+and on Antigravity with `403` and `key_budget_unmetered`, and no `--pool-fallback`
+chain takes it to one. Requests to an API-key
 backend are [in the ledger](routing.md#what-a-backend-costs), but what one used
 is known only when the backend says so, and some never do.
 

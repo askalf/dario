@@ -6,7 +6,7 @@
 // their usage, refuse to be asked for it, never report it, or break off.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createServer, request } from 'node:http';
+import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,7 +29,7 @@ const near = (got, want, what) => assert(Math.abs(got - want) < 1e-9, `${what ??
 
 const { ReplyMeter, askForUsage, readChatUsage, costOn, parseBackendPrice, rateOn } = await import('../dist/backend-meter.js');
 const { EventStream } = await import('../dist/event-stream.js');
-const { addToLedger, consumerDayUsage, emptyLedger, formatLedgerSummary, parseLedger, priceLedger, summarizeLedger } = await import('../dist/ledger.js');
+const { addToLedger, consumerDayUsage, emptyLedger, formatLedgerConsumers, formatLedgerSummary, parseLedger, priceLedger, summarizeLedger } = await import('../dist/ledger.js');
 const { Analytics, BACKEND_CLAIM } = await import('../dist/analytics.js');
 const { saveBackend, listBackends } = await import('../dist/openai-backend.js');
 const { createKey } = await import('../dist/keys.js');
@@ -114,11 +114,16 @@ await check('a cost the reply states counts on OpenRouter alone, and not when an
   near(costOn(at(LOCAL, { '*': { input: 2, output: 4, cachedInput: 1 } }), 'm', readChatUsage({ prompt_tokens: 1_000_000, completion_tokens: 500_000, prompt_tokens_details: { cached_tokens: 400_000 } })), 1.2 + 0.4 + 2);
 });
 
-await check('a stream is asked for its usage once, and only a stream', () => {
-  const asked = JSON.parse(askForUsage({ model: 'm', stream: true, stream_options: { other: 1, include_usage: false } }));
-  assert.deepEqual(asked, { model: 'm', stream: true, stream_options: { other: 1, include_usage: true } });
-  assert.equal(askForUsage({ stream: true, stream_options: { include_usage: true } }), null);
-  for (const stream of [undefined, false, 'true', 1]) assert.equal(askForUsage({ stream }), null);
+await check('a stream is asked for its usage once, and only a stream, and the rest goes as the client wrote it', () => {
+  const ask = (text) => askForUsage(JSON.parse(text), Buffer.from(text))?.toString() ?? null;
+  const field = ',"stream_options":{"include_usage":true}}';
+  const text = '{ "model":"m", "stream":true, "seed":9007199254740993, "x":1.0, "messages":[{"content":"caf\\u00e9 }"}] ';
+  assert.equal(ask(`${text}}\n `), text + field);
+  assert.equal(JSON.parse(ask(`${text}}`)).messages[0].content, 'caf\u00e9 }');
+  assert.deepEqual(JSON.parse(ask('{"model":"m","stream":true,"stream_options":{"other":1,"include_usage":false}}')), { model: 'm', stream: true, stream_options: { other: 1, include_usage: true } });
+  assert.deepEqual(JSON.parse(ask('{"stream":true,"stream_options":null}')).stream_options, { include_usage: true });
+  assert.equal(ask('{"stream":true,"stream_options":{"include_usage":true}}'), null);
+  for (const other of ['{}', '{"stream":false}', '{"stream":"true"}', '{"stream":1}']) assert.equal(ask(other), null);
 });
 
 const TEXT = ['data: {"choices":[{"index":0,"delta":{"content":"caf\u00e9 \u{1F600}"}}]}\n\n', ': keep-alive\n\n', 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}\r\n\r\n'];
@@ -161,7 +166,7 @@ await check('the chunk dario asked for stays with dario, wherever the network cu
   }
   }
   const open = new ReplyMeter(true);
-  assert.equal(Buffer.concat([open.stream(Buffer.from(`${TEXT[0]}${USAGE.trimEnd()}`)), open.streamEnd()]).toString(), TEXT[0], 'a last event without its blank line');
+  assert.equal(Buffer.concat([open.stream(Buffer.from(`${TEXT.join('')}${USAGE.trimEnd()}`)), open.streamEnd()]).toString(), TEXT.join(''), 'a last event without its blank line');
   assert.equal(open.used().inputTokens, 7);
   const cut = new ReplyMeter(true);
   assert.equal(Buffer.concat([cut.stream(Buffer.from(`${TEXT[0]}data: {"cho`)), cut.streamEnd()]).toString(), `${TEXT[0]}data: {"cho`);
@@ -173,7 +178,8 @@ await check('the chunk dario asked for stays with dario, wherever the network cu
 await check('what a request used is what its backend says, and unknown when it does not', () => {
   const text = (usage) => ({ choices: [{ delta: { content: 'x'.repeat(4000) } }], ...(usage !== undefined ? { usage } : {}) });
   const end = (usage) => ({ choices: [], usage });
-  const read = (...chunks) => { const m = new ReplyMeter(false); for (const c of chunks) m.see(c); const u = m.used(); return u && [u.inputTokens, u.outputTokens]; };
+  const meterOf = (chunks, after = DONE) => { const m = new ReplyMeter(false); m.events(Buffer.from(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('') + after)); return m; };
+  const read = (...chunks) => { const u = meterOf(chunks).used(); return u && [u.inputTokens, u.outputTokens]; };
   const whole = { prompt_tokens: 7, completion_tokens: 90, total_tokens: 97 };
   assert.deepEqual(read(text(), end(whole)), [7, 90]);
   assert.deepEqual(read(text({ prompt_tokens: 7, total_tokens: 97 })), [7, 90], 'an output that is in the total only');
@@ -189,9 +195,15 @@ await check('what a request used is what its backend says, and unknown when it d
   assert.equal(read(text({ prompt_tokens: 7 }), end({ completion_tokens: 90 })), null, 'nothing is put together from two reports');
   assert.equal(read(), null);
   // A cost goes with the counts it came with.
-  const cost = (...chunks) => { const m = new ReplyMeter(false); for (const c of chunks) m.see(c); return m.used().reportedCost; };
+  const cost = (...chunks) => meterOf(chunks).used().reportedCost;
   assert.equal(cost(text({ prompt_tokens: 7, completion_tokens: 1, cost: 0.001 }), end({ ...whole, cost: 0.1 })), 0.1);
   assert.equal(cost(text({ prompt_tokens: 7, completion_tokens: 1, cost: 0.001 }), end(whole)), null);
+  // What a server reports as it goes is a part until the reply has ended: with [DONE], or closed after the last word.
+  const going = [text({ prompt_tokens: 7, completion_tokens: 40 })];
+  const last = { choices: [{ delta: {}, finish_reason: 'stop' }], usage: whole };
+  assert.equal(meterOf(going, '').used(), null, 'the client left, or the stream broke');
+  const closed = (chunks) => { const m = meterOf(chunks, ''); m.lastEvent(); return m.used()?.outputTokens ?? null; };
+  assert.deepEqual([closed(going), closed([...going, last]), meterOf([...going, last], '').used()], [null, 90, null]);
   const odd = new ReplyMeter(false);
   for (const part of ['not json ', 'at all!']) odd.part(Buffer.from(part));
   assert.throws(() => odd.reply());
@@ -245,6 +257,7 @@ await check('the ledger keeps what a backend\'s row cost, and never prices it as
   const text = formatLedgerSummary(s).join('\n');
   assert.match(text, /desk +\$0\.75 +6 reqs, 3\.0k tokens +\(1 without a price: dario backend price desk <in>\/<out>; 3 with unknown usage\)/);
   assert.match(text, /covered by subscriptions/);
+  assert.match(formatLedgerConsumers(s).join('\n'), /bot .* 7 reqs, .*, \$0\.75 metered, 1 without a price, 3 with unknown usage/);
 });
 
 await check('without a plan the summary says nothing about one', () => {
@@ -275,6 +288,8 @@ await check('a backend may have any name a file can have, a seat\'s included', (
   assert.deepEqual([Object.hasOwn(s.perBackend, 'constructor'), s.perBackend.constructor.unpriced], [true, 1]);
   for (let i = 0; i < 1000; i++) a.record(row({ account: 'tiny', model: 'tiny:m', costUsd: 0.0000004 }));
   near(a.summary().perBackend.tiny.costUsd, 0.0004);
+  const { avgInputTokens, avgOutputTokens, requests, usageUnknown } = s.perModel['work:m'];
+  assert.deepEqual([avgInputTokens, avgOutputTokens, requests, usageUnknown, s.perConsumer.bot.usageUnknown], [600, 400, 2, 1, 1], 'an average is over the requests whose usage is known');
   const { perBackend } = summarizeLedger(file, 'p', now);
   assert.deepEqual([perBackend.work.requests, Object.hasOwn(perBackend, 'constructor')], [2, true]);
 });
@@ -373,8 +388,10 @@ await serve('stuck', (body, res) => {
 }, PRICE);
 await serve('unended', (body, res) => { sse(res); res.end([...TEXT, USAGE].join('').trimEnd()); }, PRICE);
 await serve('shout', (body, res) => { res.writeHead(200, { 'content-type': 'Text/Event-Stream' }); res.end([...TEXT, USAGE, DONE].join('')); }, PRICE);
-await serve('cut', (body, res) => { sse(res); res.write(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n`); setTimeout(() => res.destroy(), 30); }, PRICE);
-await serve('hang', (body, res) => { sse(res); res.write(`data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4000)}"}}]}\n\n`); held.push(res); }, PRICE);
+// These two report as they go, and do not come to the end.
+const going = `data: {"choices":[{"index":0,"delta":{"content":"some"}}],"usage":{"prompt_tokens":7,"completion_tokens":1,"total_tokens":8}}\n\n`;
+await serve('cut', (body, res) => { sse(res); res.write(going); setTimeout(() => res.destroy(), 30); }, PRICE);
+await serve('hang', (body, res) => { sse(res); res.write(going); held.push(res); }, PRICE);
 
 const file = { version: 1, keys: [] };
 const keys = {};

@@ -283,8 +283,8 @@ export async function sendAskingForUsage(target: string, model: string, asking: 
  * the API key and the target URL. No template, no identity, no scrubbing.
  *
  * With `onDone` the request is metered: a stream that does not ask for its
- * usage is sent with `stream_options.include_usage`, and the chunk that adds
- * is kept from the client. Nothing else of the reply changes.
+ * usage is sent with `stream_options.include_usage`, and the chunk that brings
+ * it is kept from the client. OpenAI then has `"usage": null` in the others.
  */
 export async function forwardToOpenAI(
   req: IncomingMessage,
@@ -341,7 +341,7 @@ export async function forwardToOpenAI(
 
   // The route that meters has parsed this body to pick the backend.
   const sent = onDone ? JSON.parse(body.toString()) as Record<string, unknown> : {};
-  const withUsage = askForUsage(sent);
+  const withUsage = askForUsage(sent, body);
   const startedAt = Date.now();
   let ttfbMs = 0;
   let status = 502;
@@ -392,9 +392,9 @@ export async function forwardToOpenAI(
         if (clientGone) break;
         if (bytes.length > 0) res.write(bytes);
       }
-      if (metered && sse) {
+      if (metered && sse && !clientGone) {
         const rest = meter.streamEnd();
-        if (rest.length > 0 && !clientGone) res.write(rest);
+        if (rest.length > 0) res.write(rest);
       }
     }
     status = upstream.status;

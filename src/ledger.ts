@@ -112,6 +112,9 @@ export interface LedgerFile {
 /** One consumer's share of the lifetime number. */
 export interface LedgerConsumerSummary {
   requests: number;
+  /** Of `requests`, how many went to an API-key backend with no known price, and how many it did not say the usage of. */
+  unpriced: number;
+  usageUnknown: number;
   apiEquivalentCost: number;
   meteredCost: number;
   /** Lifetime tokens, both buckets — what the cost is made of (dario#1318: "100k output can't be $24"; it was the input and cache-write side). */
@@ -401,7 +404,7 @@ export function summarizeLedgerConsumers(file: LedgerFile, now: number = Date.no
   for (const [day, byConsumer] of Object.entries(file.consumers ?? {})) {
     const at = dayMs(day);
     for (const [consumer, models] of Object.entries(byConsumer)) {
-      const c = (out[consumer] ??= { requests: 0, apiEquivalentCost: 0, meteredCost: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, cacheCreate1hTokens: 0, thinkingTokens: 0, thinkingCost: 0, recent: { today: 0, last7d: 0, last30d: 0 }, lastDay: day, models: [], _models: {} });
+      const c = (out[consumer] ??= { requests: 0, unpriced: 0, usageUnknown: 0, apiEquivalentCost: 0, meteredCost: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, cacheCreate1hTokens: 0, thinkingTokens: 0, thinkingCost: 0, recent: { today: 0, last7d: 0, last30d: 0 }, lastDay: day, models: [], _models: {} });
       if (day > c.lastDay) c.lastDay = day;
       for (const [model, row] of Object.entries(models)) {
         if (row.covered) {
@@ -419,6 +422,8 @@ export function summarizeLedgerConsumers(file: LedgerFile, now: number = Date.no
           c.meteredCost += costOfCell(model, at, row.metered);
           c.thinkingCost += thinkingCostOfCell(model, at, row.metered);
           c.requests += row.metered.requests;
+          c.unpriced += row.metered.unpriced ?? 0;
+          c.usageUnknown += row.metered.usageUnknown ?? 0;
           addTokens(c, row.metered);
           c._models[model] = (c._models[model] ?? 0) + row.metered.requests;
         }
@@ -429,6 +434,8 @@ export function summarizeLedgerConsumers(file: LedgerFile, now: number = Date.no
   for (const [consumer, c] of Object.entries(out)) {
     result[consumer] = {
       requests: c.requests,
+      unpriced: c.unpriced,
+      usageUnknown: c.usageUnknown,
       apiEquivalentCost: round(c.apiEquivalentCost),
       meteredCost: round(c.meteredCost),
       inputTokens: c.inputTokens,
@@ -828,7 +835,7 @@ export function formatLedgerConsumers(s: LedgerSummary, limit: number = 20): str
   const width = Math.min(24, Math.max(...entries.map(([c]) => c.length)));
   for (const [consumer, c] of entries.slice(0, limit)) {
     const models = c.models.slice(0, 2).map(shortModelName).join(', ');
-    lines.push(`    ${consumer.slice(0, width).padEnd(width)} ${formatUsd(c.apiEquivalentCost).padStart(9)} · ${formatUsd(c.recent.today).padStart(8)} · ${formatUsd(c.recent.last7d).padStart(8)} · ${formatUsd(c.recent.last30d).padStart(8)}   ${c.requests.toLocaleString('en-US')} req${c.requests === 1 ? '' : 's'}${models ? `, ${models}` : ''}${c.meteredCost > 0 ? `, ${formatUsd(c.meteredCost)} metered` : ''}`);
+    lines.push(`    ${consumer.slice(0, width).padEnd(width)} ${formatUsd(c.apiEquivalentCost).padStart(9)} · ${formatUsd(c.recent.today).padStart(8)} · ${formatUsd(c.recent.last7d).padStart(8)} · ${formatUsd(c.recent.last30d).padStart(8)}   ${c.requests.toLocaleString('en-US')} req${c.requests === 1 ? '' : 's'}${models ? `, ${models}` : ''}${c.meteredCost > 0 ? `, ${formatUsd(c.meteredCost)} metered` : ''}${c.unpriced > 0 ? `, ${c.unpriced.toLocaleString('en-US')} without a price` : ''}${c.usageUnknown > 0 ? `, ${c.usageUnknown.toLocaleString('en-US')} with unknown usage` : ''}`);
     const thinking = c.thinkingTokens > 0 ? ` · thinking ${formatTokenCount(c.thinkingTokens)} (${thinkingPercent(c.thinkingTokens, c.outputTokens)}% of out, ${formatUsd(c.thinkingCost)})` : '';
     lines.push(`    ${' '.repeat(width)} in ${formatTokenCount(c.inputTokens)} · out ${formatTokenCount(c.outputTokens)} · cache read ${formatTokenCount(c.cacheReadTokens)} · cache write ${formatTokenCount(c.cacheCreateTokens)}${c.cacheCreate1hTokens > 0 ? ` (${formatTokenCount(c.cacheCreate1hTokens)} one-hour)` : ''}${thinking}`);
   }
