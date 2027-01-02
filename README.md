@@ -156,7 +156,7 @@ You decide what happens, and nothing is swapped in silence: a response header sa
 API keys and your own models are straightforward. Plans are not, so plainly:
 
 - **dario uses your own login, on your own machine.** It sends Claude requests in the shape Claude Code sends them, which is what keeps them on your plan, and lets tools other than Claude Code use it.
-- **Whether that is allowed is the provider's call, and keeping to its rules is yours.** Read them before you decide: Anthropic's [usage policy](https://www.anthropic.com/legal/aup), which names services that route requests through consumer subscriptions, its [consumer terms](https://www.anthropic.com/legal/consumer-terms), and the terms of your ChatGPT plan. I can't promise you won't be actioned, and I'd be skeptical of anyone who does.
+- **Whether that is allowed is the provider's call, and keeping to its rules is yours.** Read them before you decide. Anthropic's [usage policy](https://www.anthropic.com/legal/aup) lists among the things not to do: "Resell, proxy, or otherwise provide access to Claude through unauthorized means, including services that route requests through consumer subscriptions or misrepresent the product or client being used". Its [consumer terms](https://www.anthropic.com/legal/consumer-terms) apply too, and so do the terms of your ChatGPT plan. I can't promise you won't be actioned, and I'd be skeptical of anyone who does.
 - **How it works and what is visible to a provider** is written down, so you can weigh it yourself: [Will my account get suspended?](docs/account-risk.md)
 
 Claude Code changes often. Ten watchers run on a schedule, in public: six on what Claude Code sends and how it bills, four on ChatGPT's backend, prices, the running version and the watchers themselves. The fix usually ships the same day. [Tracking Claude Code](docs/tracking-claude-code.md)
@@ -195,8 +195,13 @@ npm test
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the map of the code and the review bar. Two easy ways to help: star the repo, and open an issue when a tool that worked yesterday breaks today. Everyone whose issue, pull request or audit shaped dario is in [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
+## Sponsors
+
 <!-- sponsors:start -->
+dario is funded by its users through [GitHub Sponsors](https://github.com/sponsors/askalf): the live-test seats it is checked against before every release are the biggest line item. Sponsors at $25/month and up are listed here.
 <!-- sponsors:end -->
+
+<sub>This block and the thank-you in each release's notes come from <a href="scripts/sponsors.mjs"><code>scripts/sponsors.mjs</code></a>, which reads the public sponsor list; <code>sponsors-readme.yml</code> opens a PR when it changes. Private sponsors are never named.</sub>
 
 ## License and disclaimer
 

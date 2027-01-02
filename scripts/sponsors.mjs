@@ -2,7 +2,7 @@
 /**
  * Sponsors — the two places the GitHub Sponsors tiers promise a name.
  *
- * The tiers, once the listing is public, say: every sponsor gets a
+ * The tiers on github.com/sponsors/askalf say: every sponsor gets a
  * thank-you in the release notes, and the $25+ tiers get their name in the
  * README. A promise kept by memory is a promise broken within a month, so
  * both come from one query here:
@@ -80,9 +80,9 @@ export function renderThanks(sponsors) {
 }
 
 /**
- * The README block: the sponsors whose tier promised a line, under their own
- * heading, or nothing when there are none. Always wrapped in the markers so
- * `--write` can find it again.
+ * The README block: the sponsors whose tier promised a line, or a single
+ * sentence pointing at the listing when there are none yet. Always wrapped
+ * in the markers so `--write` can find it again.
  */
 /** A display name is the sponsor's own text, and the README is public text: its dashes become hyphens. */
 const plainName = (name) => name.replace(/[\u2013\u2014]/g, '-');
@@ -90,8 +90,9 @@ const plainName = (name) => name.replace(/[\u2013\u2014]/g, '-');
 export function renderReadmeBlock(sponsors) {
   const named = sponsors.filter((s) => !s.oneTime && s.monthly >= README_TIER_MIN_USD);
   const lines = [README_START];
-  if (named.length > 0) {
-    lines.push('### Sponsors', '');
+  if (named.length === 0) {
+    lines.push(`dario is funded by its users through [GitHub Sponsors](https://github.com/sponsors/${MAINTAINER}): the live-test seats it is checked against before every release are the biggest line item. Sponsors at $${README_TIER_MIN_USD}/month and up are listed here.`);
+  } else {
     lines.push(`dario is funded by its users through [GitHub Sponsors](https://github.com/sponsors/${MAINTAINER}). Thank you:`);
     lines.push('');
     for (const s of named) lines.push(`- ${mention(s)}${s.name ? ` (${plainName(s.name)})` : ''}`);
