@@ -100,7 +100,7 @@ export const codexAdapter: ProviderAdapter = {
  * force-routed to openai, on any path, or naming a recognized GPT-family model
  * on the OpenAI chat path. A Messages client is translated for the backend
  * (src/chat-outbound.ts), and only when it asked for one: no bare name moves it
- * off the plans. A Responses client that asked for one is refused there.
+ * off the plans. So is a Responses client (src/responses-chat.ts), except on OpenAI's own host, which speaks that API.
  */
 export const openaiAdapter: ProviderAdapter = {
   id: 'openai',

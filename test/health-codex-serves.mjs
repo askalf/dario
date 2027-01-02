@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// /health under --no-claude-auth: the empty Claude pool is deliberate, but the
-// FLAG is not evidence that anything serves — a present Codex account is.
+// /health with no Claude seat, under --no-claude-auth or with a ChatGPT plan
+// alone. The FLAG is not evidence that anything serves — a present Codex account is.
 //
 // Found by codex-drift-watch.yml (2026-09-06): its proxy booted with
 // --no-claude-auth and a loaded Codex account, and /health 503'd for the whole
@@ -8,7 +8,7 @@
 // #1224 exempted the flag alone; review pointed out that `--no-claude-auth`
 // with no account and no API key starts fine (requiresClaudeLogin permits it)
 // and would then report 200 with nothing able to serve. So the exemption is
-// flag AND account presence — the same presence check the codex router asks
+// empty pool AND account presence — the same presence check the codex router asks
 // per request (#1138), which means an account added or removed mid-run is
 // reflected on /health without a restart.
 //
@@ -80,6 +80,15 @@ header('account stored mid-run → 200 on the SAME process, no restart');
   const { status, body } = await health();
   check('200', status === 200, `${status} ${JSON.stringify(body)}`);
   check('reports ok', body.status === 'ok', JSON.stringify(body));
+}
+
+header('without the flag, a ChatGPT plan alone is healthy too');
+{
+  const port = await freePort();
+  await startProxy({ port, host: '127.0.0.1', passthrough: true, verbose: false, noLiveCapture: true, fetchImpl: noNetwork });
+  for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/livez`); break; } catch { await sleep(100); } }
+  const res = await fetch(`http://127.0.0.1:${port}/health`);
+  check('200', res.status === 200, `${res.status} ${await res.text()}`);
 }
 
 header('account removed → 503 again immediately (presence is never cached)');

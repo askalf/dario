@@ -68,7 +68,7 @@ Fixes go into the current major. There are no long-term support branches. [SECUR
 - **CLI:** `dario login`, `dario logout`, `dario status`, `dario refresh`, `dario proxy`, `dario doctor`, `dario accounts list/add/remove`, `dario backend list/add/remove`
 - **CLI flags:** `--port`, `--host`, `--verbose`, `--preserve-tools`, `--hybrid-tools`, `--model`, `--passthrough`
 - **Env vars:** `DARIO_API_KEY`, `DARIO_HOST`, `DARIO_CORS_ORIGIN`, `ANTHROPIC_BASE_URL` (as input to proxied clients)
-- **HTTP endpoints:** `POST /v1/messages`, `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, `GET /health`, `GET /status`
+- **HTTP endpoints:** `POST /v1/messages`, `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, `GET /status`
 
 ### `@experimental`
 

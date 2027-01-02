@@ -201,7 +201,7 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
   <div class="wrap">
     <div class="eyebrow">Start in 60 seconds</div>
     <h2>Two base URLs, one key, every tool</h2>
-    <p class="sub">Add what you have, start dario, and give every tool the same address. Ask for <code>claude-opus-5-6</code> and your Claude plan answers; for a model your ChatGPT plan lists, and that plan does; for <code>desk:qwen3-coder</code>, and the server you saved as <code>desk</code> does. Any other name is refused, and nothing is sent.</p>
+    <p class="sub">Add what you have, start dario, and give every tool the same address. Ask for <code>claude-opus-5-6</code> and your Claude plan answers; for a model your ChatGPT plan lists, and that plan does; for <code>desk:qwen3-coder</code>, and the server you saved as <code>desk</code> does. A name none of them has is refused, and nothing is sent.</p>
     <div class="env">
       <div class="term"><div class="chrome"><i></i><i></i><i></i><span>Anthropic-shaped tools</span></div>
 <pre><span class="cmd"><span>export ANTHROPIC_BASE_URL=http://localhost:3456
@@ -271,9 +271,9 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
     </div>
     <div class="grid g3" style="margin-top:16px">
       <div class="card"><h3>Every tool, one URL</h3><p>Anything with a base-URL setting runs on any of your backends, whichever of the three APIs it speaks.</p><a class="more" href="tools/">Per-tool setup</a></div>
-      <div class="card"><h3>Any tool on any model</h3><p>Claude Code on a local model, Codex CLI on a Claude plan, and as many backends as you save. Messages and Chat Completions reach them all, translated both ways.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/routing.md">Routing</a></div>
+      <div class="card"><h3>Any tool on any model</h3><p>Claude Code on a local model, Codex CLI on a Claude plan or an API key, as many backends as you save. Messages, Chat Completions and Responses, translated both ways.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/routing.md">Routing</a></div>
       <div class="card"><h3>A key and a limit for each tool</h3><p>Named keys with a preferred seat, a model allowlist and, on your plans, a daily budget in dollars or tokens. A key can also be a unix socket, so a CI job holds no secret. The ledger and the dashboard split spend by key.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/keys.md">Keys and budgets</a></div>
-      <div class="card"><h3>Knows what it saved you</h3><p>A ledger prices every request your Claude and ChatGPT plans answer at API rates. The TUI, the dashboard, <code>/analytics</code> and Prometheus <code>/metrics</code> all read it.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/api-equivalent-spend.md">API-equivalent spend</a></div>
+      <div class="card"><h3>Knows what it saved you</h3><p>A ledger prices every request your Claude and ChatGPT plans answer at API rates; what goes to an API-key backend is not in it. The TUI, the dashboard, <code>/analytics</code> and Prometheus <code>/metrics</code> all read it.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/api-equivalent-spend.md">API-equivalent spend</a></div>
       <div class="card"><h3>Your traffic as the benchmark</h3><p>Shadow-compare any request against another model and read the results with <code>dario compare</code>.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/two-plans.md">Shadow compare</a></div>
       <div class="card"><h3>Runs where you run</h3><p>A laptop, a server, Docker, Kubernetes, a Pi in a closet. Binds loopback by default and refuses a public bind without a key. Replicas share seats through one lock service, with <code>--pool-shared-state</code> their rate-limit readings and sticky bindings too, and with <code>--pool-shared-accounts</code> one account list, so a new replica starts with its peers' accounts.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/docker.md">Docker</a> · <a class="more" href="https://github.com/askalf/dario/blob/master/docs/multi-instance.md">Multiple instances</a></div>
     </div>
@@ -292,7 +292,7 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
         <tr><td>Anthropic Messages</td><td><code>claude-*</code> / <code>claude:opus</code> / <code>claude:sonnet</code> / <code>claude:haiku</code></td><td>Claude pool</td><td>OAuth swap and the Claude Code template, then <code>api.anthropic.com</code></td></tr>
         <tr><td>Anthropic Messages</td><td>a slug your ChatGPT account lists</td><td>Codex engine</td><td>Messages to Responses translation, subscription auth</td></tr>
         <tr><td>Anthropic Messages</td><td><code>gpt-4o</code>, <code>llama-*</code>, any name no plan lists</td><td>Refused</td><td><code>400</code> with <code>x-dario-upstream-rejection: model_unroutable</code>; an API-key backend is reached by its name, as in the next row</td></tr>
-        <tr><td>Anthropic Messages</td><td><code>&lt;saved backend&gt;:&lt;model&gt;</code></td><td>That backend</td><td>Translated to Chat Completions and back, tools, images and streaming included</td></tr>
+        <tr><td>Anthropic Messages, OpenAI Responses</td><td><code>&lt;saved backend&gt;:&lt;model&gt;</code></td><td>That backend</td><td>Translated to Chat Completions and back, tools, images and streaming included. A Responses request to OpenAI itself is not translated</td></tr>
         <tr><td>OpenAI Chat</td><td><code>gpt-*</code> / <code>o1-*</code> / <code>o3-*</code> / <code>o4-*</code></td><td>OpenAI-compatible backend</td><td>Auth swap, body forwarded byte-for-byte</td></tr>
         <tr><td>OpenAI Chat</td><td><code>&lt;saved backend&gt;:&lt;model&gt;</code></td><td>That backend, one of as many as you save</td><td>Auth swap, the prefix taken off <code>model</code></td></tr>
         <tr><td>OpenAI Chat</td><td>a slug your ChatGPT account lists</td><td>Codex engine</td><td>chat/completions to Responses translation, subscription auth</td></tr>
@@ -322,9 +322,9 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
     <h2>Small enough to read, checked in the open</h2>
     <div class="trust">
       <div><b>0</b><span>runtime dependencies. Verify with <code>npm ls --production</code>.</span></div>
-      <div><b>~56k</b><span>lines of TypeScript across 112 files. CI fails if the line count drifts.</span></div>
+      <div><b>~56k</b><span>lines of TypeScript across 113 files. CI fails if the line count drifts.</span></div>
       <div><b>SLSA</b><span>attested every release through GitHub Actions and Sigstore, published with OIDC: no long-lived npm token exists to leak.</span></div>
-      <div><b>389</b><span>test files run in parallel on Node 22; the build and a CLI smoke run on Node 20 and 22. CodeQL on every pull request, fuzzing every week, an OpenSSF Scorecard.</span></div>
+      <div><b>390</b><span>test files run in parallel on Node 22; the build and a CLI smoke run on Node 20 and 22. CodeQL on every pull request, fuzzing every week, an OpenSSF Scorecard.</span></div>
       <div><b>127.0.0.1</b><span>by default; upstream only to what you set up: plans over HTTPS, a backend at the address you gave it; a non-loopback bind is refused without <code>DARIO_API_KEY</code> or <code>--unsafe-no-auth</code>.</span></div>
       <div><b>None</b><span>telemetry. No analytics, no tracking, nothing phones home. Your tokens are never logged and sit <code>0600</code> on disk.</span></div>
     </div>

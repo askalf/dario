@@ -324,10 +324,9 @@ try {
     assert.deepEqual(counts(), [1, 1]);
   });
 
-  await check('a Responses client that names a backend is refused, by the field when it is one', async () => {
+  // What a Responses client gets there otherwise: test/responses-on-backends.mjs.
+  await check('a Responses request that leaves part of itself on a server is refused, by the field', async () => {
     const before = counts();
-    const plain = await post(base, '/v1/responses', { model: 'desk:claude-sonnet-5', input: 'hi' });
-    assert.deepEqual([plain.status, plain.headers.get('x-dario-upstream-rejection'), plain.json().error.param], [400, 'model_unroutable', 'model']);
     const stateful = await post(base, '/v1/responses', { model: 'desk:qwen', input: 'more', previous_response_id: 'resp_1' });
     assert.deepEqual([stateful.status, stateful.json().error.param], [400, 'previous_response_id']);
     assert.match(stateful.json().error.message, /cannot be served from an API-key backend/);

@@ -65,8 +65,9 @@ function continuationOf(guard: MidstreamGuard | null, depth: number): RequestCon
 }
 import { applyClaudeFormat, toOutputFormat } from './claude-output-format.js';
 import { anthropicToOpenai, chatFinishReason, chatMessagesToAnthropic, chatToolsToAnthropic, chatUsage } from './chat-inbound.js';
-import { forwardMessagesToBackend, messagesToChat, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
-import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient } from './responses-inbound.js';
+import { forwardMessagesToBackend, messagesToChat, notSentHeader, NotOnBackendError, type ChatTranslation } from './chat-outbound.js';
+import { heldElsewhere, keepImageTools, responsesToChat, speaksResponses, wantsReasoning } from './responses-chat.js';
+import { responsesRequestToAnthropic, unsupportedOnClaudeError, ResponsesRequestError, ResponsesOut, wrapResponsesClient, type ToolNames } from './responses-inbound.js';
 import { isClaudeServableModel, type ClaudeTarget } from './claude-model.js';
 import { MODEL_UNROUTABLE, DESKTOP_GATEWAY_ON_PLAN, DESKTOP_GATEWAY_ON_PLAN_MESSAGE } from './upstream-rejection.js';
 import { compareKeepMs, pruneCompareRecords, readCompareTarget, teeResponse, runCompare, writeCompareRecord, COMPARE_RESULT_HEADER } from './compare.js';
@@ -2346,10 +2347,11 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   // gpt-* names to Claude equivalents).
   const backends = await listCompatBackends();
   const reachable = reachableBackends(backends);
+  const aPrefix = reachable.map((b) => prefixOf(b, backends)).find((p) => p !== null);
   for (const b of backends) console.log(`  OpenAI-compat backend: ${b.name} → ${b.baseUrl}`);
   if (backends.length > 1) {
     const bare = backendForPrefix('openai', backends);
-    console.log(`  ${backends.length} backends: a model is sent to the one its prefix names (${backends[0]!.name}:<model>); gpt-* names without a prefix ${bare ? `go to ${bare.name}` : 'are refused'}`);
+    console.log(`  ${backends.length} backends: a model is sent to the one its prefix names${aPrefix ? ` (${aPrefix}:<model>)` : ''}; gpt-* names without a prefix ${bare ? `go to ${bare.name}` : 'are refused'}`);
   }
   // DARIO_CODEX_API_FALLBACK sends only to the backend saved under the name
   // `openai`, never to whichever compatible backend happens to be listed first.
@@ -3963,13 +3965,12 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           ...(refreshGrant ? { refreshGrant } : {}),
           version: darioVersion(),
           upstreamApiKeyMode: !!upstreamApiKey,
-          // --no-claude-auth: the empty Claude pool is deliberate — but only a
-          // present Codex account is evidence something serves. Same presence
-          // check the codex router asks per request (#1138), so an account
-          // added or removed mid-run is reflected without a restart. Skipped
-          // entirely outside that mode so the Claude path never stats the dir.
-          codexServes: opts.noClaudeAuth === true && await hasAnyCodexAccount(),
-          // With no Claude seat loaded, the saved backends are what serves.
+          // With no Claude seat loaded, a ChatGPT seat or a saved backend is
+          // what serves. The seat check is the one the codex router asks per
+          // request (#1138), so an account added or removed mid-run is
+          // reflected without a restart. Skipped while a Claude seat is
+          // loaded, so that path never stats the dir.
+          codexServes: pool.size === 0 && await hasAnyCodexAccount(),
           backendServes: pool.size === 0 && reachable.length > 0,
           ...(probe ? { probe } : {}),
           // pool.size === 0 is single-account mode (session-id registry drives
@@ -5560,7 +5561,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           const msg = `key "${requestAuth.key.name}" is over its daily budget of ${cap}; resets at ${new Date(verdict.resetAt).toISOString()} (UTC midnight)`;
           res.writeHead(429, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'retry-after': String(verdict.retryAfterSec), ...keyBudgetHeaders });
           res.end(JSON.stringify(
-            isOpenAI
+            isOpenAI || isResponses
               ? { error: { message: msg, type: 'rate_limit_error', param: null, code: 'key_budget_exceeded' } }
               : { type: 'error', error: { type: 'rate_limit_error', message: msg } },
           ));
@@ -5585,12 +5586,15 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       // asserted in test/responses-inbound-wiring.mjs ("previous_response_id
       // on a ChatGPT-subscription model → forwarded untouched").
       let responsesUnsupported: string[] = [];
+      let responsesTools: ToolNames | null = null;
       if (isResponses && parsedBody !== null) {
         try {
           responsesBodyRaw = parsedBody;
           const t = responsesRequestToAnthropic(parsedBody);
           if (verbose && t.warnings.length > 0) console.log(`[dario] #${requestCount} /v1/responses: ${t.warnings.join('; ')}`);
           responsesUnsupported = t.unsupported;
+          responsesOut!.names = t.names;
+          responsesTools = t.names;
           parsedBody = t.body;
           body = Buffer.from(JSON.stringify(t.body));
           clientBodyBytes = body;
@@ -5988,7 +5992,8 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
       if (compareAsked && anthropicOnly !== null) {
         console.log(`[dario] #${requestCount} compare vs ${compareAsked} skipped: ${ccOnlyExemption} passed claude-code-only on Anthropic alone`);
       }
-      const compareTarget = anthropicOnly === null && !isCountTokens ? compareAsked : null;
+      // Nor beside a request that is not one for Claude, and may be refused.
+      const compareTarget = anthropicOnly === null && !isCountTokens && responsesUnsupported.length === 0 ? compareAsked : null;
       if (compareTarget && previousResponseId === null) {
         const compareShape = isOpenAI ? ('openai' as const) : ('anthropic' as const);
         // Snapshot the body NOW. `body` is reassigned later by the codex→Claude
@@ -6698,7 +6703,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               const message = noBackendMessage(askedModel, backends);
               if (verbose) console.log(`[dario] #${requestCount} ${req.method} ${urlPath} the model settles on no saved backend; refusing`);
               res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
-              res.end(JSON.stringify(isOpenAI
+              res.end(JSON.stringify(isOpenAI || isResponses
                 ? { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }
                 : { type: 'error', error: { type: 'invalid_request_error', message } }));
               return;
@@ -6707,7 +6712,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             if (keyHasBudget) {
               const message = `this key has a daily budget, and requests to the ${openaiBackend.name} backend are not metered; use a key without a budget for its models`;
               res.writeHead(403, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
-              res.end(JSON.stringify(isOpenAI
+              res.end(JSON.stringify(isOpenAI || isResponses
                 ? { error: { message, type: 'permission_error', param: 'model', code: 'key_budget_unmetered' } }
                 : { type: 'error', error: { type: 'permission_error', message } }));
               return;
@@ -6717,19 +6722,27 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
             }
             requestCount++;
             if (!isOpenAI) {
-              if (isResponses) {
-                // Its Messages form (responsesRequestToAnthropic) is made for Claude and has left out what
-                // Claude cannot take, with a log line at most: a backend would answer without having seen it.
-                const message = `"${askedModel}" names an API-key backend, which takes /v1/chat/completions and /v1/messages requests only`;
-                res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin, 'x-dario-upstream-rejection': MODEL_UNROUTABLE });
-                res.end(JSON.stringify(responsesUnsupported.length > 0
-                  ? unsupportedOnClaudeError(responsesUnsupported[0]!, 'an API-key backend')
-                  : { error: { message, type: 'invalid_request_error', param: 'model', code: 'model_not_found' } }));
+              // A Responses client's request as it wrote it, under the model the backend is asked for.
+              const asked = isResponses ? { ...responsesBodyRaw!, model: rawModel } : null;
+              const held = asked === null ? null : heldElsewhere(asked);
+              if (held !== null) {
+                res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
+                res.end(JSON.stringify(unsupportedOnClaudeError(held, 'an API-key backend')));
+                return;
+              }
+              if (asked !== null && speaksResponses(openaiBackend)) {
+                const listed = requestAuth.key?.models?.length ? requestAuth.key.models : null;
+                const { sent, left } = listed === null ? { sent: asked, left: [] } : keepImageTools(asked, (model) => listAdmits(listed, `${openaiBackend.name}:${model}`, backends));
+                // To rawRes, past the translation every other reply to this client takes: this one is in its shape already.
+                await forwardToOpenAI(
+                  req, rawRes, Buffer.from(JSON.stringify(sent)), openaiBackend, corsOrigin, { ...SECURITY_HEADERS, ...notSentHeader(left) },
+                  upstreamTimeoutMs, verbose, false, {}, '/responses',
+                );
                 return;
               }
               let chat: ChatTranslation;
               try {
-                chat = messagesToChat(parsedBody!, openaiBackend.baseUrl);
+                chat = asked === null ? messagesToChat(parsedBody!, openaiBackend.baseUrl) : responsesToChat(asked, openaiBackend.baseUrl, responsesTools!);
               } catch (err) {
                 if (!(err instanceof NotOnBackendError)) throw err;
                 res.writeHead(400, { ...JSON_HEADERS, 'Access-Control-Allow-Origin': corsOrigin });
@@ -6738,7 +6751,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               }
               const thinking = (parsedBody!.thinking as { type?: unknown } | undefined)?.type;
               await forwardMessagesToBackend(res, chat, openaiBackend, {
-                thinking: thinking === 'enabled' || thinking === 'adaptive',
+                thinking: asked !== null ? wantsReasoning(asked) : thinking === 'enabled' || thinking === 'adaptive',
                 headers: { 'Access-Control-Allow-Origin': corsOrigin, ...SECURITY_HEADERS },
                 timeoutMs: upstreamTimeoutMs, verbose,
               });
@@ -6776,7 +6789,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
               codexRoute?.seat
                 ? `codex account ${codexRoute.seat.account.alias} (${destinationModels.length} listed slug${destinationModels.length === 1 ? '' : 's'} as Codex CLI ${CODEX_CLIENT_VERSION})`
                 : 'no codex account',
-              backends.length > 0 ? `openai backend${backends.length === 1 ? '' : 's'} ${backends.map((b) => b.name).join(', ')}${isOpenAI ? '' : ' (OpenAI path only)'}` : 'no openai backend',
+              backends.length > 0 ? `openai backend${backends.length === 1 ? '' : 's'} ${backends.map((b) => b.name).join(', ')}${isOpenAI || !aPrefix ? '' : ` (asked for by name, as in ${aPrefix}:<model>)`}` : 'no openai backend',
               // A bare grok-* name the Grok block above left alone: no account on the chat path, the wrong path otherwise.
               ...(forcedProvider === null && parseGrokModel(rawModel) ? [isOpenAI ? 'no grok account' : 'a Grok account is served on /v1/chat/completions only'] : []),
               `claude catalog (${getCachedBases().length} bases)`,
@@ -8910,8 +8923,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     console.log(`  dario — ${clientUrl(host, port)}`);
     console.log('');
     console.log(`  ${answersLine([...(upstreamApiKey ? ['the Claude API'] : pool.size === 0 ? [] : [pool.size === 1 ? 'your Claude plan' : `your ${pool.size} Claude seats`]), ...answering])}`);
-    const prefix = reachable.map((b) => prefixOf(b, backends)).find((p) => p !== null);
-    if (prefix) console.log(`  A backend's model goes by its name: ${prefix}:<model>`);
+    if (aPrefix) console.log(`  A backend's model goes by its name: ${aPrefix}:<model>`);
     console.log('');
     console.log('  Usage:');
     for (const line of clientSettings(host, port, !!apiKey)) console.log(`    ${line}`);

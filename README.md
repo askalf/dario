@@ -62,6 +62,8 @@ export ANTHROPIC_BASE_URL=http://localhost:3456 ANTHROPIC_API_KEY=dario
 claude --model desk:qwen3-coder
 ```
 
+Claude Code also asks for a Haiku model by itself, whatever `--model` says. `dario proxy --model=desk:qwen3-coder` answers those on your machine too.
+
 **Codex CLI**, after `export DARIO_API_KEY=dario`, in `~/.codex/config.toml`, here on a Claude plan:
 
 ```toml
@@ -75,14 +77,14 @@ env_key = "DARIO_API_KEY"
 wire_api = "responses"
 ```
 
-**Everything else** takes one of two pairs:
+**Most other tools** take one of two pairs:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://localhost:3456     ANTHROPIC_API_KEY=dario    # Anthropic-shaped tools
 export OPENAI_BASE_URL=http://localhost:3456/v1     OPENAI_API_KEY=dario       # OpenAI-shaped tools
 ```
 
-Step by step for Cline, Roo Code, Kilo Code, Aider, Continue, Zed, OpenHands, OpenClaw, Grok Build, the Agent SDK and plain `curl`: **[every tool](docs/tools.md)**.
+Step by step for Cline, Roo Code, Kilo Code, Aider, Continue, Zed, OpenHands, OpenClaw, the Agent SDK, plain `curl`, and Grok Build, which needs an HTTPS tunnel: **[every tool](docs/tools.md)**.
 
 ## The model name decides
 
@@ -91,9 +93,11 @@ Step by step for Cline, Roo Code, Kilo Code, Aider, Continue, Zed, OpenHands, Op
 | any `claude-` name, as in `claude-opus-5-6`, or short: `claude:opus`, `claude:sonnet`, `claude:haiku` | your Claude plan |
 | any model your ChatGPT plan lists | your ChatGPT plan |
 | `desk:qwen3-coder`, `openrouter:moonshotai/kimi-k2` | the backend you saved as `desk` or `openrouter` |
-| any other name | nobody: it is refused, and nothing is sent anywhere |
+| a name no plan or backend has | nobody: it is refused, and nothing is sent anywhere |
 
-The table holds for Anthropic Messages and for OpenAI Chat Completions, which takes [a few more names](docs/routing.md). The Responses API, which Codex CLI speaks, reaches your two plans. Where the tool and the model speak different APIs, dario translates both ways: tools, images, streaming. On an API-key backend, content it cannot take is refused by name, and a setting it has no field for is listed in a response header. [Routing in full](docs/routing.md)
+It is the same table for all three APIs, and Chat Completions takes [a few more names](docs/routing.md). Write `claude:opus` and not `opus`: the bare word goes to your Claude plan as it is and fails there.
+
+Where the tool and the model speak different APIs, dario translates both ways: tools, images, streaming. When it translates for an API-key backend, content that cannot go along is refused by name, and a setting the backend has no field for is listed in a response header. [Routing in full](docs/routing.md)
 
 ## Give each tool a key and a limit
 
@@ -117,7 +121,7 @@ $ dario usage
     Paid per token on top (API key / extra usage): $0.46
 ```
 
-That is what your Claude and ChatGPT plans answered, at API prices, and what Anthropic billed beside them. What goes to an API-key backend or your own server is not in it. `--by-key` splits it by key. There is also a dashboard at `http://localhost:3456/analytics/ui`, a terminal UI (`dario` with no arguments), JSON and Prometheus. [Where the numbers come from](docs/api-equivalent-spend.md)
+That is what your Claude and ChatGPT plans answered, at API prices and before what the plans themselves cost you, and what was billed per token beside them. What goes to an API-key backend or your own server is not in it. `--by-key` splits it by key. There is also a dashboard at `http://localhost:3456/analytics/ui`, a terminal UI (`dario` with no arguments), JSON and Prometheus. [Where the numbers come from](docs/api-equivalent-spend.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/dashboard-dark.png">
@@ -131,7 +135,7 @@ You decide what happens, and nothing is swapped in silence: a response header sa
 - **By default, you are told.** A plan that hit its limit answers with its own `429`.
 - **Name who steps in:** `dario proxy --pool-fallback=gpt-6.2-sol,openrouter:moonshotai/kimi-k2` tries your ChatGPT plan, then OpenRouter. A plan steps in for every tool, an API-key backend for Chat Completions tools. [Failover](docs/two-plans.md#failover-between-subscriptions)
 - **Add more accounts** and dario sends each new conversation to the one with the most room. [The pool](docs/pool-keys-and-analytics.md)
-- **A plan's answer that breaks off half way** is finished in the same stream, on the same model first. [How](docs/midstream-continuation.md)
+- **A streamed answer that breaks off half way** is finished in the same stream, on the same model first, unless it broke inside a tool call. [How](docs/midstream-continuation.md)
 - **If Anthropic bills a request beyond your plan, dario stops sending** until you resume it or a cooldown passes. [Guardrails](docs/guardrails.md)
 
 ## Before you use a plan with it
@@ -148,11 +152,11 @@ Claude Code changes often. Ten watchers run on a schedule, in public: six on wha
 
 | | |
 |---|---|
-| **Small enough to read** | ~56k lines of TypeScript across 112 files, **0 runtime dependencies** |
+| **Small enough to read** | ~56k lines of TypeScript across 113 files, **0 runtime dependencies** |
 | **Stays on your machine** | Listens on `127.0.0.1`, talks only to the backends you set up, reports nothing to anyone. Listening anywhere else needs a `DARIO_API_KEY`, or `--unsafe-no-auth` |
 | **Your credentials** | Never logged, blanked in errors, mode `0600` on disk. A backend with an `http://` address gets its key unencrypted, so keep those on your own network |
 | **Every release** | [Signed and traceable to its commit](https://www.npmjs.com/package/@askalf/dario): built in GitHub Actions, published without a stored npm token. Check with `npm audit signatures` |
-| **Every change** | **389 test files** and [CodeQL](https://github.com/askalf/dario/actions/workflows/codeql.yml). Our own pull requests also get a live run against real accounts, and code changes a [measured overhead](./scripts/bench-overhead.mjs). Parsers are [fuzzed](./.github/workflows/fuzz.yml) weekly |
+| **Every change** | **390 test files** and [CodeQL](https://github.com/askalf/dario/actions/workflows/codeql.yml). Our own pull requests also send a live request to Anthropic through the built proxy, and code changes get a [measured overhead](./scripts/bench-overhead.mjs). Parsers are [fuzzed](./.github/workflows/fuzz.yml) weekly |
 
 Found a hole? **security@askalf.org**, not a public issue: [SECURITY.md](SECURITY.md). What stays stable between versions: [STABILITY.md](STABILITY.md).
 
@@ -160,7 +164,7 @@ Found a hole? **security@askalf.org**, not a public issue: [SECURITY.md](SECURIT
 
 **Use it:** [every tool](docs/tools.md) · [commands and endpoints](docs/cli-and-endpoints.md) · [every flag](docs/commands.md) · [settings](docs/configuration.md) · [SDK examples](docs/usage.md) · [Docker](docs/docker.md) · [FAQ](docs/faq.md)
 
-**Models and backends:** [routing](docs/routing.md) · [Claude Code on any backend](docs/routing.md#claude-code-on-an-api-key-backend) · [two plans](docs/two-plans.md) · [a Grok plan](docs/grok.md) · [an Antigravity account](docs/antigravity.md) (against Google's terms: read the warning first)
+**Models and backends:** [routing](docs/routing.md) · [Claude Code on any backend](docs/routing.md#claude-code-on-an-api-key-backend) · [Codex CLI on any backend](docs/routing.md#codex-cli-on-an-api-key-backend) · [two plans](docs/two-plans.md) · [a Grok plan](docs/grok.md) · [an Antigravity account](docs/antigravity.md) (against Google's terms: read the warning first)
 
 **Keys, limits and costs:** [keys and budgets](docs/keys.md) · [accounts, keys and analytics](docs/pool-keys-and-analytics.md) · [the ledger](docs/api-equivalent-spend.md) · [metrics](docs/analytics.md)
 
@@ -186,6 +190,6 @@ dario is funded by its users through [GitHub Sponsors](https://github.com/sponso
 
 ## License and disclaimer
 
-[MIT](LICENSE). Built by Thomas Sprayberry at [Sprayberry Labs](https://sprayberrylabs.com), as part of [Own Your Stack](https://github.com/askalf): open tools for running your own AI infrastructure.
+[MIT](LICENSE). The picture at the top embeds Space Mono under the [SIL Open Font License](scripts/readme/fonts/OFL.txt). Built by Thomas Sprayberry at [Sprayberry Labs](https://sprayberrylabs.com), as part of [Own Your Stack](https://github.com/askalf): open tools for running your own AI infrastructure.
 
 **dario is independent and unofficial.** It is not affiliated with, endorsed by or sponsored by Anthropic, OpenAI or any vendor named here. It comes as is, without a warranty, and keeping to your plan's terms is up to you. Full text: [DISCLAIMER.md](DISCLAIMER.md).

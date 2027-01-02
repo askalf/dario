@@ -40,16 +40,27 @@ const unsendable = (type: unknown): NotOnBackendError =>
   new NotOnBackendError(`a "${str(type)}" content block cannot be sent to an API-key backend, which takes text, images, tool calls and tool results`);
 
 /** Text blocks as one string when there is nothing else: some local servers take no content list. */
-function chatContent(parts: Obj[]): string | Obj[] {
+export function chatContent(parts: Obj[]): string | Obj[] {
   return parts.every((p) => p.type === 'text') ? parts.map((p) => str(p.text)).join('\n\n') : parts;
 }
 
 const contentParts = (content: unknown): Obj[] => (typeof content === 'string' ? [{ type: 'text', text: content }] : list(content));
 
 /**
+ * The answer to one tool call: a `tool` message, which holds text only, and the images it came with
+ * in a user message after it, under the call they came from.
+ */
+export function toolAnswer(id: string, texts: string[], images: Obj[], before = ''): Obj[] {
+  if (images.length === 0) return [{ role: 'tool', tool_call_id: id, content: before + texts.join('\n') }];
+  return [
+    { role: 'tool', tool_call_id: id, content: before + [...texts, '[the image is in the next user message]'].join('\n') },
+    { role: 'user', content: [{ type: 'text', text: `[image returned by tool call ${id}]` }, ...images] },
+  ];
+}
+
+/**
  * A user turn: its tool results first, each a `tool` message answering the call it names, then the
- * rest as one user message. A `tool` message holds text only, so an image a tool returned follows
- * in the user message, under the call it came from.
+ * rest as one user message, with the images its tools returned.
  */
 function userMessages(content: unknown): Obj[] {
   if (typeof content === 'string') return [{ role: 'user', content }];
@@ -59,7 +70,6 @@ function userMessages(content: unknown): Obj[] {
     if (block.type === 'text') parts.push({ type: 'text', text: str(block.text) });
     else if (block.type === 'image') parts.push(imagePart(block));
     else if (block.type === 'tool_result') {
-      const id = str(block.tool_use_id);
       const texts: string[] = typeof block.content === 'string' ? [block.content] : [];
       const images: Obj[] = [];
       for (const inner of list(block.content)) {
@@ -67,12 +77,9 @@ function userMessages(content: unknown): Obj[] {
         else if (inner.type === 'image') images.push(imagePart(inner));
         else throw unsendable(inner.type);
       }
-      if (images.length > 0) {
-        texts.push('[the image is in the next user message]');
-        parts.push({ type: 'text', text: `[image returned by tool call ${id}]` });
-        for (const image of images) parts.push(image);
-      }
-      results.push({ role: 'tool', tool_call_id: id, content: (block.is_error === true ? 'Error: ' : '') + texts.join('\n') });
+      const [answer, shown] = toolAnswer(str(block.tool_use_id), texts, images, block.is_error === true ? 'Error: ' : '');
+      results.push(answer!);
+      for (const part of list(shown?.content)) parts.push(part);
     } else throw unsendable(block.type);
   }
   return parts.length > 0 ? [...results, { role: 'user', content: chatContent(parts) }] : results;
@@ -105,6 +112,35 @@ function toolChoice(choice: Obj): unknown {
   return choice.type === 'none' ? 'none' : 'auto';
 }
 
+/**
+ * User messages in a row as one: the Messages API reads them so, and some templates refuse them
+ * apart. A tool's answer goes before what the run has gathered: a call is answered before the user
+ * speaks again, also when the client splits its results over several turns.
+ */
+export function joinUserTurns(turns: Obj[]): Obj[] {
+  const messages: Obj[] = [];
+  // The run that is open collects parts, and becomes a message's content once, when it ends.
+  let run: Obj[] | null = null;
+  const endRun = (): void => {
+    if (run !== null) messages.push({ role: 'user', content: chatContent(run) });
+    run = null;
+  };
+  for (const turn of turns) {
+    if (turn.role === 'user') {
+      run ??= [];
+      for (const part of contentParts(turn.content)) run.push(part);
+      continue;
+    }
+    if (turn.role !== 'tool') endRun();
+    messages.push(turn);
+  }
+  endRun();
+  return messages;
+}
+
+/** The field the backend at `baseUrl` reads an output limit from: OpenAI's reasoning models refuse `max_tokens`, and the servers that copy its API know that name best. */
+export const limitField = (baseUrl: string): string => (isOpenAIHost(baseUrl) ? 'max_completion_tokens' : 'max_tokens');
+
 /** Fields of a Messages request that have a Chat Completions counterpart. */
 const CARRIED = new Set(['model', 'messages', 'system', 'tools', 'tool_choice', 'max_tokens', 'stop_sequences', 'temperature', 'top_p', 'stream']);
 
@@ -117,35 +153,12 @@ export interface ChatTranslation {
 /** A Messages request as the Chat Completions request `baseUrl` is sent. Throws NotOnBackendError. */
 export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
   const notSent = Object.keys(request).filter((f) => !CARRIED.has(f) && f !== 'output_config');
-  const messages: Obj[] = [];
-  // The Messages API reads user turns in a row as one, and some templates refuse them apart: the
-  // run that is open collects parts, and becomes a message's content once, when it ends.
-  let run: Obj[] | null = null;
-  const endRun = (): void => {
-    if (run !== null) messages.push({ role: 'user', content: chatContent(run) });
-    run = null;
-  };
   const system = systemText(request.system);
-  if (system !== '') messages.push({ role: 'system', content: system });
-  for (const m of list(request.messages)) {
-    // Claude Code puts system messages inside the conversation. Many chat templates take one at the
-    // start only, so a later one goes as Claude Code writes it for a model without them.
-    const turn = m.role === 'assistant' ? assistantMessages(m.content)
-      : userMessages(m.role === 'system' ? `<system-reminder>\n${systemText(m.content)}\n</system-reminder>` : m.content);
-    for (const next of turn) {
-      if (next.role !== 'user') {
-        // A tool result goes before what the run has gathered: a call is answered before the user
-        // speaks again, also when the client splits its results over several turns.
-        if (next.role !== 'tool') endRun();
-        messages.push(next);
-        continue;
-      }
-      run ??= [];
-      for (const part of contentParts(next.content)) run.push(part);
-    }
-  }
-  endRun();
-  const body: Obj = { model: request.model, messages };
+  // Claude Code puts system messages inside the conversation. Many chat templates take one at the
+  // start only, so a later one goes as Claude Code writes it for a model without them.
+  const turns = list(request.messages).flatMap((m) => (m.role === 'assistant' ? assistantMessages(m.content)
+    : userMessages(m.role === 'system' ? `<system-reminder>\n${systemText(m.content)}\n</system-reminder>` : m.content)));
+  const body: Obj = { model: request.model, messages: [...(system !== '' ? [{ role: 'system', content: system }] : []), ...joinUserTurns(turns)] };
 
   const tools = list(request.tools);
   const own = tools.filter((t) => isObj(t.input_schema));
@@ -168,8 +181,7 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
     if (choice?.disable_parallel_tool_use === true) body.parallel_tool_calls = false;
   }
 
-  // OpenAI's own reasoning models refuse `max_tokens`; the servers that copy its API know that name best.
-  if (typeof request.max_tokens === 'number') body[isOpenAIHost(baseUrl) ? 'max_completion_tokens' : 'max_tokens'] = request.max_tokens;
+  if (typeof request.max_tokens === 'number') body[limitField(baseUrl)] = request.max_tokens;
   if (Array.isArray(request.stop_sequences) && request.stop_sequences.length > 0) body.stop = request.stop_sequences;
   for (const f of ['temperature', 'top_p']) if (typeof request[f] === 'number') body[f] = request[f];
 
@@ -187,7 +199,7 @@ export function messagesToChat(request: Obj, baseUrl: string): ChatTranslation {
   return { body, notSent };
 }
 
-function isOpenAIHost(baseUrl: string): boolean {
+export function isOpenAIHost(baseUrl: string): boolean {
   try { return new URL(baseUrl).hostname === 'api.openai.com'; } catch { return false; }
 }
 
@@ -392,6 +404,13 @@ const TOOLS_WITHOUT_REASONING = new Set<string>();
 /** Longest silence toward a streaming client while the backend is sending something it is not shown yet. */
 const PING_AFTER_MS = 10_000;
 
+/** The response header that names what of the request the backend was not sent. */
+export function notSentHeader(fields: readonly string[]): Record<string, string> {
+  // The names are the client's: a header takes no line break and no character past ASCII.
+  const names = fields.slice(0, 40).map((name) => name.slice(0, 80).replace(/[^\x21-\x7e]/g, '?')).join(', ');
+  return names === '' ? {} : { 'x-dario-fields-not-sent': names };
+}
+
 /** Sends a translated request to the backend and answers the Messages client. */
 export async function forwardMessagesToBackend(
   res: ServerResponse,
@@ -400,9 +419,7 @@ export async function forwardMessagesToBackend(
   opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean },
 ): Promise<void> {
   const streaming = chat.body.stream === true;
-  // The names are the client's: a header takes no line break and no character past ASCII.
-  const notSent = chat.notSent.slice(0, 40).map((name) => name.slice(0, 80).replace(/[^\x21-\x7e]/g, '?')).join(', ');
-  const headers = { ...opts.headers, ...(notSent !== '' ? { 'x-dario-fields-not-sent': notSent } : {}) };
+  const headers = { ...opts.headers, ...notSentHeader(chat.notSent) };
   const answerError = (status: number, message: string, extra: Record<string, string> = {}): void => {
     const error = { type: 'error', error: { type: ERROR_TYPES[status] ?? 'api_error', message: `${backend.name}: ${message}` } };
     if (!res.headersSent) {
@@ -427,7 +444,7 @@ export async function forwardMessagesToBackend(
     const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
-    let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
+    let reasoningOff = chat.body.tools !== undefined && chat.body.reasoning_effort === undefined && TOOLS_WITHOUT_REASONING.has(pair);
     const send = (): Promise<Response> => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
@@ -438,7 +455,8 @@ export async function forwardMessagesToBackend(
     });
     let upstream = await send();
     let said = upstream.ok ? null : await errorBody(upstream);
-    if (upstream.status === 400 && chat.body.tools && !reasoningOff && isObj(said) && isObj(said.error) && said.error.param === 'reasoning_effort') {
+    // Not where the client chose an effort itself: then the refusal is its to read.
+    if (upstream.status === 400 && chat.body.tools && !reasoningOff && chat.body.reasoning_effort === undefined && isObj(said) && isObj(said.error) && said.error.param === 'reasoning_effort') {
       // Refused before it generated anything, so nothing is paid for twice.
       TOOLS_WITHOUT_REASONING.add(pair);
       reasoningOff = true;
