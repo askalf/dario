@@ -106,7 +106,7 @@ jobs:
     runs-on: [self-hosted, dario-probe]
     timeout-minutes: 5
     steps:
-      - uses: askalf/ci/actions/checkout-with-retry@74437b4030314666e30df64a3458d3039fa402ac # main 2026-12-30, askalf/ci#342
+      - uses: askalf/ci/actions/checkout-with-retry@f17d3f14ccdb4466650cca343e387581307011ad # main 2027-01-02, askalf/ci#346
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
@@ -418,7 +418,7 @@ jobs:
       - name: Track the blocked canary
         if: always() && (steps.startup.outputs.blocked != '' || steps.probe.outputs.blocked != '')
         id: blocked
-        uses: askalf/ci/actions/drift-report@74437b4030314666e30df64a3458d3039fa402ac # main 2026-12-30, askalf/ci#342
+        uses: askalf/ci/actions/drift-report@f17d3f14ccdb4466650cca343e387581307011ad # main 2027-01-02, askalf/ci#346
         with:
           label: cc-canary-blocked
           label-color: FBCA04
@@ -448,7 +448,7 @@ jobs:
       # the tracking issue closes, with its escalation clock, whichever verdict this run produced.
       - name: Close the blocked tracker
         if: always() && steps.probe.outputs.status != ''
-        uses: askalf/ci/actions/drift-report@74437b4030314666e30df64a3458d3039fa402ac # main 2026-12-30, askalf/ci#342
+        uses: askalf/ci/actions/drift-report@f17d3f14ccdb4466650cca343e387581307011ad # main 2027-01-02, askalf/ci#346
         with:
           label: cc-canary-blocked
           close: true
@@ -513,7 +513,7 @@ jobs:
       # closed on the first pass.
       - name: Report
         if: always() && steps.probe.outputs.status != ''
-        uses: askalf/ci/actions/drift-report@74437b4030314666e30df64a3458d3039fa402ac # main 2026-12-30, askalf/ci#342
+        uses: askalf/ci/actions/drift-report@f17d3f14ccdb4466650cca343e387581307011ad # main 2027-01-02, askalf/ci#346
         with:
           label: cc-billing-canary
           label-color: B60205
