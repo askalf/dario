@@ -306,8 +306,9 @@ export class ReplyMeter {
   private chars = 0;
   /** Of `chars`, what had come in when the output was last counted. */
   private counted = 0;
-  /** The same for the last report of a completion count: when it is as far, that count is all of the output. */
+  /** The same for the last completion count, and for the last total: as far as each other, they are of the same output. */
   private completed = -1;
+  private totalled = 0;
   private readonly framing = new EventStream();
   /** The start of the event that is coming in went on already. */
   private torn = false;
@@ -351,6 +352,7 @@ export class ReplyMeter {
       }
       // Whether the prompt is known yet or comes later: what the output is follows from all reports together.
       if (count(said.completion_tokens) > 0) this.completed = this.chars;
+      if (count(said.total_tokens) > 0) this.totalled = this.chars;
       if (count(said.completion_tokens) > 0 || count(said.total_tokens) > count(this.reported.prompt_tokens)) this.counted = this.chars;
       // OpenRouter, whose amount is the one that is used, reports once, at the end and all together. So no amount is put
       // together here: one that is not in the last report, beside all the tokens, is none, and the price is used.
@@ -439,7 +441,10 @@ export class ReplyMeter {
     const stated = Math.max(count(this.reported.completion_tokens), within(this.reported, 'completion_tokens_details', 'reasoning_tokens'));
     if (total <= stated) return guess;
     // With the output known as well, the prompt is what is left and no guess.
-    return this.completed === this.counted ? total - stated : Math.max(1, Math.min(guess, total - Math.max(stated, estimateTokens(this.counted))));
+    if (this.completed === this.totalled) return total - stated;
+    const then = estimateTokens(this.totalled);
+    // An output counted later than the total is more than the total holds, so the prompt is no less than it leaves.
+    return this.completed > this.totalled ? Math.max(total - stated, Math.min(guess, total - then)) : Math.max(1, Math.min(guess, total - Math.max(stated, then)));
   }
 
   private seeEvent(event: StreamEvent): SeenEvent {

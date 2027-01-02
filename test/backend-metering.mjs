@@ -287,6 +287,20 @@ await check('what a reply reports part of is estimated for the rest', () => {
     const booked = { prompt_tokens: sent, completion_tokens: got.outputTokens, total_tokens: sent + got.outputTokens, cached_tokens: got.cacheReadTokens, cache_write_tokens: got.cacheCreateTokens, reasoning_tokens: got.reasoningTokens };
     assert(got.inputTokens >= 0 && some.every(([name, count]) => booked[name] === count), `${JSON.stringify(some)}: ${JSON.stringify(booked)}`);
   }
+  // Counts that grow with the text, where all of it shows: whatever a report leaves out, and whenever one comes, it is known.
+  for (let n = 0; n < 50_000; n++) {
+    const [prompt, m, log] = [50 + upTo(500), new ReplyMeter(false), []];
+    let output = 0;
+    for (let left = 1 + upTo(4); left > 0; left--) {
+      const more = 1 + upTo(200);
+      output += more;
+      const usage = { ...(upTo(3) ? {} : { prompt_tokens: prompt }), ...(upTo(2) ? { completion_tokens: output } : {}), ...(upTo(2) ? { total_tokens: prompt + output } : {}) };
+      m.see(say(more * 4, { usage }));
+      log.push(usage);
+    }
+    const got = m.used({ text: 'x'.repeat(prompt * 4 - JSON.stringify({ text: '' }).length) });
+    assert.deepEqual([got.inputTokens, got.outputTokens], [prompt, output], JSON.stringify(log));
+  }
   assert.deepEqual(read(say(4, { usage: { completion_tokens: 1 } }), say(3996), { choices: [], usage: { total_tokens: 1007 } }), [7, 1000, true], 'a completion count from part way leaves the rest of the total to the text');
   // An estimate is never less than what was reported of it, and reasoning that is shown is not counted twice.
   const parts = (usage, n) => { const m = new ReplyMeter(false); m.see(say(n)); m.see({ choices: [], usage }); const u = m.used(sent); return [u.inputTokens, u.cacheReadTokens, u.outputTokens, u.reasoningTokens]; };
