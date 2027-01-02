@@ -84,7 +84,7 @@ import { seedStaleCodexUsage, codexGrantKey } from './codex-backend.js';
 import { route as routeProvider } from './provider-adapter.js';
 import { selectPoolFallbackModels } from './pool-fallback-tier.js';
 import { OncePerKey, describeThinkingDrops, historyCarriesThinking, seatMoveNote, thinkingDropLogFields, thinkingDropsFrom, thinkingDropsKey, type ThinkingDrops } from './thinking-binding.js';
-import { ACCOUNT_KEY_CREDITS, creditsBeforePlain, creditsEntries, creditsEntryModel, creditsFallbackMarker, creditsHeaders, describeCreditsRung, pickCreditsTarget, withoutCreditsEntries } from './credits-rung.js';
+import { ACCOUNT_KEY_CREDITS, creditsBeforePlain, creditsCounter, creditsDailyCap, creditsEntries, creditsEntryModel, creditsFallbackMarker, creditsHeaders, describeCreditsRung, pickCreditsTarget, withoutCreditsEntries } from './credits-rung.js';
 import { DEFAULT_MAX_BODY_MB, resolveMaxBodyBytes } from './body-limit.js';
 import { parseFamilyFallback, familyFallbackModel, describeFamilyFallback, type FamilyFallbackMap } from './family-fallback.js';
 import { RequestQueue, QueueFullError, QueueTimeoutError, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_QUEUED, DEFAULT_QUEUE_TIMEOUT_MS, resolveMaxConcurrent } from './request-queue.js';
@@ -2173,7 +2173,17 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
   if (claudeCodeOnly) console.log('[dario] claude-code-only: requests without a Claude Code billing line are refused with 403 (count_tokens and the quota probe pass when bound for Anthropic)');
   // The credits rung's key (credits-rung.ts). Read once here; whether it is
   // ever used depends on the chain naming a `credits:<model>` entry.
-  const creditsApiKey = (opts.creditsApiKey ?? process.env.DARIO_CREDITS_API_KEY ?? '').trim();
+  const creditsKeySet = (opts.creditsApiKey ?? process.env.DARIO_CREDITS_API_KEY ?? '').trim();
+  const creditsCap = creditsDailyCap();
+  // A cap of 0 turns the rung off, as no key does.
+  const creditsApiKey = creditsCap === 0 ? '' : creditsKeySet;
+  const creditsToday = creditsCounter(creditsCap);
+  // True while today's cap is spent: the rung is passed over, and the response says so.
+  const creditsCapSpent = (res: ServerResponse): boolean => {
+    if (!creditsToday.spent()) return false;
+    res.setHeader('x-dario-credits-cap', 'spent');
+    return true;
+  };
   if (upstreamApiKey) console.error('[dario] upstream auth: per-token API key (x-api-key) — OAuth/Max + account pool bypassed');
   else if (ignoreCcCredentials()) console.error("[dario] DARIO_IGNORE_CC_CREDENTIALS: using ONLY dario's own credentials.json — Claude Code session token + keychain ignored (won't rotate a live `claude` session; run `dario login` if not authed)");
 
@@ -2427,7 +2437,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     // chain's own order. A `credits:` entry is not a model the other rungs
     // can serve, so their model is the first plain entry.
     const plainFallbackModel = withoutCreditsEntries(poolFallbackModels)[0] ?? null;
-    const creditsLine = describeCreditsRung(poolFallbackModels, creditsApiKey.length > 0);
+    const creditsLine = describeCreditsRung(poolFallbackModels, creditsKeySet.length > 0, creditsCap);
     const creditsArmed = creditsLine !== null && creditsApiKey.length > 0;
     const targets: string[] = [];
     if (startupCodexAliases.length > 0 && plainFallbackModel) targets.push(`codex subscription (${startupCodexAliases.join(', ')}) as ${plainFallbackModel}, both wire shapes`);
@@ -3629,7 +3639,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
     const hasNextOption = (!keyHasBudget && shape === 'openai' && apiKeyRung(fallbackModels, backends, allows) !== null)
       || (creditsApiKey.length > 0 && (policy
         ? pickCreditsTarget(fallbackModels, getCachedBases(), (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m), policy.credits) !== null
-        : creditsEntries(fallbackModels).length > 0));
+        : creditsEntries(fallbackModels).length > 0) && !creditsCapSpent(res));
 
     // The next seat that could serve one of these fallback models, excluding
     // everything already tried. `peek` is the cached read, so the scan costs no
@@ -6911,7 +6921,9 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
           (m) => resolveClaudeAlias(applyModelAlias(m, modelAliases) ?? m),
           fallbackPolicy?.credits,
         );
-        if (!target) return false;
+        if (!target || creditsCapSpent(res)) return false;
+        // Counting tokens costs nothing, so it takes none of the cap.
+        const nth = isCountTokens ? 0 : creditsToday.take();
         attemptedProviders.add('credits');
         creditsRung = target;
         poolAccount = null;
@@ -6920,7 +6932,7 @@ export async function startProxy(opts: ProxyOptions = {}): Promise<void> {
         requestFamily = modelFamily(target.model);
         if (target.effort) requestEffort = target.effort;
         res.setHeader('x-dario-pool-fallback', creditsFallbackMarker(target.model));
-        console.log(`[dario] #${requestCount} ${why} → API credits as ${target.model}${target.effort ? ` (effort: ${target.effort})` : ''} (x-api-key)`);
+        console.log(`[dario] #${requestCount} ${why} → API credits as ${target.model}${target.effort ? ` (effort: ${target.effort})` : ''} (x-api-key)${creditsCap === null || nth === 0 ? '' : `, ${nth} of ${creditsCap} today`}`);
         return true;
       };
 

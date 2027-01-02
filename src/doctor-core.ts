@@ -15,7 +15,7 @@ import { grantAge, grantThresholds, worstGrantLevel, describeGrantAge, type Gran
 import { maskEmail } from './pool.js';
 import type { RateLimitSnapshot } from './pool.js';
 import { BAKED_BASE_MODELS, dropSuspendedModels, resolveFamilyBase } from './model-catalog.js';
-import { creditsEntries, withoutCreditsEntries } from './credits-rung.js';
+import { creditsEntries, withoutCreditsEntries, creditsCapNote, creditsDailyCap, creditsInertReason } from './credits-rung.js';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -179,6 +179,8 @@ export function failoverReadiness(input: {
   backendModel?: string;
   /** DARIO_CREDITS_API_KEY is set (the credits rung, credits-rung.ts). */
   creditsKey?: boolean;
+  /** DARIO_CREDITS_DAILY_CAP as read by creditsDailyCap: null without a cap. */
+  creditsCap?: number | null;
 }): { status: CheckStatus; detail: string } {
   const { chain, codexAccounts, backends } = input;
   const creditsKey = input.creditsKey === true;
@@ -189,11 +191,13 @@ export function failoverReadiness(input: {
   // verdict those earn.
   const plain = withoutCreditsEntries(chain);
   const credits = creditsEntries(chain);
-  const creditsArmed = credits.length > 0 && creditsKey;
+  const inert = creditsInertReason(creditsKey, input.creditsCap ?? null);
+  const capNote = creditsCapNote(input.creditsCap ?? null);
+  const creditsArmed = credits.length > 0 && inert === null;
   const creditsNote = credits.length > 0
-    ? (creditsKey
-        ? ` Then API credits as ${credits[0]} on DARIO_CREDITS_API_KEY (billing bucket credits, metered in the ledger).`
-        : ` credits:${credits[0]} is in the chain but DARIO_CREDITS_API_KEY is not set, so that rung is inert.`)
+    ? (inert === null
+        ? ` Then API credits as ${credits[0]} on DARIO_CREDITS_API_KEY (billing bucket credits, metered in the ledger${capNote}).`
+        : ` credits:${credits[0]} is in the chain but ${inert}, so that rung is inert.`)
     : (creditsKey ? ' DARIO_CREDITS_API_KEY is set but no chain entry names credits:<model>, so nothing spends it.' : '');
 
   if (chain.length === 0) {
@@ -204,13 +208,13 @@ export function failoverReadiness(input: {
     if (creditsArmed) {
       return {
         status: 'ok',
-        detail: `claude → API credits as ${credits[0]} (x-api-key on the Messages path, both wire shapes, billing bucket credits, metered in the ledger). `
+        detail: `claude → API credits as ${credits[0]} (x-api-key on the Messages path, both wire shapes, billing bucket credits, metered in the ledger${capNote}). `
           + 'Metered: add a Codex account (`dario add altman`) to the chain to spend a subscription first.',
       };
     }
     return {
       status: 'warn',
-      detail: `armed (${chain.join(' → ')}) but INERT: DARIO_CREDITS_API_KEY is not set. Set it (env only, never a flag) `
+      detail: `armed (${chain.join(' → ')}) but INERT: ${inert}. Set it (env only, never a flag) `
         + 'to arm the credits rung, or add a subscription rung: `dario add altman`.',
     };
   }
@@ -218,7 +222,7 @@ export function failoverReadiness(input: {
     if (creditsArmed) {
       return {
         status: 'ok',
-        detail: `claude → API credits as ${credits[0]} (both wire shapes, billing bucket credits, metered in the ledger). `
+        detail: `claude → API credits as ${credits[0]} (both wire shapes, billing bucket credits, metered in the ledger${capNote}). `
           + `${plain.join(' → ')} has no Codex account and no backend to serve it; add one `
           + '(`dario add altman` for a subscription, `dario backend add …` for an api key) to spend it before the key.',
       };
@@ -1604,6 +1608,7 @@ export async function runChecks(opts: RunChecksOptions = {}): Promise<Check[]> {
       backends: rung ? [rung.backend.name] : [],
       backendModel: rung?.model,
       creditsKey: (process.env.DARIO_CREDITS_API_KEY ?? '').trim().length > 0,
+      creditsCap: creditsDailyCap(),
     });
     checks.push({ status: verdict.status, label: 'Failover', detail: verdict.detail });
     const midstreamEnabled = !['0', 'false', 'no', 'off'].includes((process.env.DARIO_MIDSTREAM_CONTINUE ?? '').toLowerCase());

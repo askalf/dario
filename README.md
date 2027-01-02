@@ -169,7 +169,7 @@ Claude Code changes often. Ten watchers run on a schedule, in public: six on wha
 | **Stays on your machine** | Listens on `127.0.0.1`, talks only to the backends you set up, reports nothing to anyone. Listening anywhere else needs a `DARIO_API_KEY`, or `--unsafe-no-auth` |
 | **Your credentials** | Never logged, blanked in errors, mode `0600` on disk. A backend with an `http://` address gets its key unencrypted, so keep those on your own network |
 | **Every release** | [Signed and traceable to its commit](https://www.npmjs.com/package/@askalf/dario): built in GitHub Actions, published without a stored npm token. Check with `npm audit signatures` |
-| **Every change** | **390 test files** and [CodeQL](https://github.com/askalf/dario/actions/workflows/codeql.yml). Our own pull requests also send a live request to Anthropic through the built proxy, and code changes get a [measured overhead](./scripts/bench-overhead.mjs). Parsers are [fuzzed](./.github/workflows/fuzz.yml) weekly |
+| **Every change** | **391 test files** and [CodeQL](https://github.com/askalf/dario/actions/workflows/codeql.yml). Our own pull requests also send a live request to Anthropic through the built proxy, and code changes get a [measured overhead](./scripts/bench-overhead.mjs). Parsers are [fuzzed](./.github/workflows/fuzz.yml) weekly |
 
 Found a hole? **security@askalf.org**, not a public issue: [SECURITY.md](SECURITY.md). What stays stable between versions: [STABILITY.md](STABILITY.md).
 

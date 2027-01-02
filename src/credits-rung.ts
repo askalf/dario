@@ -31,6 +31,11 @@
  * always goes first, because the plan is the thing dario exists to spend.
  * Among the metered rungs, this one and the openai-compat backend, the
  * chain's own left-to-right order decides.
+ *
+ * DARIO_CREDITS_DAILY_CAP bounds it: the most requests a UTC day may send on
+ * the key. It counts requests, not dollars, in memory and from 0 after each
+ * start, so the spending limit on the Console account is the hard stop. Once
+ * the cap is spent the rung is passed over as if the chain did not name it.
  */
 
 import { resolveClaudeTarget, type ClaudeTarget, type ModelResolver, type ModelAllows } from './claude-model.js';
@@ -148,14 +153,47 @@ export function creditsHeaders(
 }
 
 /**
+ * DARIO_CREDITS_DAILY_CAP: null when unset (no cap), else a whole number up to
+ * 9999999. 0 and anything that is no such number are 0, which turns the rung
+ * off: a mistyped cap must not mean no cap.
+ */
+export function creditsDailyCap(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = (env.DARIO_CREDITS_DAILY_CAP ?? '').trim();
+  if (raw === '') return null;
+  return /^[0-9]{1,7}$/.test(raw) ? Number(raw) : 0;
+}
+
+/** Today's requests on the key: `spent` looks, `take` counts one and returns how many that makes. */
+export function creditsCounter(cap: number | null, now: () => number = Date.now): { spent: () => boolean; take: () => number } {
+  let day = '';
+  let used = 0;
+  const today = (): number => {
+    const d = new Date(now()).toISOString().slice(0, 10);
+    if (d !== day) { day = d; used = 0; }
+    return used;
+  };
+  return { spent: () => cap !== null && today() >= cap, take: () => (used = today() + 1) };
+}
+
+/** Why a credits entry in the chain is inert, or null when it is armed. */
+export function creditsInertReason(hasKey: boolean, cap: number | null): string | null {
+  if (!hasKey) return 'DARIO_CREDITS_API_KEY is not set';
+  return cap === 0 ? 'DARIO_CREDITS_DAILY_CAP is not a whole number from 1 to 9999999' : null;
+}
+
+/** What an armed rung's line says about its cap. */
+export const creditsCapNote = (cap: number | null): string => cap === null ? '' : `, at most ${cap} requests a UTC day`;
+
+/**
  * One phrase for the startup line and `dario doctor`, or null when the chain
  * names no credits entry.
  */
-export function describeCreditsRung(chain: readonly string[], hasKey: boolean): string | null {
+export function describeCreditsRung(chain: readonly string[], hasKey: boolean, cap: number | null = null): string | null {
   const credits = creditsEntries(chain);
   if (credits.length === 0) return null;
   const model = credits[0]!;
-  return hasKey
-    ? `API credits as ${model} (x-api-key on the Messages path, both wire shapes, billing bucket credits, metered in the ledger)`
-    : `credits:${model} named but DARIO_CREDITS_API_KEY is not set, so that rung is inert`;
+  const inert = creditsInertReason(hasKey, cap);
+  return inert === null
+    ? `API credits as ${model} (x-api-key on the Messages path, both wire shapes, billing bucket credits, metered in the ledger${creditsCapNote(cap)})`
+    : `credits:${model} named but ${inert}, so that rung is inert`;
 }
