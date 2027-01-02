@@ -111,6 +111,8 @@ await check('what the backend would have to have seen is refused by name', () =>
   refuses({ input: [text('user', 'x'), { type: 'item_reference', id: 'i' }] }, /`item_reference`/);
   refuses({ text: { format: { type: 'grammar' } } }, /"grammar"/);
   refuses({ input: ['loose'] }, /not an object/);
+  for (const input of [[], [{ type: 'reasoning', summary: [] }], [{ type: 'additional_tools', tools: [fn('f')] }]]) refuses({ input }, /nothing to answer/);
+  assert.deepEqual(toChat({ instructions: 'x', input: [] }).body.messages, [{ role: 'system', content: 'x' }], 'instructions alone are for the backend to judge');
   refuses({ input: [{ role: 'critic', content: 'x' }] }, /role "critic"/);
   refuses({ input: [{ role: 'user', content: [{ type: 'input_text', text: 5 }] }] }, /"input_text" content part/);
   refuses({ instructions: ['x'] }, /instructions/);

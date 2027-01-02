@@ -442,7 +442,7 @@ export async function forwardMessagesToBackend(
 
   try {
     const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
-    if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
+    if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (translated)`);
     const pair = `${target} ${str(chat.body.model)}`;
     let reasoningOff = chat.body.tools !== undefined && chat.body.reasoning_effort === undefined && TOOLS_WITHOUT_REASONING.has(pair);
     const send = (): Promise<Response> => fetch(target, {
