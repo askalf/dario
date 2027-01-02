@@ -106,7 +106,7 @@ Step by step for Cline, Roo Code, Kilo Code, Aider, Continue, Zed, OpenHands, Op
 
 It is the same table for all three APIs, except that Chat Completions takes [a few more names](docs/routing.md): your Claude plan answers some old OpenAI ones, such as `gpt-4`. Write `claude:opus` and not `opus`: the bare word goes to your Claude plan as it is and fails there.
 
-Where the tool and the model speak different APIs, dario translates both ways: tools, images, streaming. When it translates for an API-key backend, content that cannot go along is refused by name, and a setting the backend has no field for is listed in a response header. [Routing in full](docs/routing.md)
+Where the tool and the model speak different APIs, dario translates both ways: tools, images, streaming. When it translates for an API-key backend, content that cannot go along is refused by name, and a setting that stays behind is listed in a response header. [Routing in full](docs/routing.md)
 
 ## Give each tool a key and a limit
 
