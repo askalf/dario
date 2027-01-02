@@ -143,7 +143,7 @@ You decide what happens, and nothing is swapped in silence: a response header sa
 API keys and your own models are straightforward. Plans are not, so plainly:
 
 - **dario uses your own login, on your own machine.** It sends Claude requests in the shape Claude Code sends them, which is what keeps them on your plan, and lets tools other than Claude Code use it.
-- **Whether that is allowed is for you and the provider to decide**: [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms), and those of your ChatGPT plan. I can't promise you won't be actioned, and I'd be skeptical of anyone who does.
+- **Whether that is allowed is the provider's call, and keeping to its rules is yours.** Read them before you decide: Anthropic's [usage policy](https://www.anthropic.com/legal/aup), which names services that route requests through consumer subscriptions, its [consumer terms](https://www.anthropic.com/legal/consumer-terms), and the terms of your ChatGPT plan. I can't promise you won't be actioned, and I'd be skeptical of anyone who does.
 - **How it works and what is visible to a provider** is written down, so you can weigh it yourself: [Will my account get suspended?](docs/account-risk.md)
 
 Claude Code changes often. Ten watchers run on a schedule, in public: six on what Claude Code sends and how it bills, four on ChatGPT's backend, prices, the running version and the watchers themselves. The fix usually ships the same day. [Tracking Claude Code](docs/tracking-claude-code.md)
