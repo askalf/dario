@@ -102,6 +102,7 @@ Step by step for Cline, Roo Code, Kilo Code, Aider, Continue, Zed, OpenHands, Op
 | any `claude-` name, as in `claude-opus-5-6`, or short: `claude:opus`, `claude:sonnet`, `claude:haiku` | your Claude plan |
 | any model your ChatGPT plan lists | your ChatGPT plan |
 | `desk:qwen3-coder`, `openrouter:moonshotai/kimi-k2` | the backend you saved as `desk` or `openrouter`; if it lacks the model, its own error comes back |
+| a `grok-` or `antigravity:` name, if you added such an account | that account, for Chat Completions tools only |
 | any other name | nobody: it is refused and sent nowhere, with the two exceptions below |
 
 - **On Chat Completions**, an OpenAI name that your ChatGPT plan does not list, such as `gpt-4`, goes to the API-key backend you saved and is billed there. With several saved, the one that is OpenAI gets it; with none, your Claude plan answers a few old names.
