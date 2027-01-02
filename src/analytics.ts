@@ -57,10 +57,12 @@ export interface RequestRecord {
   cacheCreate1hTokens?: number;
   thinkingTokens: number;
   /**
-   * What the request cost, USD, on an API-key backend: null when nobody has said what that backend
-   * charges. Absent on every other row, which is priced from the published tables.
+   * What the request cost, USD, on an API-key backend: null when it is not known. Absent on every
+   * other row, which is priced from the published tables.
    */
   costUsd?: number | null;
+  /** The API-key backend did not say what the request used: its token counts are 0 and its cost is null. */
+  usageUnknown?: boolean;
   claim: string;
   util5h: number;
   util7d: number;
@@ -953,7 +955,7 @@ export class Analytics extends EventEmitter {
   private perBackendStats(records: RequestRecord[]): Record<string, PerBackendStat> {
     const stats = new Map<string, PerBackendStat>();
     for (const r of records) {
-      const s = stats.get(r.account) ?? { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, costUsd: 0, unpriced: 0 };
+      const s = stats.get(r.account) ?? { requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, costUsd: 0, unpriced: 0, usageUnknown: 0 };
       stats.set(r.account, s);
       s.requests++;
       s.inputTokens += r.inputTokens;
@@ -961,7 +963,8 @@ export class Analytics extends EventEmitter {
       s.cacheReadTokens += r.cacheReadTokens;
       s.cacheCreateTokens += r.cacheCreateTokens;
       s.costUsd += r.costUsd ?? 0;
-      if (r.costUsd === null) s.unpriced++;
+      if (r.usageUnknown) s.usageUnknown++;
+      else if (r.costUsd === null) s.unpriced++;
     }
     for (const s of stats.values()) s.costUsd = Math.round(s.costUsd * 1_000_000) / 1_000_000;
     return Object.fromEntries(stats);
@@ -1120,10 +1123,12 @@ interface PerBackendStat {
   outputTokens: number;
   cacheReadTokens: number;
   cacheCreateTokens: number;
-  /** What the requests with a known price cost, USD. */
+  /** What the requests with a known cost came to, USD. */
   costUsd: number;
   /** Requests whose price nobody has stated. */
   unpriced: number;
+  /** Requests the backend did not say the usage of. Neither their tokens nor their cost is in the sums. */
+  usageUnknown: number;
 }
 
 interface PerConsumerStat {

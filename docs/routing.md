@@ -50,9 +50,9 @@ dario's own prefixes stay its own: a backend saved as `claude`, `anthropic`, `co
 
 ### What a backend costs
 
-Every request to an API-key backend is in the ledger, in `/analytics`, `/metrics` and the request log, under `<saved name>:<model>`, and counts against its key's [daily budget](keys.md#budgets).
+Requests to an API-key backend are in the ledger, in `/analytics`, `/metrics` and the request log, under `<saved name>:<model>`. A key with a [daily budget](keys.md#budgets) is refused there.
 
-Tokens are the ones the backend reports. A cost needs a price somebody stated; dario guesses none:
+Tokens are the ones the backend reports, and usage it does not report is shown as unknown. A cost needs a price somebody stated. dario guesses neither:
 
 | Backend | Price |
 |---|---|
@@ -68,11 +68,11 @@ dario backend price desk free                                        # a model o
 
 Restart the proxy afterwards. A price holds for the requests that follow it; rows already in the ledger keep the cost they were filed with. `dario backend list` shows the prices, and `dario usage` says how many requests had none.
 
-Without a price the tokens still count, so a budget in tokens holds on any backend. A budget in dollars cannot: the key is refused with `403` before anything is sent (`code: "key_budget_unpriced"` on `/v1/chat/completions`). That goes for OpenRouter too, whose cost is known only afterwards: set a price for it, and the reported cost replaces it where there is one.
+Without a price the tokens still count, and the cost does not.
 
-A price is for the tokens of the model a request names, all of them at one rate for input and one for output: where a model charges more for audio than for text, set the higher one. What a backend bills beside them is in no usage report, and the ledger does not have it: a web search, a remote `mcp` tool or another tool the backend runs, or a faster `service_tier`. The same goes for a prompt cache that is kept longer (`prompt_cache_retention`), and on any backend but OpenRouter for one the request asks to have written (`cache_control`). So for a key with a budget in dollars, dario leaves those out of a `/v1/chat/completions` request and names them in `x-dario-fields-not-sent`. A field that could make the request cost anything else, such as LiteLLM's `fallbacks` or OpenRouter's `models` and `plugins`, is refused with the same `403`, and so is one dario does not know, and a model name that ends in `:online`, which buys a search on OpenRouter. What a tool holds decides here, not the type it gives itself. dario cannot see what a gateway makes of an ordinary function by its name: Portkey, for one, turns a function called `google_search` into a search on Gemini, and the ledger does not have that either. A key whose budget is in tokens, or that has none, sends what it likes.
+A price is for the tokens of the model a request names, all of them at one rate for input and one for output: where a model charges more for audio than for text, one of the two is off. What a backend bills beside the tokens, such as a web search, a tool it runs itself, a faster `service_tier` or a prompt cache that is kept longer, is not in a cost that is worked out from a price.
 
-A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that does not ask, and keeps the extra chunk to itself, so the client gets the stream it asked for. A model that refuses the field is sent its requests without it from then on. Where no usage comes, or only part of it, the rest is an estimate at four characters a token, and the request log says `tokens_estimated`. A request the client gives up on is stopped and counts its prompt at least, and what had come in; for a key with a [budget](keys.md#budgets) it is read to its end and counts in full. One the backend refuses counts nothing.
+A stream says what it used only when it is asked. dario adds `stream_options.include_usage` to a `/v1/chat/completions` stream that does not ask, and keeps the extra chunk to itself, so the client gets the stream it asked for. A model that refuses the field is sent its requests without it from then on. The usage is unknown when a reply ends before its report, because the client left or the stream broke, and when the report lacks the prompt or the output. Such a request still counts as one: `dario usage` says how many there were, and the request log says `usage_unknown`. A request the backend refuses is not in the ledger.
 
 ## Claude Code on an API-key backend
 
@@ -106,7 +106,7 @@ The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach on
 - An output schema goes as `response_format`, and holds as well as the backend enforces it.
 - OpenAI's newer reasoning models refuse tools on Chat Completions unless reasoning is off. dario asks again with `reasoning_effort: "none"` and remembers it until it restarts.
 
-A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. When the output limit ends the reply inside a tool call, the error says so: a `400`, or an `error` event for a client that is streaming already. A backend that reports no usage reads as 0 tokens in the reply; the ledger [estimates them](#what-a-backend-costs). A backend's redirect is not followed on this route.
+A reply that breaks off, or a tool call whose arguments are not JSON, is an error and not a finished message. When the output limit ends the reply inside a tool call, the error says so: a `400`, or an `error` event for a client that is streaming already. A backend that reports no usage reads as 0 tokens in the reply, and as unknown [in the ledger](#what-a-backend-costs). A backend's redirect is not followed on this route.
 
 Claude Code 2.1.358 asks for up to 32,000 output tokens from a model it does not know, and for 128,000 under one of its own model names. A server that refuses more than its model's limit says so in its `400`; set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a number it takes.
 

@@ -198,18 +198,15 @@ export interface ApiKeyRung { entry: string; backend: BackendCredentials; model:
  * The API-key rung of a chain, or null: the first entry with a backend prefix, else the first
  * without one, that settles on one saved backend and that `allows` (a named key's model list)
  * admits. An entry that names a backend is meant for this rung; one that names none is first of
- * all a model for a plan. `usable` passes over a backend that cannot take the request.
+ * all a model for a plan.
  */
-export function apiKeyRung(
-  chain: readonly string[], saved: readonly BackendCredentials[], allows?: ModelAllows,
-  usable: (backend: BackendCredentials, model: string) => boolean = () => true,
-): ApiKeyRung | null {
+export function apiKeyRung(chain: readonly string[], saved: readonly BackendCredentials[], allows?: ModelAllows): ApiKeyRung | null {
   const rungs = withoutCreditsEntries(chain).map((entry) => {
     const prefix = parseProviderPrefix(entry, saved);
     return prefix?.provider === 'openai'
       ? { entry, named: true, model: prefix.model, backend: backendForPrefix(entry.slice(0, entry.indexOf(':')), saved) }
       : { entry, named: false, model: entry, backend: backendForBareModel(entry, saved) };
-  }).filter((r) => r.backend !== null && (!allows || allows(r.model)) && usable(r.backend, r.model));
+  }).filter((r) => r.backend !== null && (!allows || allows(r.model)));
   const found = rungs.find((r) => r.named) ?? rungs[0];
   return found ? { entry: found.entry, backend: found.backend!, model: found.model } : null;
 }
@@ -254,8 +251,8 @@ export function isOpenAIModel(model: string): boolean {
 
 /**
  * Models that refused `stream_options`, each with its backend's URL: a gateway has models that take
- * the field beside one that does not. A stream from one of these is metered from what its chunks say,
- * or estimated. The client writes the names, so the set has an end; a model past it is asked each time.
+ * the field beside one that does not. The client writes the names, so the set has an end; a model past
+ * it is asked each time.
  */
 const WITHOUT_STREAM_OPTIONS = new Set<string>();
 const MOST_REMEMBERED = 1000;
@@ -288,9 +285,6 @@ export async function sendAskingForUsage(target: string, model: string, asking: 
  * With `onDone` the request is metered: a stream that does not ask for its
  * usage is sent with `stream_options.include_usage`, and the chunk that adds
  * is kept from the client. Nothing else of the reply changes.
- *
- * `toTheEnd` is for a key with a budget: what an answer cost is known at its end,
- * and a client that hangs up just before would have it for the price of the prompt.
  */
 export async function forwardToOpenAI(
   req: IncomingMessage,
@@ -304,7 +298,6 @@ export async function forwardToOpenAI(
   subscription: boolean = false,
   extraHeaders: Record<string, string> = {},
   onDone?: (outcome: BackendOutcome) => void,
-  toTheEnd = false,
 ): Promise<void> {
   const target = `${backend.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const clientBeta = req.headers['anthropic-beta'];
@@ -334,15 +327,14 @@ export async function forwardToOpenAI(
   // Caps the wait until headers, then the gap between chunks of a 2xx body.
   const timeout = upstreamDeadline(upstreamTimeoutMs, () => abort.abort());
   // A client that leaves stops the generation, as on the Claude and ChatGPT routes: nobody
-  // reads the rest, and this backend bills for it. With `toTheEnd` the answer is read to its
-  // end all the same, once the backend has the request. The client may have left before this
-  // point, and then no 'close' is coming.
+  // reads the rest, and this backend bills for it. It may have left before this point, and
+  // then no 'close' is coming.
   const meter = new ReplyMeter(false);
   let clientGone = false;
   const onClientClose = (): void => {
     if (res.writableEnded) return;
     clientGone = true;
-    if (!toTheEnd || !meter.billed(true)) abort.abort();
+    abort.abort();
   };
   res.on('close', onClientClose);
   if (res.destroyed) onClientClose();
@@ -358,7 +350,7 @@ export async function forwardToOpenAI(
     if (verbose) {
       console.log(`[dario] → openai backend ${backend.name}: ${target}`);
     }
-    const { upstream, asked } = await sendAskingForUsage(target, String(sent.model), withUsage !== null, abort.signal, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
+    const { upstream, asked } = await sendAskingForUsage(target, String(sent.model), withUsage !== null, abort.signal, (ask) => meter.send(abort.signal, () => fetch(target, {
       method: 'POST',
       headers,
       body: body.length > 0 ? new Uint8Array(ask ? withUsage! : body) : undefined,
@@ -397,8 +389,8 @@ export async function forwardToOpenAI(
         let bytes: Buffer = Buffer.from(value);
         if (metered && sse) bytes = meter.stream(bytes);
         else if (metered) meter.part(bytes);
-        if (clientGone && !toTheEnd) break;
-        if (bytes.length > 0 && !clientGone) res.write(bytes);
+        if (clientGone) break;
+        if (bytes.length > 0) res.write(bytes);
       }
       if (metered && sse) {
         const rest = meter.streamEnd();

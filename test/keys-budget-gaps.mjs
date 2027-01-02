@@ -1,7 +1,6 @@
 // What a key with a daily budget is charged when the usual count is missing: a client that
 // leaves before the final usage, a stream that dies, and an answer dario resumed. Each of these
-// used to cost the key nothing. And a backend nobody has priced, which a budget in dollars cannot
-// be held to (test/backend-metering.mjs has the ones that are priced).
+// used to cost the key nothing. And an API-key backend, where no budget holds: it is refused there.
 
 import { createServer, request } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -224,11 +223,11 @@ header('an answer dario resumed');
   check('and to no name the client sent', !u.consumers?.['someone-else'], u.consumers);
 }
 
-header('a backend without a price');
+header('a backend where no budget holds');
 {
   const body = { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] };
   const refused = await post('/v1/chat/completions', keys.capped, body);
-  check('refused for a key with a budget in dollars', refused.status === 403 && (await refused.json()).error.code === 'key_budget_unpriced' && backendHits === 0, { status: refused.status, backendHits });
+  check('refused for a key with a budget', refused.status === 403 && (await refused.json()).error.code === 'key_budget_unmetered' && backendHits === 0, { status: refused.status, backendHits });
   check('served for a key without one', (await post('/v1/chat/completions', keys.free, body)).status === 200 && backendHits === 1, backendHits);
   mode = 'spent';
   const claude = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] };
@@ -245,31 +244,6 @@ header('an inline image is not charged by its length');
   const body = (url) => ({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'what is this?' }, { type: 'input_image', image_url: url }] }] });
   const log = (text) => ({ input: [{ role: 'user', content: [{ type: 'input_text', text }] }], instructions: text });
   check('text that starts with `data:` is counted', sentChars(log(`data: ${'y'.repeat(1_000)}`)) - sentChars(log('')) === 2 * 1_006);
-  const nested = JSON.parse(`${'['.repeat(100_000)}${']'.repeat(100_000)}`);
-  check('a body nested deeper than the stack is counted', sentChars({ x: nested }) === 200_006);
-  // Bodies as dario holds them, with what JSON leaves out or writes as null, and not only as they were parsed.
-  let seed = 7;
-  const random = () => {   // mulberry32: the same bodies in every run
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return (t ^ (t >>> 14)) >>> 0;
-  };
-  const pick = (from) => from[random() % from.length];
-  const some = (make) => Array.from({ length: pick([0, 1, 2, 4]) }, make);
-  const value = (depth) => pick([
-    () => pick([0, -1.5, 1e21, 1e-7, NaN, Infinity, true, false, null, undefined]), () => pick(['', 'a', 'caf\u00e9', '"\n\\', '\u2028', '\ud800', 'data: x']),
-    ...(depth < 5 ? [() => some(() => value(depth + 1)), () => Object.fromEntries(some(() => [pick(['a', 'b', 'url', 'image_url', 'file_data', '"', '1', '']), value(depth + 1)]))] : []),
-  ])();
-  const bodies = Array.from({ length: 20_000 }, () => ({ body: value(0) }));
-  check('there are thousands of different bodies', new Set(bodies.map((body) => JSON.stringify(body))).size > 5_000);
-  const asJson = (body) => JSON.stringify(body, (key, v) => (['url', 'image_url', 'file_data'].includes(key) && typeof v === 'string' && v.startsWith('data:') ? '' : v)).length;
-  const wrong = bodies.find((body) => sentChars(body) !== asJson(body));
-  check('any other has the length of its JSON, less its attachments', wrong === undefined, wrong);
-  const sound = (data) => ({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data, format: 'mp3' } }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data } }] }] });
-  check('sound and pictures in base64 add nothing', sentChars(sound('A'.repeat(1_000_000))) === sentChars(sound('')));
-  const csv = { tools: [{ type: 'function', function: { name: 'f', parameters: { examples: [{ format: 'csv', data: 'a,b\n'.repeat(1_000) }, { type: 'base64', data: 'A'.repeat(1_000) }], default: { data: 'b'.repeat(1_000) }, source: { type: 'base64', data: 'c'.repeat(1_000) }, input_audio: { format: 'mp3', data: 'd'.repeat(1_000) } } } }] };
-  check('a tool\'s schema with the same names is counted', sentChars(csv) === JSON.stringify(csv).length);
   check('a data URL adds nothing', sentChars(body(`data:image/png;base64,${'A'.repeat(1_000_000)}`)) === sentChars(body('')));
 }
 

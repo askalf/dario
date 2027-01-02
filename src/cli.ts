@@ -2781,8 +2781,7 @@ export const FULL_HELP = `
                              Every saved backend is live at once: ask for NAME:<model>
     dario backend price N IN/OUT
                              What it charges, USD per million tokens (or: free), for
-                             the ledger and for keys with a budget in dollars.
-                             --model=ID for one model, --clear to forget it
+                             the ledger. --model=ID for one model, --clear to forget it
     dario backend remove N   Remove an OpenAI-compat backend
     dario subagent install   Register ~/.claude/agents/dario.md so Claude Code
                              can delegate dario diagnostics / template-refresh

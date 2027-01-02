@@ -131,8 +131,7 @@ mode it admits roughly four requests at once until the first completes and its
 real cost replaces the reservation. `--max-tokens=client` shrinks it. A request past the cap is refused
 with `429`
 in the request's own wire shape (`rate_limit_error`; OpenAI shape adds
-`code: "key_budget_exceeded"`), a `retry-after` at the UTC day boundary, or of 5
-seconds when only requests in flight are in the way, and
+`code: "key_budget_exceeded"`), a `retry-after` at the UTC day boundary, and
 `reject: "key-budget-usd"` / `"key-budget-tokens"` on the log line. Served
 responses carry the same `x-dario-budget-*` headers (`-key`, `-usd`,
 `-used-usd`, `-tokens`, `-used-tokens`, `-inflight`, `-resets-at`) so a client can watch
@@ -147,37 +146,16 @@ backend reports nothing before the end). Reasoning the provider does not show
 is not in that estimate. An answer dario resumed is charged to the key in both
 parts.
 
-On an API-key backend (`dario backend add`) the budget works the same way, at
-the backend's own price, and the `-usd` figures are what it charges. While a
-request is out it holds the whole budget, so such a key runs one at a time
-there, and the next one gets `retry-after: 5`: dario cannot know beforehand
-what a backend will bill, since a model's name alone can buy a search. A backend
-you priced as `free` holds no dollars, only tokens, unless it is OpenRouter,
-which bills what it reports.
-
-With the ledger off (`--no-ledger`) nothing is counted, so a key with a budget is
-refused on API-key backends with `403`.
-
-A client that leaves does not end a request the backend has: dario reads the
-answer to its end, the key is charged what it cost, and the budget is held until
-then. For a key without a budget, dario stops the request when the client leaves.
-
-A retry that dario makes by itself for such a key, after a limit or a broken
-stream, goes to your plans and to no API-key backend, where nothing would hold it.
-
-A budget in dollars needs a [price](routing.md#what-a-backend-costs): without one
-the key is refused with `403` (`code: "key_budget_unpriced"` in the OpenAI
-shape), and a fallback chain passes that backend over. It also keeps the request
-to [what that price covers](routing.md#what-a-backend-costs). A budget in tokens
-needs none.
-
-Grok and Antigravity are not metered, so a key with a budget is refused there
-with `403` and `key_budget_unmetered`, and never falls back to one.
+A key with a budget is refused on an API-key backend (`dario backend add`), on Grok
+and on Antigravity with `403` and `key_budget_unmetered`, and never falls back to
+one. Requests to an API-key
+backend are [in the ledger](routing.md#what-a-backend-costs), but what one used
+is known only when the backend says so, and some never do.
 
 Budgets are **read from the ledger**. With the ledger off (`--no-ledger`,
 `DARIO_LEDGER=0`) there is nothing to read; the proxy says so at startup
-(`budgets on aider are NOT enforced`) and the key has no limit, though the
-`403`s above still apply.
+(`budgets on aider are NOT enforced`) and the key has no limit, though it is
+still refused on API-key backends, Grok and Antigravity.
 Over HTTP: `budget_usd_per_day` / `budget_tokens_per_day` on
 `POST /admin/keys`, and `POST /admin/keys/<name>/budget` with the same
 fields (an empty body clears), audited as `key_budget`.

@@ -14,7 +14,7 @@ import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { chunksUntil, textUntil, upstreamDeadline } from './upstream-deadline.js';
 import { sendAskingForUsage, type BackendCredentials } from './openai-backend.js';
-import { ReplyMeter, argumentsText, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome, type SeenEvent } from './backend-meter.js';
+import { ReplyMeter, readChatUsage, isOpenAIHost, outcomeOf, type BackendOutcome, type SeenEvent } from './backend-meter.js';
 import {
   createAnthropicMessageAssembler, formatResponsesAnthropicSSE,
   type AnthropicStopReason, type ResponsesAnthropicStreamEvent as MessagesEvent,
@@ -322,7 +322,7 @@ export class ChatReplyReader {
     item.id ||= id;
     // In pieces from some servers, whole in every chunk from others.
     if (name !== item.name) item.name += name;
-    const args = argumentsText(fn.arguments);
+    const args = typeof fn.arguments === 'string' ? fn.arguments : fn.arguments == null ? '' : JSON.stringify(fn.arguments);
     item.args += args;
     item.pending += args;
   }
@@ -388,24 +388,17 @@ const TOOLS_WITHOUT_REASONING = new Set<string>();
 /** Longest silence toward a streaming client while the backend is sending something it is not shown yet. */
 const PING_AFTER_MS = 10_000;
 
-/**
- * The response header that names what of a request its backend was not sent. The names are the
- * client's: a header takes no line break and no character past ASCII.
- */
-export function notSentHeader(fields: readonly string[]): Record<string, string> {
-  const names = fields.slice(0, 40).map((name) => name.slice(0, 80).replace(/[^\x21-\x7e]/g, '?')).join(', ');
-  return names === '' ? {} : { 'x-dario-fields-not-sent': names };
-}
-
 /** Sends a translated request to the backend and answers the Messages client. */
 export async function forwardMessagesToBackend(
   res: ServerResponse,
   chat: ChatTranslation,
   backend: BackendCredentials,
-  opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean; onDone?: (outcome: BackendOutcome) => void; toTheEnd?: boolean },
+  opts: { thinking: boolean; headers: Record<string, string>; timeoutMs: number; verbose: boolean; onDone?: (outcome: BackendOutcome) => void },
 ): Promise<void> {
   const streaming = chat.body.stream === true;
-  const headers = { ...opts.headers, ...notSentHeader(chat.notSent) };
+  // The names are the client's: a header takes no line break and no character past ASCII.
+  const notSent = chat.notSent.slice(0, 40).map((name) => name.slice(0, 80).replace(/[^\x21-\x7e]/g, '?')).join(', ');
+  const headers = { ...opts.headers, ...(notSent !== '' ? { 'x-dario-fields-not-sent': notSent } : {}) };
   const answerError = (status: number, message: string, extra: Record<string, string> = {}): void => {
     const error = { type: 'error', error: { type: ERROR_TYPES[status] ?? 'api_error', message: `${backend.name}: ${message}` } };
     if (!res.headersSent) {
@@ -418,12 +411,12 @@ export async function forwardMessagesToBackend(
   const deadline = upstreamDeadline(opts.timeoutMs, () => abort.abort());
   // dario builds the whole reply itself here, so there is no chunk to keep from the client.
   const meter = new ReplyMeter(false);
-  // As in forwardToOpenAI: a client that leaves stops a generation the backend bills for, or has it read to its end for the count.
+  // As in forwardToOpenAI: a client that leaves stops a generation the backend bills for.
   let clientGone = false;
   const onClose = (): void => {
     if (res.writableEnded) return;
     clientGone = true;
-    if (opts.toTheEnd !== true || !meter.billed(true)) abort.abort();
+    abort.abort();
   };
   res.on('close', onClose);
   if (res.destroyed) onClose();
@@ -437,7 +430,7 @@ export async function forwardMessagesToBackend(
     if (opts.verbose) console.log(`[dario] → openai backend ${backend.name}: ${target} (from a Messages request)`);
     const pair = `${target} ${str(chat.body.model)}`;
     let reasoningOff = chat.body.tools !== undefined && TOOLS_WITHOUT_REASONING.has(pair);
-    const send = async (): Promise<Response> => (await sendAskingForUsage(target, str(chat.body.model), streaming, abort.signal, (ask) => meter.send(abort, () => clientGone, () => fetch(target, {
+    const send = async (): Promise<Response> => (await sendAskingForUsage(target, str(chat.body.model), streaming, abort.signal, (ask) => meter.send(abort.signal, () => fetch(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${backend.apiKey}`, Accept: streaming ? 'text/event-stream' : 'application/json' },
       body: JSON.stringify({ ...chat.body, ...(ask ? { stream_options: { include_usage: true } } : {}), ...(reasoningOff ? { reasoning_effort: 'none' } : {}) }),
@@ -468,7 +461,6 @@ export async function forwardMessagesToBackend(
     let lastWrite = Date.now();
     const deliver = (events: MessagesEvent[]): void => {
       if (!streaming) { message.push(events); return; }
-      if (clientGone) return;
       if (events.length === 0 && (!res.headersSent || Date.now() - lastWrite < PING_AFTER_MS)) return;
       if (!res.headersSent) res.writeHead(200, { ...headers, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
       res.write(events.length > 0 ? events.map(formatResponsesAnthropicSSE).join('') : 'event: ping\ndata: {"type":"ping"}\n\n');
@@ -489,7 +481,7 @@ export async function forwardMessagesToBackend(
       for await (const bytes of chunksUntil(abort.signal, upstream)) {
         deadline.touch();
         read(meter.events(bytes));
-        if (complete || (reader.failure !== null && opts.toTheEnd !== true)) break;
+        if (complete || reader.failure !== null) break;
       }
       if (!complete && reader.failure === null) read([meter.lastEvent()]);
     } else {

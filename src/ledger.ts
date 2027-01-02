@@ -72,6 +72,8 @@ export interface LedgerCell {
   usd?: number;
   /** Of `requests`, how many had no known price. Their tokens count and `usd` holds nothing for them. */
   unpriced?: number;
+  /** Of `requests`, how many the backend did not say the usage of. No tokens and no `usd` are here for them. */
+  usageUnknown?: number;
 }
 
 /** One API-key backend's share of the ledger. */
@@ -79,10 +81,12 @@ export interface LedgerBackendSummary {
   requests: number;
   /** Every token of its requests: input, output, cache reads and writes. */
   tokens: number;
-  /** What the requests with a known price cost, USD. */
+  /** What the requests with a known cost came to, USD. */
   cost: number;
   /** Requests whose price nobody has stated. */
   unpriced: number;
+  /** Requests the backend did not say the usage of. */
+  usageUnknown: number;
 }
 
 export type LedgerRow = Partial<Record<LedgerBucket, LedgerCell>>;
@@ -221,11 +225,12 @@ function dayMs(day: string): number {
  * arrived, so it is reported as spent and never counted as saved.
  */
 export function ledgerBucketFor(
-  record: Pick<RequestRecord, 'status' | 'claim'> & Partial<Pick<RequestRecord, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreateTokens'>>,
+  record: Pick<RequestRecord, 'status' | 'claim'> & Partial<Pick<RequestRecord, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreateTokens' | 'usageUnknown'>>,
 ): LedgerBucket | null {
   if (record.status < 200 || record.status >= 300) {
     // An answer the client left (499), or that died part way (502), spent its tokens all the same.
-    const spent = (record.inputTokens ?? 0) + (record.outputTokens ?? 0) + (record.cacheReadTokens ?? 0) + (record.cacheCreateTokens ?? 0) > 0;
+    // What an API-key backend did not say is not known to be nothing.
+    const spent = record.usageUnknown === true || (record.inputTokens ?? 0) + (record.outputTokens ?? 0) + (record.cacheReadTokens ?? 0) + (record.cacheCreateTokens ?? 0) > 0;
     if (!spent || (record.status !== 499 && record.status !== 502)) return null;
   }
   const bucket = billingBucketFromClaim(record.claim);
@@ -264,11 +269,12 @@ function cleanCell(c: LedgerCell): LedgerCell {
   const raw1h = (c as Partial<LedgerCell>).cacheCreate1hTokens;
   const write1h = typeof raw1h === 'number' && Number.isFinite(raw1h) && raw1h > 0 ? Math.min(raw1h, c.cacheCreateTokens) : 0;
   const usd = typeof c.usd === 'number' && Number.isFinite(c.usd) && c.usd >= 0 ? c.usd : undefined;
-  const unpriced = typeof c.unpriced === 'number' && c.unpriced > 0 ? Math.min(c.unpriced, c.requests) : 0;
+  const part = (n: unknown): number => (typeof n === 'number' && n > 0 ? Math.min(n, c.requests) : 0);
+  const [unpriced, usageUnknown] = [part(c.unpriced), part(c.usageUnknown)];
   return { requests: c.requests, inputTokens: c.inputTokens, outputTokens: c.outputTokens,
            cacheReadTokens: c.cacheReadTokens, cacheCreateTokens: c.cacheCreateTokens,
            ...(write1h > 0 ? { cacheCreate1hTokens: write1h } : {}), thinkingTokens: thinking,
-           ...(usd !== undefined ? { usd, ...(unpriced > 0 ? { unpriced } : {}) } : {}) };
+           ...(usd !== undefined ? { usd, ...(unpriced > 0 ? { unpriced } : {}), ...(usageUnknown > 0 ? { usageUnknown } : {}) } : {}) };
 }
 
 /**
@@ -349,7 +355,8 @@ function addCell(row: LedgerRow, bucket: LedgerBucket, record: RequestRecord): v
   cell.thinkingTokens = (cell.thinkingTokens ?? 0) + Math.min(thinking, record.outputTokens);
   if (record.costUsd !== undefined) {
     cell.usd = (cell.usd ?? 0) + (record.costUsd ?? 0);
-    if (record.costUsd === null) cell.unpriced = (cell.unpriced ?? 0) + 1;
+    if (record.usageUnknown) cell.usageUnknown = (cell.usageUnknown ?? 0) + 1;
+    else if (record.costUsd === null) cell.unpriced = (cell.unpriced ?? 0) + 1;
   }
 }
 
@@ -560,12 +567,13 @@ export function summarizeLedger(file: LedgerFile, path: string, now: number = Da
           // A backend's model has no covered traffic to keep these apart from.
           addTokens(m, row.metered);
           const name = model.slice(0, model.indexOf(':'));
-          const b = byBackend.get(name) ?? { requests: 0, tokens: 0, cost: 0, unpriced: 0 };
+          const b = byBackend.get(name) ?? { requests: 0, tokens: 0, cost: 0, unpriced: 0, usageUnknown: 0 };
           byBackend.set(name, b);
           b.requests += row.metered.requests;
           b.tokens += tokensOfCell(row.metered);
           b.cost += cost;
           b.unpriced += row.metered.unpriced ?? 0;
+          b.usageUnknown += row.metered.usageUnknown ?? 0;
         }
       }
     }
@@ -791,8 +799,12 @@ export function formatLedgerSummary(s: LedgerSummary): string[] {
   if (plans) lines.push(`    Today ${formatUsd(s.recent.today)} · Last 7d ${formatUsd(s.recent.last7d)} · Last 30d ${formatUsd(s.recent.last30d)}`);
   if (s.meteredCost > 0) lines.push(`    Paid per token${plans ? ' on top' : ''} (API key / extra usage): ${formatUsd(s.meteredCost)}`);
   for (const [name, b] of backends) {
-    const cost = b.unpriced === b.requests ? 'no price' : formatUsd(b.cost);
-    lines.push(`      ${name.padEnd(8)} ${cost.padStart(9)}   ${b.requests.toLocaleString('en-US')} req${b.requests === 1 ? '' : 's'}, ${formatTokenCount(b.tokens)} tokens${b.unpriced > 0 ? `   (${b.unpriced.toLocaleString('en-US')} without a price: dario backend price ${name} <in>/<out>)` : ''}`);
+    const cost = b.unpriced + b.usageUnknown < b.requests ? formatUsd(b.cost) : b.unpriced > 0 ? 'no price' : 'unknown';
+    const notes = [
+      ...(b.unpriced > 0 ? [`${b.unpriced.toLocaleString('en-US')} without a price: dario backend price ${name} <in>/<out>`] : []),
+      ...(b.usageUnknown > 0 ? [`${b.usageUnknown.toLocaleString('en-US')} with unknown usage`] : []),
+    ];
+    lines.push(`      ${name.padEnd(8)} ${cost.padStart(9)}   ${b.requests.toLocaleString('en-US')} req${b.requests === 1 ? '' : 's'}, ${formatTokenCount(b.tokens)} tokens${notes.length > 0 ? `   (${notes.join('; ')})` : ''}`);
   }
   if (s.tokens.thinking > 0) lines.push(`    Thinking: ${formatTokenCount(s.tokens.thinking)} of ${formatTokenCount(s.tokens.output)} output tokens (${thinkingPercent(s.tokens.thinking, s.tokens.output)}%) · ${formatUsd(s.thinkingCost)} of the number above`);
   return lines;

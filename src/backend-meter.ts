@@ -1,21 +1,17 @@
 /**
- * What a request to an API-key backend used and what it cost, for the ledger, the key budgets,
- * /analytics and the request log.
+ * What a request to an API-key backend used and what it cost, for the ledger, /analytics and the
+ * request log.
  *
- * Tokens are the ones the backend reports. Where its reply ends without them (the client left, the
- * stream died, a server that never reports) they are estimated from what was sent and received. A
- * request the backend took is never counted as nothing: one that was not answered yet, or whose
- * answer does not read, used its prompt at least.
+ * Tokens are the ones the backend reports. Where it reports none (the client left, the stream died,
+ * a server that never says) what the request used is unknown, and is filed as that. dario estimates
+ * nothing here, which is why no daily budget holds on these backends.
  *
  * A cost needs a price somebody stated: the one saved with the backend (`dario backend price`),
  * OpenAI's published one on OpenAI's own host, or the amount OpenRouter reports per request. dario
- * guesses none. Without one the tokens count, the cost is null, and a key whose budget is in
- * dollars is refused before anything is sent.
+ * guesses none. Without one the tokens count and the cost is null.
  */
-import { costAtRate, estimateTokens, hasPublishedRate, pricingRateFor, providerOfModel, type PricedTokens, type Rate } from './analytics.js';
-import { sentChars } from './codex-backend.js';
+import { costAtRate, hasPublishedRate, pricingRateFor, providerOfModel, type PricedTokens, type Rate } from './analytics.js';
 import { EventStream, type StreamEvent } from './event-stream.js';
-import type { KeyBudget, KeyBudgetReservation } from './keys.js';
 import type { BackendCredentials } from './openai-backend.js';
 
 type Obj = Record<string, unknown>;
@@ -57,12 +53,8 @@ export const reportsCost = (backend: BackendCredentials): boolean => hostOf(back
 /** Whether two names are one model's to a backend. Many read a name in any case, so a price is set, cleared and found by this. */
 export const sameModel = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase();
 
-/** On OpenRouter, and on a gateway in front of it, a model name with this ending buys a web search with each request. */
-export const buysSearch = (model: string): boolean => /:online$/i.test(model.trim());
-
 /** What `backend` charges for `model`, known before the request is sent; null when nobody has said. */
 export function rateOn(backend: BackendCredentials, model: string, atMs: number = Date.now()): (Rate & { listed?: boolean }) | null {
-  if (buysSearch(model)) return null;
   const prices: unknown = backend.prices;
   if (isObj(prices)) {
     const own = Object.keys(prices).filter((id) => sameModel(id, model));
@@ -88,10 +80,8 @@ export function rateOn(backend: BackendCredentials, model: string, atMs: number 
 export interface ChatUsage extends PricedTokens {
   /** Of outputTokens, how many were reasoning. */
   reasoningTokens: number;
-  /** What the backend says the request cost it, in its own currency; null when it says nothing. */
+  /** What the backend says the request cost, in its own currency; null when it says nothing. */
   reportedCost: number | null;
-  /** The backend gave no count: these come from the length of what was sent and received. */
-  estimated: boolean;
 }
 
 const within = (usage: Obj, group: string, part: string): number => { const g = usage[group]; return isObj(g) ? count(g[part]) : 0; };
@@ -115,7 +105,6 @@ export function readChatUsage(usage: unknown): ChatUsage | null {
     inputTokens: prompt - cacheReadTokens - cacheCreateTokens, outputTokens: output, cacheReadTokens, cacheCreateTokens, reasoningTokens,
     // With the user's own provider key behind OpenRouter, that provider bills too and the amount is not the whole cost.
     reportedCost: typeof usage.cost === 'number' && Number.isFinite(usage.cost) && usage.cost >= 0 && usage.is_byok !== true ? usage.cost : null,
-    estimated: false,
   };
 }
 
@@ -136,102 +125,6 @@ export function costOn(backend: BackendCredentials, model: string, used: ChatUsa
   return costAtRate(rate, used) + (long ? costAtRate(rate, { ...used, outputTokens: used.outputTokens / 2 }) : 0);
 }
 
-/** Fields of a request that cost the tokens of the model it names, and nothing else. */
-const TOKEN_FIELDS = new Set([
-  'model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'functions', 'function_call', 'max_tokens', 'max_completion_tokens', 'n', 'stream', 'stream_options',
-  'temperature', 'top_p', 'top_k', 'top_a', 'min_p', 'typical_p', 'frequency_penalty', 'presence_penalty', 'repetition_penalty', 'repeat_penalty', 'length_penalty',
-  'stop', 'stop_token_ids', 'seed', 'logit_bias', 'logprobs', 'top_logprobs', 'min_tokens', 'ignore_eos', 'skip_special_tokens',
-  'response_format', 'structured_outputs', 'guided_json', 'guided_regex', 'guided_choice', 'guided_grammar', 'grammar', 'json_schema', 'chat_template_kwargs', 'prediction',
-  'reasoning_effort', 'reasoning', 'reasoning_format', 'include_reasoning', 'thinking', 'think', 'verbosity', 'user', 'metadata', 'store', 'usage',
-  'prompt_cache_key', 'safety_identifier', 'cache_prompt', 'keep_alive', 'options', 'service_tier',
-]);
-/** Tools the client runs, and the fields that describe one, in the forms of Chat Completions and Messages. */
-const TOKEN_TOOLS = new Set<unknown>(['function', 'custom']);
-const TOOL_FIELDS = new Set(['type', 'function', 'custom', 'name', 'description', 'parameters', 'input_schema', 'strict', 'format', 'cache_control']);
-const TOKEN_TIERS = new Set<unknown>(['auto', 'default', 'flex']);
-
-/** Where a message or a tool holds others that may carry a cache mark of their own. A tool's parameters are the client's and are left alone. */
-const MARKED_WITHIN = ['content', 'tool_calls', 'function'];
-
-/** Messages or tools without the marks that have a gateway write them to a cache, at a price of its own. */
-function withoutCacheMarks(value: unknown, left: string[]): unknown {
-  if (Array.isArray(value)) return value.map((item: unknown) => withoutCacheMarks(item, left));
-  if (!isObj(value)) return value;
-  const { cache_control: mark, ...rest } = value;
-  if (mark != null && !left.includes('cache_control')) left.push('cache_control');
-  for (const field of MARKED_WITHIN) if (typeof rest[field] === 'object') rest[field] = withoutCacheMarks(rest[field], left);
-  return rest;
-}
-
-/**
- * The tools that cost their tokens and no more, since the client runs them. What a tool holds decides,
- * and not its `type` alone: Mistral takes a function without one, and LiteLLM drops it and goes by the
- * rest, which makes `{type: 'function', googleSearch: {}}` a search.
- */
-function clientTools(field: string, tools: unknown[], left: string[]): unknown[] {
-  // A set: the key's holder writes the names, and as many as fit in a request.
-  const names = new Set<string>();
-  const leave = (name: unknown): void => { names.add(`${field}.${typeof name === 'string' ? name : '?'}`); };
-  const kept = tools.flatMap((tool) => {
-    const type = isObj(tool) ? tool.type ?? 'function' : null;
-    if (!isObj(tool) || !TOKEN_TOOLS.has(type)) { leave(type); return []; }
-    const other = Object.keys(tool).filter((f) => !TOOL_FIELDS.has(f) && tool[f] != null);
-    other.forEach(leave);
-    const known = Object.fromEntries(Object.entries(tool).filter(([f]) => TOOL_FIELDS.has(f)));
-    if (isObj(known.function) || isObj(known.custom) || typeof known.name === 'string') return [known];
-    if (other.length === 0) leave(null);
-    return [];
-  });
-  for (const name of names) left.push(name);
-  return kept;
-}
-
-/**
- * A request as a budget in dollars lets it go out, where a price per token has to cover it. The
- * key's holder writes the request, so what is not known to be covered does not go. `left`: what is
- * billed beside the tokens or at another price and was taken out: a search, a tool the backend
- * runs, a faster tier, a cache that is kept longer or, where the backend does not report its cost,
- * one the request itself asks to be written.
- * `refused`: a field that may cost anything, such as one that lets the backend answer with another
- * model; taking that out could change what the client relies on.
- */
-export function atTokenPrice(backend: BackendCredentials, request: Obj): { sent: Obj; left: string[] } | { refused: string } {
-  const { service_tier: tier, web_search_options: search, prompt_cache_retention: kept, ...sent } = request;
-  const left: string[] = [];
-  if (TOKEN_TIERS.has(tier)) sent.service_tier = tier;
-  else if (tier != null) left.push('service_tier');
-  if (search != null) left.push('web_search_options');
-  if (kept != null) left.push('prompt_cache_retention');
-  if (!reportsCost(backend)) for (const field of ['messages', 'tools', 'functions']) if (sent[field] !== undefined) sent[field] = withoutCacheMarks(sent[field], left);
-  // `functions` is the older form of `tools`, and gateways read both.
-  for (const field of ['tools', 'functions']) {
-    const tools = sent[field];
-    if (Array.isArray(tools)) sent[field] = clientTools(field, tools, left);
-  }
-  if (Array.isArray(sent.functions) && sent.functions.length === 0) for (const field of ['functions', 'function_call']) delete sent[field];
-  if (Array.isArray(sent.tools)) {
-    // A choice of a tool that is gone, or of none at all, is refused by the backend.
-    const chosen = isObj(sent.tool_choice) ? sent.tool_choice.type : null;
-    if (typeof chosen === 'string' && left.includes(`tools.${chosen}`)) delete sent.tool_choice;
-    if (sent.tools.length === 0) for (const field of ['tools', 'tool_choice', 'parallel_tool_calls']) delete sent[field];
-  }
-  const unknown = Object.keys(sent).filter((f) => !TOKEN_FIELDS.has(f) && sent[f] != null);
-  return unknown.length > 0 ? { refused: unknown[0]! } : { sent, left };
-}
-
-/**
- * What to hold against a key's budget while the request is out: all of it, so a key with a budget
- * runs one request at a time on API-key backends. Nothing here bounds what one will be billed. The
- * key's holder writes the request, and the backend may add to it by itself: a search that a model's
- * name buys, a prompt of its own. Only a backend the owner calls free, and that names no price of
- * its own, takes no dollars.
- */
-export function backendReservation(backend: BackendCredentials, model: string, budget: KeyBudget): KeyBudgetReservation {
-  const rate = rateOn(backend, model);
-  const free = rate !== null && !reportsCost(backend) && rate.input === 0 && rate.output === 0 && rate.cacheRead === 0;
-  return { count: 1, usd: free ? 0 : budget.usdPerDay ?? 0, tokens: budget.tokensPerDay ?? 0 };
-}
-
 /**
  * A streamed request that also asks for its usage, or null for one that asks already or does not
  * stream. Without the option OpenAI, and the servers that copy it, end a stream with no count.
@@ -243,46 +136,20 @@ export function askForUsage(sent: Obj): Buffer | null {
   return Buffer.from(JSON.stringify({ ...sent, stream_options: { ...options, include_usage: true } }));
 }
 
-/** A tool call's arguments as text: most servers send a string, some the object itself. */
-export const argumentsText = (args: unknown): string => (typeof args === 'string' ? args : args == null ? '' : JSON.stringify(args));
-
-/** What in a choice is no text the model wrote: what things are, bytes, and a provider's own copy of the rest. */
-const NOT_TEXT = new Set(['role', 'id', 'type', 'index', 'tool_call_id', 'signature', 'thought_signature', 'encrypted_content', 'extra_content', 'provider_specific_fields', 'data', 'b64_json']);
-/** Where servers put the reasoning they show. Some put the same in two or three of these. */
-const REASONING = new Set(['reasoning_content', 'reasoning', 'thinking', 'thinking_blocks', 'reasoning_details']);
-
-/** The characters of all else, in whatever form a server sends it: text, reasoning, a call to a tool of any kind. */
-function textChars(value: unknown): number {
-  if (typeof value === 'string') return value.length;
-  if (Array.isArray(value)) return value.reduce<number>((n, v) => n + textChars(v), 0);
-  if (!isObj(value)) return 0;
-  return Object.entries(value).reduce((n, [field, v]) => {
-    if (NOT_TEXT.has(field) || (field === 'url' && typeof v === 'string' && v.startsWith('data:'))) return n;
-    return n + (field === 'arguments' || field === 'input' ? argumentsText(v).length : textChars(v));
-  }, 0);
+/**
+ * The `usage` of a whole reply, or null. A report of the prompt alone, or of no more than a total, leaves
+ * open what the reply used.
+ */
+function wholeUsage(usage: Obj): ChatUsage | null {
+  return count(usage.prompt_tokens) > 0 && (typeof usage.completion_tokens === 'number' || outputOf(usage) > 0) ? readChatUsage(usage) : null;
 }
 
-/** The characters one choice carries. */
-function choiceChars(choice: Obj): number {
-  const part = isObj(choice.message) ? choice.message : isObj(choice.delta) ? choice.delta : {};
-  const fields = Object.entries(part);
-  return textChars(Object.fromEntries(fields.filter(([f]) => !REASONING.has(f))))
-    + fields.reduce((most, [f, v]) => (REASONING.has(f) ? Math.max(most, textChars(v)) : most), 0);
-}
-
-/** The tokens a `usage` block counts, by whichever of its fields has them all. */
-const allTokens = (usage: Obj): number => Math.max(count(usage.total_tokens), count(usage.prompt_tokens) + count(usage.completion_tokens));
-
-/** Every count of a `usage` block that readChatUsage reads, each by itself: a report may hold any of them. */
-const USAGE_COUNTS = [
-  ['prompt_tokens'], ['completion_tokens'], ['total_tokens'],
-  ['prompt_tokens_details', 'cached_tokens'], ['prompt_tokens_details', 'cache_write_tokens'], ['completion_tokens_details', 'reasoning_tokens'],
-] as const;
+const tokensOf = (used: ChatUsage): number => used.inputTokens + used.cacheReadTokens + used.cacheCreateTokens + used.outputTokens;
 
 /** The most of one event that is kept back to read it whole. The one dario may keep for itself is far smaller. */
 const EVENT_LIMIT = 1024 * 1024;
 
-/** One event of a reply, counted. */
+/** One event of a reply. */
 export interface SeenEvent {
   raw: Buffer;
   /** Its text, `[DONE]` at the end of most streams. */
@@ -294,21 +161,13 @@ export interface SeenEvent {
 }
 
 /**
- * One request to a backend, from its sending to its end: whether the backend took it, and what came
- * back. Every send and every byte of a reply goes through here, and `used` counts what is left over,
- * so that the count is right wherever a request ends.
+ * One request to a backend, from its sending to its end: whether the backend took it, and what it
+ * said the request used. Every send and every byte of a reply goes through here.
  */
 export class ReplyMeter {
   /** Whether the backend took the request: false before it is sent, null while the backend has not said. */
   private taken: boolean | null = false;
-  /** The usage so far: some servers report it once, some as they go, some the prompt first and the rest never. */
-  private readonly reported: Obj = {};
-  private chars = 0;
-  /** Of `chars`, what had come in when the output was last counted. */
-  private counted = 0;
-  /** The same for the last completion count, and for the last total: as far as each other, they are of the same output. */
-  private completed = -1;
-  private totalled = 0;
+  private usage: ChatUsage | null = null;
   private readonly framing = new EventStream();
   /** The start of the event that is coming in went on already. */
   private torn = false;
@@ -321,15 +180,11 @@ export class ReplyMeter {
    */
   constructor(public hideUsage: boolean) {}
 
-  /**
-   * Sends the request, or sends it again, and keeps what the backend says to it before its answer is
-   * read. A refusal nobody is there to read ends the request.
-   */
-  async send(abort: AbortController, clientGone: () => boolean, request: () => Promise<Response>): Promise<Response> {
-    if (!abort.signal.aborted) this.taken = null;
+  /** Sends the request, or sends it again, and keeps what the backend says to it before its answer is read. */
+  async send(signal: AbortSignal, request: () => Promise<Response>): Promise<Response> {
+    if (!signal.aborted) this.taken = null;
     const reply = await request();
     this.taken = reply.ok;
-    if (!reply.ok && clientGone()) abort.abort();
     return reply;
   }
 
@@ -338,32 +193,24 @@ export class ReplyMeter {
     return this.taken ?? cutOff;
   }
 
+  /**
+   * What the backend says the request has used so far. Most say it once. Some say it as they go, and
+   * counts only grow, so the report with the most tokens stands. Each is taken by itself: a cost
+   * belongs to the counts it came with.
+   */
+  report(usage: unknown): void {
+    const said = isObj(usage) ? wholeUsage(usage) : null;
+    if (said !== null && (this.usage === null || tokensOf(said) >= tokensOf(this.usage))) this.usage = said;
+  }
+
   /** One chunk, or a whole reply. True for the chunk that carries the usage and no choices. */
   see(chunk: unknown): boolean {
     if (!isObj(chunk)) return false;
-    const choices = Array.isArray(chunk.choices) ? chunk.choices.filter(isObj) : [];
-    for (const choice of choices) this.chars += choiceChars(choice);
-    if (isObj(chunk.usage)) {
-      const said = chunk.usage;
-      // A 0, a null or a text says nothing was counted, and replaces no count.
-      for (const [field, part] of USAGE_COUNTS) {
-        const n = part === undefined ? count(said[field]) : within(said, field, part);
-        if (n > 0) this.reported[field] = part === undefined ? n : { ...(this.reported[field] as Obj | undefined), [part]: n };
-      }
-      // Whether the prompt is known yet or comes later: what the output is follows from all reports together.
-      if (count(said.completion_tokens) > 0) this.completed = this.chars;
-      if (count(said.total_tokens) > 0) this.totalled = this.chars;
-      if (count(said.completion_tokens) > 0 || count(said.total_tokens) > count(this.reported.prompt_tokens)) this.counted = this.chars;
-      // OpenRouter, whose amount is the one that is used, reports once, at the end and all together. So no amount is put
-      // together here: one that is not in the last report, beside all the tokens, is none, and the price is used.
-      this.reported.cost = allTokens(said) === allTokens(this.reported) ? said.cost : undefined;
-      // Whichever report says that another bill comes with it.
-      if (said.is_byok === true) this.reported.is_byok = true;
-    }
+    this.report(chunk.usage);
     return isObj(chunk.usage) && Array.isArray(chunk.choices) && chunk.choices.length === 0;
   }
 
-  /** Bytes of an event stream: the events that are complete with them, all counted before one is used. */
+  /** Bytes of an event stream: the events that are complete with them, the usage of all of them read before one is used. */
   events(bytes: Uint8Array): SeenEvent[] {
     return this.framing.push(bytes).map((event) => this.seeEvent(event));
   }
@@ -379,7 +226,6 @@ export class ReplyMeter {
     if (this.framing.heldBytes > EVENT_LIMIT) {
       const { raw } = this.framing.take();
       out.push(raw);
-      this.chars += raw.length;
       this.torn = true;
     }
     return this.hideUsage ? Buffer.concat(out) : bytes;
@@ -399,52 +245,17 @@ export class ReplyMeter {
   /** That reply as JSON, once it is all there. Throws when it does not read. */
   reply(): unknown {
     const text = new TextDecoder().decode(Buffer.concat(this.parts.splice(0)));
-    return this.parse(text).chunk;
+    const chunk: unknown = JSON.parse(text);
+    this.see(chunk);
+    return chunk;
   }
 
-  /** Throws when it is not JSON, and counts its length: it was paid for all the same. */
-  private parse(text: string): { chunk: unknown; usageOnly: boolean } {
-    try {
-      const chunk: unknown = JSON.parse(text);
-      return { chunk, usageOnly: this.see(chunk) };
-    } catch (err) {
-      this.chars += text.length;
-      throw err;
-    }
-  }
-
-  /**
-   * What a request the backend took used: as reported, with an estimate for what was not, the
-   * prompt or the output since the last count.
-   */
-  used(sent: unknown): ChatUsage {
+  /** What the request used, or null when the backend did not say. */
+  used(): ChatUsage | null {
     // What came in before a reply broke off.
     this.lastEvent();
-    if (this.parts.length > 0) try { this.reply(); } catch { /* counted by its length */ }
-    // An estimate takes the place of a count that is missing, and then all of it is read as one report.
-    const usage = { ...this.reported };
-    const noPrompt = count(usage.prompt_tokens) === 0;
-    if (noPrompt) usage.prompt_tokens = this.promptEstimate(sent);
-    const output = outputOf(usage);
-    // Reports that come to no output counted none of the text.
-    const uncounted = estimateTokens(this.chars - (output > 0 ? this.counted : 0));
-    if (uncounted > 0) usage.completion_tokens = output + uncounted;
-    const read = readChatUsage(usage) ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, reasoningTokens: 0, reportedCost: null, estimated: true };
-    // An amount reported part way is not what the whole reply cost.
-    return noPrompt || uncounted > 0 ? { ...read, reportedCost: null, estimated: true } : read;
-  }
-
-  /** The prompt by its length. Where a total was reported, no more than that leaves beside the output, so the two come to it. */
-  private promptEstimate(sent: unknown): number {
-    const guess = estimateTokens(sentChars(sent));
-    const total = count(this.reported.total_tokens);
-    const stated = Math.max(count(this.reported.completion_tokens), within(this.reported, 'completion_tokens_details', 'reasoning_tokens'));
-    if (total <= stated) return guess;
-    // With the output known as well, the prompt is what is left and no guess.
-    if (this.completed === this.totalled) return total - stated;
-    const then = estimateTokens(this.totalled);
-    // An output counted later than the total is more than the total holds, so the prompt is no less than it leaves.
-    return this.completed > this.totalled ? Math.max(total - stated, Math.min(guess, total - then)) : Math.max(1, Math.min(guess, total - Math.max(stated, then)));
+    if (this.parts.length > 0) try { this.reply(); } catch { /* not a whole reply */ }
+    return this.usage;
   }
 
   private seeEvent(event: StreamEvent): SeenEvent {
@@ -453,11 +264,13 @@ export class ReplyMeter {
     const unread = { raw, data, chunk: undefined, usageOnly: false };
     if (this.torn) {
       this.torn = false;
-      this.chars += raw.length;
       return unread;
     }
     if (data === '' || data === '[DONE]') return unread;
-    try { return { raw, data, ...this.parse(data) }; } catch { return unread; }
+    try {
+      const chunk: unknown = JSON.parse(data);
+      return { raw, data, chunk, usageOnly: this.see(chunk) };
+    } catch { return unread; }
   }
 }
 
@@ -468,8 +281,11 @@ export interface BackendOutcome {
   /** 499 when the client left, 502 when the reply broke off or could not be used, else the backend's own. */
   status: number;
   stream: boolean;
-  /** Null when the backend did not take the request. */
+  /** Null when the backend did not say, or did not take the request. */
   used: ChatUsage | null;
+  /** It may have taken the request and did not say what that used. */
+  usageUnknown: boolean;
+  /** USD; null when it is not known. */
   costUsd: number | null;
   ttfbMs: number;
   ms: number;
@@ -478,6 +294,8 @@ export interface BackendOutcome {
 /** The outcome of `sent`, which went through `meter`. `cutOff`: see ReplyMeter.billed. */
 export function outcomeOf(backend: BackendCredentials, sent: Obj, meter: ReplyMeter, cutOff: boolean, at: { status: number; ttfbMs: number; ms: number }): BackendOutcome {
   const model = typeof sent.model === 'string' ? sent.model : '';
-  const used = meter.billed(cutOff) ? meter.used(sent) : null;
-  return { backend, model, stream: sent.stream === true, used, costUsd: used === null ? 0 : costOn(backend, model, used), ...at };
+  const billed = meter.billed(cutOff);
+  const used = billed ? meter.used() : null;
+  const costUsd = used !== null ? costOn(backend, model, used) : billed ? null : 0;
+  return { backend, model, stream: sent.stream === true, used, usageUnknown: billed && used === null, costUsd, ...at };
 }

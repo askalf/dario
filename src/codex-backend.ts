@@ -1287,42 +1287,10 @@ export function estimatedCodexUsage(requestChars: number, answer: { started: boo
   return { input: estimateTokens(requestChars), output: estimateTokens(answer.chars), cacheRead: 0, cacheCreate: 0, reasoning: 0 };
 }
 
-/**
- * The characters of a request body as JSON, less its attachments: the length of a data URL, or of the base64
- * in an `input_audio` or a `source`, says nothing of its tokens.
- * A loop and not JSON.stringify, which runs out of stack on a body nested some 1,500 deep: this counts a request
- * that was answered already, so a body it could not count would be one nobody is charged for.
- */
+/** The characters of a request body, less its attachments: the length of a data URL says nothing of its tokens. */
 export function sentChars(body: unknown): number {
-  let chars = 0;
-  const left: object[] = [];
-  const add = (v: unknown): void => {
-    if (typeof v === 'object' && v !== null) left.push(v);
-    // What JSON has no word for, such as undefined in a list, is a null there.
-    else chars += (JSON.stringify(v) ?? 'null').length;
-  };
-  add(body);
-  for (let v = left.pop(); v !== undefined; v = left.pop()) {
-    // The brackets and the commas between, here and below.
-    if (Array.isArray(v)) {
-      chars += 2 + Math.max(0, v.length - 1);
-      for (const item of v) add(item);
-      continue;
-    }
-    // A translated request has fields that are undefined, and those do not go out.
-    const fields = Object.entries(v).filter(([, value]) => value !== undefined);
-    chars += 2 + Math.max(0, fields.length - 1);
-    for (const [key, value] of fields) {
-      chars += JSON.stringify(key).length + 1;
-      const attached = (key === 'image_url' || key === 'url' || key === 'file_data') && typeof value === 'string' && value.startsWith('data:');
-      // A content part that is sound, or a picture or file in base64, by its whole shape: a tool's schema may have any of these names.
-      const type = 'type' in v ? v.type : undefined;
-      const holds = (key === 'input_audio' && type === key) || (key === 'source' && (type === 'image' || type === 'document'));
-      const bare = holds && typeof value === 'object' && value !== null && 'data' in value && typeof value.data === 'string';
-      add(attached ? '' : bare ? { ...value, data: '' } : value);
-    }
-  }
-  return chars;
+  return JSON.stringify(body, (key, v: unknown) =>
+    ((key === 'image_url' || key === 'file_data') && typeof v === 'string' && v.startsWith('data:') ? '' : v)).length;
 }
 
 /**
