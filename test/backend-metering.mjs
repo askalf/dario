@@ -123,7 +123,7 @@ await check('OpenAI\'s list price is for its standard tier, and a price of the o
   // What the backend says it was, and else what was asked for.
   const cost = (asked, said) => {
     const m = new ReplyMeter(false);
-    m.part(Buffer.from(JSON.stringify({ choices: [], usage: { prompt_tokens: 100_000, completion_tokens: 10_000 }, ...(said ? { service_tier: said } : {}) })));
+    m.part(Buffer.from(JSON.stringify({ choices: [{ index: 0 }], usage: { prompt_tokens: 100_000, completion_tokens: 10_000 }, ...(said ? { service_tier: said } : {}) })));
     m.send(new AbortController().signal, async () => new Response('{}'));
     return outcomeOf(openai, { model: 'gpt-5.5', service_tier: asked }, m, true, { status: 200, ttfbMs: 0, ms: 0 }).costUsd;
   };
@@ -218,9 +218,15 @@ await check('what a request used is what its backend says, and unknown when it d
   const running = [text({ prompt_tokens: 7, completion_tokens: 40 }), text({ prompt_tokens: 7, completion_tokens: 80 })];
   assert.deepEqual(read(...running), [7, 80]);
   assert.equal(read(...running, text()), null);
-  for (const after of [{ prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 }, { prompt_tokens: 0, completion_tokens: 0 }, { completion_tokens: 900 }, { total_tokens: 9000 }, { prompt_tokens: null, completion_tokens: '1' }, null]) {
-    assert.deepEqual(read(text(), end(whole), end(after)), [7, 90], `a whole report is not undone by ${JSON.stringify(after)}`);
+  for (const nothing of [{ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } }, { prompt_tokens: null, completion_tokens: '1' }, {}, null]) {
+    assert.deepEqual(read(text(), end(whole), end(nothing)), [7, 90], `a report is not undone by ${JSON.stringify(nothing)}`);
   }
+  for (const other of [{ prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 }, { completion_tokens: 900 }, { total_tokens: 9000 }, { ...whole, total_tokens: 900 }, { prompt_tokens_details: { cached_tokens: 5 } }]) {
+    assert.equal(read(text(), end(whole), end(other)), null, `${JSON.stringify(other)} leaves it open`);
+    assert.equal(read(text(), end(whole), end(other), end({ prompt_tokens: 7, completion_tokens: 0 })), null, 'and less than before does not settle it');
+    assert.deepEqual(read(text(), end(whole), end(other), end(whole)), [7, 90]);
+  }
+  assert.equal(read(end(whole)), null, 'no answer, no reply');
   for (const none of [undefined, null, {}, 'x', [], { prompt_tokens: 7 }, { prompt_tokens: 7, total_tokens: 97 }, { prompt_tokens: 7, completion_tokens: null, total_tokens: 7 }, { completion_tokens: 90 }, { total_tokens: 97 }, { prompt_tokens: '7', completion_tokens: 90 }, { prompt_tokens: -7, completion_tokens: 90 }]) {
     assert.equal(read(text(none)), null, `${JSON.stringify(none)} does not say what the request used`);
   }
@@ -279,6 +285,8 @@ await check('what is filed is all that the request used, or unknown, and never a
     }
     const reported = upTo(3) > 0;
     if (reported) chunks.push({ choices: [], usage: { prompt_tokens: 7, completion_tokens: all } });
+    const odd = upTo(6) === 0;      // a last report that lacks something, or has less
+    if (odd) chunks.push({ choices: [], usage: [{ total_tokens: 7 + all }, { completion_tokens: all }, { prompt_tokens: 7, completion_tokens: all - 1 }][upTo(reported || last ? 3 : 2)] });
     const says = upTo(2) === 1;     // [DONE], or the connection just closes
     const whole = upTo(2) === 1;
     const sent = whole ? chunks : chunks.slice(0, upTo(chunks.length));
@@ -291,7 +299,7 @@ await check('what is filed is all that the request used, or unknown, and never a
     const what = JSON.stringify([n, sent, whole, says]);
     if (used === null) unknown++; else known++;
     assert(used === null || (used.inputTokens === 7 && used.outputTokens === all), `${what}: ${used?.outputTokens} of ${all}`);
-    assert(!(whole && (reported || last)) || used !== null, `${what}: it was said`);
+    assert(!(whole && (reported || last) && !odd) || used !== null, `${what}: it was said`);
   }
   assert(known > 8_000 && unknown > 8_000, `${known} known, ${unknown} unknown`);
   // A count of choices that is none: only [DONE] says that all have come.
@@ -318,7 +326,7 @@ await check('an event too long to hold back goes on in pieces, and the usage aft
   assert(through >= 1_200_000, `${through} bytes went on before the end`);
   assert.equal(meter.used(), null);
   const after = new ReplyMeter(true);
-  const long = `data: ${'z'.repeat(2_700_000)}\n\n`;
+  const long = `${TEXT[0]}data: ${'z'.repeat(2_700_000)}\n\n`;
   const out = [];
   for (let i = 0; i < long.length; i += 300_000) out.push(after.stream(Buffer.from(long.slice(i, i + 300_000))));
   out.push(after.stream(Buffer.from(USAGE + DONE)), after.streamEnd());
@@ -512,6 +520,8 @@ const noGood = {
   error: (res) => { sse(res); res.end(`${going}data: {"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}\n\n${USAGE}${DONE}`); },
   json: (res) => json(res, 200, { error: { message: 'no' }, usage: reply.usage }),
   text: (res) => json(res, 200, 'no'),
+  empty: (res) => json(res, 200, { base_resp: { status_code: 1008, status_msg: 'insufficient balance' }, choices: null }),
+  none: (res) => json(res, 200, { choices: [], usage: reply.usage }),
 };
 await serve('nogood', (body, res) => noGood[body.model](res), PRICE);
 // Asked for two choices, it closes when one is done and the other has not begun.

@@ -143,6 +143,9 @@ function saysMore(choice: Obj): boolean {
   return isObj(choice.delta) && Object.entries(choice.delta).some(([field, v]) => field !== 'role' && v != null && v !== '' && !(Array.isArray(v) && v.length === 0));
 }
 
+/** Whether a `usage` block counts anything. Some servers send zeros or null until they know. */
+const counts = (usage: Obj): boolean => Object.values(usage).some((v) => count(v) > 0 || (isObj(v) && Object.values(v).some((part) => count(part) > 0)));
+
 const tokensOf = (used: ChatUsage): number => used.inputTokens + used.cacheReadTokens + used.cacheCreateTokens + used.outputTokens;
 
 /** The most of one event that is kept back to read it whole. The one dario may keep for itself is far smaller. */
@@ -167,6 +170,8 @@ export class ReplyMeter {
   /** Whether the backend took the request: false before it is sent, null while the backend has not said. */
   private taken: boolean | null = false;
   private usage: ChatUsage | null = null;
+  /** The most tokens of any report. */
+  private most = 0;
   /** The `service_tier` the backend says it served the request in. */
   tier: string | null = null;
   /** The choices that began, and those that said why they stopped, by their index. */
@@ -203,13 +208,15 @@ export class ReplyMeter {
   }
 
   /**
-   * What the backend says the request has used so far. Most say it once. Some say it as they go, and
-   * counts only grow, so of several the one with the most tokens stands. Each is taken by itself: a
-   * cost belongs to the counts it came with.
+   * What the backend says the request has used so far: most say it once, some as they go. The last
+   * report stands, by itself. One that cannot be read, or that has less than one before it, leaves
+   * open what the request used.
    */
   report(usage: unknown): void {
+    if (!isObj(usage) || !counts(usage)) return;
     const said = readChatUsage(usage, this.backend);
-    if (said !== null && (this.usage === null || tokensOf(said) >= tokensOf(this.usage))) this.usage = said;
+    this.usage = said !== null && tokensOf(said) >= this.most ? said : null;
+    if (said !== null) this.most = Math.max(this.most, tokensOf(said));
   }
 
   /** One chunk, or a whole reply. True for the chunk that carries the usage and no choices. */
@@ -242,7 +249,7 @@ export class ReplyMeter {
     const last = this.seeEvent(this.framing.take());
     const asked = this.asked ?? 1;
     let all = typeof asked === 'number' && this.finished.size === this.begun.size;
-    for (let index = 0; all && index < Math.max(1, Number(asked)); index++) all = this.finished.has(index);
+    for (let index = 0; all && index < Number(asked); index++) all = this.finished.has(index);
     if (all) this.ended = true;
     return last;
   }
@@ -280,10 +287,10 @@ export class ReplyMeter {
     return chunk;
   }
 
-  /** Whether the reply came to its end and was no error. */
+  /** Whether there was a reply, it came to its end and was no error. */
   get whole(): boolean {
     if (this.parts.length > 0) try { this.reply(); } catch { /* cut off, or no JSON */ }
-    return this.ended && !this.failed;
+    return this.ended && !this.failed && this.begun.size > 0;
   }
 
   /**

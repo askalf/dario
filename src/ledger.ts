@@ -281,7 +281,7 @@ function cleanCell(c: LedgerCell): LedgerCell {
 }
 
 /**
- * A metered cell as read from the file. A dario from before 7.0 that wrote the file in between
+ * A metered cell as read from the file. An older dario that wrote the file in between
  * keeps a backend's row and drops what it cost: its price is unknown then, and never the one of
  * the model a price list falls back to.
  */
@@ -790,7 +790,7 @@ export function formatLedgerSummary(s: LedgerSummary): string[] {
   const providers = (Object.entries(s.perProvider) as [PricingProvider, { requests: number; apiEquivalentCost: number }][])
     .filter(([, p]) => p.requests > 0)
     .sort((a, b) => b[1].apiEquivalentCost - a[1].apiEquivalentCost);
-  // A proxy from before 7.0 that is still running answers the command without it.
+  // An older proxy that is still running answers the command without it.
   const backends = Object.entries(s.perBackend ?? {}).sort((a, b) => b[1].cost - a[1].cost || b[1].tokens - a[1].tokens);
   // Without a plan there is nothing a plan covered.
   const plans = hasPlans(s);
