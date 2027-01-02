@@ -4,7 +4,7 @@ You point every tool at one URL. dario reads each request, decides which plan or
 
 | Client speaks | Model | Routes to | What happens |
 |---|---|---|---|
-| Anthropic Messages | `claude-*` / `opus` / `sonnet` / `haiku` | Claude pool | OAuth swap + Claude Code template, then `api.anthropic.com` |
+| Anthropic Messages | `claude-*` / `claude:opus` / `claude:sonnet` / `claude:haiku` | Claude pool | OAuth swap + Claude Code template, then `api.anthropic.com` |
 | Anthropic Messages | a slug your ChatGPT account lists | Codex engine | Messages→Responses translation, subscription auth |
 | Anthropic Messages | `gpt-4o`, `llama-*`, any name no plan lists | Refused | `400` + `x-dario-upstream-rejection: model_unroutable`; an API-key backend is reached by its name, as in the next row |
 | Anthropic Messages | `<saved backend>:<model>`, as in `desk:qwen3:8b` | That backend | Translated to Chat Completions and back ([Claude Code on any backend](#claude-code-on-an-api-key-backend)) |
@@ -61,7 +61,7 @@ dario proxy
 ANTHROPIC_BASE_URL=http://localhost:3456 ANTHROPIC_API_KEY=dario claude --model desk:qwen3:8b
 ```
 
-`dario proxy --model=desk:qwen3:8b` does it from the other side: a request that names no provider goes there, whatever model the client asks for.
+`dario proxy --model=desk:qwen3:8b` does it from the other side: a request that names no provider goes there, whatever model the client asks for. That also takes the requests Claude Code makes to a Haiku model by itself, which a `--model` in Claude Code does not change.
 
 The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach one, and neither does another provider's prefix, even with a single backend saved.
 
@@ -72,7 +72,7 @@ The backend has to be named. On `/v1/messages` a bare `gpt-4o` does not reach on
 
 `count_tokens` answers `404`, as it does for a ChatGPT model.
 
-**Left out, and named in the response's `x-dario-fields-not-sent`:** settings Chat Completions has no field for (`thinking`, `top_k`, `metadata`, an effort), hosted tools beside ordinary ones, and `strict` on a tool, which means another kind of schema there.
+**Left out, and named in the response's `x-dario-fields-not-sent`:** settings dario does not pass on (`thinking`, `top_k`, `metadata`, an effort), hosted tools beside ordinary ones, and `strict` on a tool, which means another kind of schema there.
 
 **Changed on the way:**
 
@@ -87,6 +87,8 @@ A reply that breaks off, or a tool call whose arguments are not JSON, is an erro
 Claude Code 2.1.358 asks for up to 32,000 output tokens from a model it does not know, and for 128,000 under one of its own model names. A server that refuses more than its model's limit says so in its `400`; set `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to a number it takes.
 
 How well an agent does is up to the model: it has to support tools, and its context window has to hold the agent's own prompt and tool definitions, which are long in Claude Code.
+
+Ollama starts with [4k tokens of context](https://docs.ollama.com/context-length) on a machine with less than 24 GiB of video memory, and cuts a longer prompt without telling the client. Only its own log says `truncating input prompt`, and the agent answers something else than it was asked. Ollama's page advises at least 64,000 tokens for agents: `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`, which takes more memory. Without a graphics card, Claude Code's first answer can take minutes; `claude --bare -p "hello"` is a quicker first try.
 
 ## Codex CLI on an API-key backend
 
@@ -110,8 +112,8 @@ Codex reads the key from that variable: `export DARIO_API_KEY=dario`, or the key
 
 **On any other backend** dario translates to Chat Completions and back, by the rules of the section above:
 
-- **Refused with a `400` that names it:** a file, an image by id, a call to a tool that is no function, a `tool_choice` that names one, and tools of which none is a function.
-- **Left out and named in `x-dario-fields-not-sent`:** hosted and custom tools beside functions, the description of a tool group, `store`, `include`, `prompt_cache_key`, `text.verbosity` and other settings Chat Completions has no field for. Codex works without them: for a model it does not know it edits files through its shell tool.
+- **Refused with a `400` that names it:** a file, an image by id, a call to a tool that is no function, a `tool_choice` that names one or is a list (`allowed_tools`), and tools of which none is a function.
+- **Left out and named in `x-dario-fields-not-sent`:** hosted and custom tools beside functions, the description of a tool group, `store`, `include`, `prompt_cache_key`, `text.verbosity` and other settings dario does not pass on. Codex works without them: for a model it does not know it edits files through its shell tool.
 - **Changed on the way:** sealed reasoning from earlier turns stays behind, and a `developer` message after the start goes into the user turn. `reasoning.effort` goes as `reasoning_effort`, and the tokens of the reasoning come back within the output's and not apart. Codex's grouped tools (sub-agents, goals) go under their own names and come back in their groups.
 
 On every backend, `previous_response_id`, `conversation`, a stored `prompt`, an input item that is only a reference to a stored one (`item_reference`), and `background: true` are refused: dario keeps no state, so send the full input, as Codex does. What a request to `api.openai.com` names by OpenAI's own id still works there: a file, a container, a vector store, an item sent back with its id. Every key that reaches that backend uses the one OpenAI account, so such an id works from all of them.

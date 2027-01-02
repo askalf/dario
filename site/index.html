@@ -3,27 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>dario: one local endpoint for Anthropic- and OpenAI-compatible coding tools</title>
-<meta name="description" content="dario is one local endpoint for Claude Code, Grok Build (formerly Cursor), Aider, Cline, Codex CLI, the SDKs and other tools that speak the Anthropic Messages, OpenAI Chat Completions or OpenAI Responses API. It answers from the Claude and ChatGPT plans you already pay for, with API-key backends beside them. Failover is opt-in: on a 429 or a 5xx, a request moves along the chain you name, which can hold the other plan, a metered key, or both. Named keys can carry a daily budget on Claude and ChatGPT traffic, and a ledger shows what those plans absorbed. Zero runtime dependencies, nothing phones home.">
+<title>dario: one local URL for every AI tool, on any model</title>
+<meta name="description" content="dario is a small proxy on your own machine. Claude Code, Codex CLI, Cline, Aider, the SDKs and your scripts all use one URL, and the model name decides who answers: your Claude or ChatGPT plan, any API key (OpenAI, OpenRouter, Groq), or a model you run yourself (Ollama, vLLM). Each tool can have a key of its own, with a daily budget on your plans, and a ledger says what those plans saved you. Independent and unofficial.">
 <link rel="canonical" href="https://askalf.github.io/dario/">
 <meta name="theme-color" content="#0a0a0f" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="dario">
-<meta property="og:title" content="dario: one local endpoint for Anthropic- and OpenAI-compatible coding tools">
-<meta property="og:description" content="One URL for your Anthropic- and OpenAI-compatible tools. Your Claude and ChatGPT plans behind it, API-key backends beside them, and a ledger of what those plans absorbed.">
+<meta property="og:title" content="dario: one local URL for every AI tool, on any model">
+<meta property="og:description" content="Every AI tool gets the same local URL. Your plans, any API key or your own models answer. A key for each tool, daily budgets on your plans, and a ledger of what they saved you.">
 <meta property="og:url" content="https://askalf.github.io/dario/">
 <meta property="og:image" content="https://askalf.github.io/dario/art/social.jpg">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="dario: one local endpoint for Anthropic- and OpenAI-compatible coding tools">
-<meta name="twitter:description" content="One local endpoint for Anthropic- and OpenAI-compatible coding tools, on the Claude and ChatGPT plans you already pay for.">
+<meta name="twitter:title" content="dario: one local URL for every AI tool, on any model">
+<meta name="twitter:description" content="Every AI tool gets the same local URL. Your plans, any API key or your own models answer.">
 <meta name="twitter:image" content="https://askalf.github.io/dario/art/social.jpg">
 <link rel="alternate" type="application/rss+xml" title="Claude Code wire drift" href="drift-feed/feed.xml">
 <link rel="alternate" type="application/feed+json" title="Claude Code wire drift" href="drift-feed/feed.json">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"dario","url":"https://askalf.github.io/dario/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","license":"https://github.com/askalf/dario/blob/master/LICENSE","codeRepository":"https://github.com/askalf/dario","downloadUrl":"https://www.npmjs.com/package/@askalf/dario","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"description":"One local endpoint that routes every AI tool you own through the Claude and ChatGPT subscriptions you already pay for."}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"dario","url":"https://askalf.github.io/dario/","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux, Windows","license":"https://github.com/askalf/dario/blob/master/LICENSE","codeRepository":"https://github.com/askalf/dario","downloadUrl":"https://www.npmjs.com/package/@askalf/dario","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"description":"One local URL for every AI tool you use, answered by your Claude or ChatGPT plan, an API key, or a model on your own machine."}
 </script>
 <style>
 @font-face{font-family:"Space Mono";font-style:normal;font-weight:400;font-display:swap;src:url(fonts/SpaceMono-400-latin.woff2) format("woff2")}
@@ -159,9 +159,9 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
   <div class="wrap">
     <div class="hero-grid">
       <div>
-        <div class="eyebrow">One local endpoint · every AI tool you own · who paid for what</div>
-        <h1 style="margin-top:12px">One endpoint for your Anthropic- and OpenAI-compatible coding tools. dario puts the plans you already pay for behind them, and keeps the <em>receipt</em>.</h1>
-        <p class="lede">Point Claude Code, Aider, Cline, Codex CLI, the SDKs and anything else that calls a base URL from your machine at <code>localhost:3456</code>. Grok Build (formerly Cursor) calls from its own servers, so it <a href="tools/cursor/">connects through an HTTPS tunnel</a>. Each request goes to a seat with headroom; with a fallback chain the other plan takes it when one hits its window; and the ledger prices every request at API rates so you can see what each plan absorbed.</p>
+        <div class="eyebrow">Any AI tool · any model · one URL</div>
+        <h1 style="margin-top:12px">One local URL for every AI tool you use, answered by whatever you have: a plan, an API key, or a model on your own <em>machine</em>.</h1>
+        <p class="lede">Every tool points at <code>localhost:3456</code>, and the model name decides who answers. Claude Code can run on a local Qwen, Codex CLI on your Claude plan, and Cline on OpenRouter. One command tells you what your plans saved you. Grok Build (formerly Cursor) calls from its own servers, so it <a href="tools/cursor/">connects through an HTTPS tunnel</a>.</p>
         <div class="cta">
           <a class="btn primary" href="#start">Start in 60 seconds</a>
           <a class="btn" href="https://github.com/askalf/dario">Source on GitHub</a>
@@ -178,16 +178,21 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
         <div class="chrome"><i></i><i></i><i></i><span>terminal</span></div>
 <pre><span class="cmd"><span><span class="p">$</span> npm install -g @askalf/dario</span><button class="copy" type="button" data-copy="npm install -g @askalf/dario">copy</button></span>
 <span class="c">  # or: brew install askalf/tap/dario</span>
-<span class="cmd"><span><span class="p">$</span> dario login        <span class="c"># your Claude plan: Pro, Max or Ultra</span></span><button class="copy" type="button" data-copy="dario login">copy</button></span>
-<span class="o">  Login successful.</span>
-<span class="cmd"><span><span class="p">$</span> dario proxy        <span class="c"># leave it running</span></span><button class="copy" type="button" data-copy="dario proxy">copy</button></span>
+<span class="c">  # then add what you have; one is enough</span>
+<span class="c">  # a Claude plan</span>
+<span class="cmd"><span><span class="p">$</span> dario login --no-proxy</span><button class="copy" type="button" data-copy="dario login --no-proxy">copy</button></span>
+<span class="c">  # a ChatGPT plan</span>
+<span class="cmd"><span><span class="p">$</span> dario add altman</span><button class="copy" type="button" data-copy="dario add altman">copy</button></span>
+<span class="c">  # an API key; your own server: add --base-url</span>
+<span class="cmd"><span><span class="p">$</span> dario backend add openai --key=sk-...</span><button class="copy" type="button" data-copy="dario backend add openai --key=sk-...">copy</button></span>
+<span class="c">  # leave it running</span>
+<span class="cmd"><span><span class="p">$</span> dario proxy</span><button class="copy" type="button" data-copy="dario proxy">copy</button></span>
 <span class="o">  dario · http://localhost:3456</span>
-<span class="c">  Your Claude subscription is now an API.</span>
-<span class="c">  Pool: 1 account · OAuth healthy · Model passthrough</span></pre>
+<span class="c">  Your Claude plan, your ChatGPT plan and `openai` answer here.</span></pre>
       </div>
     </div>
     <div class="hero-art">
-      <img class="art" src="art/hero.jpg" alt="Every AI tool you own, the subscriptions you already pay for. Claude Code, Cline, Aider, Codex CLI and the Agent SDK send requests to dario at localhost:3456, and Grok Build reaches it through an HTTPS tunnel. dario forwards each one to your Claude plan or your ChatGPT plan and, with a fallback chain configured, fails over between them on a 429.">
+      <img class="art" src="art/hero-dark.svg" alt="On the left: Claude Code, Codex CLI, Cline, Aider, the SDKs and your scripts. They send their requests to dario at localhost:3456, which answers from your Claude plan, your ChatGPT plan, any API key (OpenAI, OpenRouter, Groq) or your own models (Ollama, vLLM, llama.cpp), and shows what the key named aider has used of its $5 today.">
     </div>
   </div>
 </section>
@@ -196,7 +201,7 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
   <div class="wrap">
     <div class="eyebrow">Start in 60 seconds</div>
     <h2>Two base URLs, one key, every tool</h2>
-    <p class="sub">You already pay for Claude, for ChatGPT, or both, and each plan spends through its own runtime: Claude Code and the Agent SDK, the ChatGPT app and Codex CLI. The tools that want a base URL and an API key get a meter instead: per token, or a monthly credit balance that stops when it runs out, while the seat's own windows sit idle. dario is the seam: install it, log in once, point everything at it, and the seat is spent first.</p>
+    <p class="sub">Add what you have, start dario, and give every tool the same address. Ask for <code>claude-opus-5-6</code> and your Claude plan answers; for a model your ChatGPT plan lists, and that plan does; for <code>desk:qwen3-coder</code>, and the server you saved as <code>desk</code> does.</p>
     <div class="env">
       <div class="term"><div class="chrome"><i></i><i></i><i></i><span>Anthropic-shaped tools</span></div>
 <pre><span class="cmd"><span>export ANTHROPIC_BASE_URL=http://localhost:3456
@@ -231,11 +236,11 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
   <div class="wrap">
     <div class="eyebrow">Who paid for what</div>
     <h2>A dashboard at <code>/analytics/ui</code></h2>
-    <p class="sub">The ledger prices every request at API rates and says which plan absorbed it. Every proxy serves the page: the seats and their headroom, who paid for the last hour, the live request tail, the keys and their budgets, and the overage halt with a Resume button. Nothing loads from outside the proxy, light and dark follow your system, every chart has a table view, and it reads on a phone or a wall display.</p>
+    <p class="sub">The ledger says what your plans absorbed, at API prices. Every proxy serves the page: the seats and their headroom, who paid for the last hour, the live request tail, the keys and their budgets, and the overage halt with a Resume button. Nothing loads from outside the proxy, light and dark follow your system, every chart has a table view, and it reads on a phone or a wall display.</p>
     <div class="shot"><img id="dash" src="art/dashboard-dark.png" data-dark="art/dashboard-dark.png" data-light="art/dashboard-light.png" alt="The dario dashboard on sample data: a hero figure of what today's requests would have cost at API list prices and the share the seats absorbed, a KPI row, four seats with 5h and 7d meters and reset timers, a routing bar of who paid for the last hour, the live request tail and the request timing split." loading="lazy"></div>
     <p class="caption">Sample data, rendered from the shipped page opened from disk. Served by a running proxy it goes live, with the analytics token or an API key.</p>
     <ul class="bul">
-      <li><b>Knows what it saved you</b>A ledger prices every request at API list rates and keeps the number across restarts: today, 7 days, 30 days, all time; per model and per consumer, covered by a seat vs metered.</li>
+      <li><b>Knows what it saved you</b>A ledger prices your plans' requests at API list rates, and keeps the numbers across restarts: today, 7 days, 30 days, all time; per model and per consumer, covered by a seat vs metered.</li>
       <li><b>The same numbers everywhere</b>The TUI, <code>/analytics</code>, Prometheus <code>/metrics</code>, the per-request timing split and <code>dario usage --card</code> read the same ledger and the same window.</li>
       <li><b>Yours to read</b>One file served by the proxy, no library, no font, no analytics. <a href="https://github.com/askalf/dario/blob/master/docs/analytics.md">What each route carries</a></li>
     </ul>
@@ -261,14 +266,14 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
       </div>
       <div class="card art-card">
         <img class="art" src="art/drift.jpg" alt="The claude binary sends its request shape through dario; a timeline of releases ends in a red dot labelled drift, under a radar sweep." loading="lazy">
-        <div class="body"><h3>Tracks Claude Code on its own</h3><p>Ten unattended watchers catch wire-shape drift and ship the fix, usually the same day. Every change is published as a feed you can subscribe to.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/tracking-claude-code.md">How dario tracks Claude Code</a> · <a class="more" href="drift-feed/">the wire-drift feed</a></div>
+        <div class="body"><h3>Tracks Claude Code on its own</h3><p>Ten unattended watchers run on a schedule, six of them on what Claude Code sends and how it bills. The fix usually ships the same day. Every change is published as a feed you can subscribe to.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/tracking-claude-code.md">How dario tracks Claude Code</a> · <a class="more" href="drift-feed/">the wire-drift feed</a></div>
       </div>
     </div>
     <div class="grid g3" style="margin-top:16px">
-      <div class="card"><h3>Every tool, one URL</h3><p>No per-tool keys and no second bill: anything with a base-URL setting runs on the plan you already pay for.</p><a class="more" href="tools/">Per-tool setup</a></div>
-      <div class="card"><h3>Either plan, either wire shape</h3><p>Your ChatGPT plan behind Claude Code and the Anthropic SDKs; Codex CLI on your Claude plan. Messages, chat/completions and Responses, translated once at the front door.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/two-plans.md">Two plans</a></div>
-      <div class="card"><h3>One key per developer</h3><p>Named keys with a preferred seat, a model allowlist and a daily budget in dollars or tokens. A key can also be a unix socket, so a CI job holds no secret. The ledger and the dashboard split spend by key.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/keys.md">Keys and budgets</a></div>
-      <div class="card"><h3>Knows what it saved you</h3><p>A ledger prices every request at API rates; the TUI, the dashboard, <code>/analytics</code> and Prometheus <code>/metrics</code> all read it.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/api-equivalent-spend.md">API-equivalent spend</a></div>
+      <div class="card"><h3>Every tool, one URL</h3><p>Anything with a base-URL setting can use your Claude plan, your ChatGPT plan and your API-key backends, whichever of the three APIs it speaks.</p><a class="more" href="tools/">Per-tool setup</a></div>
+      <div class="card"><h3>Any tool on any model</h3><p>Claude Code on a local model, Codex CLI on a Claude plan or an API key, as many backends as you save. Messages, Chat Completions and Responses, translated both ways.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/routing.md">Routing</a></div>
+      <div class="card"><h3>A key and a limit for each tool</h3><p>Named keys with a preferred seat, a model allowlist and, on your plans, a daily budget in dollars or tokens. A key can also be a unix socket, so a CI job holds no secret. The ledger and the dashboard split spend by key.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/keys.md">Keys and budgets</a></div>
+      <div class="card"><h3>Knows what it saved you</h3><p>A ledger prices every request your Claude and ChatGPT plans answer at API rates; what you send to an API-key backend is not in it. The TUI, the dashboard, <code>/analytics</code> and Prometheus <code>/metrics</code> all read it.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/api-equivalent-spend.md">API-equivalent spend</a></div>
       <div class="card"><h3>Your traffic as the benchmark</h3><p>Shadow-compare any request against another model and read the results with <code>dario compare</code>.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/two-plans.md">Shadow compare</a></div>
       <div class="card"><h3>Runs where you run</h3><p>A laptop, a server, Docker, Kubernetes, a Pi in a closet. Binds loopback by default and refuses a public bind without a key. Replicas share seats through one lock service, with <code>--pool-shared-state</code> their rate-limit readings and sticky bindings too, and with <code>--pool-shared-accounts</code> one account list, so a new replica starts with its peers' accounts.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/docker.md">Docker</a> · <a class="more" href="https://github.com/askalf/dario/blob/master/docs/multi-instance.md">Multiple instances</a></div>
     </div>
@@ -284,15 +289,15 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
     <table class="tbl">
       <thead><tr><th>Client speaks</th><th>Model</th><th>Routes to</th><th>What happens</th></tr></thead>
       <tbody>
-        <tr><td>Anthropic Messages</td><td><code>claude-*</code> / <code>opus</code> / <code>sonnet</code> / <code>haiku</code></td><td>Claude pool</td><td>OAuth swap and the Claude Code template, then <code>api.anthropic.com</code></td></tr>
+        <tr><td>Anthropic Messages</td><td><code>claude-*</code> / <code>claude:opus</code> / <code>claude:sonnet</code> / <code>claude:haiku</code></td><td>Claude pool</td><td>OAuth swap and the Claude Code template, then <code>api.anthropic.com</code></td></tr>
         <tr><td>Anthropic Messages</td><td>a slug your ChatGPT account lists</td><td>Codex engine</td><td>Messages to Responses translation, subscription auth</td></tr>
         <tr><td>Anthropic Messages</td><td><code>gpt-4o</code>, <code>llama-*</code>, any name no plan lists</td><td>Refused</td><td><code>400</code> with <code>x-dario-upstream-rejection: model_unroutable</code>; an API-key backend is reached by its name, as in the next row</td></tr>
-        <tr><td>Anthropic Messages</td><td><code>&lt;saved backend&gt;:&lt;model&gt;</code></td><td>That backend</td><td>Translated to Chat Completions and back, tools, images and streaming included</td></tr>
+        <tr><td>Anthropic Messages, OpenAI Responses</td><td><code>&lt;saved backend&gt;:&lt;model&gt;</code></td><td>That backend</td><td>Translated to Chat Completions and back, tools, images and streaming included. A Responses request to OpenAI itself is not translated</td></tr>
         <tr><td>OpenAI Chat</td><td><code>gpt-*</code> / <code>o1-*</code> / <code>o3-*</code> / <code>o4-*</code></td><td>OpenAI-compatible backend</td><td>Auth swap, body forwarded byte-for-byte</td></tr>
         <tr><td>OpenAI Chat</td><td><code>&lt;saved backend&gt;:&lt;model&gt;</code></td><td>That backend, one of as many as you save</td><td>Auth swap, the prefix taken off <code>model</code></td></tr>
         <tr><td>OpenAI Chat</td><td>a slug your ChatGPT account lists</td><td>Codex engine</td><td>chat/completions to Responses translation, subscription auth</td></tr>
         <tr><td>OpenAI Chat</td><td><code>claude-*</code></td><td>Claude pool</td><td>OpenAI to Anthropic translation, then the Claude path</td></tr>
-        <tr><td>Either</td><td><code>&lt;provider&gt;:&lt;model&gt;</code></td><td>Forced by prefix</td><td>Explicit override</td></tr>
+        <tr><td>Any</td><td><code>claude:&lt;model&gt;</code> / <code>codex:&lt;model&gt;</code></td><td>That plan</td><td>Forced by prefix</td></tr>
       </tbody>
     </table>
     </div>
@@ -319,16 +324,15 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
       <div><b>0</b><span>runtime dependencies. Verify with <code>npm ls --production</code>.</span></div>
       <div><b>~56k</b><span>lines of TypeScript across 113 files. CI fails if the line count drifts.</span></div>
       <div><b>SLSA</b><span>attested every release through GitHub Actions and Sigstore, published with OIDC: no long-lived npm token exists to leak.</span></div>
-      <div><b>390</b><span>test files run in parallel on Node 22; the build and a CLI smoke run on Node 20 and 22. CodeQL on every push, ClusterFuzzLite weekly, an OpenSSF Scorecard.</span></div>
-      <div><b>127.0.0.1</b><span>by default; upstream only to configured backends over HTTPS; a non-loopback bind is refused without <code>DARIO_API_KEY</code>.</span></div>
+      <div><b>390</b><span>test files run in parallel on Node 22; the build and a CLI smoke run on Node 20 and 22. CodeQL on every pull request, fuzzing every week, an OpenSSF Scorecard.</span></div>
+      <div><b>127.0.0.1</b><span>by default; upstream only to what you set up: plans over HTTPS, a backend at the address you gave it; a non-loopback bind is refused without <code>DARIO_API_KEY</code> or <code>--unsafe-no-auth</code>.</span></div>
       <div><b>None</b><span>telemetry. No analytics, no tracking, nothing phones home. Your tokens are never logged and sit <code>0600</code> on disk.</span></div>
     </div>
     <div class="verify term"><div class="chrome"><i></i><i></i><i></i><span>verify it yourself</span></div>
 <pre>npm audit signatures
 npm view @askalf/dario dist.integrity
 cd $(npm root -g)/@askalf/dario &amp;&amp; npm ls --production</pre></div>
-    <img class="art" style="margin-top:18px" src="art/trust.jpg" alt="Everything inside the box labelled your machine: the tools and dario. Only two lines leave it, to the Claude plan and the ChatGPT plan, through a padlock. Pills read 0 deps, no telemetry, MIT." loading="lazy">
-    <p class="sub" style="margin-top:14px">Security reports go to <a href="mailto:security@askalf.org">security@askalf.org</a>, not a public issue: <a href="https://github.com/askalf/dario/blob/master/SECURITY.md">SECURITY.md</a>. API stability commitments: <a href="https://github.com/askalf/dario/blob/master/STABILITY.md">STABILITY.md</a>. The measured overhead of the proxy on every PR: <a href="https://github.com/askalf/dario/blob/master/scripts/bench-overhead.mjs">bench-overhead.mjs</a>.</p>
+    <p class="sub" style="margin-top:14px">Security reports go to <a href="mailto:security@askalf.org">security@askalf.org</a>, not a public issue: <a href="https://github.com/askalf/dario/blob/master/SECURITY.md">SECURITY.md</a>. API stability commitments: <a href="https://github.com/askalf/dario/blob/master/STABILITY.md">STABILITY.md</a>. The overhead of the proxy, measured on every change to its code: <a href="https://github.com/askalf/dario/blob/master/scripts/bench-overhead.mjs">bench-overhead.mjs</a>.</p>
   </div>
 </section>
 

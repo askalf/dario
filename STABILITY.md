@@ -36,30 +36,21 @@ When a `@stable` API needs to go away:
 
 1. Next minor release: mark it `@deprecated` in JSDoc and add a runtime one-shot `console.warn` pointing at the replacement. Also note in `CHANGELOG.md` under `### Deprecated`.
 2. The release after that: add the removal to the roadmap entry for the next major. The deprecated API keeps working.
-3. Next major release: removal. Migration path documented in the major's migration guide (e.g., `docs/migrate-v4.md`).
+3. Next major release: removal. Migration path documented in the major's migration guide.
 
 Minimum time from `@deprecated` to removal: **one minor release + one major release cycle**, typically 60–90 days. Never less than 30 days in any circumstance.
 
 For flags / env vars / endpoints, the same cycle applies — the flag stays accepted (ignored, if behavior was removed) through one extra major release beyond the JSDoc deprecation so shell scripts don't break silently.
 
-## LTS branches
+## Older majors
 
-After each major release, the previous major's last minor gets an `*-lts` branch with **12 months of security-only backports**:
-
-| Major | LTS branch | LTS ends | Notes |
-|---|---|---|---|
-| v3.x | *(current active track — no LTS cut yet)* | — | v3.x is the active series; LTS cuts happen at v4.0 |
-| v4.x | *(future)* | — | When v4 ships, `3.30.x-lts` gets cut from whatever 3.x's last minor was |
-
-LTS scope:
-- **In-scope:** CVEs, credential-handling regressions, supply-chain advisories, CC-drift fixes that restore OAuth-subscription billing
-- **Out-of-scope:** new features, new flag support, new backends, performance improvements, new model IDs
+Fixes go into the current major. There are no long-term support branches. [SECURITY.md](SECURITY.md#supported-versions) says which versions still get security fixes.
 
 ## Release cadence
 
-- **Patch (`3.30.x`):** bug fixes, review-feedback closeouts, drift patches, new tests. Ship as needed, sometimes several per day during active weeks.
-- **Minor (`3.31.0`):** new flags, new env vars, new library exports, new HTTP endpoints. Always carries a `### Added` or `### Changed` CHANGELOG entry describing the new surface.
-- **Major (`4.0.0`):** removes `@deprecated` APIs, changes `@stable` behavior, ships the accumulated breaking changes. Always carries a migration guide under `docs/migrate-v4.md`.
+- **Patch (`6.38.x`):** bug fixes, review-feedback closeouts, drift patches, new tests. Ship as needed, sometimes several per day during active weeks.
+- **Minor (`6.39.0`):** new flags, new env vars, new library exports, new HTTP endpoints. Always carries a `### Added` or `### Changed` CHANGELOG entry describing the new surface.
+- **Major (`7.0.0`):** removes `@deprecated` APIs, changes `@stable` behavior, ships the accumulated breaking changes. Always carries a migration guide.
 
 ## What dario will never do without a major bump
 
@@ -100,4 +91,5 @@ If a `@stable` API breaks without a deprecation cycle, that's a bug — [open an
 
 ## History
 
+- **v6.38.0:** the promise of an `*-lts` branch with 12 months of backports for each major is gone. None was ever cut.
 - **v3.31.0 (first release of this policy):** stability policy formalized; existing public surface tagged per the tiers above; LTS and deprecation cycles defined.
