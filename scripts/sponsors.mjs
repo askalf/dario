@@ -2,7 +2,7 @@
 /**
  * Sponsors — the two places the GitHub Sponsors tiers promise a name.
  *
- * The tiers on github.com/sponsors/askalf say: every sponsor gets a
+ * The tiers, once the listing is public, say: every sponsor gets a
  * thank-you in the release notes, and the $25+ tiers get their name in the
  * README. A promise kept by memory is a promise broken within a month, so
  * both come from one query here:

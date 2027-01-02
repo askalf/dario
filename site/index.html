@@ -183,7 +183,7 @@ footer .fine{margin-top:26px;font-size:12.5px;color:var(--muted);max-width:80ch}
 <span class="cmd"><span><span class="p">$</span> dario login --no-proxy</span><button class="copy" type="button" data-copy="dario login --no-proxy">copy</button></span>
 <span class="c">  # a ChatGPT plan</span>
 <span class="cmd"><span><span class="p">$</span> dario add altman</span><button class="copy" type="button" data-copy="dario add altman">copy</button></span>
-<span class="c">  # an API key, or your own server</span>
+<span class="c">  # an API key; your own server: add --base-url</span>
 <span class="cmd"><span><span class="p">$</span> dario backend add openai --key=sk-...</span><button class="copy" type="button" data-copy="dario backend add openai --key=sk-...">copy</button></span>
 <span class="c">  # leave it running</span>
 <span class="cmd"><span><span class="p">$</span> dario proxy</span><button class="copy" type="button" data-copy="dario proxy">copy</button></span>
@@ -270,10 +270,10 @@ export OPENAI_API_KEY=dario</span><button class="copy" type="button" data-copy="
       </div>
     </div>
     <div class="grid g3" style="margin-top:16px">
-      <div class="card"><h3>Every tool, one URL</h3><p>Anything with a base-URL setting runs on any of your backends, whichever of the three APIs it speaks.</p><a class="more" href="tools/">Per-tool setup</a></div>
+      <div class="card"><h3>Every tool, one URL</h3><p>Anything with a base-URL setting can use your Claude plan, your ChatGPT plan and your API-key backends, whichever of the three APIs it speaks.</p><a class="more" href="tools/">Per-tool setup</a></div>
       <div class="card"><h3>Any tool on any model</h3><p>Claude Code on a local model, Codex CLI on a Claude plan or an API key, as many backends as you save. Messages, Chat Completions and Responses, translated both ways.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/routing.md">Routing</a></div>
       <div class="card"><h3>A key and a limit for each tool</h3><p>Named keys with a preferred seat, a model allowlist and, on your plans, a daily budget in dollars or tokens. A key can also be a unix socket, so a CI job holds no secret. The ledger and the dashboard split spend by key.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/keys.md">Keys and budgets</a></div>
-      <div class="card"><h3>Knows what it saved you</h3><p>A ledger prices every request your Claude and ChatGPT plans answer at API rates; what goes to an API-key backend is not in it. The TUI, the dashboard, <code>/analytics</code> and Prometheus <code>/metrics</code> all read it.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/api-equivalent-spend.md">API-equivalent spend</a></div>
+      <div class="card"><h3>Knows what it saved you</h3><p>A ledger prices every request your Claude and ChatGPT plans answer at API rates; what you send to an API-key backend is not in it. The TUI, the dashboard, <code>/analytics</code> and Prometheus <code>/metrics</code> all read it.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/api-equivalent-spend.md">API-equivalent spend</a></div>
       <div class="card"><h3>Your traffic as the benchmark</h3><p>Shadow-compare any request against another model and read the results with <code>dario compare</code>.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/two-plans.md">Shadow compare</a></div>
       <div class="card"><h3>Runs where you run</h3><p>A laptop, a server, Docker, Kubernetes, a Pi in a closet. Binds loopback by default and refuses a public bind without a key. Replicas share seats through one lock service, with <code>--pool-shared-state</code> their rate-limit readings and sticky bindings too, and with <code>--pool-shared-accounts</code> one account list, so a new replica starts with its peers' accounts.</p><a class="more" href="https://github.com/askalf/dario/blob/master/docs/docker.md">Docker</a> · <a class="more" href="https://github.com/askalf/dario/blob/master/docs/multi-instance.md">Multiple instances</a></div>
     </div>

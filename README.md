@@ -40,7 +40,7 @@ Add what you have. One is enough, and they all work side by side:
 |---|---|
 | a **Claude plan** (Pro, Max or Ultra) | `dario login --no-proxy` |
 | a **ChatGPT plan** | `dario add altman` |
-| an **API key** | `dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1` |
+| an **API key** (OpenAI-compatible) | `dario backend add openrouter --key=sk-or-... --base-url=https://openrouter.ai/api/v1` |
 | a **model on your machine** | `dario backend add desk --key=unused --base-url=http://127.0.0.1:11434/v1` |
 
 `openrouter` and `desk` are names you pick. Then start it and leave it running:
@@ -71,7 +71,7 @@ claude --model desk:qwen3-coder
 
 On Ollama, `ollama pull qwen3-coder` first, and start the server with `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`. Its default on most machines is 4k tokens. Claude Code's own prompt is longer than that, and Ollama cuts it without telling the tool, so the answers make no sense.
 
-Claude Code also asks for a Haiku model by itself, whatever `--model` says. `dario proxy --model=desk:qwen3-coder` answers those on your machine too.
+Claude Code also asks for a Haiku model by itself, whatever `--model` says. `dario proxy --model=desk:qwen3-coder` answers those on your machine too. It also sends there every other request whose model has no prefix, the `claude-opus-5-6` below included.
 
 **Codex CLI**, after `export DARIO_API_KEY=dario`, in `~/.codex/config.toml`, here on a Claude plan:
 
@@ -104,7 +104,7 @@ Step by step for Cline, Roo Code, Kilo Code, Aider, Continue, Zed, OpenHands, Op
 | `desk:qwen3-coder`, `openrouter:moonshotai/kimi-k2` | the backend you saved as `desk` or `openrouter` |
 | a name no plan or backend has | nobody: it is refused, and nothing is sent anywhere |
 
-It is the same table for all three APIs, and Chat Completions takes [a few more names](docs/routing.md). Write `claude:opus` and not `opus`: the bare word goes to your Claude plan as it is and fails there.
+It is the same table for all three APIs, except that Chat Completions takes [a few more names](docs/routing.md): your Claude plan answers some old OpenAI ones, such as `gpt-4`. Write `claude:opus` and not `opus`: the bare word goes to your Claude plan as it is and fails there.
 
 Where the tool and the model speak different APIs, dario translates both ways: tools, images, streaming. When it translates for an API-key backend, content that cannot go along is refused by name, and a setting the backend has no field for is listed in a response header. [Routing in full](docs/routing.md)
 
@@ -130,7 +130,7 @@ $ dario usage
     Paid per token on top (API key / extra usage): $0.46
 ```
 
-That is what your Claude and ChatGPT plans answered, at API prices and before what the plans themselves cost you, and what was billed per token beside them. What goes to an API-key backend or your own server is not in it. `--by-key` splits it by key. There is also a dashboard at `http://localhost:3456/analytics/ui`, a terminal UI (`dario` with no arguments), JSON and Prometheus. [Where the numbers come from](docs/api-equivalent-spend.md)
+That is what your Claude and ChatGPT plans answered, at API prices and before what the plans themselves cost you, and what was billed per token beside them. What you send to an API-key backend or your own server is not in it. `--by-key` splits it by key. There is also a dashboard at `http://localhost:3456/analytics/ui`, a terminal UI (`dario` with no arguments), JSON and Prometheus. [Where the numbers come from](docs/api-equivalent-spend.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/dashboard-dark.png">
@@ -142,9 +142,9 @@ That is what your Claude and ChatGPT plans answered, at API prices and before wh
 You decide what happens, and nothing is swapped in silence: a response header says so, or a comment in a stream that was already under way.
 
 - **By default, you are told.** A plan that hit its limit answers with its own `429`.
-- **Name who steps in:** `dario proxy --pool-fallback=gpt-6.2-sol,openrouter:moonshotai/kimi-k2` tries your ChatGPT plan, then OpenRouter. A plan steps in for every tool, an API-key backend for Chat Completions tools. [Failover](docs/two-plans.md#failover-between-subscriptions)
+- **Name who steps in:** with `dario proxy --pool-fallback=gpt-6.2-sol,openrouter:moonshotai/kimi-k2`, a spent Claude plan hands over to your ChatGPT plan, then to OpenRouter. Your ChatGPT plan steps in for every tool, an API-key backend for Chat Completions tools. [Failover](docs/two-plans.md#failover-between-subscriptions)
 - **Add more accounts** and dario sends each new conversation to the one with the most room. [The pool](docs/pool-keys-and-analytics.md)
-- **A streamed answer that breaks off half way** is finished in the same stream, on the same model first, unless it broke inside a tool call. [How](docs/midstream-continuation.md)
+- **A streamed answer from either plan that breaks off half way** is finished in the same stream, on the same model first. Not if it broke inside a tool call, and not for Codex CLI on your ChatGPT plan. [How](docs/midstream-continuation.md)
 - **If Anthropic bills a request beyond your plan, dario stops sending** until you resume it or a cooldown passes. [Guardrails](docs/guardrails.md)
 
 ## Before you use a plan with it

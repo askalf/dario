@@ -36,7 +36,7 @@ When a `@stable` API needs to go away:
 
 1. Next minor release: mark it `@deprecated` in JSDoc and add a runtime one-shot `console.warn` pointing at the replacement. Also note in `CHANGELOG.md` under `### Deprecated`.
 2. The release after that: add the removal to the roadmap entry for the next major. The deprecated API keeps working.
-3. Next major release: removal. Migration path documented in the major's migration guide under `docs/`.
+3. Next major release: removal. Migration path documented in the major's migration guide.
 
 Minimum time from `@deprecated` to removal: **one minor release + one major release cycle**, typically 60–90 days. Never less than 30 days in any circumstance.
 
@@ -50,7 +50,7 @@ Fixes go into the current major. There are no long-term support branches. [SECUR
 
 - **Patch (`6.38.x`):** bug fixes, review-feedback closeouts, drift patches, new tests. Ship as needed, sometimes several per day during active weeks.
 - **Minor (`6.39.0`):** new flags, new env vars, new library exports, new HTTP endpoints. Always carries a `### Added` or `### Changed` CHANGELOG entry describing the new surface.
-- **Major (`7.0.0`):** removes `@deprecated` APIs, changes `@stable` behavior, ships the accumulated breaking changes. Always carries a migration guide under `docs/`.
+- **Major (`7.0.0`):** removes `@deprecated` APIs, changes `@stable` behavior, ships the accumulated breaking changes. Always carries a migration guide.
 
 ## What dario will never do without a major bump
 
